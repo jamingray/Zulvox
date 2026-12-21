@@ -878,3 +878,136 @@ fn ssr_reflects_emissive_monolith_on_glossy_floor() {
         "expected bright cyan SSR reflection ({refl_on:?}) over non-SSR floor ({refl_off:?})"
     );
 }
+
+#[test]
+fn ssr_foreground_capsule_occludes_background_reflection_near_base() {
+    let json = serde_json::json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "SsrNearContactTest",
+            "space": "3d",
+            "environment": {
+                "skyColor": "#0a1020",
+                "ambientColor": "#dbeafe",
+                "ambientIntensity": 0.45,
+                "shadows": { "enabled": false },
+                "postFx": {
+                    "enabled": true,
+                    "exposure": 1.0,
+                    "vignette": 0.0,
+                    "saturation": 1.0,
+                    "contrast": 1.0,
+                    "bloom": { "enabled": false },
+                    "ssao": { "enabled": false },
+                    "ssr": {
+                        "enabled": true,
+                        "maxSteps": 40,
+                        "maxDistance": 24.0,
+                        "thickness": 0.35,
+                        "maxRoughness": 0.55,
+                        "intensity": 0.85
+                    }
+                }
+            }
+        },
+        "entities": [
+            {
+                "id": "sun",
+                "name": "Sun",
+                "transform": { "position": [0.0, 10.0, 8.0], "rotation": [-0.25, 0.0, 0.0, 0.968], "scale": [1.0, 1.0, 1.0] },
+                "components": { "light": { "kind": "directional", "color": "#ffffff", "intensity": 1.8, "castShadow": false } }
+            },
+            {
+                "id": "cam",
+                "name": "Cam",
+                "transform": { "position": [0.0, 2.4, 7.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": { "camera": { "kind": "fixed", "projection": "perspective", "fov": 50.0, "primary": true, "near": 0.1, "far": 80.0 } }
+            },
+            {
+                "id": "floor",
+                "name": "Floor",
+                "transform": { "position": [0.0, -0.1, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [24.0, 0.2, 24.0] },
+                "components": {
+                    "mesh": {
+                        "asset": "builtin:box",
+                        "color": "#505a68",
+                        "metallic": 0.3,
+                        "roughness": 0.15,
+                        "castShadow": false,
+                        "receiveShadow": false
+                    }
+                }
+            },
+            {
+                "id": "bg_column",
+                "name": "Orange Background Column",
+                "transform": { "position": [0.0, 2.0, -4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.4, 4.0, 1.4] },
+                "components": {
+                    "mesh": {
+                        "asset": "builtin:box",
+                        "color": "#ff5a00",
+                        "emissive": "#ff5a00",
+                        "emissiveStrength": 4.5,
+                        "castShadow": false,
+                        "receiveShadow": false
+                    }
+                }
+            },
+            {
+                "id": "player",
+                "name": "Blue Capsule",
+                "transform": { "position": [0.0, 0.9, 2.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [0.8, 1.8, 0.8] },
+                "components": {
+                    "mesh": {
+                        "asset": "builtin:capsule",
+                        "color": "#00a8ff",
+                        "metallic": 0.1,
+                        "roughness": 0.25,
+                        "castShadow": false,
+                        "receiveShadow": false
+                    },
+                    "collider": {
+                        "shape": "capsule",
+                        "center": [0.0, 0.0, 0.0],
+                        "radius": 0.4,
+                        "height": 1.8,
+                        "isTrigger": false
+                    }
+                }
+            }
+        ]
+    });
+    let scene = parse_scene_json(&json.to_string()).expect("parse near-contact ssr scene");
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("init renderer");
+    let w = 640;
+    let h = 360;
+    let cam = CameraOverride {
+        eye: [0.0, 2.4, 7.0],
+        target: [0.0, 0.6, 1.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+
+    let world = World::from_scene(scene, None, 1);
+    let resolved = resolve_camera(&world, w, h, 1.0, Some(&cam));
+
+    // Floor band 25 cm in front of the capsule base: old uniform 0.60 m step tunneled through the capsule here.
+    let (rx, ry, _, _, _) = project_point(&resolved, [0.0, 0.0, 2.25], w, h);
+    assert_pick_entity(
+        &mut renderer,
+        &world,
+        w,
+        h,
+        &cam,
+        [rx as u32, ry as u32],
+        "floor",
+    );
+
+    let img = render_checked(&mut renderer, &world, w, h, cam);
+    let refl = sample_avg_rgb(&img, rx as u32, ry as u32, 2);
+
+    assert!(
+        refl[2] > refl[0] + 20.0,
+        "expected foreground blue capsule reflection near base (0,0,2.25), got RGB {refl:?} (background orange leaked through?)"
+    );
+}

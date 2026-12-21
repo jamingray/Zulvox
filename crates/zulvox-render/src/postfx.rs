@@ -263,7 +263,7 @@ fn fs_ssao(in: FullscreenOut) -> @location(0) vec4<f32> {{
         }}
     }}
 
-    let ao = clamp(1.0 - (occ / f32(samples)) * intensity * 1.45, 0.06, 1.0);
+    let ao = clamp(1.0 - (occ / f32(samples)) * intensity * 1.45, 0.18, 1.0);
     return vec4<f32>(ao, ao, ao, 1.0);
 }}
 "#
@@ -356,7 +356,7 @@ var s_linear: sampler;
 @fragment
 fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let full_dim = vec2<i32>(max(i32(pfx.ssr_extra.y), 1), max(i32(pfx.ssr_extra.z), 1));
-    let coord = clamp(vec2<i32>(in.uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
     let nr = textureLoad(t_normal_rough, coord, 0);
     let depth = textureLoad(t_depth, coord, 0);
     let roughness = nr.b;
@@ -375,12 +375,9 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let max_steps = clamp(i32(round(pfx.ssr_params.x)), 4, 64);
     let max_dist = max(pfx.ssr_params.y, 0.5);
     let thickness = max(pfx.ssr_params.z, 0.02);
-    let step_len = max_dist / f32(max_steps);
-    let coarse_thick = max(thickness, step_len * 1.35);
-    let ray_start = world_pos + n * 0.05;
+    let ray_start = world_pos + n * 0.015;
 
-    var prev_t = step_len * 0.25;
-    var curr_t = step_len;
+    var prev_t = 0.0;
     var hit_found = false;
     var hit_uv = vec2<f32>(0.0);
     var hit_t = 0.0;
@@ -389,6 +386,11 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
         if (i >= max_steps) {{
             break;
         }}
+        let u = f32(i + 1) / f32(max_steps);
+        let curr_t = max_dist * (0.04 * u + 0.96 * u * u);
+        let local_step = max(curr_t - prev_t, 0.02);
+        let coarse_thick = max(thickness * 1.4, local_step * 1.6);
+
         let p = ray_start + refl_dir * curr_t;
         let clip = pfx.view_proj * vec4<f32>(p, 1.0);
         if (clip.w <= 1e-4) {{
@@ -411,7 +413,10 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
             let ray_dist_cam = length(p - pfx.camera_pos.xyz);
             let scene_dist_cam = length(s_pos - pfx.camera_pos.xyz);
             let diff = ray_dist_cam - scene_dist_cam;
-            if (diff > 0.0 && diff < coarse_thick && length(s_pos - world_pos) > 0.16) {{
+            let not_self = !(sc.x == coord.x && sc.y == coord.y)
+                && length(s_pos - world_pos) > 0.025
+                && dot(s_pos - world_pos, n) > 0.015;
+            if (diff > 0.0 && diff < coarse_thick && not_self) {{
                 // 4-step binary refinement between prev_t and curr_t.
                 var lo = prev_t;
                 var hi = curr_t;
@@ -438,7 +443,10 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
                         pfx.inv_view_proj,
                     );
                     let mdiff = length(mp - pfx.camera_pos.xyz) - length(mpos - pfx.camera_pos.xyz);
-                    if (mnr.b >= 0.0 && mdiff > 0.0) {{
+                    let m_not_self = !(msc.x == coord.x && msc.y == coord.y)
+                        && length(mpos - world_pos) > 0.025
+                        && dot(mpos - world_pos, n) > 0.015;
+                    if (mnr.b >= 0.0 && mdiff > 0.0 && m_not_self) {{
                         hi = mid;
                     }} else {{
                         lo = mid;
@@ -459,18 +467,25 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
                             pfx.inv_view_proj,
                         );
                         let hdiff = length(hp - pfx.camera_pos.xyz) - length(hpos - pfx.camera_pos.xyz);
-                        if (hnr.b >= 0.0 && hdiff > -0.08 && hdiff < max(thickness * 2.2, step_len * 0.75)) {{
+                        let h_not_self = !(hsc.x == coord.x && hsc.y == coord.y)
+                            && length(hpos - world_pos) > 0.025
+                            && dot(hpos - world_pos, n) > 0.015;
+                        if (hnr.b >= 0.0
+                            && h_not_self
+                            && hdiff > -0.08
+                            && hdiff < max(thickness * 2.2, local_step * 1.1)) {{
                             hit_found = true;
                             hit_uv = huv;
                             hit_t = hi;
                         }}
                     }}
                 }}
-                break;
+                if (hit_found) {{
+                    break;
+                }}
             }}
         }}
         prev_t = curr_t;
-        curr_t = curr_t + step_len;
     }}
 
     if (!hit_found) {{
@@ -682,13 +697,7 @@ impl PostFxTargets {
             HDR_COLOR_FORMAT,
             hdr_usage,
         );
-        let ssr_tex = make_tex(
-            "zulvox-ssr-tex",
-            half_w,
-            half_h,
-            HDR_COLOR_FORMAT,
-            hdr_usage,
-        );
+        let ssr_tex = make_tex("zulvox-ssr-tex", width, height, HDR_COLOR_FORMAT, hdr_usage);
         let bloom_a = make_tex(
             "zulvox-bloom-a",
             half_w,
