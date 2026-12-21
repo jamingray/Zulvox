@@ -28,6 +28,16 @@ pub enum PresentMode {
     Immediate,
 }
 
+/// Controls whether and how the built-in graphics settings overlay is exposed (v1.6.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinGraphicsOverlayMode {
+    #[default]
+    Button,
+    HotkeyOnly,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum InputActionKind {
@@ -222,6 +232,9 @@ pub struct ProjectWindowConfig {
     /// Optional render FPS cap (`None` = uncapped / follows present mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps_cap: Option<u32>,
+    /// Optional mode controlling the built-in graphics settings overlay (`None` defaults to `Button`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_graphics_overlay: Option<BuiltinGraphicsOverlayMode>,
 }
 
 impl Default for ProjectWindowConfig {
@@ -232,6 +245,7 @@ impl Default for ProjectWindowConfig {
             title: default_window_title(),
             present_mode: PresentMode::Vsync,
             fps_cap: None,
+            builtin_graphics_overlay: None,
         }
     }
 }

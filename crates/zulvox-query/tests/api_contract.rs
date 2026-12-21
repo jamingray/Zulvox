@@ -647,6 +647,7 @@ async fn graphics_capabilities_and_settings_routes() {
                 is_nvidia: true,
                 dxr_inline_rt: true,
                 streamline_interposer: false,
+                streamline_bridge_compiled: false,
                 dlss_sr_available: false,
                 dlss_rr_available: false,
                 dlss_fg_available: false,

@@ -445,7 +445,7 @@ static RULES: &[RuleMeta] = &[
         code: "dxr-config-invalid",
         severity: RuleSeverity::Error,
         summary: "An `environment.dxr` hardware ray-tracing configuration contains non-finite or out-of-range values.",
-        remediation: "Use `giRaysPerPixel` in `1..=8`, finite `giIntensity` in `0.0..=4.0`, finite `reflectionMaxRoughness` in `0.0..=1.0`, finite `reflectionIntensity` in `0.0..=2.0`, finite `maxDistance` in `1.0..=500.0`, and `pathTraceBounces` in `1..=4`.",
+        remediation: "Use `giRaysPerPixel` in `1..=8`, finite `giIntensity` in `0.0..=4.0`, finite `reflectionMaxRoughness` in `0.0..=1.0`, finite `reflectionIntensity` in `0.0..=2.0`, finite `maxDistance` in `1.0..=500.0`, `pathTraceBounces` in `1..=8`, `svgfPasses` in `0..=5`, and `pathTraceSpp` in `1..=16`.",
         since: "1.5.0",
     },
     RuleMeta {

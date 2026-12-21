@@ -337,6 +337,14 @@ fn default_dxr_path_trace_bounces() -> u32 {
     2
 }
 
+fn default_dxr_svgf_passes() -> u32 {
+    4
+}
+
+fn default_dxr_path_trace_spp() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DxrConfig {
@@ -364,6 +372,14 @@ pub struct DxrConfig {
     pub denoise: bool,
     #[serde(default = "default_dxr_path_trace_bounces")]
     pub path_trace_bounces: u32,
+    #[serde(default = "default_true")]
+    pub svgf_enabled: bool,
+    #[serde(default = "default_dxr_svgf_passes")]
+    pub svgf_passes: u32,
+    #[serde(default = "default_true")]
+    pub mis_emissive_sampling: bool,
+    #[serde(default = "default_dxr_path_trace_spp")]
+    pub path_trace_spp: u32,
 }
 
 impl Default for DxrConfig {
@@ -381,6 +397,10 @@ impl Default for DxrConfig {
             max_distance: default_dxr_max_distance(),
             denoise: true,
             path_trace_bounces: default_dxr_path_trace_bounces(),
+            svgf_enabled: true,
+            svgf_passes: default_dxr_svgf_passes(),
+            mis_emissive_sampling: true,
+            path_trace_spp: default_dxr_path_trace_spp(),
         }
     }
 }

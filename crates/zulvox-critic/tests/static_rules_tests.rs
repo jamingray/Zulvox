@@ -1472,7 +1472,7 @@ fn v15_dxr_config_and_graphics_settings_rules_positive_and_negative() {
         reflection_max_roughness: 1.1,
         reflection_intensity: f32::INFINITY,
         max_distance: 500.1,
-        path_trace_bounces: 5,
+        path_trace_bounces: 9,
         ..DxrConfig::default()
     });
     let rep_hi = validate_scene(&bad_hi, None, None);
@@ -1519,4 +1519,80 @@ fn v15_dxr_config_and_graphics_settings_rules_positive_and_negative() {
         assert!(!rep.ok, "expected error for render_scale={bad_scale}");
         assert!(rep.has_code("graphics-settings-invalid"));
     }
+}
+
+#[test]
+fn v16_dxr_svgf_and_path_trace_rules_positive_and_negative() {
+    use zulvox_contract::DxrConfig;
+
+    // Valid lower and upper bounds for v1.6.0 DXR fields.
+    let mut lo_scene = base_3d();
+    lo_scene.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        svgf_enabled: false,
+        svgf_passes: 0,
+        mis_emissive_sampling: false,
+        path_trace_spp: 1,
+        path_trace_bounces: 1,
+        ..DxrConfig::default()
+    });
+    let rep_lo = validate_scene(&lo_scene, None, None);
+    assert!(
+        rep_lo.ok,
+        "valid v1.6 low bounds failed: {:?}",
+        rep_lo.findings
+    );
+
+    let mut hi_scene = base_3d();
+    hi_scene.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        svgf_enabled: true,
+        svgf_passes: 5,
+        mis_emissive_sampling: true,
+        path_trace_spp: 16,
+        path_trace_bounces: 8,
+        ..DxrConfig::default()
+    });
+    let rep_hi = validate_scene(&hi_scene, None, None);
+    assert!(
+        rep_hi.ok,
+        "valid v1.6 high bounds failed: {:?}",
+        rep_hi.findings
+    );
+
+    // Invalid lower bounds (path_trace_spp = 0, path_trace_bounces = 0).
+    let mut bad_lo = base_3d();
+    bad_lo.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        svgf_passes: 0,
+        path_trace_spp: 0,
+        path_trace_bounces: 0,
+        ..DxrConfig::default()
+    });
+    let rep_bad_lo = validate_scene(&bad_lo, None, None);
+    assert!(!rep_bad_lo.ok);
+    assert_eq!(
+        rep_bad_lo
+            .findings
+            .iter()
+            .filter(|f| f.code == "dxr-config-invalid")
+            .count(),
+        2
+    );
+
+    // Invalid upper bounds (svgf_passes = 6, path_trace_spp = 17, path_trace_bounces = 9).
+    let mut bad_hi = base_3d();
+    bad_hi.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        svgf_passes: 6,
+        path_trace_spp: 17,
+        path_trace_bounces: 9,
+        ..DxrConfig::default()
+    });
+    let rep_bad_hi = validate_scene(&bad_hi, None, None);
+    assert!(!rep_bad_hi.ok);
+    assert_eq!(
+        rep_bad_hi
+            .findings
+            .iter()
+            .filter(|f| f.code == "dxr-config-invalid")
+            .count(),
+        3
+    );
 }

@@ -1,0 +1,5809 @@
+{
+  "contractVersion": "1.6.0",
+  "schemaVersion": 1,
+  "queryApiVersion": "1.0.0",
+  "mcpProtocolVersion": "2025-03-26",
+  "builtinAssets": [
+    "builtin:box",
+    "builtin:capsule",
+    "builtin:cylinder",
+    "builtin:pixel",
+    "builtin:plane",
+    "builtin:quad",
+    "builtin:sphere"
+  ],
+  "componentKinds": [
+    "animator",
+    "audio",
+    "camera",
+    "collider",
+    "controller",
+    "goal",
+    "hud",
+    "light",
+    "mesh",
+    "navAgent",
+    "rigidbody",
+    "script",
+    "spawn",
+    "sprite",
+    "terrain",
+    "tilemap",
+    "trigger",
+    "vfx"
+  ],
+  "ruleCodes": [
+    "animator-invalid",
+    "asset-builtin-unknown",
+    "asset-file-missing",
+    "asset-gen-disabled",
+    "asset-path-not-relative",
+    "camera-projection-invalid",
+    "collider-dimension-mismatch",
+    "collider-shape-invalid",
+    "controller-invalid",
+    "dangling-asset",
+    "dangling-parent",
+    "dangling-target",
+    "duplicate-entity-id",
+    "dxr-config-invalid",
+    "empty-entity-id",
+    "export-pak-corrupted",
+    "export-preflight-failed",
+    "feel-jump-unreachable",
+    "goal-order",
+    "graphics-settings-invalid",
+    "hd-render-config-invalid",
+    "ibl-config-invalid",
+    "input-conflict",
+    "missing-collider",
+    "missing-string",
+    "nav-agent-invalid",
+    "out-of-bounds",
+    "parent-cycle",
+    "pbr-material-invalid",
+    "player-spawn",
+    "playtest-fell-out",
+    "playtest-goal-unreachable",
+    "playtest-no-player",
+    "playtest-script-error",
+    "playtest-softlock-stuck",
+    "postfx-config-invalid",
+    "prefab-cycle",
+    "prefab-missing",
+    "primary-camera",
+    "rotation-not-unit",
+    "scale-zero",
+    "schema-shape",
+    "script-module-missing",
+    "shader-invalid",
+    "shader-sandbox-violation",
+    "shadow-config-invalid",
+    "strings-missing-locale-key",
+    "terrain-invalid",
+    "tick-rate-invalid",
+    "tick-rate-low",
+    "transform-not-finite",
+    "trigger-needs-trigger-collider",
+    "ui-duplicate-id",
+    "ui-low-contrast",
+    "ui-missing-text-key",
+    "ui-offscreen",
+    "ui-overlap",
+    "ui-text-overflow",
+    "ui-tiny-hit-target",
+    "ui-zero-size",
+    "unlit",
+    "vfx-invalid"
+  ],
+  "schemas": {
+    "AssetGenHooksConfig": {
+      "$defs": {
+        "AssetGenKind": {
+          "description": "Supported asset categories for generation hooks.",
+          "enum": [
+            "mesh",
+            "texture",
+            "audio",
+            "shader"
+          ],
+          "type": "string"
+        },
+        "AssetGenProviderConfig": {
+          "additionalProperties": false,
+          "description": "Configuration for a single external asset-generation provider command.",
+          "properties": {
+            "args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "enabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kinds": {
+              "items": {
+                "$ref": "#/$defs/AssetGenKind"
+              },
+              "type": "array"
+            },
+            "timeoutS": {
+              "default": 60,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kinds",
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Project-level `.zulvox/asset-gen.json` configuration (disabled by default for safety).",
+      "properties": {
+        "allowExternalCommands": {
+          "default": false,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "providers": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AssetGenProviderConfig"
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion"
+      ],
+      "title": "AssetGenHooksConfig",
+      "type": "object"
+    },
+    "PrefabDocument": {
+      "$defs": {
+        "AnimatorComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "autoLocomotion": {
+              "default": true,
+              "type": "boolean"
+            },
+            "blendS": {
+              "default": 0.15000000596046448,
+              "format": "float",
+              "type": "number"
+            },
+            "clip": {
+              "default": "idle",
+              "type": "string"
+            },
+            "loop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "playing": {
+              "default": true,
+              "type": "boolean"
+            },
+            "speed": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "AssetDecl": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/AssetKind"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        "AssetKind": {
+          "enum": [
+            "mesh",
+            "texture",
+            "audio",
+            "font",
+            "material",
+            "terrain",
+            "prefab",
+            "vfx",
+            "shader",
+            "tileset"
+          ],
+          "type": "string"
+        },
+        "AudioComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "asset": {
+              "type": "string"
+            },
+            "autoplay": {
+              "default": false,
+              "type": "boolean"
+            },
+            "loop": {
+              "default": false,
+              "type": "boolean"
+            },
+            "range": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "spatial": {
+              "default": false,
+              "type": "boolean"
+            },
+            "volume": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "asset"
+          ],
+          "type": "object"
+        },
+        "CameraComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "distance": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "far": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "fov": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/CameraKind"
+            },
+            "near": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "orthoSize": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "pixelSnap": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pixelsPerUnit": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "primary": {
+              "default": false,
+              "type": "boolean"
+            },
+            "projection": {
+              "$ref": "#/$defs/CameraProjection",
+              "default": "perspective"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "CameraKind": {
+          "enum": [
+            "fixed",
+            "follow",
+            "first-person",
+            "third-person",
+            "orbit",
+            "ortho-2d"
+          ],
+          "type": "string"
+        },
+        "CameraProjection": {
+          "enum": [
+            "perspective",
+            "orthographic"
+          ],
+          "type": "string"
+        },
+        "ColliderComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "center": {
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "friction": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "height": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "isTrigger": {
+              "default": false,
+              "type": "boolean"
+            },
+            "radius": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "restitution": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "shape": {
+              "$ref": "#/$defs/ColliderShape"
+            },
+            "size": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "shape"
+          ],
+          "type": "object"
+        },
+        "ColliderShape": {
+          "enum": [
+            "box",
+            "sphere",
+            "capsule",
+            "cylinder",
+            "rect2d",
+            "circle2d",
+            "capsule2d",
+            "trimesh",
+            "heightfield"
+          ],
+          "type": "string"
+        },
+        "Component": {
+          "description": "Strictly typed union of all canonical M0–M5 scene components.\n\nIn scene JSON, each component is stored as `{ \"<kind>\": { ...fields } }` inside\n`entity.components`. Unknown component keys and unknown fields are rejected.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "camera": {
+                  "$ref": "#/$defs/CameraComponent"
+                }
+              },
+              "required": [
+                "camera"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mesh": {
+                  "$ref": "#/$defs/MeshComponent"
+                }
+              },
+              "required": [
+                "mesh"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "sprite": {
+                  "$ref": "#/$defs/SpriteComponent"
+                }
+              },
+              "required": [
+                "sprite"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "tilemap": {
+                  "$ref": "#/$defs/TilemapComponent"
+                }
+              },
+              "required": [
+                "tilemap"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "collider": {
+                  "$ref": "#/$defs/ColliderComponent"
+                }
+              },
+              "required": [
+                "collider"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "rigidbody": {
+                  "$ref": "#/$defs/RigidBodyComponent"
+                }
+              },
+              "required": [
+                "rigidbody"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "controller": {
+                  "$ref": "#/$defs/ControllerComponent"
+                }
+              },
+              "required": [
+                "controller"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "light": {
+                  "$ref": "#/$defs/LightComponent"
+                }
+              },
+              "required": [
+                "light"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "spawn": {
+                  "$ref": "#/$defs/SpawnComponent"
+                }
+              },
+              "required": [
+                "spawn"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "goal": {
+                  "$ref": "#/$defs/GoalComponent"
+                }
+              },
+              "required": [
+                "goal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "trigger": {
+                  "$ref": "#/$defs/TriggerComponent"
+                }
+              },
+              "required": [
+                "trigger"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "$ref": "#/$defs/ScriptComponent"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "audio": {
+                  "$ref": "#/$defs/AudioComponent"
+                }
+              },
+              "required": [
+                "audio"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "hud": {
+                  "$ref": "#/$defs/HudComponent"
+                }
+              },
+              "required": [
+                "hud"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "animator": {
+                  "$ref": "#/$defs/AnimatorComponent"
+                }
+              },
+              "required": [
+                "animator"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "navAgent": {
+                  "$ref": "#/$defs/NavAgentComponent"
+                }
+              },
+              "required": [
+                "navAgent"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "terrain": {
+                  "$ref": "#/$defs/TerrainComponent"
+                }
+              },
+              "required": [
+                "terrain"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "vfx": {
+                  "$ref": "#/$defs/VfxEmitterComponent"
+                }
+              },
+              "required": [
+                "vfx"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ComponentMap": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Component"
+          },
+          "type": "object"
+        },
+        "ControllerComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "accel": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "decel": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gravity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "jump": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/ControllerKind"
+            },
+            "maxFallSpeed": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "slopeLimitDeg": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "speed": {
+              "format": "float",
+              "type": "number"
+            },
+            "stepHeight": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "speed"
+          ],
+          "type": "object"
+        },
+        "ControllerKind": {
+          "enum": [
+            "character3d",
+            "character2d",
+            "topdown2d"
+          ],
+          "type": "string"
+        },
+        "EntityDoc": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "$ref": "#/$defs/ComponentMap",
+              "default": {}
+            },
+            "id": {
+              "type": "string"
+            },
+            "layer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prefab": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tags": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "transform": {
+              "$ref": "#/$defs/TransformDoc",
+              "default": {
+                "position": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rotation": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "scale": [
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              }
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "GoalComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "labelKey": {
+              "type": "string"
+            },
+            "order": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "labelKey"
+          ],
+          "type": "object"
+        },
+        "HudComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "string"
+            },
+            "textKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "element"
+          ],
+          "type": "object"
+        },
+        "LightComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "angleDeg": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "castShadow": {
+              "default": false,
+              "type": "boolean"
+            },
+            "color": {
+              "type": "string"
+            },
+            "intensity": {
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/LightKind"
+            },
+            "range": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "color",
+            "intensity"
+          ],
+          "type": "object"
+        },
+        "LightKind": {
+          "enum": [
+            "directional",
+            "point",
+            "spot"
+          ],
+          "type": "string"
+        },
+        "LockAxes": {
+          "additionalProperties": false,
+          "properties": {
+            "rotationX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "rotationY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "rotationZ": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationZ": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "MeshComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "albedoMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "aoMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset": {
+              "type": "string"
+            },
+            "castShadow": {
+              "default": true,
+              "type": "boolean"
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissive": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissiveMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissiveStrength": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "material": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "metallic": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "metallicRoughnessMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "normalMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "normalScale": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "receiveShadow": {
+              "default": true,
+              "type": "boolean"
+            },
+            "roughness": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "shader": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "shaderParams": {
+              "additionalProperties": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 4,
+                "minItems": 4,
+                "type": "array"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "asset"
+          ],
+          "type": "object"
+        },
+        "NavAgentComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "aggroRange": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "loopPatrol": {
+              "default": true,
+              "type": "boolean"
+            },
+            "mode": {
+              "$ref": "#/$defs/NavAgentMode"
+            },
+            "radius": {
+              "default": 0.44999998807907104,
+              "format": "float",
+              "type": "number"
+            },
+            "speed": {
+              "default": 3.5,
+              "format": "float",
+              "type": "number"
+            },
+            "stopDistance": {
+              "default": 0.6000000238418579,
+              "format": "float",
+              "type": "number"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "waypoints": {
+              "default": [],
+              "items": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        "NavAgentMode": {
+          "enum": [
+            "patrol",
+            "chase",
+            "flee",
+            "wander",
+            "idle"
+          ],
+          "type": "string"
+        },
+        "RigidBodyComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "ccd": {
+              "default": false,
+              "type": "boolean"
+            },
+            "friction": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gravityScale": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/RigidBodyKind"
+            },
+            "lockAxes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LockAxes"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mass": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "restitution": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "RigidBodyKind": {
+          "enum": [
+            "static",
+            "dynamic",
+            "kinematic"
+          ],
+          "type": "string"
+        },
+        "ScriptComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "module": {
+              "type": "string"
+            },
+            "props": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "module"
+          ],
+          "type": "object"
+        },
+        "SpawnComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "for": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "for"
+          ],
+          "type": "object"
+        },
+        "SpriteComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "anchor": {
+              "default": [
+                0.5,
+                0.5
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "asset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "flipX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "flipY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "opacity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "order": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            },
+            "pixelsPerUnit": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "size": {
+              "default": [
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "sortLayer": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            },
+            "visible": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "TerrainComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "depth": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "heightScale": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "highColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lowColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "midColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ops": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TerrainOp"
+              },
+              "type": "array"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "width",
+            "depth",
+            "size"
+          ],
+          "type": "object"
+        },
+        "TerrainOp": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "amplitude": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "frequency": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "gain": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "lacunarity": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "octaves": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "op": {
+                  "const": "fbm",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "octaves",
+                "frequency",
+                "amplitude",
+                "lacunarity",
+                "gain"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "delta": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "falloff": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "raise-lower",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "x",
+                "z",
+                "radius",
+                "delta",
+                "falloff"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "flatten",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "targetHeight": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "x",
+                "z",
+                "radius",
+                "targetHeight",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "iterations": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "op": {
+                  "const": "smooth",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "iterations",
+                "x",
+                "z",
+                "radius"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "path-carve",
+                  "type": "string"
+                },
+                "points": {
+                  "items": {
+                    "items": {
+                      "format": "float",
+                      "type": "number"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "targetHeight": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "width": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "points",
+                "width",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "terrace",
+                  "type": "string"
+                },
+                "steps": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op",
+                "steps",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "max": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "min": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "clamp",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "min",
+                "max"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "TilemapComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "cellSize": {
+              "default": [
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "layers": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TilemapLayer"
+              },
+              "type": "array"
+            },
+            "legend": {
+              "additionalProperties": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "tileset": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tileset"
+          ],
+          "type": "object"
+        },
+        "TilemapLayer": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "solid": {
+              "default": false,
+              "type": "boolean"
+            },
+            "sortLayer": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "TransformDoc": {
+          "additionalProperties": false,
+          "description": "Entity transform in right-handed metres (`+X` right, `+Y` up, `-Z` forward).\nRotation is a unit quaternion `[x, y, z, w]`.",
+          "properties": {
+            "position": {
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "rotation": {
+              "default": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "scale": {
+              "default": [
+                1.0,
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "TriggerComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "string"
+            },
+            "once": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        "VfxEmitterComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "burst": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "colorEnd": {
+              "default": "#f9731600",
+              "type": "string"
+            },
+            "colorStart": {
+              "default": "#fde047",
+              "type": "string"
+            },
+            "gravity": {
+              "default": -2.0,
+              "format": "float",
+              "type": "number"
+            },
+            "lifetimeS": {
+              "default": [
+                0.5,
+                1.2000000476837158
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "loop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxParticles": {
+              "default": 128,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "playing": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rate": {
+              "default": 12.0,
+              "format": "float",
+              "type": "number"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "default": [
+                0.18000000715255737,
+                0.03999999910593033
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "speed": {
+              "default": [
+                0.800000011920929,
+                2.200000047683716
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "spreadDeg": {
+              "default": 35.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Reusable multi-entity subtree persisted as `*.prefab.json`.",
+      "properties": {
+        "assets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AssetDecl"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entities": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityDoc"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "id",
+        "name"
+      ],
+      "title": "PrefabDocument",
+      "type": "object"
+    },
+    "ProjectManifest": {
+      "$defs": {
+        "ApplicationMeta": {
+          "additionalProperties": false,
+          "properties": {
+            "displayName": {
+              "type": "string"
+            },
+            "executableName": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "displayName",
+            "executableName"
+          ],
+          "type": "object"
+        },
+        "BuiltinGraphicsOverlayMode": {
+          "description": "Controls whether and how the built-in graphics settings overlay is exposed (v1.6.0).",
+          "enum": [
+            "button",
+            "hotkey_only",
+            "disabled"
+          ],
+          "type": "string"
+        },
+        "InputActionDecl": {
+          "additionalProperties": false,
+          "properties": {
+            "gamepad": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "keys": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/InputActionKind"
+            },
+            "mouse": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "InputActionKind": {
+          "enum": [
+            "button",
+            "axis1",
+            "axis2"
+          ],
+          "type": "string"
+        },
+        "InputMapConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "contexts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/InputActionDecl"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "defaultContext": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "defaultContext"
+          ],
+          "type": "object"
+        },
+        "PresentMode": {
+          "enum": [
+            "vsync",
+            "mailbox",
+            "immediate"
+          ],
+          "type": "string"
+        },
+        "ProjectKind": {
+          "enum": [
+            "3d",
+            "2d",
+            "hybrid"
+          ],
+          "type": "string"
+        },
+        "ProjectPhysicsConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "gravity": {
+              "default": [
+                0.0,
+                -9.8100004196167,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "tickRate": {
+              "default": 60,
+              "description": "Configurable fixed simulation tick rate in Hz (`1..=240`, default `60`).\nIndependent of render frame rate, which is unlocked and interpolated.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "ProjectRenderConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "clearColor": {
+              "default": [
+                0.05999999865889549,
+                0.07999999821186066,
+                0.11999999731779099,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "pixelsPerUnit": {
+              "default": 16.0,
+              "format": "float",
+              "type": "number"
+            },
+            "profile": {
+              "default": "standard",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "ProjectWindowConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "builtinGraphicsOverlay": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BuiltinGraphicsOverlayMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional mode controlling the built-in graphics settings overlay (`None` defaults to `Button`)."
+            },
+            "fpsCap": {
+              "description": "Optional render FPS cap (`None` = uncapped / follows present mode).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "height": {
+              "default": 720,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "presentMode": {
+              "$ref": "#/$defs/PresentMode",
+              "default": "vsync",
+              "description": "Render presentation mode (decoupled from simulation tick rate)."
+            },
+            "title": {
+              "default": "Zulvox Game",
+              "type": "string"
+            },
+            "width": {
+              "default": 1280,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Top-level `zulvox.project.json` project manifest.",
+      "properties": {
+        "application": {
+          "$ref": "#/$defs/ApplicationMeta",
+          "default": {
+            "displayName": "Zulvox Game",
+            "executableName": "zulvox-game",
+            "id": "dev.zulvox.game"
+          }
+        },
+        "engineVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "$ref": "#/$defs/InputMapConfig",
+          "default": {
+            "contexts": {
+              "gameplay": {
+                "interact": {
+                  "gamepad": "west",
+                  "keys": [
+                    "KeyE"
+                  ],
+                  "kind": "button"
+                },
+                "jump": {
+                  "gamepad": "south",
+                  "keys": [
+                    "Space"
+                  ],
+                  "kind": "button"
+                },
+                "move": {
+                  "gamepad": "left-stick",
+                  "keys": [
+                    "KeyW",
+                    "KeyS",
+                    "KeyA",
+                    "KeyD"
+                  ],
+                  "kind": "axis2"
+                }
+              }
+            },
+            "defaultContext": "gameplay"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/ProjectKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "physics": {
+          "$ref": "#/$defs/ProjectPhysicsConfig",
+          "default": {
+            "gravity": [
+              0.0,
+              -9.8100004196167,
+              0.0
+            ],
+            "tickRate": 60
+          }
+        },
+        "render": {
+          "$ref": "#/$defs/ProjectRenderConfig",
+          "default": {
+            "clearColor": [
+              0.05999999865889549,
+              0.07999999821186066,
+              0.11999999731779099,
+              1.0
+            ],
+            "pixelsPerUnit": 16.0,
+            "profile": "standard"
+          }
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startupScene": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/$defs/ProjectWindowConfig",
+          "default": {
+            "height": 720,
+            "presentMode": "vsync",
+            "title": "Zulvox Game",
+            "width": 1280
+          }
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "name",
+        "kind",
+        "startupScene"
+      ],
+      "title": "ProjectManifest",
+      "type": "object"
+    },
+    "SaveSlotDocument": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Persistent gameplay save slot with SHA-256 tamper checksum.",
+      "properties": {
+        "checksum": {
+          "default": "",
+          "type": "string"
+        },
+        "data": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "goalsReached": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "playerPosition": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "scene": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "stateDigest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tick": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestampUnixS": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "slot",
+        "scene",
+        "tick",
+        "seed",
+        "timestampUnixS"
+      ],
+      "title": "SaveSlotDocument",
+      "type": "object"
+    },
+    "SceneDocument": {
+      "$defs": {
+        "AnimatorComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "autoLocomotion": {
+              "default": true,
+              "type": "boolean"
+            },
+            "blendS": {
+              "default": 0.15000000596046448,
+              "format": "float",
+              "type": "number"
+            },
+            "clip": {
+              "default": "idle",
+              "type": "string"
+            },
+            "loop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "playing": {
+              "default": true,
+              "type": "boolean"
+            },
+            "speed": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "AssetDecl": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/AssetKind"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        "AssetKind": {
+          "enum": [
+            "mesh",
+            "texture",
+            "audio",
+            "font",
+            "material",
+            "terrain",
+            "prefab",
+            "vfx",
+            "shader",
+            "tileset"
+          ],
+          "type": "string"
+        },
+        "AudioComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "asset": {
+              "type": "string"
+            },
+            "autoplay": {
+              "default": false,
+              "type": "boolean"
+            },
+            "loop": {
+              "default": false,
+              "type": "boolean"
+            },
+            "range": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "spatial": {
+              "default": false,
+              "type": "boolean"
+            },
+            "volume": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "asset"
+          ],
+          "type": "object"
+        },
+        "BloomConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "intensity": {
+              "default": 0.3799999952316284,
+              "format": "float",
+              "type": "number"
+            },
+            "knee": {
+              "default": 0.5,
+              "format": "float",
+              "type": "number"
+            },
+            "radius": {
+              "default": 1.5,
+              "format": "float",
+              "type": "number"
+            },
+            "threshold": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "Bounds3": {
+          "additionalProperties": false,
+          "properties": {
+            "max": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "min": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ],
+          "type": "object"
+        },
+        "CameraComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "distance": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "far": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "fov": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/$defs/CameraKind"
+            },
+            "near": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "orthoSize": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "pixelSnap": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "pixelsPerUnit": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "primary": {
+              "default": false,
+              "type": "boolean"
+            },
+            "projection": {
+              "$ref": "#/$defs/CameraProjection",
+              "default": "perspective"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "CameraKind": {
+          "enum": [
+            "fixed",
+            "follow",
+            "first-person",
+            "third-person",
+            "orbit",
+            "ortho-2d"
+          ],
+          "type": "string"
+        },
+        "CameraProjection": {
+          "enum": [
+            "perspective",
+            "orthographic"
+          ],
+          "type": "string"
+        },
+        "ColliderComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "center": {
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "friction": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "height": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "isTrigger": {
+              "default": false,
+              "type": "boolean"
+            },
+            "radius": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "restitution": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "shape": {
+              "$ref": "#/$defs/ColliderShape"
+            },
+            "size": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "shape"
+          ],
+          "type": "object"
+        },
+        "ColliderShape": {
+          "enum": [
+            "box",
+            "sphere",
+            "capsule",
+            "cylinder",
+            "rect2d",
+            "circle2d",
+            "capsule2d",
+            "trimesh",
+            "heightfield"
+          ],
+          "type": "string"
+        },
+        "Component": {
+          "description": "Strictly typed union of all canonical M0–M5 scene components.\n\nIn scene JSON, each component is stored as `{ \"<kind>\": { ...fields } }` inside\n`entity.components`. Unknown component keys and unknown fields are rejected.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "camera": {
+                  "$ref": "#/$defs/CameraComponent"
+                }
+              },
+              "required": [
+                "camera"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "mesh": {
+                  "$ref": "#/$defs/MeshComponent"
+                }
+              },
+              "required": [
+                "mesh"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "sprite": {
+                  "$ref": "#/$defs/SpriteComponent"
+                }
+              },
+              "required": [
+                "sprite"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "tilemap": {
+                  "$ref": "#/$defs/TilemapComponent"
+                }
+              },
+              "required": [
+                "tilemap"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "collider": {
+                  "$ref": "#/$defs/ColliderComponent"
+                }
+              },
+              "required": [
+                "collider"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "rigidbody": {
+                  "$ref": "#/$defs/RigidBodyComponent"
+                }
+              },
+              "required": [
+                "rigidbody"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "controller": {
+                  "$ref": "#/$defs/ControllerComponent"
+                }
+              },
+              "required": [
+                "controller"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "light": {
+                  "$ref": "#/$defs/LightComponent"
+                }
+              },
+              "required": [
+                "light"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "spawn": {
+                  "$ref": "#/$defs/SpawnComponent"
+                }
+              },
+              "required": [
+                "spawn"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "goal": {
+                  "$ref": "#/$defs/GoalComponent"
+                }
+              },
+              "required": [
+                "goal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "trigger": {
+                  "$ref": "#/$defs/TriggerComponent"
+                }
+              },
+              "required": [
+                "trigger"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "$ref": "#/$defs/ScriptComponent"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "audio": {
+                  "$ref": "#/$defs/AudioComponent"
+                }
+              },
+              "required": [
+                "audio"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "hud": {
+                  "$ref": "#/$defs/HudComponent"
+                }
+              },
+              "required": [
+                "hud"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "animator": {
+                  "$ref": "#/$defs/AnimatorComponent"
+                }
+              },
+              "required": [
+                "animator"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "navAgent": {
+                  "$ref": "#/$defs/NavAgentComponent"
+                }
+              },
+              "required": [
+                "navAgent"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "terrain": {
+                  "$ref": "#/$defs/TerrainComponent"
+                }
+              },
+              "required": [
+                "terrain"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "vfx": {
+                  "$ref": "#/$defs/VfxEmitterComponent"
+                }
+              },
+              "required": [
+                "vfx"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ComponentMap": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Component"
+          },
+          "type": "object"
+        },
+        "ControllerComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "accel": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "decel": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gravity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "jump": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/ControllerKind"
+            },
+            "maxFallSpeed": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "slopeLimitDeg": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "speed": {
+              "format": "float",
+              "type": "number"
+            },
+            "stepHeight": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "speed"
+          ],
+          "type": "object"
+        },
+        "ControllerKind": {
+          "enum": [
+            "character3d",
+            "character2d",
+            "topdown2d"
+          ],
+          "type": "string"
+        },
+        "DeferredConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxLights": {
+              "default": 64,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "DofConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "bokehSamples": {
+              "default": 16,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "focusDistance": {
+              "default": 10.0,
+              "format": "float",
+              "type": "number"
+            },
+            "focusRange": {
+              "default": 4.0,
+              "format": "float",
+              "type": "number"
+            },
+            "maxBlur": {
+              "default": 4.5,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "DxrConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "denoise": {
+              "default": true,
+              "type": "boolean"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "gi": {
+              "default": true,
+              "type": "boolean"
+            },
+            "giIntensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "giRaysPerPixel": {
+              "default": 2,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxDistance": {
+              "default": 60.0,
+              "format": "float",
+              "type": "number"
+            },
+            "misEmissiveSampling": {
+              "default": true,
+              "type": "boolean"
+            },
+            "mode": {
+              "$ref": "#/$defs/RayTracingMode",
+              "default": "rtx_lighting"
+            },
+            "pathTraceBounces": {
+              "default": 2,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pathTraceSpp": {
+              "default": 2,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reflectionIntensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "reflectionMaxRoughness": {
+              "default": 0.550000011920929,
+              "format": "float",
+              "type": "number"
+            },
+            "reflections": {
+              "default": true,
+              "type": "boolean"
+            },
+            "shadows": {
+              "default": true,
+              "type": "boolean"
+            },
+            "svgfEnabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "svgfPasses": {
+              "default": 4,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "EntityDoc": {
+          "additionalProperties": false,
+          "properties": {
+            "components": {
+              "$ref": "#/$defs/ComponentMap",
+              "default": {}
+            },
+            "id": {
+              "type": "string"
+            },
+            "layer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "parent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prefab": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tags": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "transform": {
+              "$ref": "#/$defs/TransformDoc",
+              "default": {
+                "position": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rotation": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "scale": [
+                  1.0,
+                  1.0,
+                  1.0
+                ]
+              }
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "EnvironmentConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "ambientColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ambientIntensity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "clouds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VolumetricCloudsConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "deferred": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeferredConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dxr": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DxrConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "fog": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FogConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gi": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RtGiConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ibl": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IblConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ocean": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OceanConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "postFx": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PostFxConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "shadows": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ShadowConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "skyColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "virtualGeometry": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VirtualGeometryConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "FogConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "color": {
+              "type": "string"
+            },
+            "density": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "color",
+            "density"
+          ],
+          "type": "object"
+        },
+        "GoalComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "labelKey": {
+              "type": "string"
+            },
+            "order": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "labelKey"
+          ],
+          "type": "object"
+        },
+        "HudComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "element": {
+              "type": "string"
+            },
+            "textKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "element"
+          ],
+          "type": "object"
+        },
+        "IblConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "environmentMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "intensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "preset": {
+              "$ref": "#/$defs/IblPreset",
+              "default": "procedural_sky"
+            },
+            "resolution": {
+              "default": 128,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rotationDeg": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "skybox": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "IblPreset": {
+          "enum": [
+            "procedural_sky",
+            "studio",
+            "sunset",
+            "night",
+            "equirect"
+          ],
+          "type": "string"
+        },
+        "InputActionDecl": {
+          "additionalProperties": false,
+          "properties": {
+            "gamepad": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "keys": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/InputActionKind"
+            },
+            "mouse": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "InputActionKind": {
+          "enum": [
+            "button",
+            "axis1",
+            "axis2"
+          ],
+          "type": "string"
+        },
+        "InputMapConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "contexts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/InputActionDecl"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "defaultContext": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "defaultContext"
+          ],
+          "type": "object"
+        },
+        "LightComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "angleDeg": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "castShadow": {
+              "default": false,
+              "type": "boolean"
+            },
+            "color": {
+              "type": "string"
+            },
+            "intensity": {
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/LightKind"
+            },
+            "range": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "color",
+            "intensity"
+          ],
+          "type": "object"
+        },
+        "LightKind": {
+          "enum": [
+            "directional",
+            "point",
+            "spot"
+          ],
+          "type": "string"
+        },
+        "LockAxes": {
+          "additionalProperties": false,
+          "properties": {
+            "rotationX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "rotationY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "rotationZ": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "translationZ": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "MeshComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "albedoMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "aoMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset": {
+              "type": "string"
+            },
+            "castShadow": {
+              "default": true,
+              "type": "boolean"
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissive": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissiveMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emissiveStrength": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "material": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "metallic": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "metallicRoughnessMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "normalMap": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "normalScale": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "receiveShadow": {
+              "default": true,
+              "type": "boolean"
+            },
+            "roughness": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "shader": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "shaderParams": {
+              "additionalProperties": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 4,
+                "minItems": 4,
+                "type": "array"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "asset"
+          ],
+          "type": "object"
+        },
+        "MotionBlurConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "intensity": {
+              "default": 0.5,
+              "format": "float",
+              "type": "number"
+            },
+            "maxVelocity": {
+              "default": 0.05999999865889549,
+              "format": "float",
+              "type": "number"
+            },
+            "samples": {
+              "default": 8,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "NavAgentComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "aggroRange": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "loopPatrol": {
+              "default": true,
+              "type": "boolean"
+            },
+            "mode": {
+              "$ref": "#/$defs/NavAgentMode"
+            },
+            "radius": {
+              "default": 0.44999998807907104,
+              "format": "float",
+              "type": "number"
+            },
+            "speed": {
+              "default": 3.5,
+              "format": "float",
+              "type": "number"
+            },
+            "stopDistance": {
+              "default": 0.6000000238418579,
+              "format": "float",
+              "type": "number"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "waypoints": {
+              "default": [],
+              "items": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        "NavAgentMode": {
+          "enum": [
+            "patrol",
+            "chase",
+            "flee",
+            "wander",
+            "idle"
+          ],
+          "type": "string"
+        },
+        "OceanConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "absorption": {
+              "default": 0.3799999952316284,
+              "format": "float",
+              "type": "number"
+            },
+            "choppiness": {
+              "default": 0.6499999761581421,
+              "format": "float",
+              "type": "number"
+            },
+            "deepColor": {
+              "default": "#062844",
+              "type": "string"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "extent": {
+              "default": 240.0,
+              "format": "float",
+              "type": "number"
+            },
+            "foamStrength": {
+              "default": 0.75,
+              "format": "float",
+              "type": "number"
+            },
+            "shallowColor": {
+              "default": "#188996",
+              "type": "string"
+            },
+            "waterLevel": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "waveAmplitude": {
+              "default": 0.41999998688697815,
+              "format": "float",
+              "type": "number"
+            },
+            "waveFrequency": {
+              "default": 0.2199999988079071,
+              "format": "float",
+              "type": "number"
+            },
+            "windSpeed": {
+              "default": 1.2000000476837158,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "PostFxConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "bloom": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BloomConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "chromaticAberration": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "contrast": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "dof": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DofConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "exposure": {
+              "default": 1.0499999523162842,
+              "format": "float",
+              "type": "number"
+            },
+            "motionBlur": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MotionBlurConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "saturation": {
+              "default": 1.0399999618530273,
+              "format": "float",
+              "type": "number"
+            },
+            "ssao": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SsaoConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ssr": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SsrConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "vignette": {
+              "default": 0.18000000715255737,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "RayTracingMode": {
+          "description": "Hardware or preview ray tracing mode (v1.5.0).",
+          "enum": [
+            "off",
+            "shadows",
+            "reflections",
+            "rtx_lighting",
+            "path_tracing"
+          ],
+          "type": "string"
+        },
+        "RigidBodyComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "ccd": {
+              "default": false,
+              "type": "boolean"
+            },
+            "friction": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gravityScale": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "$ref": "#/$defs/RigidBodyKind"
+            },
+            "lockAxes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LockAxes"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mass": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "restitution": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "RigidBodyKind": {
+          "enum": [
+            "static",
+            "dynamic",
+            "kinematic"
+          ],
+          "type": "string"
+        },
+        "RtGiConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "bounces": {
+              "default": 2,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "intensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "maxDistance": {
+              "default": 20.0,
+              "format": "float",
+              "type": "number"
+            },
+            "raysPerPixel": {
+              "default": 4,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "voxelResolution": {
+              "default": 32,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "SceneBudgets": {
+          "additionalProperties": false,
+          "properties": {
+            "maxDynamicBodies": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "maxEntities": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "maxTriangles": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "SceneMeta": {
+          "additionalProperties": false,
+          "properties": {
+            "bounds": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Bounds3"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "budgets": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SceneBudgets"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnvironmentConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gravity": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "input": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InputMapConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SceneSpace"
+            },
+            "strings": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "tickRate": {
+              "description": "Optional per-scene simulation tick rate override (`1..=240` Hz).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "space"
+          ],
+          "type": "object"
+        },
+        "SceneSpace": {
+          "enum": [
+            "3d",
+            "2d"
+          ],
+          "type": "string"
+        },
+        "ScriptComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "module": {
+              "type": "string"
+            },
+            "props": {
+              "additionalProperties": true,
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "module"
+          ],
+          "type": "object"
+        },
+        "ShadowConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "bias": {
+              "default": 0.0017999999690800905,
+              "format": "float",
+              "type": "number"
+            },
+            "cascadeLambda": {
+              "default": 0.6499999761581421,
+              "format": "float",
+              "type": "number"
+            },
+            "cascades": {
+              "default": 3,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxDistance": {
+              "default": 70.0,
+              "format": "float",
+              "type": "number"
+            },
+            "normalBias": {
+              "default": 0.03500000014901161,
+              "format": "float",
+              "type": "number"
+            },
+            "orthoExtent": {
+              "default": 28.0,
+              "format": "float",
+              "type": "number"
+            },
+            "resolution": {
+              "default": 2048,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "softness": {
+              "default": 1.25,
+              "format": "float",
+              "type": "number"
+            },
+            "strength": {
+              "default": 0.8500000238418579,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "SpawnComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "for": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "for"
+          ],
+          "type": "object"
+        },
+        "SpriteComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "anchor": {
+              "default": [
+                0.5,
+                0.5
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "asset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "flipX": {
+              "default": false,
+              "type": "boolean"
+            },
+            "flipY": {
+              "default": false,
+              "type": "boolean"
+            },
+            "opacity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "order": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            },
+            "pixelsPerUnit": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "size": {
+              "default": [
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "sortLayer": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            },
+            "visible": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "SsaoConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "bias": {
+              "default": 0.029999999329447746,
+              "format": "float",
+              "type": "number"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "intensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "radius": {
+              "default": 0.75,
+              "format": "float",
+              "type": "number"
+            },
+            "samples": {
+              "default": 16,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "SsrConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "intensity": {
+              "default": 0.6499999761581421,
+              "format": "float",
+              "type": "number"
+            },
+            "maxDistance": {
+              "default": 24.0,
+              "format": "float",
+              "type": "number"
+            },
+            "maxRoughness": {
+              "default": 0.550000011920929,
+              "format": "float",
+              "type": "number"
+            },
+            "maxSteps": {
+              "default": 32,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "thickness": {
+              "default": 0.3499999940395355,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "TerrainComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "depth": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "heightScale": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "highColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lowColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "midColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ops": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TerrainOp"
+              },
+              "type": "array"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "width",
+            "depth",
+            "size"
+          ],
+          "type": "object"
+        },
+        "TerrainOp": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "amplitude": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "frequency": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "gain": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "lacunarity": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "octaves": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "op": {
+                  "const": "fbm",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "octaves",
+                "frequency",
+                "amplitude",
+                "lacunarity",
+                "gain"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "delta": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "falloff": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "raise-lower",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "x",
+                "z",
+                "radius",
+                "delta",
+                "falloff"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "flatten",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "targetHeight": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "x",
+                "z",
+                "radius",
+                "targetHeight",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "iterations": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "op": {
+                  "const": "smooth",
+                  "type": "string"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "x": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "z": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "iterations",
+                "x",
+                "z",
+                "radius"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "path-carve",
+                  "type": "string"
+                },
+                "points": {
+                  "items": {
+                    "items": {
+                      "format": "float",
+                      "type": "number"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "targetHeight": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "width": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "op",
+                "points",
+                "width",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "blend": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "terrace",
+                  "type": "string"
+                },
+                "steps": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "op",
+                "steps",
+                "blend"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "max": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "min": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "op": {
+                  "const": "clamp",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op",
+                "min",
+                "max"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "TilemapComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "cellSize": {
+              "default": [
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "layers": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/TilemapLayer"
+              },
+              "type": "array"
+            },
+            "legend": {
+              "additionalProperties": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "tileset": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tileset"
+          ],
+          "type": "object"
+        },
+        "TilemapLayer": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "rows": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "solid": {
+              "default": false,
+              "type": "boolean"
+            },
+            "sortLayer": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "rows"
+          ],
+          "type": "object"
+        },
+        "TransformDoc": {
+          "additionalProperties": false,
+          "description": "Entity transform in right-handed metres (`+X` right, `+Y` up, `-Z` forward).\nRotation is a unit quaternion `[x, y, z, w]`.",
+          "properties": {
+            "position": {
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "rotation": {
+              "default": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "scale": {
+              "default": [
+                1.0,
+                1.0,
+                1.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "TriggerComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "string"
+            },
+            "once": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        "UiDocument": {
+          "additionalProperties": false,
+          "description": "Canonical declarative UI document optionally embedded in `SceneDocument.ui`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "root": {
+              "$ref": "#/$defs/UiNode"
+            },
+            "schemaVersion": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "schemaVersion",
+            "id",
+            "name",
+            "root"
+          ],
+          "type": "object"
+        },
+        "UiNode": {
+          "additionalProperties": false,
+          "description": "Single node in a declarative UI tree.",
+          "properties": {
+            "action": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "children": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/UiNode"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/UiNodeKind"
+            },
+            "max": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "style": {
+              "$ref": "#/$defs/UiStyle",
+              "default": {}
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "textKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "visible": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "UiNodeKind": {
+          "description": "Widget kind for a node inside a [`UiDocument`].",
+          "enum": [
+            "container",
+            "panel",
+            "text",
+            "button",
+            "badge",
+            "progress-bar",
+            "image",
+            "spacer"
+          ],
+          "type": "string"
+        },
+        "UiStyle": {
+          "additionalProperties": false,
+          "description": "Flexbox layout and visual styling properties for a [`UiNode`].",
+          "properties": {
+            "alignItems": {
+              "description": "Cross-axis alignment (`\"start\" | \"center\" | \"end\" | \"stretch\"`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "background": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "borderColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "borderRadius": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "borderWidth": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "bottom": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "description": "Flex direction: `\"row\"` or `\"column\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display": {
+              "description": "Layout display mode: `\"flex\"` or `\"none\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "flexGrow": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "fontSize": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gap": {
+              "description": "Gap between flex children in logical pixels.",
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "height": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "heightPct": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "justifyContent": {
+              "description": "Main-axis justification (`\"start\" | \"center\" | \"end\" | \"space-between\" | \"stretch\"`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "left": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minHeight": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minWidth": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "opacity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "padding": {
+              "description": "Padding `[top, right, bottom, left]` in logical pixels.",
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "position": {
+              "description": "Positioning mode: `\"relative\"` or `\"absolute\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "right": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "top": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "width": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "widthPct": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "VfxEmitterComponent": {
+          "additionalProperties": false,
+          "properties": {
+            "burst": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "colorEnd": {
+              "default": "#f9731600",
+              "type": "string"
+            },
+            "colorStart": {
+              "default": "#fde047",
+              "type": "string"
+            },
+            "gravity": {
+              "default": -2.0,
+              "format": "float",
+              "type": "number"
+            },
+            "lifetimeS": {
+              "default": [
+                0.5,
+                1.2000000476837158
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "loop": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxParticles": {
+              "default": 128,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "playing": {
+              "default": true,
+              "type": "boolean"
+            },
+            "preset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rate": {
+              "default": 12.0,
+              "format": "float",
+              "type": "number"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "default": [
+                0.18000000715255737,
+                0.03999999910593033
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "speed": {
+              "default": [
+                0.800000011920929,
+                2.200000047683716
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "spreadDeg": {
+              "default": 35.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "VirtualGeometryConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "clusterSize": {
+              "default": 64,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "errorThresholdPx": {
+              "default": 1.5,
+              "format": "float",
+              "type": "number"
+            },
+            "frustumCull": {
+              "default": true,
+              "type": "boolean"
+            },
+            "lodBias": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "VolumetricCloudsConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "altitude": {
+              "default": 120.0,
+              "format": "float",
+              "type": "number"
+            },
+            "coverage": {
+              "default": 0.5199999809265137,
+              "format": "float",
+              "type": "number"
+            },
+            "density": {
+              "default": 0.8500000238418579,
+              "format": "float",
+              "type": "number"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "steps": {
+              "default": 32,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sunScattering": {
+              "default": 0.75,
+              "format": "float",
+              "type": "number"
+            },
+            "thickness": {
+              "default": 65.0,
+              "format": "float",
+              "type": "number"
+            },
+            "windDir": {
+              "default": [
+                1.0,
+                0.3499999940395355
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "windSpeed": {
+              "default": 4.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Canonical `*.scene.json` document.",
+      "properties": {
+        "assets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AssetDecl"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "entities": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityDoc"
+          },
+          "type": "array"
+        },
+        "meta": {
+          "$ref": "#/$defs/SceneMeta"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ui": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UiDocument"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "meta"
+      ],
+      "title": "SceneDocument",
+      "type": "object"
+    },
+    "SettingsDocument": {
+      "$defs": {
+        "GraphicsQualityPreset": {
+          "description": "Overall graphics quality preset for live rendering controls (v1.5.0).",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "ultra",
+            "custom"
+          ],
+          "type": "string"
+        },
+        "GraphicsSettings": {
+          "additionalProperties": false,
+          "description": "Persistent and live-configurable graphics settings (v1.5.0).",
+          "properties": {
+            "bloom": {
+              "type": "boolean"
+            },
+            "dof": {
+              "type": "boolean"
+            },
+            "frameGen": {
+              "type": "boolean"
+            },
+            "lowLatency": {
+              "$ref": "#/$defs/LowLatencyMode"
+            },
+            "motionBlur": {
+              "type": "boolean"
+            },
+            "ocean": {
+              "type": "boolean"
+            },
+            "presentMode": {
+              "$ref": "#/$defs/PresentMode"
+            },
+            "qualityPreset": {
+              "$ref": "#/$defs/GraphicsQualityPreset"
+            },
+            "rayTracing": {
+              "$ref": "#/$defs/RayTracingMode"
+            },
+            "renderScale": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "shadowQuality": {
+              "$ref": "#/$defs/ShadowQuality"
+            },
+            "ssao": {
+              "type": "boolean"
+            },
+            "ssr": {
+              "type": "boolean"
+            },
+            "upscaler": {
+              "$ref": "#/$defs/UpscalerMode"
+            },
+            "upscalerQuality": {
+              "$ref": "#/$defs/UpscalerQuality"
+            },
+            "volumetricClouds": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "qualityPreset",
+            "upscaler",
+            "upscalerQuality",
+            "rayTracing",
+            "shadowQuality",
+            "ssao",
+            "ssr",
+            "bloom",
+            "volumetricClouds",
+            "ocean",
+            "dof",
+            "motionBlur",
+            "lowLatency",
+            "frameGen",
+            "presentMode"
+          ],
+          "type": "object"
+        },
+        "LowLatencyMode": {
+          "description": "Frame pacing / low-latency mode (v1.5.0).",
+          "enum": [
+            "off",
+            "on",
+            "boost"
+          ],
+          "type": "string"
+        },
+        "PresentMode": {
+          "enum": [
+            "vsync",
+            "mailbox",
+            "immediate"
+          ],
+          "type": "string"
+        },
+        "RayTracingMode": {
+          "description": "Hardware or preview ray tracing mode (v1.5.0).",
+          "enum": [
+            "off",
+            "shadows",
+            "reflections",
+            "rtx_lighting",
+            "path_tracing"
+          ],
+          "type": "string"
+        },
+        "ShadowQuality": {
+          "description": "Shadow map quality tier (v1.5.0).",
+          "enum": [
+            "off",
+            "low",
+            "medium",
+            "high",
+            "ultra"
+          ],
+          "type": "string"
+        },
+        "UpscalerMode": {
+          "description": "Temporal or AI upscaling mode (v1.5.0).",
+          "enum": [
+            "off",
+            "tsr",
+            "dlss"
+          ],
+          "type": "string"
+        },
+        "UpscalerQuality": {
+          "description": "Upscaler input resolution preset (v1.5.0).",
+          "enum": [
+            "performance",
+            "balanced",
+            "quality",
+            "ultra_quality",
+            "native"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Persistent user settings (audio, display, graphics, locale, and custom keys).",
+      "properties": {
+        "audioMaster": {
+          "format": "float",
+          "type": "number"
+        },
+        "audioMuted": {
+          "type": "boolean"
+        },
+        "custom": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "fpsCap": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "graphics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GraphicsSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "presentMode": {
+          "$ref": "#/$defs/PresentMode"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "audioMaster",
+        "audioMuted",
+        "presentMode",
+        "width",
+        "height",
+        "locale"
+      ],
+      "title": "SettingsDocument",
+      "type": "object"
+    },
+    "StringsCatalog": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Localized string catalog keyed by message identifier.",
+      "properties": {
+        "entries": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "locale"
+      ],
+      "title": "StringsCatalog",
+      "type": "object"
+    },
+    "UiDocument": {
+      "$defs": {
+        "UiNode": {
+          "additionalProperties": false,
+          "description": "Single node in a declarative UI tree.",
+          "properties": {
+            "action": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "children": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/UiNode"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/UiNodeKind"
+            },
+            "max": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "style": {
+              "$ref": "#/$defs/UiStyle",
+              "default": {}
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "textKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "visible": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "UiNodeKind": {
+          "description": "Widget kind for a node inside a [`UiDocument`].",
+          "enum": [
+            "container",
+            "panel",
+            "text",
+            "button",
+            "badge",
+            "progress-bar",
+            "image",
+            "spacer"
+          ],
+          "type": "string"
+        },
+        "UiStyle": {
+          "additionalProperties": false,
+          "description": "Flexbox layout and visual styling properties for a [`UiNode`].",
+          "properties": {
+            "alignItems": {
+              "description": "Cross-axis alignment (`\"start\" | \"center\" | \"end\" | \"stretch\"`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "background": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "borderColor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "borderRadius": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "borderWidth": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "bottom": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "color": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "description": "Flex direction: `\"row\"` or `\"column\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "display": {
+              "description": "Layout display mode: `\"flex\"` or `\"none\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "flexGrow": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "fontSize": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gap": {
+              "description": "Gap between flex children in logical pixels.",
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "height": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "heightPct": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "justifyContent": {
+              "description": "Main-axis justification (`\"start\" | \"center\" | \"end\" | \"space-between\" | \"stretch\"`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "left": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minHeight": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minWidth": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "opacity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "padding": {
+              "description": "Padding `[top, right, bottom, left]` in logical pixels.",
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "position": {
+              "description": "Positioning mode: `\"relative\"` or `\"absolute\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "right": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "top": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "width": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "widthPct": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Canonical declarative UI document optionally embedded in `SceneDocument.ui`.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "$ref": "#/$defs/UiNode"
+        },
+        "schemaVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "id",
+        "name",
+        "root"
+      ],
+      "title": "UiDocument",
+      "type": "object"
+    }
+  },
+  "contractSha256": "6a1d2e68cb474c158c21092360adf5081b8fb5fbb268ee09b46f95df6f6bd28d"
+}

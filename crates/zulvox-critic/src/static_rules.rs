@@ -979,16 +979,34 @@ pub fn validate_scene(
                     Some("/meta/environment/dxr/maxDistance".to_string()),
                 );
             }
-            if !(1..=4).contains(&dxr.path_trace_bounces) {
+            if !(1..=8).contains(&dxr.path_trace_bounces) {
                 push_finding(
                     &mut findings,
                     "dxr-config-invalid",
                     format!(
-                        "dxr pathTraceBounces {} must be in 1..=4",
+                        "dxr pathTraceBounces {} must be in 1..=8",
                         dxr.path_trace_bounces
                     ),
                     None,
                     Some("/meta/environment/dxr/pathTraceBounces".to_string()),
+                );
+            }
+            if dxr.svgf_passes > 5 {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!("dxr svgfPasses {} must be in 0..=5", dxr.svgf_passes),
+                    None,
+                    Some("/meta/environment/dxr/svgfPasses".to_string()),
+                );
+            }
+            if !(1..=16).contains(&dxr.path_trace_spp) {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!("dxr pathTraceSpp {} must be in 1..=16", dxr.path_trace_spp),
+                    None,
+                    Some("/meta/environment/dxr/pathTraceSpp".to_string()),
                 );
             }
         }

@@ -243,6 +243,7 @@ pub fn resolve_capabilities(
         is_nvidia: probe.is_nvidia,
         dxr_inline_rt,
         streamline_interposer: probe.streamline_interposer,
+        streamline_bridge_compiled: cfg!(feature = "nvidia-streamline"),
         dlss_sr_available: probe.dlss_sr,
         dlss_rr_available: probe.dlss_rr,
         dlss_fg_available: probe.dlss_fg,

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Unified wgpu 3D PBR + 2D Sprite/Tilemap renderer, offscreen PNG capture, ID+Depth /inspect, and unlocked-FPS native Play window for Zulvox."
 
+[features]
+nvidia-streamline = []
+
 [dependencies]
 zulvox-contract.workspace = true
 zulvox-critic.workspace = true

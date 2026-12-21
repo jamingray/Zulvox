@@ -36,9 +36,10 @@ pub use explain::{
 };
 pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
 pub use manifest::{
-    ApplicationMeta, DEFAULT_TICK_RATE, InputActionDecl, InputActionKind, InputMapConfig,
-    MAX_TICK_RATE, MIN_TICK_RATE, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
-    ProjectRenderConfig, ProjectWindowConfig, default_input_map_2d, default_input_map_3d,
+    ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, InputActionDecl,
+    InputActionKind, InputMapConfig, MAX_TICK_RATE, MIN_TICK_RATE, PresentMode, ProjectKind,
+    ProjectManifest, ProjectPhysicsConfig, ProjectRenderConfig, ProjectWindowConfig,
+    default_input_map_2d, default_input_map_3d,
 };
 pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
 pub use persistence::{
@@ -72,7 +73,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "1.5.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "1.6.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

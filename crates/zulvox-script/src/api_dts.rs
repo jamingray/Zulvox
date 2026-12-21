@@ -130,6 +130,64 @@ declare module "@zulvox/api" {
     readonly timeScale: number;
   }
 
+  export type GraphicsQualityPreset = "low" | "medium" | "high" | "ultra" | "custom";
+  export type UpscalerMode = "off" | "tsr" | "dlss";
+  export type UpscalerQuality = "performance" | "balanced" | "quality" | "ultra_quality" | "native";
+  export type RayTracingMode = "off" | "shadows" | "reflections" | "rtx_lighting" | "path_tracing";
+  export type ShadowQuality = "off" | "low" | "medium" | "high" | "ultra";
+  export type LowLatencyMode = "off" | "on" | "boost";
+  export type PresentMode = "vsync" | "mailbox" | "immediate";
+
+  export interface GraphicsSettingsData {
+    qualityPreset: GraphicsQualityPreset;
+    upscaler: UpscalerMode;
+    upscalerQuality: UpscalerQuality;
+    renderScale: number;
+    rayTracing: RayTracingMode;
+    shadowQuality: ShadowQuality;
+    ssao: boolean;
+    ssr: boolean;
+    bloom: boolean;
+    volumetricClouds: boolean;
+    ocean: boolean;
+    dof: boolean;
+    motionBlur: boolean;
+    lowLatency: LowLatencyMode;
+    frameGen: boolean;
+    presentMode: PresentMode;
+  }
+
+  export interface GraphicsCapabilitiesData {
+    readonly adapter: string;
+    readonly backend: string;
+    readonly vendorId: number;
+    readonly vendorName: string;
+    readonly isNvidia: boolean;
+    readonly dxrInlineRt: boolean;
+    readonly streamlineInterposer: boolean;
+    readonly streamlineBridgeCompiled: boolean;
+    readonly dlssSrAvailable: boolean;
+    readonly dlssRrAvailable: boolean;
+    readonly dlssFgAvailable: boolean;
+    readonly reflexSdkAvailable: boolean;
+    readonly activeUpscaler: string;
+    readonly activeRayTracing: string;
+    readonly activeLowLatency: string;
+    readonly activeFrameGen: string;
+    readonly notes: readonly string[];
+  }
+
+  export interface GraphicsView {
+    getSettings(): GraphicsSettingsData;
+    getCapabilities(): GraphicsCapabilitiesData | null;
+    setPreset(preset: "low" | "medium" | "high" | "ultra"): boolean;
+    apply(patch: Partial<GraphicsSettingsData>): boolean;
+    save(): void;
+    reset(): void;
+    openBuiltinOverlay(): void;
+    closeBuiltinOverlay(): void;
+  }
+
   export interface RngHandle {
     next(): number;
   }
@@ -142,6 +200,7 @@ declare module "@zulvox/api" {
     readonly world: WorldQuery;
     readonly input: InputView;
     readonly events: EventBus;
+    readonly graphics: GraphicsView;
     readonly time: TimeInfo;
     readonly rng: RngHandle;
     state: S;

@@ -11,10 +11,12 @@ use rquickjs::{
     Context, Ctx, Error as JsError, Function, Module, Object, Runtime, TypedArray, Value,
 };
 use serde_json::{Value as JsonValue, json};
-use zulvox_contract::{Component, EntityDoc, TransformDoc};
+use zulvox_contract::{
+    Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, TransformDoc,
+};
 use zulvox_sim::{
-    ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats, SimEvent,
-    World,
+    GraphicsCommand, ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
+    ScriptStats, SimEvent, World,
 };
 
 use crate::transpile::transpile_ts;
@@ -789,6 +791,112 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
 
+    // Non-digested graphics presentation settings & UI overlay commands
+    host.set(
+        "graphicsGetSettingsJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| {
+                serde_json::to_string(w.graphics_settings()).unwrap_or_else(|_| "{}".to_string())
+            })
+        })?,
+    )?;
+    host.set(
+        "graphicsGetCapabilitiesJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| match w.graphics_capabilities() {
+                Some(caps) => serde_json::to_string(caps).unwrap_or_else(|_| "null".to_string()),
+                None => "null".to_string(),
+            })
+        })?,
+    )?;
+    host.set(
+        "graphicsSetPreset",
+        Function::new(ctx.clone(), |preset: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                let parsed = match preset.as_str() {
+                    "low" => GraphicsQualityPreset::Low,
+                    "medium" => GraphicsQualityPreset::Medium,
+                    "high" => GraphicsQualityPreset::High,
+                    "ultra" => GraphicsQualityPreset::Ultra,
+                    _ => return false,
+                };
+                w.enqueue_graphics_command(GraphicsCommand::SetPreset(parsed));
+                true
+            })
+        })?,
+    )?;
+    host.set(
+        "graphicsApplyJson",
+        Function::new(
+            ctx.clone(),
+            |patch_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let Ok(JsonValue::Object(patch_map)) =
+                        serde_json::from_str::<JsonValue>(&patch_json)
+                    else {
+                        return false;
+                    };
+                    if let Some(scale_val) = patch_map.get("renderScale") {
+                        let Some(scale) = scale_val.as_f64() else {
+                            return false;
+                        };
+                        if !scale.is_finite() || !(0.5..=1.0).contains(&scale) {
+                            return false;
+                        }
+                    }
+                    let Ok(JsonValue::Object(mut base_map)) =
+                        serde_json::to_value(w.graphics_settings())
+                    else {
+                        return false;
+                    };
+                    let has_quality_preset = patch_map.contains_key("qualityPreset");
+                    for (k, v) in patch_map {
+                        base_map.insert(k, v);
+                    }
+                    let Ok(mut merged) =
+                        serde_json::from_value::<GraphicsSettings>(JsonValue::Object(base_map))
+                    else {
+                        return false;
+                    };
+                    if !merged.render_scale.is_finite()
+                        || !(0.5..=1.0).contains(&merged.render_scale)
+                    {
+                        return false;
+                    }
+                    if !has_quality_preset {
+                        merged.quality_preset = GraphicsQualityPreset::Custom;
+                    }
+                    w.enqueue_graphics_command(GraphicsCommand::Apply(merged));
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "graphicsSave",
+        Function::new(ctx.clone(), || -> rquickjs::Result<()> {
+            with_host(|_, w| w.enqueue_graphics_command(GraphicsCommand::Save))
+        })?,
+    )?;
+    host.set(
+        "graphicsReset",
+        Function::new(ctx.clone(), || -> rquickjs::Result<()> {
+            with_host(|_, w| w.enqueue_graphics_command(GraphicsCommand::Reset))
+        })?,
+    )?;
+    host.set(
+        "graphicsOpenOverlay",
+        Function::new(ctx.clone(), || -> rquickjs::Result<()> {
+            with_host(|_, w| w.enqueue_graphics_command(GraphicsCommand::OpenOverlay))
+        })?,
+    )?;
+    host.set(
+        "graphicsCloseOverlay",
+        Function::new(ctx.clone(), || -> rquickjs::Result<()> {
+            with_host(|_, w| w.enqueue_graphics_command(GraphicsCommand::CloseOverlay))
+        })?,
+    )?;
+
     globals.set("__zulvox_host", host)?;
 
     // Install deterministic builtins, sandbox guards, and lightweight JS API wrappers.
@@ -981,6 +1089,34 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     },
   };
 
+  const graphics = {
+    getSettings() {
+      return JSON.parse(host.graphicsGetSettingsJson());
+    },
+    getCapabilities() {
+      const raw = host.graphicsGetCapabilitiesJson();
+      return raw ? JSON.parse(raw) : null;
+    },
+    setPreset(preset) {
+      return typeof preset === "string" ? host.graphicsSetPreset(preset) : false;
+    },
+    apply(patch) {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) return false;
+      let raw;
+      try {
+        raw = JSON.stringify(patch);
+      } catch (_err) {
+        return false;
+      }
+      if (!raw) return false;
+      return host.graphicsApplyJson(raw);
+    },
+    save() { host.graphicsSave(); },
+    reset() { host.graphicsReset(); },
+    openBuiltinOverlay() { host.graphicsOpenOverlay(); },
+    closeBuiltinOverlay() { host.graphicsCloseOverlay(); },
+  };
+
   const rng = {
     next() { return host.random(); },
   };
@@ -1000,6 +1136,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       world,
       input,
       events,
+      graphics,
       time,
       rng,
       get state() { return ensureState(id); },

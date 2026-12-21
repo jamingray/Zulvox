@@ -3,11 +3,12 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zulvox_contract::{
-    Component, EntityDoc, ProjectTemplate, ScriptComponent, generate_template, parse_manifest_json,
-    parse_scene_json,
+    Component, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    PresentMode, ProjectTemplate, RayTracingMode, ScriptComponent, generate_template,
+    parse_manifest_json, parse_scene_json,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
-use zulvox_sim::{InputCommand, World};
+use zulvox_sim::{GraphicsCommand, InputCommand, World};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -491,4 +492,234 @@ export function update(ctx: ScriptContext, _dt: number): void {
         Some(&json!(16))
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graphics_api_typechecks_executes_commands_and_preserves_digest() {
+    let dir = temp_proj("graphics-api");
+    let src = r#"import type {
+  GraphicsCapabilitiesData,
+  GraphicsSettingsData,
+  ScriptContext,
+} from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  const initial: GraphicsSettingsData = ctx.graphics.getSettings();
+  const caps: GraphicsCapabilitiesData | null = ctx.graphics.getCapabilities();
+  ctx.state.initialPreset = initial.qualityPreset;
+  ctx.state.hasCaps = caps !== null;
+  ctx.state.adapter = caps ? caps.adapter : "none";
+  ctx.state.bridge = caps ? caps.streamlineBridgeCompiled : false;
+}
+
+export function update(ctx: ScriptContext, _dt: number): void {
+  if (ctx.time.tick !== 1) return;
+  const badPreset = ctx.graphics.setPreset("extreme" as "high");
+  const okPreset = ctx.graphics.setPreset("ultra");
+  const badUnknown = ctx.graphics.apply({ bogus: true } as Partial<GraphicsSettingsData>);
+  const badScaleLow = ctx.graphics.apply({ renderScale: 0.25 });
+  const badScaleNan = ctx.graphics.apply({ renderScale: Number.NaN });
+  const badEnum = ctx.graphics.apply({ rayTracing: "magic" as "off" });
+  const badNull = ctx.graphics.apply(null as unknown as Partial<GraphicsSettingsData>);
+  const okPatch = ctx.graphics.apply({
+    rayTracing: "path_tracing",
+    renderScale: 0.8,
+    motionBlur: false,
+  });
+  const afterPatch = ctx.graphics.getSettings();
+  const okExplicitPreset = ctx.graphics.apply({
+    qualityPreset: "medium",
+    bloom: false,
+  });
+  ctx.graphics.save();
+  ctx.graphics.openBuiltinOverlay();
+  ctx.graphics.closeBuiltinOverlay();
+  ctx.state.badPreset = badPreset;
+  ctx.state.okPreset = okPreset;
+  ctx.state.badUnknown = badUnknown;
+  ctx.state.badScaleLow = badScaleLow;
+  ctx.state.badScaleNan = badScaleNan;
+  ctx.state.badEnum = badEnum;
+  ctx.state.badNull = badNull;
+  ctx.state.okPatch = okPatch;
+  ctx.state.afterPatchPreset = afterPatch.qualityPreset;
+  ctx.state.afterPatchRt = afterPatch.rayTracing;
+  ctx.state.okExplicitPreset = okExplicitPreset;
+}
+"#;
+    fs::write(dir.join("scripts/graphics_ui.ts"), src).unwrap();
+
+    // Strict tsc + oxc typecheck gate.
+    let tc = typecheck_project(&dir, true);
+    assert_eq!(tc.engine, "tsc+oxc");
+    assert!(
+        tc.ok,
+        "graphics API script failed strict typecheck: {:?}",
+        tc.diagnostics
+    );
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "GraphicsApi").scene;
+    scene
+        .entities
+        .push(
+            EntityDoc::new("ui_ctrl", "UI Controller").with_component(Component::Script(
+                ScriptComponent {
+                    module: "scripts/graphics_ui.ts".to_string(),
+                    props: Default::default(),
+                },
+            )),
+        );
+
+    // Baseline world with caps = None vs world with synced graphics presentation.
+    let mut w_none = World::from_scene(scene.clone(), None, 77);
+    let eng_none = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w_none.attach_script_engine(Box::new(eng_none)).unwrap();
+    w_none.step_n(1);
+
+    let mut w_caps = World::from_scene(scene, None, 77);
+    let initial_settings = GraphicsSettings {
+        present_mode: PresentMode::Immediate,
+        ..GraphicsSettings::from_preset(GraphicsQualityPreset::High)
+    };
+    let caps = GraphicsCapabilities {
+        adapter: "Test RTX".to_string(),
+        backend: "dx12".to_string(),
+        vendor_id: 0x10de,
+        vendor_name: "NVIDIA".to_string(),
+        is_nvidia: true,
+        dxr_inline_rt: true,
+        streamline_interposer: false,
+        streamline_bridge_compiled: true,
+        dlss_sr_available: false,
+        dlss_rr_available: false,
+        dlss_fg_available: false,
+        reflex_sdk_available: false,
+        active_upscaler: "tsr".to_string(),
+        active_ray_tracing: "rtx_lighting".to_string(),
+        active_low_latency: "on".to_string(),
+        active_frame_gen: "off".to_string(),
+        notes: vec![],
+    };
+    w_caps.sync_graphics_presentation(initial_settings, Some(caps));
+    let eng_caps = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w_caps.attach_script_engine(Box::new(eng_caps)).unwrap();
+    w_caps.step_n(1);
+
+    // Digest must match between no-caps and synced-caps runs (except script_state deliberately inspected).
+    // Verify graphics API calls alone never alter physics/transform/goal digests, and on identical
+    // script_state outputs produce bit-identical overall StateDigest.
+    assert_eq!(w_none.digest().transforms, w_caps.digest().transforms);
+    assert_eq!(w_none.digest().physics, w_caps.digest().physics);
+    assert_eq!(w_none.digest().goals, w_caps.digest().goals);
+    assert_eq!(w_caps.script_errors.len(), 0);
+    assert_eq!(
+        w_none.entities["ui_ctrl"].script_state["hasCaps"],
+        json!(false)
+    );
+    assert_eq!(
+        w_caps.entities["ui_ctrl"].script_state["hasCaps"],
+        json!(true)
+    );
+    assert_eq!(
+        w_caps.entities["ui_ctrl"].script_state["adapter"],
+        json!("Test RTX")
+    );
+    assert_eq!(
+        w_caps.entities["ui_ctrl"].script_state["bridge"],
+        json!(true)
+    );
+
+    let st = &w_caps.entities["ui_ctrl"].script_state;
+    assert_eq!(st["initialPreset"], json!("high"));
+    assert_eq!(st["badPreset"], json!(false));
+    assert_eq!(st["okPreset"], json!(true));
+    assert_eq!(st["badUnknown"], json!(false));
+    assert_eq!(st["badScaleLow"], json!(false));
+    assert_eq!(st["badScaleNan"], json!(false));
+    assert_eq!(st["badEnum"], json!(false));
+    assert_eq!(st["badNull"], json!(false));
+    assert_eq!(st["okPatch"], json!(true));
+    assert_eq!(st["afterPatchPreset"], json!("custom"));
+    assert_eq!(st["afterPatchRt"], json!("path_tracing"));
+    assert_eq!(st["okExplicitPreset"], json!(true));
+
+    // Also prove full bit-identical overall StateDigest when a pure-presentation script runs vs no script.
+    let pure_dir = temp_proj("graphics-pure-digest");
+    fs::write(
+        pure_dir.join("scripts/pure_gfx.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+export function update(ctx: ScriptContext, _dt: number): void {
+  if (ctx.time.tick === 1) {
+    ctx.graphics.setPreset("ultra");
+    ctx.graphics.apply({ rayTracing: "shadows", bloom: false });
+    ctx.graphics.save();
+    ctx.graphics.openBuiltinOverlay();
+    ctx.graphics.closeBuiltinOverlay();
+  }
+}
+"#,
+    )
+    .unwrap();
+    let mut base_scene = generate_template(ProjectTemplate::ThreeDStarter, "GfxDigest").scene;
+    base_scene
+        .entities
+        .push(EntityDoc::new("gfx_hook", "Gfx Hook"));
+    let mut gfx_scene = base_scene.clone();
+    gfx_scene
+        .entities
+        .last_mut()
+        .unwrap()
+        .components
+        .insert(Component::Script(ScriptComponent {
+            module: "scripts/pure_gfx.ts".to_string(),
+            props: Default::default(),
+        }));
+    let mut w_baseline = World::from_scene(base_scene, None, 123);
+    w_baseline.step_n(5);
+    let mut w_scripted = World::from_scene(gfx_scene, None, 123);
+    let eng_pure =
+        QuickJsScriptEngine::new(Some(pure_dir.clone()), ScriptConfig::default()).unwrap();
+    w_scripted.attach_script_engine(Box::new(eng_pure)).unwrap();
+    w_scripted.step_n(5);
+    assert_eq!(w_scripted.digest(), w_baseline.digest());
+    assert_eq!(w_scripted.drain_graphics_commands().len(), 5);
+
+    // Inspect drained commands and live {graphics.*} bindings from w_caps.
+    let expected_custom = GraphicsSettings {
+        quality_preset: GraphicsQualityPreset::Custom,
+        ray_tracing: RayTracingMode::PathTracing,
+        render_scale: 0.8,
+        motion_blur: false,
+        present_mode: PresentMode::Immediate,
+        ..GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra)
+    };
+    let expected_explicit = GraphicsSettings {
+        quality_preset: GraphicsQualityPreset::Medium,
+        bloom: false,
+        ..expected_custom.clone()
+    };
+    let cmds = w_caps.drain_graphics_commands();
+    assert_eq!(
+        cmds,
+        vec![
+            GraphicsCommand::SetPreset(GraphicsQualityPreset::Ultra),
+            GraphicsCommand::Apply(expected_custom),
+            GraphicsCommand::Apply(expected_explicit),
+            GraphicsCommand::Save,
+            GraphicsCommand::OpenOverlay,
+            GraphicsCommand::CloseOverlay,
+        ]
+    );
+    let bindings = w_caps.ui_bindings();
+    assert_eq!(bindings["graphics.preset"], "medium");
+    assert_eq!(bindings["graphics.bloom"], "false");
+    assert_eq!(bindings["graphics.rayTracing"], "path_tracing");
+    assert_eq!(bindings["graphics.presentMode"], "immediate");
+    assert_eq!(bindings["graphics.dxrSupported"], "true");
+    assert_eq!(bindings["graphics.adapter"], "Test RTX");
+    assert_eq!(bindings["graphics.activeRayTracing"], "rtx_lighting");
+    assert_eq!(bindings["graphics.activeUpscaler"], "tsr");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&pure_dir);
 }

@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    Bounds3, ColliderShape, Component, ControllerKind, EntityDoc, NavAgentMode, ProjectManifest,
-    RigidBodyKind, SceneDocument, SceneSpace, TransformDoc, apply_scene_patch, canonical_zero_f32,
-    scrub_quat, scrub_vec3,
+    Bounds3, ColliderShape, Component, ControllerKind, EntityDoc, GraphicsCapabilities,
+    GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, NavAgentMode, PresentMode,
+    ProjectManifest, RayTracingMode, RigidBodyKind, SceneDocument, SceneSpace, ShadowQuality,
+    TransformDoc, UpscalerMode, UpscalerQuality, apply_scene_patch, canonical_zero_f32, scrub_quat,
+    scrub_vec3,
 };
 use zulvox_critic::ValidationReport;
 use zulvox_nav::{
@@ -118,6 +120,17 @@ pub struct AudioCue {
     pub volume: f32,
     pub spatial: bool,
     pub looped: bool,
+}
+
+/// Non-digested graphics presentation command queued by scripts for the active renderer/window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphicsCommand {
+    SetPreset(GraphicsQualityPreset),
+    Apply(GraphicsSettings),
+    Save,
+    Reset,
+    OpenOverlay,
+    CloseOverlay,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,6 +330,12 @@ pub struct World {
     /// Pending audio cues awaiting mixer consumption (intentionally excluded from `StateDigest`).
     pub pending_audio_cues: Vec<AudioCue>,
     next_audio_seq: u64,
+    /// Non-digested live graphics settings synchronized from the renderer/window.
+    graphics_state: GraphicsSettings,
+    /// Non-digested GPU/DXR/Streamline capabilities synchronized from the renderer/window.
+    graphics_capabilities: Option<GraphicsCapabilities>,
+    /// Pending graphics UI/settings commands awaiting renderer consumption (excluded from `WorldSnapshot` and `StateDigest`).
+    pending_graphics_commands: Vec<GraphicsCommand>,
     /// Non-digested tick flight recorder (intentionally excluded from `WorldSnapshot` and `StateDigest`).
     pub profiler: FlightRecorder,
     script_engine: Option<Box<dyn ScriptEngine>>,
@@ -446,6 +465,9 @@ impl World {
             script_errors: VecDeque::with_capacity(MAX_SCRIPT_ERRORS),
             pending_audio_cues: Vec::new(),
             next_audio_seq: 1,
+            graphics_state: GraphicsSettings::default(),
+            graphics_capabilities: None,
+            pending_graphics_commands: Vec::new(),
             profiler,
             script_engine: None,
             recording: false,
@@ -847,6 +869,48 @@ impl World {
         std::mem::take(&mut self.pending_audio_cues)
     }
 
+    pub fn sync_graphics_presentation(
+        &mut self,
+        settings: GraphicsSettings,
+        caps: Option<GraphicsCapabilities>,
+    ) {
+        self.graphics_state = settings;
+        self.graphics_capabilities = caps;
+    }
+
+    pub fn graphics_settings(&self) -> &GraphicsSettings {
+        &self.graphics_state
+    }
+
+    pub fn graphics_capabilities(&self) -> Option<&GraphicsCapabilities> {
+        self.graphics_capabilities.as_ref()
+    }
+
+    pub fn enqueue_graphics_command(&mut self, cmd: GraphicsCommand) {
+        match &cmd {
+            GraphicsCommand::SetPreset(preset) => {
+                let present_mode = self.graphics_state.present_mode;
+                let mut next = GraphicsSettings::from_preset(*preset);
+                next.present_mode = present_mode;
+                self.graphics_state = next;
+            }
+            GraphicsCommand::Apply(settings) => {
+                self.graphics_state = settings.clone();
+            }
+            GraphicsCommand::Reset => {
+                self.graphics_state = GraphicsSettings::default();
+            }
+            GraphicsCommand::Save
+            | GraphicsCommand::OpenOverlay
+            | GraphicsCommand::CloseOverlay => {}
+        }
+        self.pending_graphics_commands.push(cmd);
+    }
+
+    pub fn drain_graphics_commands(&mut self) -> Vec<GraphicsCommand> {
+        std::mem::take(&mut self.pending_graphics_commands)
+    }
+
     pub fn ui_bindings(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         out.insert("tick".to_string(), self.clock.tick.to_string());
@@ -865,6 +929,71 @@ impl World {
         out.insert(
             "space".to_string(),
             self.scene.meta.space.as_str().to_string(),
+        );
+        let gs = &self.graphics_state;
+        out.insert(
+            "graphics.preset".to_string(),
+            fmt_graphics_preset(gs.quality_preset).to_string(),
+        );
+        out.insert(
+            "graphics.upscaler".to_string(),
+            fmt_upscaler_mode(gs.upscaler).to_string(),
+        );
+        out.insert(
+            "graphics.upscalerQuality".to_string(),
+            fmt_upscaler_quality(gs.upscaler_quality).to_string(),
+        );
+        out.insert(
+            "graphics.rayTracing".to_string(),
+            fmt_ray_tracing_mode(gs.ray_tracing).to_string(),
+        );
+        out.insert(
+            "graphics.shadowQuality".to_string(),
+            fmt_shadow_quality(gs.shadow_quality).to_string(),
+        );
+        out.insert("graphics.ssao".to_string(), fmt_bool(gs.ssao).to_string());
+        out.insert("graphics.ssr".to_string(), fmt_bool(gs.ssr).to_string());
+        out.insert("graphics.bloom".to_string(), fmt_bool(gs.bloom).to_string());
+        out.insert(
+            "graphics.clouds".to_string(),
+            fmt_bool(gs.volumetric_clouds).to_string(),
+        );
+        out.insert("graphics.ocean".to_string(), fmt_bool(gs.ocean).to_string());
+        out.insert("graphics.dof".to_string(), fmt_bool(gs.dof).to_string());
+        out.insert(
+            "graphics.motionBlur".to_string(),
+            fmt_bool(gs.motion_blur).to_string(),
+        );
+        out.insert(
+            "graphics.lowLatency".to_string(),
+            fmt_low_latency_mode(gs.low_latency).to_string(),
+        );
+        out.insert(
+            "graphics.frameGen".to_string(),
+            fmt_bool(gs.frame_gen).to_string(),
+        );
+        out.insert(
+            "graphics.presentMode".to_string(),
+            fmt_present_mode(gs.present_mode).to_string(),
+        );
+        let caps = self.graphics_capabilities.as_ref();
+        out.insert(
+            "graphics.dxrSupported".to_string(),
+            fmt_bool(caps.is_some_and(|c| c.dxr_inline_rt)).to_string(),
+        );
+        out.insert(
+            "graphics.adapter".to_string(),
+            caps.map_or("Unknown", |c| c.adapter.as_str()).to_string(),
+        );
+        out.insert(
+            "graphics.activeRayTracing".to_string(),
+            caps.map_or("Off", |c| c.active_ray_tracing.as_str())
+                .to_string(),
+        );
+        out.insert(
+            "graphics.activeUpscaler".to_string(),
+            caps.map_or("Off", |c| c.active_upscaler.as_str())
+                .to_string(),
         );
         for (id, ent) in &self.entities {
             for (key, val) in &ent.script_state {
@@ -1869,6 +1998,74 @@ impl World {
         self.state_revision += 1;
 
         Ok((outcome.inverse_patch, report))
+    }
+}
+
+fn fmt_bool(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+fn fmt_graphics_preset(p: GraphicsQualityPreset) -> &'static str {
+    match p {
+        GraphicsQualityPreset::Low => "low",
+        GraphicsQualityPreset::Medium => "medium",
+        GraphicsQualityPreset::High => "high",
+        GraphicsQualityPreset::Ultra => "ultra",
+        GraphicsQualityPreset::Custom => "custom",
+    }
+}
+
+fn fmt_upscaler_mode(m: UpscalerMode) -> &'static str {
+    match m {
+        UpscalerMode::Off => "off",
+        UpscalerMode::Tsr => "tsr",
+        UpscalerMode::Dlss => "dlss",
+    }
+}
+
+fn fmt_upscaler_quality(q: UpscalerQuality) -> &'static str {
+    match q {
+        UpscalerQuality::Performance => "performance",
+        UpscalerQuality::Balanced => "balanced",
+        UpscalerQuality::Quality => "quality",
+        UpscalerQuality::UltraQuality => "ultra_quality",
+        UpscalerQuality::Native => "native",
+    }
+}
+
+fn fmt_ray_tracing_mode(m: RayTracingMode) -> &'static str {
+    match m {
+        RayTracingMode::Off => "off",
+        RayTracingMode::Shadows => "shadows",
+        RayTracingMode::Reflections => "reflections",
+        RayTracingMode::RtxLighting => "rtx_lighting",
+        RayTracingMode::PathTracing => "path_tracing",
+    }
+}
+
+fn fmt_shadow_quality(q: ShadowQuality) -> &'static str {
+    match q {
+        ShadowQuality::Off => "off",
+        ShadowQuality::Low => "low",
+        ShadowQuality::Medium => "medium",
+        ShadowQuality::High => "high",
+        ShadowQuality::Ultra => "ultra",
+    }
+}
+
+fn fmt_low_latency_mode(m: LowLatencyMode) -> &'static str {
+    match m {
+        LowLatencyMode::Off => "off",
+        LowLatencyMode::On => "on",
+        LowLatencyMode::Boost => "boost",
+    }
+}
+
+fn fmt_present_mode(m: PresentMode) -> &'static str {
+    match m {
+        PresentMode::Vsync => "vsync",
+        PresentMode::Mailbox => "mailbox",
+        PresentMode::Immediate => "immediate",
     }
 }
 

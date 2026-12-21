@@ -286,6 +286,8 @@ pub struct GraphicsCapabilities {
     pub is_nvidia: bool,
     pub dxr_inline_rt: bool,
     pub streamline_interposer: bool,
+    #[serde(default)]
+    pub streamline_bridge_compiled: bool,
     pub dlss_sr_available: bool,
     pub dlss_rr_available: bool,
     pub dlss_fg_available: bool,

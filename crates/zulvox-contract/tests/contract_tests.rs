@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.5.0");
+    assert_eq!(snap_a.contract_version, "1.6.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -1306,6 +1306,7 @@ fn v15_graphics_settings_dxr_config_and_rules() {
         is_nvidia: true,
         dxr_inline_rt: true,
         streamline_interposer: false,
+        streamline_bridge_compiled: false,
         dlss_sr_available: false,
         dlss_rr_available: false,
         dlss_fg_available: false,
@@ -1386,4 +1387,182 @@ fn v15_graphics_settings_dxr_config_and_rules() {
         assert_eq!(meta.severity, RuleSeverity::Error);
         assert_eq!(meta.since, "1.5.0");
     }
+}
+
+#[test]
+fn v16_svgf_streamline_and_custom_ui_contract() {
+    use zulvox_contract::{
+        BuiltinGraphicsOverlayMode, CONTRACT_FROZEN_VERSION, DxrConfig, GraphicsCapabilities,
+        ProjectWindowConfig, RayTracingMode, SCHEMA_VERSION, all_rules, parse_manifest_json,
+    };
+
+    // BuiltinGraphicsOverlayMode defaults and snake_case serde round-trip.
+    assert_eq!(
+        BuiltinGraphicsOverlayMode::default(),
+        BuiltinGraphicsOverlayMode::Button
+    );
+    for (mode, expected) in [
+        (BuiltinGraphicsOverlayMode::Button, "\"button\""),
+        (BuiltinGraphicsOverlayMode::HotkeyOnly, "\"hotkey_only\""),
+        (BuiltinGraphicsOverlayMode::Disabled, "\"disabled\""),
+    ] {
+        assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_str::<BuiltinGraphicsOverlayMode>(expected).unwrap(),
+            mode
+        );
+    }
+
+    // Legacy v1.5.0 manifest omitting builtinGraphicsOverlay parses to None and omits on serialize.
+    let legacy_manifest = r#"{
+        "schemaVersion": 1,
+        "name": "Legacy",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "window": { "width": 1280, "height": 720, "title": "Legacy", "presentMode": "mailbox" }
+    }"#;
+    let parsed_legacy = parse_manifest_json(legacy_manifest).expect("legacy manifest parses");
+    assert_eq!(parsed_legacy.window.builtin_graphics_overlay, None);
+    let legacy_out = serde_json::to_string(&parsed_legacy).expect("serialize legacy manifest");
+    assert!(!legacy_out.contains("\"builtinGraphicsOverlay\""));
+    assert_eq!(
+        ProjectWindowConfig::default().builtin_graphics_overlay,
+        None
+    );
+
+    // Explicit builtinGraphicsOverlay round-trip and invalid value rejection.
+    let modern_manifest = r#"{
+        "schemaVersion": 1,
+        "name": "Custom UI",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "window": { "builtinGraphicsOverlay": "hotkey_only" }
+    }"#;
+    let parsed_modern = parse_manifest_json(modern_manifest).expect("modern manifest parses");
+    assert_eq!(
+        parsed_modern.window.builtin_graphics_overlay,
+        Some(BuiltinGraphicsOverlayMode::HotkeyOnly)
+    );
+    assert_eq!(
+        parse_manifest_json(&serde_json::to_string(&parsed_modern).unwrap()).unwrap(),
+        parsed_modern
+    );
+    let bad_manifest = r#"{
+        "schemaVersion": 1,
+        "name": "Bad UI",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "window": { "builtinGraphicsOverlay": "hidden" }
+    }"#;
+    assert!(parse_manifest_json(bad_manifest).is_err());
+
+    // Additive DxrConfig defaults and v1.5.0 scene backwards compatibility.
+    let dxr = DxrConfig::default();
+    assert!(dxr.svgf_enabled);
+    assert_eq!(dxr.svgf_passes, 4);
+    assert!(dxr.mis_emissive_sampling);
+    assert_eq!(dxr.path_trace_spp, 2);
+    assert_eq!(dxr.path_trace_bounces, 2);
+
+    let v15_scene = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "V15 Scene",
+            "space": "3d",
+            "environment": {
+                "dxr": {
+                    "enabled": true,
+                    "mode": "path_tracing",
+                    "pathTraceBounces": 3
+                }
+            }
+        },
+        "entities": []
+    }"#;
+    let parsed_v15 = parse_scene_json(v15_scene).expect("v1.5 scene parses under v1.6");
+    let v15_dxr = parsed_v15
+        .meta
+        .environment
+        .as_ref()
+        .unwrap()
+        .dxr
+        .as_ref()
+        .unwrap();
+    assert_eq!(v15_dxr.mode, RayTracingMode::PathTracing);
+    assert_eq!(v15_dxr.path_trace_bounces, 3);
+    assert!(v15_dxr.svgf_enabled);
+    assert_eq!(v15_dxr.svgf_passes, 4);
+    assert!(v15_dxr.mis_emissive_sampling);
+    assert_eq!(v15_dxr.path_trace_spp, 2);
+
+    let v16_scene = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "V16 Scene",
+            "space": "3d",
+            "environment": {
+                "dxr": {
+                    "mode": "path_tracing",
+                    "pathTraceBounces": 8,
+                    "svgfEnabled": false,
+                    "svgfPasses": 5,
+                    "misEmissiveSampling": false,
+                    "pathTraceSpp": 16
+                }
+            }
+        },
+        "entities": []
+    }"#;
+    let parsed_v16 = parse_scene_json(v16_scene).expect("v1.6 scene parses");
+    let v16_dxr = parsed_v16
+        .meta
+        .environment
+        .as_ref()
+        .unwrap()
+        .dxr
+        .as_ref()
+        .unwrap();
+    assert_eq!(v16_dxr.path_trace_bounces, 8);
+    assert!(!v16_dxr.svgf_enabled);
+    assert_eq!(v16_dxr.svgf_passes, 5);
+    assert!(!v16_dxr.mis_emissive_sampling);
+    assert_eq!(v16_dxr.path_trace_spp, 16);
+    assert_eq!(
+        parse_scene_json(&parsed_v16.to_canonical_json().unwrap()).unwrap(),
+        parsed_v16
+    );
+
+    // GraphicsCapabilities::streamline_bridge_compiled defaults to false on legacy JSON.
+    let v15_caps_json = r#"{
+        "adapter": "Legacy GPU",
+        "backend": "dx12",
+        "vendorId": 4318,
+        "vendorName": "NVIDIA",
+        "isNvidia": true,
+        "dxrInlineRt": true,
+        "streamlineInterposer": false,
+        "dlssSrAvailable": false,
+        "dlssRrAvailable": false,
+        "dlssFgAvailable": false,
+        "reflexSdkAvailable": false,
+        "activeUpscaler": "tsr",
+        "activeRayTracing": "rtx_lighting",
+        "activeLowLatency": "on",
+        "activeFrameGen": "off",
+        "notes": []
+    }"#;
+    let mut caps: GraphicsCapabilities =
+        serde_json::from_str(v15_caps_json).expect("v1.5 caps JSON parses");
+    assert!(!caps.streamline_bridge_compiled);
+    caps.streamline_bridge_compiled = true;
+    let caps_rt_json = serde_json::to_string(&caps).expect("serialize v1.6 caps");
+    assert!(caps_rt_json.contains("\"streamlineBridgeCompiled\":true"));
+    let caps_rt: GraphicsCapabilities =
+        serde_json::from_str(&caps_rt_json).expect("deserialize v1.6 caps");
+    assert!(caps_rt.streamline_bridge_compiled);
+
+    // Freeze metadata invariants: version bumped to 1.6.0, schemaVersion stays 1, 62 rules.
+    assert_eq!(CONTRACT_FROZEN_VERSION, "1.6.0");
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(all_rules().len(), 62);
 }
