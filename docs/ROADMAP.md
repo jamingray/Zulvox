@@ -16,7 +16,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M9** | `v1.0.0` | Done | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
 | **v1.1** | `v1.1.0` | Done | Real-time directional PCF shadow maps (`2048×2048`), HDR `Rgba16Float` selective bloom, exposure, ACES, contrast/saturation, vignette |
 | **v1.2** | `v1.2.0` | Done | Unified 11-layer shadow array (3-cascade CSM + 2 spot + 6-face point cubemap), MRT HDR SSAO/SSR, standalone external 5-map PBR textures, `pbr-shadows-gallery-3d` |
-| **Post-1.2** | `v1.3+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (IBL cubemaps, deferred, DoF/motion blur, virtual geo, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
+| **v1.3** | `v1.3.0` | Done | Pure-Rust IBL environment cubemaps (4 HDR presets + `.hdr`/`.png`/`.jpg` equirect), live skybox, DoF (Vogel-disk HDR bokeh), camera-velocity Motion Blur, `ibl-chrome-atelier-3d` |
+| **Post-1.3** | `v1.4+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (deferred, virtual geo, RT GI, clouds, ocean), WebGPU web parity, rich editor inspectors, compressed audio, macOS/mobile |
 
 ## Checkpoint Exit Gates
 
@@ -141,13 +142,20 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] Approved `1280×720` screenshots (`0 B` stderr): `v1_2-pbr-gallery.png`, `v1_2-editor-pbr-gallery.png` (`347,542` B), and `v1_2-citadel-csm-ssao-ssr.png` (`339,350` B); DX12 window smokes on `benchmarks/pbr-shadows-gallery-3d` clean (`0 B` stdout / `0 B` stderr).
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**183/183 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds (`zulvox.exe`, `zulvox-mcp.exe`, `zulvox-player.exe`), and `docgen` idempotency pass (`c1b0709d...93bd`); tag `v1.2.0`.
 
+### Post-1.0 Release `v1.3.0` — IBL Environment Cubemaps, Live Skybox, DoF & Motion Blur
+- [x] Additive `v1.3.0` contract (`schemaVersion: 1`, `454d604`): added `IblPreset`, `IblConfig` on `EnvironmentConfig`, `DofConfig` & `MotionBlurConfig` on `PostFxConfig`, `ibl-config-invalid` rule (**59** total rules), `832 B` `ShadowUniforms`, and 7-binding `@group(3)` (`texture_cube<f32>` + `textureSampleLevel`, all 4 built-in templates pass `naga 31.0.1`); emitted `docs/contract/v1.3.0-freeze.json` (`06a22fa8...e61b`).
+- [x] `zulvox-render`: new zero-dep `src/ibl.rs` (`f32_to_f16`, Radiance `.hdr` RGBE & `.png`/`.jpeg` equirect loader, 4 procedural HDR presets, 12-edge-verified cubemap mapping, `64×64` BRDF LUT, `16×16×6` irradiance & `5`-mip GGX prefilter cubemaps, cached `IblResources`, live `SkyboxPass` preserving `g_normal_rough.b == -1.0`), split-sum IBL in `shaders.rs` (exact legacy fallback when disabled), cinematic HDR DoF (Vogel-disk bokeh + foreground-bleed guard) & camera-velocity Motion Blur in `postfx.rs`, plus grazing-plane sign-crossing SSR fix (eliminating curved-sphere zebra ribs & near-contact tunneling); **32/32** `zulvox-render` tests pass.
+- [x] Created `benchmarks/ibl-chrome-atelier-3d` (95 entities, `sunset` IBL + 3-cascade CSM + 5 metallic calibration spheres `0.05..0.95` + HDR bokeh orbs, `validate` `0e/0w`, `ui-check` `0e/0w`, `playtest --seed 7` 41t, `atelier_goal`); **8/8 golden `StateDigest` checks + `pbr-shadows-gallery-3d` exact**.
+- [x] Approved `1280×720` screenshots (`0 B` stderr): `v1_3-ibl-chrome-atelier.png` (`678,694 B`), `v1_3-editor-ibl-atelier.png` (`464,633 B`), `v1_3-pbr-gallery-regression.png` (`712,939 B`); DX12 window smokes on `benchmarks/ibl-chrome-atelier-3d` clean (`0 B` stdout / `0 B` stderr).
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**195/195 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds, and `docgen` idempotency pass (`0b696a14...b153`); tag `v1.3.0`.
+
 ## Known Limitations & Post-1.0 Backlog
 
-Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0`/`v1.2.0` evaluation so future releases can prioritize them cleanly:
+Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0`/`v1.2.0`/`v1.3.0` evaluation so future releases can prioritize them cleanly:
 
 ### Rendering & GPU
-- Forward PBR renderer supports up to **8 lights**, hemisphere ambient, fog, **unified 11-layer `Depth32Float` shadow array** (`v1.2.0`: 3-cascade PSSM CSM + 2 perspective spot lights + 6-face point cubemap shadows via `textureSampleCompareLevel`), **HDR `Rgba16Float` MRT SSAO / SSR / selective bloom / exposure / ACES / contrast / saturation / vignette / chromatic aberration** (`v1.1.0`–`v1.2.0`), **5-map standalone external & embedded glTF PBR textures** (`v1.2.0`), and sandboxed `*.shader.wgsl` surface shaders.
-- **Not yet implemented:** IBL environment cubemaps (metallic dark surfaces currently rely on ambient diffuse + SSR), deferred rendering, depth-of-field / motion blur, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
+- Forward PBR renderer supports up to **8 lights**, hemisphere ambient, fog, **unified 11-layer `Depth32Float` shadow array** (`v1.2.0`: 3-cascade PSSM CSM + 2 perspective spot lights + 6-face point cubemap shadows via `textureSampleCompareLevel`), **pure-Rust split-sum IBL cubemaps + live skybox** (`v1.3.0`: 4 HDR presets + `.hdr`/`.png`/`.jpg` equirectangular panoramas), **HDR `Rgba16Float` MRT SSAO / SSR (full-res, sign-crossing, grazing-invariant) / DoF (Vogel-disk bokeh) / camera-velocity Motion Blur / selective bloom / exposure / ACES / contrast / saturation / vignette / chromatic aberration** (`v1.1.0`–`v1.3.0`), **5-map standalone external & embedded glTF PBR textures** (`v1.2.0`), and sandboxed `*.shader.wgsl` surface shaders.
+- **Not yet implemented:** deferred rendering, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
 - **Web/WASM renderer parity:** `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player rather than full WebGPU/WebGL2 PBR shader parity with native `zulvox-player`.
 
 ### Supervisor Editor (`zulvox-editor`)

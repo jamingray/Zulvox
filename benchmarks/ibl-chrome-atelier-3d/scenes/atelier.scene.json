@@ -1,0 +1,3848 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "IBL Chrome Atelier 3D",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -24.0,
+        -4.0,
+        -38.0
+      ],
+      "max": [
+        24.0,
+        22.0,
+        18.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#3d2438",
+      "ambientColor": "#cfa396",
+      "ambientIntensity": 0.42,
+      "fog": {
+        "color": "#5e363a",
+        "density": 0.003
+      },
+      "ibl": {
+        "enabled": true,
+        "preset": "sunset",
+        "intensity": 1.15,
+        "skybox": true,
+        "rotationDeg": 25.0,
+        "resolution": 128
+      },
+      "shadows": {
+        "enabled": true,
+        "resolution": 2048,
+        "orthoExtent": 28.0,
+        "bias": 0.0015,
+        "normalBias": 0.03,
+        "softness": 1.2,
+        "strength": 0.85,
+        "cascades": 3,
+        "cascadeLambda": 0.65,
+        "maxDistance": 70.0
+      },
+      "postFx": {
+        "enabled": true,
+        "exposure": 1.0,
+        "bloom": {
+          "enabled": true,
+          "threshold": 1.15,
+          "knee": 0.45,
+          "intensity": 0.3,
+          "radius": 1.4
+        },
+        "vignette": 0.14,
+        "saturation": 1.06,
+        "contrast": 1.04,
+        "chromaticAberration": 0.0,
+        "ssao": {
+          "enabled": true,
+          "radius": 0.85,
+          "bias": 0.025,
+          "intensity": 1.0,
+          "samples": 16
+        },
+        "ssr": {
+          "enabled": true,
+          "maxSteps": 40,
+          "maxDistance": 24.0,
+          "thickness": 0.35,
+          "maxRoughness": 0.55,
+          "intensity": 0.72
+        },
+        "dof": {
+          "enabled": true,
+          "focusDistance": 8.5,
+          "focusRange": 6.0,
+          "maxBlur": 3.5,
+          "bokehSamples": 16
+        },
+        "motionBlur": {
+          "enabled": true,
+          "intensity": 0.45,
+          "samples": 8,
+          "maxVelocity": 0.05
+        }
+      }
+    },
+    "strings": {
+      "goal.beacon": "Reach the Horizon Exit Beacon",
+      "hud.title": "IBL Chrome Atelier 3D",
+      "hud.objective": "Sunset IBL, Live Skybox, DoF & Motion Blur",
+      "hud.controls": "WASD Move | Space Jump"
+    }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "sunset_sun",
+      "name": "Golden Sunset Directional Sun",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          6.0,
+          11.0,
+          -18.0
+        ],
+        "rotation": [
+          -0.011682,
+          0.987599,
+          0.128032,
+          0.090111
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "directional",
+          "color": "#ffd29e",
+          "intensity": 2.45,
+          "castShadow": true
+        }
+      }
+    },
+    {
+      "id": "atelier_key_spot",
+      "name": "Atelier Warm Key Spotlight",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          -5.2,
+          4.6,
+          5.2
+        ],
+        "rotation": [
+          -0.167082,
+          -0.360742,
+          -0.065858,
+          0.915211
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "spot",
+          "color": "#fff0d8",
+          "intensity": 14.5,
+          "range": 26.0,
+          "angleDeg": 40.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "atelier_cool_fill",
+      "name": "Atelier Horizon Cool Fill",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          6.2,
+          3.0,
+          3.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#9ad8ff",
+          "intensity": 9.0,
+          "range": 24.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "horizon_rim_amber",
+      "name": "Sunset Horizon Rim Glow",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          -1.2,
+          2.6,
+          -5.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#ffaa5c",
+          "intensity": 9.0,
+          "range": 18.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "main_camera",
+      "name": "Atelier Hero Camera",
+      "tags": [],
+      "transform": {
+        "position": [
+          -0.95,
+          1.56,
+          7.65
+        ],
+        "rotation": [
+          0.005855,
+          -0.064678,
+          0.000379,
+          0.997889
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "kind": "fixed",
+          "projection": "perspective",
+          "fov": 48.0,
+          "near": 0.1,
+          "far": 180.0,
+          "primary": true
+        }
+      }
+    },
+    {
+      "id": "atelier_floor",
+      "name": "Glossy Dark Slate Atelier Floor",
+      "tags": [
+        "ground"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#455162",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.14
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            42.0,
+            0.5,
+            52.0
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "terrace_trim_west",
+      "name": "West Terrace Stone Trim",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -5.8,
+          0.02,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.45,
+          0.04,
+          34.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#7a8494",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "terrace_trim_east",
+      "name": "East Terrace Stone Trim",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          5.8,
+          0.02,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.45,
+          0.04,
+          34.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#7a8494",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "plinth_base",
+      "name": "Calibration Plinth Base",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.14,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#788292",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            9.1,
+            0.28,
+            2.55
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "plinth_body",
+      "name": "Calibration Plinth Body",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.54,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            8.4,
+            0.52,
+            2.02
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "plinth_brass_reveal",
+      "name": "Plinth Brass Reveal Strip",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.77,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          8.48,
+          0.05,
+          2.08
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#d4b572",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.9,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "plinth_crown",
+      "name": "Calibration Plinth Crown",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.85,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            8.68,
+            0.1,
+            2.22
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "ped_1_base",
+      "name": "Pedestal 1 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.2,
+          0.94,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.04,
+          0.08,
+          1.04
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7a8494",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        }
+      }
+    },
+    {
+      "id": "ped_1_neck",
+      "name": "Pedestal 1 Neck",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.2,
+          1.035,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.8,
+          0.11,
+          0.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.34
+        }
+      }
+    },
+    {
+      "id": "ped_1_cap",
+      "name": "Pedestal 1 Top Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.2,
+          1.115,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.05,
+          0.9
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#949eae",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.66
+        }
+      }
+    },
+    {
+      "id": "sphere_chrome",
+      "name": "Chrome Calibration Sphere (r=0.05)",
+      "tags": [
+        "hero",
+        "calibration"
+      ],
+      "transform": {
+        "position": [
+          -3.2,
+          1.72,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          1.16,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#e8edf5",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 1.0,
+          "roughness": 0.05
+        }
+      }
+    },
+    {
+      "id": "ped_2_base",
+      "name": "Pedestal 2 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -1.6,
+          0.94,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.04,
+          0.08,
+          1.04
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7a8494",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        }
+      }
+    },
+    {
+      "id": "ped_2_neck",
+      "name": "Pedestal 2 Neck",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -1.6,
+          1.035,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.8,
+          0.11,
+          0.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.34
+        }
+      }
+    },
+    {
+      "id": "ped_2_cap",
+      "name": "Pedestal 2 Top Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -1.6,
+          1.115,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.05,
+          0.9
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#949eae",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.66
+        }
+      }
+    },
+    {
+      "id": "sphere_gold",
+      "name": "Gold Calibration Sphere (r=0.25)",
+      "tags": [
+        "hero",
+        "calibration"
+      ],
+      "transform": {
+        "position": [
+          -1.6,
+          1.72,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          1.16,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffd266",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 1.0,
+          "roughness": 0.25
+        }
+      }
+    },
+    {
+      "id": "ped_3_base",
+      "name": "Pedestal 3 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.94,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.04,
+          0.08,
+          1.04
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7a8494",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        }
+      }
+    },
+    {
+      "id": "ped_3_neck",
+      "name": "Pedestal 3 Neck",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.035,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.8,
+          0.11,
+          0.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.34
+        }
+      }
+    },
+    {
+      "id": "ped_3_cap",
+      "name": "Pedestal 3 Top Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.115,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.05,
+          0.9
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#949eae",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.66
+        }
+      }
+    },
+    {
+      "id": "sphere_copper",
+      "name": "Copper Calibration Sphere (r=0.50)",
+      "tags": [
+        "hero",
+        "calibration"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.72,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          1.16,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#d98258",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 1.0,
+          "roughness": 0.5
+        }
+      }
+    },
+    {
+      "id": "ped_4_base",
+      "name": "Pedestal 4 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          1.6,
+          0.94,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.04,
+          0.08,
+          1.04
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7a8494",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        }
+      }
+    },
+    {
+      "id": "ped_4_neck",
+      "name": "Pedestal 4 Neck",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          1.6,
+          1.035,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.8,
+          0.11,
+          0.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.34
+        }
+      }
+    },
+    {
+      "id": "ped_4_cap",
+      "name": "Pedestal 4 Top Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          1.6,
+          1.115,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.05,
+          0.9
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#949eae",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.66
+        }
+      }
+    },
+    {
+      "id": "sphere_titanium",
+      "name": "Titanium Calibration Sphere (r=0.75)",
+      "tags": [
+        "hero",
+        "calibration"
+      ],
+      "transform": {
+        "position": [
+          1.6,
+          1.72,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          1.16,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#a8b4c4",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 1.0,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "ped_5_base",
+      "name": "Pedestal 5 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          3.2,
+          0.94,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.04,
+          0.08,
+          1.04
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7a8494",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.76
+        }
+      }
+    },
+    {
+      "id": "ped_5_neck",
+      "name": "Pedestal 5 Neck",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          3.2,
+          1.035,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.8,
+          0.11,
+          0.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.34
+        }
+      }
+    },
+    {
+      "id": "ped_5_cap",
+      "name": "Pedestal 5 Top Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          3.2,
+          1.115,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.05,
+          0.9
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#949eae",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.66
+        }
+      }
+    },
+    {
+      "id": "sphere_steel",
+      "name": "Brushed Steel Calibration Sphere (r=0.95)",
+      "tags": [
+        "hero",
+        "calibration"
+      ],
+      "transform": {
+        "position": [
+          3.2,
+          1.72,
+          -0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          1.16,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#8a96a8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 1.0,
+          "roughness": 0.95
+        }
+      }
+    },
+    {
+      "id": "balustrade_west",
+      "name": "West Low Stone Balustrade",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -9.8,
+          0.36,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#6d7787",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.78
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.48,
+            0.72,
+            29.0
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "balustrade_rail_west",
+      "name": "West Balustrade Rail Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -9.8,
+          0.79,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.14,
+          29.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_west_0_base",
+      "name": "West Column 1 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          0.2,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_west_0",
+      "name": "West Atelier Column 1",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          2.75,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_west_0_cap",
+      "name": "West Column 1 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          5.24,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_west_1_base",
+      "name": "West Column 2 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          0.2,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_west_1",
+      "name": "West Atelier Column 2",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          2.75,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_west_1_cap",
+      "name": "West Column 2 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          5.24,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_west_2_base",
+      "name": "West Column 3 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          0.2,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_west_2",
+      "name": "West Atelier Column 3",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          2.75,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_west_2_cap",
+      "name": "West Column 3 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          5.24,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_west_3_base",
+      "name": "West Column 4 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          0.2,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_west_3",
+      "name": "West Atelier Column 4",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          2.75,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_west_3_cap",
+      "name": "West Column 4 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.6,
+          5.24,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "balustrade_east",
+      "name": "East Low Stone Balustrade",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          9.8,
+          0.36,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#6d7787",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.78
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.48,
+            0.72,
+            29.0
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "balustrade_rail_east",
+      "name": "East Balustrade Rail Cap",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          9.8,
+          0.79,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.14,
+          29.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_east_0_base",
+      "name": "East Column 1 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          0.2,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_east_0",
+      "name": "East Atelier Column 1",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          2.75,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_east_0_cap",
+      "name": "East Column 1 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          5.24,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_east_1_base",
+      "name": "East Column 2 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          0.2,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_east_1",
+      "name": "East Atelier Column 2",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          2.75,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_east_1_cap",
+      "name": "East Column 2 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          5.24,
+          -10.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_east_2_base",
+      "name": "East Column 3 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          0.2,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_east_2",
+      "name": "East Atelier Column 3",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          2.75,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_east_2_cap",
+      "name": "East Column 3 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          5.24,
+          -17.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "col_east_3_base",
+      "name": "East Column 4 Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          0.2,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          0.4,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#7d8797",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.75
+        }
+      }
+    },
+    {
+      "id": "col_east_3",
+      "name": "East Atelier Column 4",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          2.75,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#8c96a6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.72
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.36,
+          "height": 4.7,
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "col_east_3_cap",
+      "name": "East Column 4 Capital",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          11.4,
+          5.24,
+          -24.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.02,
+          0.28,
+          1.02
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#98a2b2",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.68
+        }
+      }
+    },
+    {
+      "id": "far_parapet",
+      "name": "Far Terrace Horizon Parapet",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.3,
+          -29.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#343d4b",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.08,
+          "roughness": 0.68
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            22.0,
+            0.6,
+            0.6
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_amber_1_mast",
+      "name": "bokeh_w_amber_1 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -12.8,
+          2.45,
+          -19.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          4.9,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_amber_1_foot",
+      "name": "bokeh_w_amber_1 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -12.8,
+          0.08,
+          -19.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_amber_1_orb",
+      "name": "bokeh_w_amber_1 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -12.8,
+          5.341,
+          -19.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.05,
+          1.05,
+          1.05
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffb84d",
+          "emissive": "#ffb84d",
+          "emissiveStrength": 4.4,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_cyan_1_mast",
+      "name": "bokeh_w_cyan_1 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.3,
+          1.9,
+          -23.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          3.8,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_cyan_1_foot",
+      "name": "bokeh_w_cyan_1 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -10.3,
+          0.08,
+          -23.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_w_cyan_1_orb",
+      "name": "bokeh_w_cyan_1 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -10.3,
+          4.1696,
+          -23.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.88,
+          0.88,
+          0.88
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#38e8ff",
+          "emissive": "#38e8ff",
+          "emissiveStrength": 4.2,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_amber_2_mast",
+      "name": "bokeh_ml_amber_2 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -6.1,
+          3.45,
+          -25.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          6.9,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_amber_2_foot",
+      "name": "bokeh_ml_amber_2 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -6.1,
+          0.08,
+          -25.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_amber_2_orb",
+      "name": "bokeh_ml_amber_2 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -6.1,
+          7.3704,
+          -25.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.12,
+          1.12,
+          1.12
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffb84d",
+          "emissive": "#ffb84d",
+          "emissiveStrength": 4.5,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_cyan_2_mast",
+      "name": "bokeh_ml_cyan_2 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.9,
+          2.3,
+          -20.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          4.6,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_cyan_2_foot",
+      "name": "bokeh_ml_cyan_2 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.9,
+          0.08,
+          -20.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_ml_cyan_2_orb",
+      "name": "bokeh_ml_cyan_2 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -3.9,
+          4.9444,
+          -20.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.82,
+          0.82,
+          0.82
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#38e8ff",
+          "emissive": "#38e8ff",
+          "emissiveStrength": 4.3,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_c_amber_3_mast",
+      "name": "bokeh_c_amber_3 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -0.5,
+          2.85,
+          -26.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          5.7,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_c_amber_3_foot",
+      "name": "bokeh_c_amber_3 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -0.5,
+          0.08,
+          -26.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_c_amber_3_orb",
+      "name": "bokeh_c_amber_3 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -0.5,
+          6.1536,
+          -26.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.08,
+          1.08,
+          1.08
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffb84d",
+          "emissive": "#ffb84d",
+          "emissiveStrength": 4.4,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_cyan_3_mast",
+      "name": "bokeh_mr_cyan_3 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          2.9,
+          3.2,
+          -21.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          6.4,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_cyan_3_foot",
+      "name": "bokeh_mr_cyan_3 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          2.9,
+          0.08,
+          -21.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_cyan_3_orb",
+      "name": "bokeh_mr_cyan_3 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          2.9,
+          6.8032,
+          -21.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.96,
+          0.96,
+          0.96
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#38e8ff",
+          "emissive": "#38e8ff",
+          "emissiveStrength": 4.4,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_amber_4_mast",
+      "name": "bokeh_mr_amber_4 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          6.2,
+          2.35,
+          -25.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          4.7,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_amber_4_foot",
+      "name": "bokeh_mr_amber_4 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          6.2,
+          0.08,
+          -25.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_mr_amber_4_orb",
+      "name": "bokeh_mr_amber_4 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          6.2,
+          5.0948,
+          -25.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.94,
+          0.94,
+          0.94
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffb84d",
+          "emissive": "#ffb84d",
+          "emissiveStrength": 4.2,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_e_cyan_4_mast",
+      "name": "bokeh_e_cyan_4 Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          9.4,
+          2.8,
+          -20.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          5.6,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_e_cyan_4_foot",
+      "name": "bokeh_e_cyan_4 Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          9.4,
+          0.08,
+          -20.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_e_cyan_4_orb",
+      "name": "bokeh_e_cyan_4 Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          9.4,
+          6.0116,
+          -20.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.98,
+          0.98,
+          0.98
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#38e8ff",
+          "emissive": "#38e8ff",
+          "emissiveStrength": 4.5,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_amber_l_mast",
+      "name": "bokeh_low_amber_l Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -8.4,
+          0.725,
+          -18.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          1.45,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_amber_l_foot",
+      "name": "bokeh_low_amber_l Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -8.4,
+          0.08,
+          -18.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_amber_l_orb",
+      "name": "bokeh_low_amber_l Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          -8.4,
+          1.7188,
+          -18.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.64,
+          0.64,
+          0.64
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffb84d",
+          "emissive": "#ffb84d",
+          "emissiveStrength": 4.1,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_cyan_r_mast",
+      "name": "bokeh_low_cyan_r Mast",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          8.6,
+          0.825,
+          -18.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.16,
+          1.65,
+          0.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#262d38",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.8,
+          "roughness": 0.32
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_cyan_r_foot",
+      "name": "bokeh_low_cyan_r Base Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          8.6,
+          0.08,
+          -18.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.42,
+          0.16,
+          0.42
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#36404f",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.65,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "bokeh_low_cyan_r_orb",
+      "name": "bokeh_low_cyan_r Glowing HDR Orb",
+      "tags": [
+        "decor",
+        "bokeh"
+      ],
+      "transform": {
+        "position": [
+          8.6,
+          1.9188,
+          -18.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.64,
+          0.64,
+          0.64
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#38e8ff",
+          "emissive": "#38e8ff",
+          "emissiveStrength": 4.2,
+          "metallic": 0.1,
+          "roughness": 0.15,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "goal_plinth",
+      "name": "Goal Beacon Base",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          6.9,
+          0.1,
+          -3.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.15,
+          0.2,
+          1.15
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#2a3342",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.72,
+          "roughness": 0.28
+        }
+      }
+    },
+    {
+      "id": "goal_beacon",
+      "name": "Horizon Exit Beacon",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          6.9,
+          0.85,
+          -3.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.46,
+          0.9,
+          0.46
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#ffd266",
+          "emissive": "#f59e0b",
+          "emissiveStrength": 1.35,
+          "metallic": 0.65,
+          "roughness": 0.22,
+          "castShadow": false,
+          "receiveShadow": false
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 2.0,
+          "height": 3.0,
+          "isTrigger": true
+        },
+        "goal": {
+          "id": "atelier_goal",
+          "labelKey": "goal.beacon",
+          "order": 1
+        },
+        "trigger": {
+          "event": "goal-reached",
+          "once": true
+        }
+      }
+    },
+    {
+      "id": "goal_cap",
+      "name": "Goal Beacon Cap Ring",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          6.9,
+          1.34,
+          -3.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.58,
+          0.08,
+          0.58
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#3a4352",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.78,
+          "roughness": 0.25
+        }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Atelier Visitor",
+      "tags": [
+        "player"
+      ],
+      "transform": {
+        "position": [
+          6.9,
+          0.9,
+          1.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:capsule",
+          "color": "#38bdf8",
+          "metallic": 0.35,
+          "roughness": 0.28,
+          "castShadow": true,
+          "receiveShadow": true
+        },
+        "collider": {
+          "shape": "capsule",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.4,
+          "height": 1.8,
+          "friction": 0.0,
+          "isTrigger": false
+        },
+        "controller": {
+          "kind": "character3d",
+          "speed": 6.2,
+          "jump": 7.0,
+          "stepHeight": 0.4,
+          "slopeLimitDeg": 45.0
+        },
+        "spawn": {
+          "for": "player"
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "atelier_hud",
+    "name": "IBL Chrome Atelier 3D HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "panel_header",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "top": 16.0,
+            "left": 16.0,
+            "width": 412.0,
+            "padding": [
+              10.0,
+              14.0,
+              10.0,
+              14.0
+            ],
+            "gap": 5.0,
+            "background": "#0f0d1cd8",
+            "borderColor": "#f59e0b66",
+            "borderWidth": 1.0,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "lbl_title",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.title",
+              "style": {
+                "color": "#f8fafc",
+                "fontSize": 17.0
+              },
+              "children": []
+            },
+            {
+              "id": "lbl_objective",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.objective",
+              "style": {
+                "color": "#fcd34d",
+                "fontSize": 12.0
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "badge_controls",
+          "kind": "badge",
+          "visible": true,
+          "textKey": "hud.controls",
+          "style": {
+            "position": "absolute",
+            "bottom": 16.0,
+            "left": 16.0,
+            "padding": [
+              7.0,
+              12.0,
+              7.0,
+              12.0
+            ],
+            "background": "#0f0d1cd8",
+            "borderColor": "#38bdf877",
+            "color": "#e2e8f0",
+            "borderWidth": 1.0,
+            "borderRadius": 8.0,
+            "fontSize": 12.0
+          },
+          "children": []
+        }
+      ]
+    }
+  }
+}

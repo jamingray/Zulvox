@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (`v1.2.0` CLI, Editor, Exporter & MCP)
+## Quick Start (`v1.3.0` CLI, Editor, Exporter & MCP)
 
 ```powershell
 cargo test --workspace
@@ -48,9 +48,11 @@ cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target wi
 cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target web --out .\dist\sanctum-web
 cargo run -p zulvox-runtime -- export-verify .\dist\sanctum-web --json
 cargo run -p zulvox-runtime -- export-matrix --out .\dist\matrix --targets windows,linux,web --profile release
-cargo run -p zulvox-runtime -- contract-freeze --check .\docs\contract\v1.2.0-freeze.json
+cargo run -p zulvox-runtime -- contract-freeze --check .\docs\contract\v1.3.0-freeze.json
 cargo run -p zulvox-runtime -- validate .\benchmarks\pbr-shadows-gallery-3d --json
 cargo run -p zulvox-runtime -- run .\benchmarks\pbr-shadows-gallery-3d --window --present-mode mailbox
+cargo run -p zulvox-runtime -- validate .\benchmarks\ibl-chrome-atelier-3d --json
+cargo run -p zulvox-runtime -- run .\benchmarks\ibl-chrome-atelier-3d --window --present-mode mailbox
 cargo run -p zulvox-runtime -- assets hooks .\games\citadel-of-sparks-3d --json
 cargo run -p zulvox-runtime -- playtest .\games\citadel-of-sparks-3d --seed 7 --json
 cargo run -p zulvox-runtime -- playtest .\games\neon-courier-2d --seed 11 --json
@@ -77,7 +79,7 @@ Keep `zulvox.exe` and `zulvox-player.exe` alongside `zulvox-mcp.exe` so ephemera
 
 ## Documentation
 
-- [docs/CONTRACT_V1.md](docs/CONTRACT_V1.md) — `schemaVersion: 1` contract stability policy (`v1.0.0`, `v1.1.0`, and additive `v1.2.0` freeze snapshots in [docs/contract/](docs/contract/)).
+- [docs/CONTRACT_V1.md](docs/CONTRACT_V1.md) — `schemaVersion: 1` contract stability policy (`v1.0.0`, `v1.1.0`, `v1.2.0`, and additive `v1.3.0` freeze snapshots in [docs/contract/](docs/contract/)).
 - [docs/skills/zulvox/SKILL.md](docs/skills/zulvox/SKILL.md) — Canonical Antigravity `zulvox` skill guide.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture, crate DAG, coordinate conventions, and invariants.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Milestone exit-gate ledger (M0–M9) and **Known Limitations & Post-1.0 Backlog**.

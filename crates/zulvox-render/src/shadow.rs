@@ -7,6 +7,7 @@ use wgpu::util::DeviceExt;
 use zulvox_contract::ShadowConfig;
 
 use crate::camera::ResolvedCamera;
+use crate::ibl::IblResources;
 
 pub const SHADOW_LAYER_COUNT: u32 = 11;
 pub const SHADOW_LAYER_CSM_START: usize = 0;
@@ -83,9 +84,11 @@ pub struct ShadowUniforms {
     pub dir_meta: [f32; 4],
     /// `800..816`: `x = strength`, `y = texel_step`, `z = softness`, `w = 0`.
     pub dir_extra: [f32; 4],
+    /// `816..832`: `x = ibl_intensity`, `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`.
+    pub ibl_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShadowUniforms>() == 816);
+const _: () = assert!(std::mem::size_of::<ShadowUniforms>() == 832);
 
 pub(crate) struct ShadowDraw<'a> {
     pub draw_idx: u32,
@@ -96,15 +99,15 @@ pub(crate) struct ShadowDraw<'a> {
 
 pub struct ShadowResources {
     pub resolution: u32,
+    pub generation: u64,
     _shadow_tex: wgpu::Texture,
-    _shadow_array_view: wgpu::TextureView,
+    shadow_array_view: wgpu::TextureView,
     layer_views: [wgpu::TextureView; SHADOW_LAYER_COUNT as usize],
     shadow_sampler: wgpu::Sampler,
     shadow_pass_buf: wgpu::Buffer,
     shadow_pass_bg: wgpu::BindGroup,
     shadow_uniform_buf: wgpu::Buffer,
     pub shadow_bgl: wgpu::BindGroupLayout,
-    pub shadow_bg: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     initialized: bool,
 }
@@ -157,7 +160,7 @@ impl ShadowResources {
         });
 
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("zulvox-shadow-bgl"),
+            label: Some("zulvox-shadow-ibl-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -187,6 +190,42 @@ impl ShadowResources {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -200,13 +239,7 @@ impl ShadowResources {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..wgpu::SamplerDescriptor::default()
         });
-        let (shadow_tex, shadow_array_view, layer_views, shadow_bg) = create_shadow_target(
-            device,
-            &shadow_bgl,
-            &shadow_sampler,
-            &shadow_uniform_buf,
-            resolution,
-        );
+        let (shadow_tex, shadow_array_view, layer_views) = create_shadow_target(device, resolution);
 
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zulvox-shadow-shader"),
@@ -250,18 +283,56 @@ impl ShadowResources {
 
         Self {
             resolution,
+            generation: 1,
             _shadow_tex: shadow_tex,
-            _shadow_array_view: shadow_array_view,
+            shadow_array_view,
             layer_views,
             shadow_sampler,
             shadow_pass_buf,
             shadow_pass_bg,
             shadow_uniform_buf,
             shadow_bgl,
-            shadow_bg,
             shadow_pipeline,
             initialized: false,
         }
+    }
+
+    /// Builds the 7-binding `@group(3)` bind group pairing shadow maps with IBL resources.
+    pub fn create_bind_group(&self, device: &wgpu::Device, ibl: &IblResources) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-shadow-ibl-bg"),
+            layout: &self.shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.shadow_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.irradiance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ibl.prefilter_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+            ],
+        })
     }
 
     pub fn ensure_resolution(&mut self, device: &wgpu::Device, resolution: u32) {
@@ -269,18 +340,12 @@ impl ShadowResources {
         if self.resolution == target_res {
             return;
         }
-        let (shadow_tex, shadow_array_view, layer_views, shadow_bg) = create_shadow_target(
-            device,
-            &self.shadow_bgl,
-            &self.shadow_sampler,
-            &self.shadow_uniform_buf,
-            target_res,
-        );
+        let (shadow_tex, shadow_array_view, layer_views) = create_shadow_target(device, target_res);
         self._shadow_tex = shadow_tex;
-        self._shadow_array_view = shadow_array_view;
+        self.shadow_array_view = shadow_array_view;
         self.layer_views = layer_views;
-        self.shadow_bg = shadow_bg;
         self.resolution = target_res;
+        self.generation += 1;
         self.initialized = false;
     }
 
@@ -387,15 +452,11 @@ impl ShadowResources {
 
 fn create_shadow_target(
     device: &wgpu::Device,
-    shadow_bgl: &wgpu::BindGroupLayout,
-    shadow_sampler: &wgpu::Sampler,
-    shadow_uniform_buf: &wgpu::Buffer,
     resolution: u32,
 ) -> (
     wgpu::Texture,
     wgpu::TextureView,
     [wgpu::TextureView; SHADOW_LAYER_COUNT as usize],
-    wgpu::BindGroup,
 ) {
     let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("zulvox-shadow-array"),
@@ -428,25 +489,7 @@ fn create_shadow_target(
             ..wgpu::TextureViewDescriptor::default()
         })
     });
-    let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("zulvox-shadow-bg"),
-        layout: shadow_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&shadow_array_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: shadow_uniform_buf.as_entire_binding(),
-            },
-        ],
-    });
-    (shadow_tex, shadow_array_view, layer_views, shadow_bg)
+    (shadow_tex, shadow_array_view, layer_views)
 }
 
 /// Computes a right-handed `[0, 1]` orthographic light view-projection matrix snapped to

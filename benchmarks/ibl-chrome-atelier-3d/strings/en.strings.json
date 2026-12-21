@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.beacon": "Reach the Horizon Exit Beacon",
+    "hud.title": "IBL Chrome Atelier 3D",
+    "hud.objective": "Sunset IBL, Live Skybox, DoF & Motion Blur",
+    "hud.controls": "WASD Move | Space Jump"
+  }
+}

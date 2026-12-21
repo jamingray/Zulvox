@@ -5,6 +5,7 @@
 
 pub mod camera;
 pub mod geometry;
+pub mod ibl;
 pub mod postfx;
 pub mod renderer;
 pub mod shaders;

@@ -11,8 +11,8 @@ use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
-    AssetKind, BUILTIN_ASSETS, Component, LightKind, PostFxConfig, SceneSpace, ShadowConfig,
-    compose_custom_pbr_wgsl, pack_shader_params,
+    AssetKind, BUILTIN_ASSETS, Component, IblConfig, LightKind, PostFxConfig, SceneSpace,
+    ShadowConfig, compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -27,6 +27,7 @@ use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
+use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
 use crate::shadow::{
@@ -106,6 +107,11 @@ struct FrameSetup {
     shadow_cfg: ShadowConfig,
     postfx_active: bool,
     postfx_cfg: PostFxConfig,
+    ibl_cfg: Option<IblConfig>,
+    draw_skybox: bool,
+    sky_color: [f32; 3],
+    sun_dir_to_sun: Vec3,
+    fog_color_density: [f32; 4],
     view_proj: Mat4,
     camera_pos: [f32; 3],
 }
@@ -237,6 +243,10 @@ pub struct WgpuRenderer {
     textures: BTreeMap<String, GpuTexture>,
     material_bgs: HashMap<MaterialKey, wgpu::BindGroup>,
     shadow_resources: ShadowResources,
+    ibl: IblResources,
+    skybox: SkyboxPass,
+    group3_cache: Option<((u64, u64), wgpu::BindGroup)>,
+    prev_view_proj: Option<Mat4>,
     postfx: PostFxPass,
     ui_pass: UiPass,
     pub hovered_ui: Option<String>,
@@ -339,6 +349,8 @@ impl WgpuRenderer {
             vertex_layout(),
             ShadowConfig::default().resolution,
         );
+        let ibl = IblResources::new(&device, &queue);
+        let skybox = SkyboxPass::new(&device);
         let postfx = PostFxPass::new(&device);
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -478,6 +490,10 @@ impl WgpuRenderer {
             textures: BTreeMap::new(),
             material_bgs: HashMap::new(),
             shadow_resources,
+            ibl,
+            skybox,
+            group3_cache: None,
+            prev_view_proj: None,
             postfx,
             ui_pass,
             hovered_ui: None,
@@ -1184,6 +1200,7 @@ impl WgpuRenderer {
         };
 
         let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
+        let mut first_dir_light: Option<Vec3> = None;
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         let mut light_count = 0usize;
         let mut dir_shadow: Option<(usize, Vec3)> = None;
@@ -1229,6 +1246,9 @@ impl WgpuRenderer {
                     }
                     LightKind::Point => Vec3::NEG_Y,
                 };
+                if l.kind == LightKind::Directional && first_dir_light.is_none() {
+                    first_dir_light = Some(dir);
+                }
                 let pos = Vec3::from_array(ent.transform.position);
                 let range = l.range.unwrap_or(25.0).max(1.0);
                 let outer_rad = l.angle_deg.unwrap_or(35.0).to_radians();
@@ -1289,9 +1309,40 @@ impl WgpuRenderer {
         let strength = shadow_cfg.strength.clamp(0.0, 1.0);
         let texel_step = 1.0 / res as f32;
 
+        let sky_rgba = env
+            .and_then(|e| e.sky_color.as_deref())
+            .map(parse_hex_color_linear)
+            .unwrap_or([0.04, 0.06, 0.11, 1.0]);
+        let sky_color = [sky_rgba[0], sky_rgba[1], sky_rgba[2]];
+        let sun_dir_to_sun = first_dir_light
+            .map(|d| -d)
+            .unwrap_or(Vec3::new(0.45, 0.72, 0.52))
+            .normalize_or(Vec3::new(0.45, 0.72, 0.52).normalize());
+        let ibl_cfg = if is_3d {
+            env.and_then(|e| e.ibl.clone())
+        } else {
+            None
+        };
+        let ibl_enabled = ibl_cfg.as_ref().is_some_and(|c| c.enabled);
+        let draw_skybox = ibl_cfg.as_ref().is_some_and(|c| c.enabled && c.skybox);
+        let ibl_params = if let Some(ref cfg) = ibl_cfg
+            && ibl_enabled
+        {
+            let rad = cfg.rotation_deg.to_radians();
+            [
+                cfg.intensity.max(0.0),
+                IBL_MAX_PREFILTER_LOD,
+                rad.cos(),
+                rad.sin(),
+            ]
+        } else {
+            [0.0, IBL_MAX_PREFILTER_LOD, 1.0, 0.0]
+        };
+
         let mut shadow_uniforms = ShadowUniforms::zeroed();
         shadow_uniforms.dir_meta = [0.0, res as f32, bias, normal_bias];
         shadow_uniforms.dir_extra = [strength, texel_step, softness, 0.0];
+        shadow_uniforms.ibl_params = ibl_params;
         let mut shadow_slices = [ShadowPassSlice::zeroed(); SHADOW_LAYER_COUNT as usize];
         let mut shadow_active_layers = [false; SHADOW_LAYER_COUNT as usize];
         let mut any_shadow_active = false;
@@ -1376,8 +1427,83 @@ impl WgpuRenderer {
             shadow_cfg,
             postfx_active,
             postfx_cfg,
+            ibl_cfg,
+            draw_skybox,
+            sky_color,
+            sun_dir_to_sun,
+            fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
             view_proj: cam.view_proj,
             camera_pos: cam.basis.eye,
+        }
+    }
+
+    fn matrices_differ(a: Mat4, b: Mat4) -> bool {
+        let ac = a.to_cols_array();
+        let bc = b.to_cols_array();
+        ac.iter().zip(bc.iter()).any(|(x, y)| (x - y).abs() > 1e-5)
+    }
+
+    fn resolve_prev_view_proj(
+        &self,
+        world: &World,
+        width: u32,
+        height: u32,
+        override_cam: Option<&CameraOverride>,
+        curr_vp: Mat4,
+    ) -> Mat4 {
+        if let Some(prev) = self.prev_view_proj
+            && Self::matrices_differ(prev, curr_vp)
+        {
+            return prev;
+        }
+        let sim_prev = resolve_camera(world, width, height, 0.0, override_cam).view_proj;
+        if Self::matrices_differ(sim_prev, curr_vp) {
+            sim_prev
+        } else {
+            curr_vp
+        }
+    }
+
+    fn prepare_ibl_and_group3(
+        &mut self,
+        world: &World,
+        setup: &FrameSetup,
+        color_format: wgpu::TextureFormat,
+    ) {
+        if let Some(ref cfg) = setup.ibl_cfg
+            && cfg.enabled
+        {
+            self.ibl.ensure_cubemap(
+                &self.device,
+                &self.queue,
+                cfg,
+                setup.sky_color,
+                setup.sun_dir_to_sun,
+                self.project_root.as_deref(),
+                &world.scene.assets,
+            );
+        }
+        let key = (self.shadow_resources.generation, self.ibl.generation);
+        if !self
+            .group3_cache
+            .as_ref()
+            .is_some_and(|(cached_key, _)| *cached_key == key)
+        {
+            let bg = self
+                .shadow_resources
+                .create_bind_group(&self.device, &self.ibl);
+            self.group3_cache = Some((key, bg));
+        }
+        if setup.draw_skybox {
+            self.skybox.ensure_pipeline(&self.device, color_format);
+            self.skybox.ensure_bind_group(&self.device, &self.ibl);
+            self.skybox.upload_uniforms(
+                &self.queue,
+                setup.view_proj,
+                setup.camera_pos,
+                setup.shadow_uniforms.ibl_params,
+                setup.fog_color_density,
+            );
         }
     }
 
@@ -1871,9 +1997,15 @@ impl WgpuRenderer {
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         clear: wgpu::Color,
+        draw_skybox: bool,
         items: &[DrawItem],
     ) {
         let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
+        let group3_bg = &self
+            .group3_cache
+            .as_ref()
+            .expect("prepare_ibl_and_group3 must run before encode_color_pass")
+            .1;
         let single_att = [Some(wgpu::RenderPassColorAttachment {
             view: color_view,
             depth_slice: None,
@@ -1932,16 +2064,25 @@ impl WgpuRenderer {
         });
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
-        pass.set_bind_group(3, &self.shadow_resources.shadow_bg, &[]);
+        pass.set_bind_group(3, group3_bg, &[]);
         #[derive(PartialEq, Eq)]
         enum ActivePipe<'a> {
             Opaque,
             Sprite,
             Custom(&'a str),
         }
-        let mut active_pipe = ActivePipe::Opaque;
+        let mut active_pipe: Option<ActivePipe<'_>> = Some(ActivePipe::Opaque);
+        let mut skybox_drawn = !draw_skybox;
         pass.set_pipeline(opaque_pipe);
         for (idx, item) in items.iter().enumerate() {
+            if !skybox_drawn && item.is_alpha_2d {
+                self.skybox.draw(&mut pass, format);
+                skybox_drawn = true;
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.set_bind_group(1, &self.draws_bg, &[]);
+                pass.set_bind_group(3, group3_bg, &[]);
+                active_pipe = None;
+            }
             let desired = if item.is_alpha_2d {
                 ActivePipe::Sprite
             } else if let Some(ref sk) = item.custom_shader_key
@@ -1954,7 +2095,7 @@ impl WgpuRenderer {
             } else {
                 ActivePipe::Opaque
             };
-            if desired != active_pipe {
+            if active_pipe.as_ref() != Some(&desired) {
                 match desired {
                     ActivePipe::Opaque => pass.set_pipeline(opaque_pipe),
                     ActivePipe::Sprite => pass.set_pipeline(sprite_pipe),
@@ -1967,7 +2108,7 @@ impl WgpuRenderer {
                         pass.set_pipeline(pipe);
                     }
                 }
-                active_pipe = desired;
+                active_pipe = Some(desired);
             }
             let (vb, ib, index_count) = match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
@@ -1990,6 +2131,9 @@ impl WgpuRenderer {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
+        }
+        if !skybox_drawn {
+            self.skybox.draw(&mut pass, format);
         }
     }
 
@@ -2176,7 +2320,10 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-surface-encoder"),
             });
+        let prev_view_proj =
+            self.resolve_prev_view_proj(world, width, height, override_cam, setup.view_proj);
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
+        self.prepare_ibl_and_group3(world, &setup, color_format);
         if setup.postfx_active {
             self.postfx.ensure_targets(&self.device, width, height);
             let targets = self.postfx.targets();
@@ -2187,6 +2334,7 @@ impl WgpuRenderer {
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
             self.postfx.encode(
@@ -2197,6 +2345,7 @@ impl WgpuRenderer {
                 format,
                 &setup.postfx_cfg,
                 setup.view_proj,
+                prev_view_proj,
                 setup.camera_pos,
             );
         } else {
@@ -2207,6 +2356,7 @@ impl WgpuRenderer {
                 depth_view,
                 format,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
         }
@@ -2223,6 +2373,7 @@ impl WgpuRenderer {
             self.pressed_ui.as_deref(),
         );
         self.queue.submit(std::iter::once(encoder.finish()));
+        self.prev_view_proj = Some(setup.view_proj);
     }
 
     fn create_tex(
@@ -2375,7 +2526,10 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-offscreen-encoder"),
             });
+        let prev_view_proj =
+            self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
+        self.prepare_ibl_and_group3(world, &setup, color_format);
         if setup.postfx_active {
             self.postfx.ensure_targets(&self.device, w, h);
             let targets = self.postfx.targets();
@@ -2386,6 +2540,7 @@ impl WgpuRenderer {
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
             self.postfx.encode(
@@ -2396,6 +2551,7 @@ impl WgpuRenderer {
                 OFFSCREEN_COLOR_FORMAT,
                 &setup.postfx_cfg,
                 setup.view_proj,
+                prev_view_proj,
                 setup.camera_pos,
             );
         } else {
@@ -2406,6 +2562,7 @@ impl WgpuRenderer {
                 &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
         }
@@ -2423,6 +2580,7 @@ impl WgpuRenderer {
         );
         let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+        self.prev_view_proj = Some(setup.view_proj);
 
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)
             .ok_or_else(|| RenderError::Png("invalid RGBA buffer dimensions".to_string()))?;
@@ -2508,7 +2666,10 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("inspect-color-enc"),
             });
+        let prev_view_proj =
+            self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
         self.encode_shadow_for_items(&mut enc_c, &setup, &items);
+        self.prepare_ibl_and_group3(world, &setup, color_format);
         if setup.postfx_active {
             self.postfx.ensure_targets(&self.device, w, h);
             let targets = self.postfx.targets();
@@ -2519,6 +2680,7 @@ impl WgpuRenderer {
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
             self.postfx.encode(
@@ -2529,6 +2691,7 @@ impl WgpuRenderer {
                 OFFSCREEN_COLOR_FORMAT,
                 &setup.postfx_cfg,
                 setup.view_proj,
+                prev_view_proj,
                 setup.camera_pos,
             );
         } else {
@@ -2539,6 +2702,7 @@ impl WgpuRenderer {
                 &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 Self::clear_color(world),
+                setup.draw_skybox,
                 &items,
             );
         }

@@ -41,6 +41,7 @@ struct ShadowUniforms {
     point_pos_range: vec4<f32>,
     dir_meta: vec4<f32>,
     dir_extra: vec4<f32>,
+    ibl_params: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -70,6 +71,14 @@ var t_shadow_array: texture_depth_2d_array;
 var s_shadow: sampler_comparison;
 @group(3) @binding(2)
 var<uniform> shadow_u: ShadowUniforms;
+@group(3) @binding(3)
+var t_ibl_irradiance: texture_cube<f32>;
+@group(3) @binding(4)
+var t_ibl_prefilter: texture_cube<f32>;
+@group(3) @binding(5)
+var t_brdf_lut: texture_2d<f32>;
+@group(3) @binding(6)
+var s_ibl: sampler;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -124,6 +133,17 @@ fn geom_schlick(n_dot_v: f32, roughness: f32) -> f32 {
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let max_gloss = vec3<f32>(1.0 - roughness);
+    return f0 + (max(max_gloss, f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn rotate_ibl_dir(d: vec3<f32>) -> vec3<f32> {
+    let c = shadow_u.ibl_params.z;
+    let s = shadow_u.ibl_params.w;
+    return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
@@ -441,7 +461,36 @@ fn shade_pbr(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
     let hemi = n.y * 0.5 + 0.5;
     let ambient_col = frame.ambient.rgb * frame.ambient.a * mix(0.45, 1.15, hemi);
     let em_tex = mix(vec3<f32>(1.0), em_sample.rgb, use_em);
-    var color = ambient_col * albedo_rgba.rgb * ao + lo + d.emissive_factor.rgb * em_tex;
+    var ambient_term = ambient_col * albedo_rgba.rgb * ao;
+    if (shadow_u.ibl_params.x > 0.0001) {
+        let n_dot_v = max(dot(n, v), 0.0);
+        let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+        let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+        let irradiance = textureSampleLevel(
+            t_ibl_irradiance,
+            s_ibl,
+            rotate_ibl_dir(n),
+            0.0,
+        ).rgb;
+        let prefiltered = textureSampleLevel(
+            t_ibl_prefilter,
+            s_ibl,
+            rotate_ibl_dir(reflect(-v, n)),
+            roughness * shadow_u.ibl_params.y,
+        ).rgb;
+        let brdf = textureSampleLevel(
+            t_brdf_lut,
+            s_ibl,
+            vec2<f32>(n_dot_v, roughness),
+            0.0,
+        ).rg;
+        let ibl_ambient = (kd_ibl * irradiance * albedo_rgba.rgb
+            + prefiltered * (f_ibl * brdf.x + vec3<f32>(brdf.y)))
+            * shadow_u.ibl_params.x
+            * ao;
+        ambient_term = ambient_term * 0.25 + ibl_ambient;
+    }
+    var color = ambient_term + lo + d.emissive_factor.rgb * em_tex;
 
     let fog_density = frame.fog_color_density.w;
     if (fog_density > 0.0) {

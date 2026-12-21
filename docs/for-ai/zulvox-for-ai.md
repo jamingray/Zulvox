@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v1.2.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v1.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -139,6 +139,15 @@ Zulvox `v1.2.0` extends `schemaVersion: 1` additively (100% backwards-compatible
 - **`environment.postFx.ssr` (`SsrConfig`):** Optional screen-space reflections: `enabled` (default `true`), `maxSteps` (`4..=128`, default `32`), `maxDistance` (`> 0`, default `24.0`), `thickness` (`> 0`, default `0.35`), `maxRoughness` (`0.0..=1.0`, default `0.55`), `intensity` (`>= 0`, default `0.65`). Invalid values emit `postfx-config-invalid`.
 - **`mesh` PBR maps & emissive (`MeshComponent`):** Optional texture keys (`albedoMap`, `normalMap`, `metallicRoughnessMap`, `emissiveMap`, `aoMap`, checked via `dangling-asset`), scalars (`metallic`, `roughness` in `0.0..=1.0`; `normalScale >= 0.0`; `emissiveStrength >= 0.0`), and hex color `emissive`. Invalid scalar/color fields emit `pbr-material-invalid`.
 - **Custom WGSL shader wrapper v1.2.0:** `FrameUniforms` stays 768 bytes, `DrawUniform` extends to 272 bytes (`emissive_factor`, `map_flags`), `@group(2)` binds 7 PBR texture/sampler slots, `@group(3)` binds `texture_depth_2d_array` + `sampler_comparison` + `ShadowUniforms` (816 bytes), using `textureSampleCompareLevel` with `sample_csm_shadow` / `sample_shadow_layer_pcf`, `oct_encode`, and dual entry points `fs_main` and `fs_main_hdr`.
+
+## v1.3.0 IBL Environment Cubemaps, Depth of Field & Motion Blur
+
+Zulvox `v1.3.0` extends `schemaVersion: 1` additively (100% backwards-compatible with `v1.0.0`/`v1.1.0`/`v1.2.0` scenes):
+
+- **`environment.ibl` (`IblConfig`):** Optional image-based lighting and skybox configuration: `enabled` (default `true`), `preset` (`IblPreset`: `procedural_sky|studio|sunset|night|equirect`, default `procedural_sky`), `environmentMap` (optional texture asset key declared in `scene.assets`, required non-empty when `preset` is `equirect`, checked via `dangling-asset`), `intensity` (`>= 0.0`, default `1.0`), `skybox` (default `true`), `rotationDeg` (finite, default `0.0`), `resolution` (power-of-two `32..=512`, default `128`). Invalid values emit `ibl-config-invalid`.
+- **`environment.postFx.dof` (`DofConfig`):** Optional bokeh Depth of Field pass: `enabled` (default `true`), `focusDistance` (`> 0.0`, default `10.0`), `focusRange` (`> 0.0`, default `4.0`), `maxBlur` (`0.0..=16.0`, default `4.5`), `bokehSamples` (`8..=32`, default `16`). Invalid values emit `postfx-config-invalid`.
+- **`environment.postFx.motionBlur` (`MotionBlurConfig`):** Optional velocity-based Motion Blur pass: `enabled` (default `true`), `intensity` (`0.0..=2.0`, default `0.5`), `samples` (`4..=16`, default `8`), `maxVelocity` (`> 0.0 && <= 0.25`, default `0.06`). Invalid values emit `postfx-config-invalid`.
+- **Custom WGSL shader wrapper v1.3.0:** `FrameUniforms` remains 768 bytes and `DrawUniform` remains 272 bytes; `ShadowUniforms` extends to 832 bytes by appending `ibl_params: vec4<f32>` at bytes `816..832` (`x = ibl_intensity`, `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`). `@group(3)` extends to 7 bindings (`t_shadow_array`, `s_shadow`, `shadow_u`, `t_ibl_irradiance`, `t_ibl_prefilter`, `t_brdf_lut`, `s_ibl`) with `rotate_ibl_dir` and `fresnel_schlick_roughness` split-sum sampling when `shadow_u.ibl_params.x > 0.0`.
 
 ## Scene Components
 
@@ -450,7 +459,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (50)
+### Error (51)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -502,6 +511,7 @@ Example:
 - `shadow-config-invalid`: An `environment.shadows` configuration has an invalid `resolution`, `orthoExtent`, `bias`, `normalBias`, `softness`, or `strength`. Fix: Use a power-of-two `resolution` in `256..=4096`, finite `orthoExtent > 0`, non-negative finite `bias`/`normalBias`/`softness`, and `strength` in `0.0..=1.0`.
 - `postfx-config-invalid`: An `environment.postFx` configuration (or nested `bloom` settings) contains non-finite or out-of-range values. Fix: Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.
 - `pbr-material-invalid`: A `mesh` component specifies invalid PBR scalar or color fields (`metallic`, `roughness`, `normalScale`, `emissive`, or `emissiveStrength`). Fix: Use finite `metallic` and `roughness` in `0.0..=1.0`, finite `normalScale >= 0.0`, a valid hex `emissive` color, and finite `emissiveStrength >= 0.0`.
+- `ibl-config-invalid`: An `environment.ibl` configuration contains non-finite or out-of-range values, or uses `preset: "equirect"` without a non-empty `environmentMap`. Fix: Use finite `intensity >= 0.0`, finite `rotationDeg`, a power-of-two `resolution` in `32..=512`, and provide a non-empty `environmentMap` asset key when `preset` is `"equirect"`.
 
 ### Warning (8)
 
