@@ -20,6 +20,6 @@ pub use script_api::{
     ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
 };
 pub use world::{
-    EntityState, InputCommand, InputState, SimClock, SimError, SimEvent, World, WorldSnapshot,
-    WorldSummary,
+    AudioCue, EntityState, InputCommand, InputState, SimClock, SimError, SimEvent, World,
+    WorldSnapshot, WorldSummary,
 };

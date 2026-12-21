@@ -1,0 +1,15 @@
+[package]
+name = "zulvox-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic procedural synthesis presets, spatial mixer, and optional cpal output for Zulvox (M4)."
+
+[dependencies]
+rand_chacha.workspace = true
+sha2.workspace = true
+hex.workspace = true
+cpal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

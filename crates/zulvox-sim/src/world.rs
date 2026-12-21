@@ -91,6 +91,20 @@ pub struct SimEvent {
     pub data: serde_json::Value,
 }
 
+/// Non-digested side-channel audio cue emitted by scripts, triggers, or engine events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCue {
+    pub seq: u64,
+    pub tick: u64,
+    pub asset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f32; 3]>,
+    pub volume: f32,
+    pub spatial: bool,
+    pub looped: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputCommand {
@@ -277,6 +291,9 @@ pub struct World {
     pub next_spawn_seq: u64,
     pub script_logs: VecDeque<ScriptLogEntry>,
     pub script_errors: VecDeque<ScriptRuntimeError>,
+    /// Pending audio cues awaiting mixer consumption (intentionally excluded from `StateDigest`).
+    pub pending_audio_cues: Vec<AudioCue>,
+    next_audio_seq: u64,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -356,6 +373,8 @@ impl World {
             next_spawn_seq: 1,
             script_logs: VecDeque::with_capacity(MAX_SCRIPT_LOGS),
             script_errors: VecDeque::with_capacity(MAX_SCRIPT_ERRORS),
+            pending_audio_cues: Vec::new(),
+            next_audio_seq: 1,
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -699,6 +718,69 @@ impl World {
         self.push_event(name, source, Some(target), true, data);
     }
 
+    pub fn play_sound(
+        &mut self,
+        asset: impl Into<String>,
+        position: Option<[f32; 3]>,
+        volume: f32,
+        spatial: bool,
+        looped: bool,
+    ) -> u64 {
+        let seq = self.next_audio_seq;
+        self.next_audio_seq += 1;
+        let clean_pos = position.map(|p| scrub_vec3(p).0);
+        let clean_vol = if volume.is_finite() {
+            volume.max(0.0)
+        } else {
+            0.0
+        };
+        self.pending_audio_cues.push(AudioCue {
+            seq,
+            tick: self.clock.tick,
+            asset: asset.into(),
+            position: clean_pos,
+            volume: clean_vol,
+            spatial,
+            looped,
+        });
+        seq
+    }
+
+    pub fn drain_audio_cues(&mut self) -> Vec<AudioCue> {
+        std::mem::take(&mut self.pending_audio_cues)
+    }
+
+    pub fn ui_bindings(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        out.insert("tick".to_string(), self.clock.tick.to_string());
+        out.insert("tickRate".to_string(), self.clock.tick_rate.to_string());
+        out.insert(
+            "goalsReached".to_string(),
+            self.goals_reached.len().to_string(),
+        );
+        let goals_total = self
+            .entities
+            .values()
+            .filter(|e| e.components.contains_key("goal"))
+            .count();
+        out.insert("goalsTotal".to_string(), goals_total.to_string());
+        out.insert("paused".to_string(), self.clock.paused.to_string());
+        out.insert(
+            "space".to_string(),
+            self.scene.meta.space.as_str().to_string(),
+        );
+        for (id, ent) in &self.entities {
+            for (key, val) in &ent.script_state {
+                let rendered = match val {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.insert(format!("state.{id}.{key}"), rendered);
+            }
+        }
+        out
+    }
+
     fn push_event(
         &mut self,
         name: impl Into<String>,
@@ -707,10 +789,43 @@ impl World {
         targeted: bool,
         data: serde_json::Value,
     ) {
+        let name = name.into();
+        if name == "audio-play"
+            && let Some(asset) = data
+                .get("asset")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        {
+            let position = data
+                .get("position")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    if arr.len() == 3 {
+                        Some([
+                            arr[0].as_f64()? as f32,
+                            arr[1].as_f64()? as f32,
+                            arr[2].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+            let volume = data
+                .get("volume")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(1.0);
+            let spatial = data
+                .get("spatial")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let looped = data.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
+            self.play_sound(asset, position, volume, spatial, looped);
+        }
         let ev = SimEvent {
             seq: self.next_event_seq,
             tick: self.clock.tick,
-            name: name.into(),
+            name,
             source,
             target,
             targeted,

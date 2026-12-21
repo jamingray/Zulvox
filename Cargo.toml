@@ -11,10 +11,14 @@ members = [
     "crates/zulvox-query",
     "crates/zulvox-runtime",
     "crates/zulvox-mcp",
+    "crates/zulvox-ui",
+    "crates/zulvox-audio",
+    "crates/zulvox-procgen",
+    "crates/zulvox-playtest",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -27,6 +31,12 @@ zulvox-script = { path = "crates/zulvox-script" }
 zulvox-render = { path = "crates/zulvox-render" }
 zulvox-workspace = { path = "crates/zulvox-workspace" }
 zulvox-query = { path = "crates/zulvox-query" }
+zulvox-ui = { path = "crates/zulvox-ui" }
+zulvox-audio = { path = "crates/zulvox-audio" }
+zulvox-procgen = { path = "crates/zulvox-procgen" }
+zulvox-playtest = { path = "crates/zulvox-playtest" }
+taffy = "0.17"
+cpal = "0.18"
 wgpu = "31.0"
 winit = "0.30"
 glam = "0.33"

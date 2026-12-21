@@ -1,0 +1,13 @@
+[package]
+name = "zulvox-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Declarative UI tree layout (taffy), binding resolution, and UI critic for Zulvox (M4)."
+
+[dependencies]
+zulvox-contract.workspace = true
+taffy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

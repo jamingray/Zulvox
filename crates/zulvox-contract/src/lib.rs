@@ -11,6 +11,7 @@ pub mod patch;
 pub mod rules;
 pub mod scene;
 pub mod templates;
+pub mod ui;
 
 pub use components::{
     AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind, CameraProjection,
@@ -35,6 +36,7 @@ pub use scene::{
     SceneDocument, SceneMeta, SceneSpace, TransformDoc, parse_manifest_json, parse_scene_json,
 };
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
+pub use ui::{UiDocument, UiNode, UiNodeKind, UiStyle};
 
 /// Current canonical schema version for manifests and scenes.
 pub const SCHEMA_VERSION: u32 = 1;

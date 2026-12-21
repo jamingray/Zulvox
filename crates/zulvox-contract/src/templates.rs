@@ -110,6 +110,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     crate_3d("crate_01", [2.5, 2.0, -3.0]),
                     goal_3d("goal_finish", "finish", "goal.finish", [0.0, 1.0, -6.0]),
                 ],
+                ui: None,
             };
             GeneratedProject {
                 manifest,
@@ -165,6 +166,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     crate_2d("crate_01", [2.5, 2.5, 0.0]),
                     goal_2d("goal_finish", "finish", "goal.finish", [5.0, 1.0, 0.0]),
                 ],
+                ui: None,
             };
             GeneratedProject {
                 manifest,
@@ -224,6 +226,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             for_kind: "player".to_string(),
                         })),
                 ],
+                ui: None,
             };
             GeneratedProject {
                 manifest,
@@ -273,6 +276,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             for_kind: "player".to_string(),
                         })),
                 ],
+                ui: None,
             };
             GeneratedProject {
                 manifest,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::components::Component;
 use crate::manifest::{InputMapConfig, ProjectManifest};
+use crate::ui::UiDocument;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -282,6 +283,8 @@ pub struct SceneDocument {
     pub assets: BTreeMap<String, AssetDecl>,
     #[serde(default)]
     pub entities: Vec<EntityDoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiDocument>,
 }
 
 impl SceneDocument {
