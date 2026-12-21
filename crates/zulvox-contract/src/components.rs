@@ -80,6 +80,26 @@ pub struct MeshComponent {
     pub shader: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shader_params: BTreeMap<String, [f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_strength: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

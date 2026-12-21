@@ -312,15 +312,26 @@ fn m7_shader_packing_composition_and_templates() {
         let composed = compose_custom_pbr_wgsl(src);
         assert!(composed.contains("time_params: vec4<f32>"));
         assert!(composed.contains("custom_params: array<vec4<f32>, 4>"));
+        assert!(composed.contains("emissive_factor: vec4<f32>"));
+        assert!(composed.contains("map_flags: vec4<f32>"));
+        assert!(composed.contains("struct ShadowUniforms"));
         assert!(composed.contains("aces_tonemap"));
         assert!(composed.contains("light_view_proj: mat4x4<f32>"));
         assert!(composed.contains("shadow_params: vec4<f32>"));
         assert!(composed.contains("shadow_extra: vec4<f32>"));
+        assert!(composed.contains("@group(2) @binding(6)"));
         assert!(composed.contains("@group(3) @binding(0)"));
-        assert!(composed.contains("var t_shadow: texture_depth_2d;"));
+        assert!(composed.contains("var t_shadow_array: texture_depth_2d_array;"));
         assert!(composed.contains("var s_shadow: sampler_comparison;"));
-        assert!(composed.contains("fn sample_shadow_pcf("));
-        assert!(composed.contains("frame.shadow_extra.z > 0.5"));
+        assert!(composed.contains("@group(3) @binding(2)"));
+        assert!(composed.contains("var<uniform> shadow_u: ShadowUniforms;"));
+        assert!(composed.contains("textureSampleCompareLevel("));
+        assert!(composed.contains("fn sample_shadow_layer_pcf("));
+        assert!(composed.contains("fn sample_csm_shadow("));
+        assert!(composed.contains("fn oct_encode("));
+        assert!(composed.contains("fn shade_custom_internal("));
+        assert!(composed.contains("fn fs_main_hdr("));
+        assert!(composed.contains("frame.shadow_extra.z <= 0.5"));
     }
 
     let docs = render_shader_wgsl_docs();
@@ -529,7 +540,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.1.0");
+    assert_eq!(snap_a.contract_version, "1.2.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -692,4 +703,157 @@ fn v11_shadow_and_postfx_rules_registered() {
     assert!(docs.contains("environment.postFx"));
     assert!(docs.contains("shadow-config-invalid"));
     assert!(docs.contains("postfx-config-invalid"));
+}
+
+#[test]
+fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
+    use zulvox_contract::{
+        Component, PostFxConfig, RuleSeverity, ShadowConfig, SsaoConfig, SsrConfig, all_rules,
+        find_rule,
+    };
+
+    // Legacy v1.1.0 scene omitting CSM fields, ssao, ssr, and mesh PBR fields parses with defaults
+    // and omits optional None fields on re-serialization.
+    let v11_scene = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Legacy V11",
+            "space": "3d",
+            "environment": {
+                "shadows": { "resolution": 1024 },
+                "postFx": { "exposure": 1.2 }
+            }
+        },
+        "entities": [{
+            "id": "cube",
+            "name": "Cube",
+            "components": {
+                "mesh": { "asset": "builtin:box", "color": "#cccccc" }
+            }
+        }]
+    }"##;
+    let doc = parse_scene_json(v11_scene).expect("v1.1 scene parses under v1.2");
+    let env = doc.meta.environment.as_ref().unwrap();
+    let sh = env.shadows.as_ref().unwrap();
+    assert_eq!(sh.cascades, 3);
+    assert_eq!(sh.cascade_lambda, 0.65);
+    assert_eq!(sh.max_distance, 70.0);
+    let pf = env.post_fx.as_ref().unwrap();
+    assert_eq!(pf.ssao, None);
+    assert_eq!(pf.ssr, None);
+    let encoded_v11 = doc.to_canonical_json().unwrap();
+    assert!(!encoded_v11.contains("\"ssao\""));
+    assert!(!encoded_v11.contains("\"ssr\""));
+    assert!(!encoded_v11.contains("\"albedoMap\""));
+    assert!(!encoded_v11.contains("\"emissiveStrength\""));
+
+    let shadows = ShadowConfig::default();
+    assert_eq!(shadows.cascades, 3);
+    assert_eq!(shadows.cascade_lambda, 0.65);
+    assert_eq!(shadows.max_distance, 70.0);
+
+    let ssao = SsaoConfig::default();
+    assert!(ssao.enabled);
+    assert_eq!(ssao.radius, 0.75);
+    assert_eq!(ssao.bias, 0.03);
+    assert_eq!(ssao.intensity, 1.0);
+    assert_eq!(ssao.samples, 16);
+
+    let ssr = SsrConfig::default();
+    assert!(ssr.enabled);
+    assert_eq!(ssr.max_steps, 32);
+    assert_eq!(ssr.max_distance, 24.0);
+    assert_eq!(ssr.thickness, 0.35);
+    assert_eq!(ssr.max_roughness, 0.55);
+    assert_eq!(ssr.intensity, 0.65);
+
+    let post_fx = PostFxConfig::default();
+    assert_eq!(post_fx.ssao, None);
+    assert_eq!(post_fx.ssr, None);
+
+    // Full v1.2.0 roundtrip with CSM, SSAO, SSR, and PBR mesh maps/scalars/emissive.
+    let modern_v12 = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Modern V12",
+            "space": "3d",
+            "environment": {
+                "shadows": { "cascades": 2, "cascadeLambda": 0.5, "maxDistance": 90.0 },
+                "postFx": {
+                    "ssao": { "samples": 24 },
+                    "ssr": { "maxSteps": 48, "maxRoughness": 0.4 }
+                }
+            }
+        },
+        "assets": {
+            "tex_a": { "kind": "texture", "path": "assets/albedo.png" },
+            "tex_n": { "kind": "texture", "path": "assets/normal.png" },
+            "tex_mr": { "kind": "texture", "path": "assets/mr.png" },
+            "tex_e": { "kind": "texture", "path": "assets/emissive.png" },
+            "tex_ao": { "kind": "texture", "path": "assets/ao.png" }
+        },
+        "entities": [{
+            "id": "statue",
+            "name": "Statue",
+            "components": {
+                "mesh": {
+                    "asset": "builtin:sphere",
+                    "albedoMap": "tex_a",
+                    "normalMap": "tex_n",
+                    "metallicRoughnessMap": "tex_mr",
+                    "emissiveMap": "tex_e",
+                    "aoMap": "tex_ao",
+                    "metallic": 0.8,
+                    "roughness": 0.25,
+                    "normalScale": 1.2,
+                    "emissive": "#ff8822",
+                    "emissiveStrength": 2.5
+                }
+            }
+        }]
+    }"##;
+    let parsed = parse_scene_json(modern_v12).expect("v1.2 scene parses");
+    let env = parsed.meta.environment.as_ref().unwrap();
+    let sh = env.shadows.as_ref().unwrap();
+    assert_eq!(sh.cascades, 2);
+    assert_eq!(sh.cascade_lambda, 0.5);
+    assert_eq!(sh.max_distance, 90.0);
+    let ssao = env.post_fx.as_ref().unwrap().ssao.as_ref().unwrap();
+    assert!(ssao.enabled);
+    assert_eq!(ssao.samples, 24);
+    assert_eq!(ssao.radius, 0.75);
+    let ssr = env.post_fx.as_ref().unwrap().ssr.as_ref().unwrap();
+    assert!(ssr.enabled);
+    assert_eq!(ssr.max_steps, 48);
+    assert_eq!(ssr.max_roughness, 0.4);
+    assert_eq!(ssr.max_distance, 24.0);
+    match parsed.entities[0].components.get("mesh").unwrap() {
+        Component::Mesh(m) => {
+            assert_eq!(m.albedo_map.as_deref(), Some("tex_a"));
+            assert_eq!(m.normal_map.as_deref(), Some("tex_n"));
+            assert_eq!(m.metallic_roughness_map.as_deref(), Some("tex_mr"));
+            assert_eq!(m.emissive_map.as_deref(), Some("tex_e"));
+            assert_eq!(m.ao_map.as_deref(), Some("tex_ao"));
+            assert_eq!(m.metallic, Some(0.8));
+            assert_eq!(m.roughness, Some(0.25));
+            assert_eq!(m.normal_scale, Some(1.2));
+            assert_eq!(m.emissive.as_deref(), Some("#ff8822"));
+            assert_eq!(m.emissive_strength, Some(2.5));
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    let rt = parse_scene_json(&parsed.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, parsed);
+
+    let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
+    assert_eq!(rule.severity, RuleSeverity::Error);
+    assert_eq!(rule.since, "1.2.0");
+    assert_eq!(all_rules().len(), 58);
+
+    let docs = render_for_ai_markdown();
+    assert!(docs.contains("v1.2.0"));
+    assert!(docs.contains("pbr-material-invalid"));
+    assert!(docs.contains("albedoMap"));
+    assert!(docs.contains("environment.postFx.ssao"));
+    assert!(docs.contains("environment.postFx.ssr"));
 }

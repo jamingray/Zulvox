@@ -420,6 +420,13 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.",
         since: "1.1.0",
     },
+    RuleMeta {
+        code: "pbr-material-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `mesh` component specifies invalid PBR scalar or color fields (`metallic`, `roughness`, `normalScale`, `emissive`, or `emissiveStrength`).",
+        remediation: "Use finite `metallic` and `roughness` in `0.0..=1.0`, finite `normalScale >= 0.0`, a valid hex `emissive` color, and finite `emissiveStrength >= 0.0`.",
+        since: "1.2.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

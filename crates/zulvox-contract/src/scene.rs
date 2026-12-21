@@ -92,6 +92,54 @@ fn default_shadow_strength() -> f32 {
     0.85
 }
 
+fn default_shadow_cascades() -> u32 {
+    3
+}
+
+fn default_shadow_cascade_lambda() -> f32 {
+    0.65
+}
+
+fn default_shadow_max_distance() -> f32 {
+    70.0
+}
+
+fn default_ssao_radius() -> f32 {
+    0.75
+}
+
+fn default_ssao_bias() -> f32 {
+    0.03
+}
+
+fn default_ssao_intensity() -> f32 {
+    1.0
+}
+
+fn default_ssao_samples() -> u32 {
+    16
+}
+
+fn default_ssr_max_steps() -> u32 {
+    32
+}
+
+fn default_ssr_max_distance() -> f32 {
+    24.0
+}
+
+fn default_ssr_thickness() -> f32 {
+    0.35
+}
+
+fn default_ssr_max_roughness() -> f32 {
+    0.55
+}
+
+fn default_ssr_intensity() -> f32 {
+    0.65
+}
+
 fn default_bloom_threshold() -> f32 {
     1.0
 }
@@ -141,6 +189,12 @@ pub struct ShadowConfig {
     pub softness: f32,
     #[serde(default = "default_shadow_strength")]
     pub strength: f32,
+    #[serde(default = "default_shadow_cascades")]
+    pub cascades: u32,
+    #[serde(default = "default_shadow_cascade_lambda")]
+    pub cascade_lambda: f32,
+    #[serde(default = "default_shadow_max_distance")]
+    pub max_distance: f32,
 }
 
 impl Default for ShadowConfig {
@@ -153,6 +207,66 @@ impl Default for ShadowConfig {
             normal_bias: default_shadow_normal_bias(),
             softness: default_shadow_softness(),
             strength: default_shadow_strength(),
+            cascades: default_shadow_cascades(),
+            cascade_lambda: default_shadow_cascade_lambda(),
+            max_distance: default_shadow_max_distance(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SsaoConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ssao_radius")]
+    pub radius: f32,
+    #[serde(default = "default_ssao_bias")]
+    pub bias: f32,
+    #[serde(default = "default_ssao_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_ssao_samples")]
+    pub samples: u32,
+}
+
+impl Default for SsaoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            radius: default_ssao_radius(),
+            bias: default_ssao_bias(),
+            intensity: default_ssao_intensity(),
+            samples: default_ssao_samples(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SsrConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ssr_max_steps")]
+    pub max_steps: u32,
+    #[serde(default = "default_ssr_max_distance")]
+    pub max_distance: f32,
+    #[serde(default = "default_ssr_thickness")]
+    pub thickness: f32,
+    #[serde(default = "default_ssr_max_roughness")]
+    pub max_roughness: f32,
+    #[serde(default = "default_ssr_intensity")]
+    pub intensity: f32,
+}
+
+impl Default for SsrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_steps: default_ssr_max_steps(),
+            max_distance: default_ssr_max_distance(),
+            thickness: default_ssr_thickness(),
+            max_roughness: default_ssr_max_roughness(),
+            intensity: default_ssr_intensity(),
         }
     }
 }
@@ -201,6 +315,10 @@ pub struct PostFxConfig {
     pub contrast: f32,
     #[serde(default)]
     pub chromatic_aberration: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssao: Option<SsaoConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssr: Option<SsrConfig>,
 }
 
 impl Default for PostFxConfig {
@@ -213,6 +331,8 @@ impl Default for PostFxConfig {
             saturation: default_postfx_saturation(),
             contrast: default_postfx_contrast(),
             chromatic_aberration: 0.0,
+            ssao: None,
+            ssr: None,
         }
     }
 }

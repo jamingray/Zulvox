@@ -19,7 +19,17 @@ pub const MAX_SHADER_BYTES: usize = 32 * 1024;
 /// Maximum permitted expression count across all user-defined functions.
 pub const MAX_USER_EXPRESSIONS: usize = 2048;
 
-const WRAPPER_FUNCTIONS: &[&str] = &["vs_main", "fs_main", "aces_tonemap", "sample_shadow_pcf"];
+const WRAPPER_FUNCTIONS: &[&str] = &[
+    "vs_main",
+    "fs_main",
+    "fs_main_hdr",
+    "aces_tonemap",
+    "oct_encode",
+    "perturb_normal",
+    "sample_shadow_layer_pcf",
+    "sample_csm_shadow",
+    "shade_custom_internal",
+];
 
 const FORBIDDEN_SUBSTRINGS: &[&str] = &[
     "@compute",

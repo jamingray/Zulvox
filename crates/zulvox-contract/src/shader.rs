@@ -24,8 +24,9 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 }"#;
 
 /// Wraps a user WGSL snippet defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`
-/// inside the canonical Zulvox PBR frame/draw bindings, directional shadow PCF (`@group(3)`),
-/// vertex stage, fog, and linear HDR / ACES tonemap output.
+/// inside the canonical Zulvox v1.2.0 PBR frame/draw/material bindings, unified CSM + spot + point
+/// shadow array (`@group(3)` with `textureSampleCompareLevel`), vertex stage, fog, emissive,
+/// linear HDR MRT output (`fs_main_hdr`), and single-target output (`fs_main`).
 ///
 /// Exact 16-byte-aligned uniform/storage layout:
 /// - `GpuLight` (64 bytes, align 16):
@@ -45,13 +46,26 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 ///   - `672..736`: `light_view_proj: mat4x4<f32>`
 ///   - `736..752`: `shadow_params: vec4<f32>` (`x = enabled (0/1)`, `y = bias`, `z = normal_bias`, `w = texel_step * softness`)
 ///   - `752..768`: `shadow_extra: vec4<f32>` (`x = strength`, `y = shadow_light_index`, `z = hdr_output (0/1)`, `w = reserved`)
-/// - `DrawUniform` (240 bytes, align 16):
+/// - `DrawUniform` (272 bytes, align 16):
 ///   - `0..64`:    `model: mat4x4<f32>`
 ///   - `64..128`:  `normal_mat: mat4x4<f32>`
 ///   - `128..144`: `base_color: vec4<f32>`
 ///   - `144..160`: `pbr_flags: vec4<f32>` (`x = metallic`, `y = roughness`, `z = unlit_2d`, `w = use_texture`)
 ///   - `160..176`: `entity_id_pad: vec4<u32>` (`x = entity_id`, `y = receive_shadow (0/1)`, `z/w = reserved`)
 ///   - `176..240`: `custom_params: array<vec4<f32>, 4>` (4 * 16 = 64 bytes)
+///   - `240..256`: `emissive_factor: vec4<f32>` (`rgb = linear emissive * strength`, `w = normal_scale`)
+///   - `256..272`: `map_flags: vec4<f32>` (`x = use_normal_map`, `y = use_mr_map`, `z = use_emissive_map`, `w = use_ao_map`)
+/// - `ShadowUniforms` (816 bytes, align 16):
+///   - `0..192`:   `csm_view_proj: array<mat4x4<f32>, 3>` (3 * 64 = 192 bytes)
+///   - `192..208`: `csm_splits: vec4<f32>` (`xyz = cascade split view distances`, `w = max_distance`)
+///   - `208..336`: `spot_view_proj: array<mat4x4<f32>, 2>` (2 * 64 = 128 bytes)
+///   - `336..368`: `spot_meta: array<vec4<f32>, 2>` (2 * 16 = 32 bytes)
+///   - `368..752`: `point_view_proj: array<mat4x4<f32>, 6>` (6 * 64 = 384 bytes)
+///   - `752..768`: `point_meta: vec4<f32>`
+///   - `768..784`: `point_pos_range: vec4<f32>`
+///   - `784..800`: `dir_meta: vec4<f32>` (`x = cascade_count (1..=3)`)
+///   - `800..816`: `dir_extra: vec4<f32>`
+/// - `oct_encode(n)` returns signed octahedral coordinates in `[-1.0, 1.0]^2` for `HdrFragmentOut.normal_rough.xy`.
 pub fn compose_custom_pbr_wgsl(user_wgsl: &str) -> String {
     format!(
         r#"
@@ -83,6 +97,20 @@ struct DrawUniform {{
     pbr_flags: vec4<f32>,
     entity_id_pad: vec4<u32>,
     custom_params: array<vec4<f32>, 4>,
+    emissive_factor: vec4<f32>,
+    map_flags: vec4<f32>,
+}}
+
+struct ShadowUniforms {{
+    csm_view_proj: array<mat4x4<f32>, 3>,
+    csm_splits: vec4<f32>,
+    spot_view_proj: array<mat4x4<f32>, 2>,
+    spot_meta: array<vec4<f32>, 2>,
+    point_view_proj: array<mat4x4<f32>, 6>,
+    point_meta: vec4<f32>,
+    point_pos_range: vec4<f32>,
+    dir_meta: vec4<f32>,
+    dir_extra: vec4<f32>,
 }}
 
 @group(0) @binding(0)
@@ -95,11 +123,23 @@ var<storage, read> draws: array<DrawUniform>;
 var t_albedo: texture_2d<f32>;
 @group(2) @binding(1)
 var s_albedo: sampler;
+@group(2) @binding(2)
+var t_normal: texture_2d<f32>;
+@group(2) @binding(3)
+var t_mr: texture_2d<f32>;
+@group(2) @binding(4)
+var t_emissive: texture_2d<f32>;
+@group(2) @binding(5)
+var t_ao: texture_2d<f32>;
+@group(2) @binding(6)
+var s_pbr: sampler;
 
 @group(3) @binding(0)
-var t_shadow: texture_depth_2d;
+var t_shadow_array: texture_depth_2d_array;
 @group(3) @binding(1)
 var s_shadow: sampler_comparison;
+@group(3) @binding(2)
+var<uniform> shadow_u: ShadowUniforms;
 
 struct VertexIn {{
     @location(0) pos: vec3<f32>,
@@ -115,6 +155,11 @@ struct VertexOut {{
     @location(2) uv: vec2<f32>,
     @location(3) vert_color: vec4<f32>,
     @location(4) @interpolate(flat) draw_idx: u32,
+}}
+
+struct HdrFragmentOut {{
+    @location(0) color: vec4<f32>,
+    @location(1) normal_rough: vec4<f32>,
 }}
 
 {SURFACE_INPUT_WGSL}
@@ -143,64 +188,168 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {{
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }}
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, l_dir: vec3<f32>) -> f32 {{
-    let enabled = frame.shadow_params.x > 0.5;
-    let bias = frame.shadow_params.y;
-    let normal_bias = frame.shadow_params.z;
-    let step = frame.shadow_params.w;
+fn oct_encode(n: vec3<f32>) -> vec2<f32> {{
+    let inv_l1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    var p = n.xy * inv_l1;
+    if (n.z < 0.0) {{
+        let sx = select(-1.0, 1.0, p.x >= 0.0);
+        let sy = select(-1.0, 1.0, p.y >= 0.0);
+        p = (vec2<f32>(1.0) - abs(p.yx)) * vec2<f32>(sx, sy);
+    }}
+    return p;
+}}
+
+fn perturb_normal(
+    world_pos: vec3<f32>,
+    base_normal: vec3<f32>,
+    uv: vec2<f32>,
+    normal_tex: vec3<f32>,
+    normal_scale: f32,
+) -> vec3<f32> {{
+    let dp1 = dpdx(world_pos);
+    let dp2 = dpdy(world_pos);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, base_normal);
+    let dp1perp = cross(base_normal, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax_sq = max(dot(t, t), dot(b, b));
+    let safe = invmax_sq > 1e-12;
+    let invmax = select(0.0, inverseSqrt(max(invmax_sq, 1e-12)), safe);
+    var map_n = normal_tex * 2.0 - vec3<f32>(1.0);
+    map_n = vec3<f32>(map_n.x * normal_scale, map_n.y * normal_scale, map_n.z);
+    let perturbed = normalize(t * (invmax * map_n.x) + b * (invmax * map_n.y) + base_normal * map_n.z);
+    return select(base_normal, perturbed, safe);
+}}
+
+fn sample_shadow_layer_pcf(
+    world_pos: vec3<f32>,
+    world_normal: vec3<f32>,
+    l_dir: vec3<f32>,
+    light_vp: mat4x4<f32>,
+    layer: i32,
+    bias: f32,
+    normal_bias: f32,
+    step: f32,
+) -> f32 {{
     let ndotl = max(dot(world_normal, l_dir), 0.0);
     let biased_pos = world_pos + world_normal * (normal_bias * (1.0 - 0.5 * ndotl));
-    let light_clip = frame.light_view_proj * vec4<f32>(biased_pos, 1.0);
+    let light_clip = light_vp * vec4<f32>(biased_pos, 1.0);
     let inv_w = select(1.0, 1.0 / light_clip.w, abs(light_clip.w) > 1e-6);
     let ndc = light_clip.xyz * inv_w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth_bias = bias + bias * 1.5 * (1.0 - ndotl);
     let safe_z = clamp(ndc.z - depth_bias, 0.0, 1.0);
-    let in_bounds = enabled
-        && light_clip.w > 0.0
+    let in_bounds = light_clip.w > 0.0
         && uv.x >= 0.0 && uv.x <= 1.0
         && uv.y >= 0.0 && uv.y <= 1.0
         && ndc.z >= 0.0 && ndc.z <= 1.0;
+
+    if (!in_bounds) {{
+        return 1.0;
+    }}
 
     var sum = 0.0;
     for (var oy = -1; oy <= 1; oy = oy + 1) {{
         for (var ox = -1; ox <= 1; ox = ox + 1) {{
             let offset = vec2<f32>(f32(ox), f32(oy)) * step;
             let tap_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
-            sum = sum + textureSampleCompare(t_shadow, s_shadow, tap_uv, safe_z);
+            sum = sum + textureSampleCompareLevel(t_shadow_array, s_shadow, tap_uv, layer, safe_z);
         }}
     }}
-    return select(1.0, sum / 9.0, in_bounds);
+    return sum / 9.0;
+}}
+
+fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l_dir: vec3<f32>) -> f32 {{
+    if (frame.shadow_params.x <= 0.5) {{
+        return 1.0;
+    }}
+    let bias = frame.shadow_params.y;
+    let normal_bias = frame.shadow_params.z;
+    let step = frame.shadow_params.w;
+    let cascade_count = clamp(i32(round(shadow_u.dir_meta.x)), 1, 3);
+    let fwd_len = length(frame.camera_fwd.xyz);
+    let cam_fwd = select(
+        vec3<f32>(0.0, 0.0, -1.0),
+        frame.camera_fwd.xyz / max(fwd_len, 1e-6),
+        fwd_len > 1e-5,
+    );
+    let view_dist = dot(world_pos - frame.camera_pos.xyz, cam_fwd);
+    var layer = 0;
+    if (cascade_count > 1 && view_dist > shadow_u.csm_splits.x) {{
+        layer = 1;
+    }}
+    if (cascade_count > 2 && view_dist > shadow_u.csm_splits.y) {{
+        layer = 2;
+    }}
+    var vp = shadow_u.csm_view_proj[0];
+    if (layer == 1) {{
+        vp = shadow_u.csm_view_proj[1];
+    }} else if (layer == 2) {{
+        vp = shadow_u.csm_view_proj[2];
+    }}
+    return sample_shadow_layer_pcf(
+        world_pos,
+        world_normal,
+        l_dir,
+        vp,
+        layer,
+        bias,
+        normal_bias,
+        step,
+    );
 }}
 
 // --- Begin user surface shader ---
 {user_wgsl}
 // --- End user surface shader ---
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
+fn shade_custom_internal(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {{
     let d = draws[in.draw_idx];
     let tex_sample = textureSample(t_albedo, s_albedo, in.uv);
+    let normal_sample = textureSample(t_normal, s_pbr, in.uv);
+    let mr_sample = textureSample(t_mr, s_pbr, in.uv);
+    let em_sample = textureSample(t_emissive, s_pbr, in.uv);
+    let ao_sample = textureSample(t_ao, s_pbr, in.uv);
     let use_tex = d.pbr_flags.w;
+    let use_normal = d.map_flags.x;
+    let use_mr = d.map_flags.y;
+    let use_em = d.map_flags.z;
+    let use_ao = d.map_flags.w;
+    let base_normal = normalize(in.world_normal);
+    let mapped_normal = perturb_normal(
+        in.world_pos,
+        base_normal,
+        in.uv,
+        normal_sample.rgb,
+        d.emissive_factor.w,
+    );
+    let world_normal = select(base_normal, mapped_normal, use_normal > 0.5);
+    let base_metallic = clamp(d.pbr_flags.x, 0.0, 1.0);
+    let base_roughness = clamp(d.pbr_flags.y, 0.05, 1.0);
+    let metallic = clamp(mix(base_metallic, mr_sample.b, use_mr), 0.0, 1.0);
+    let roughness = clamp(mix(base_roughness, mr_sample.g, use_mr), 0.05, 1.0);
+    let ao = mix(1.0, ao_sample.r, use_ao);
+
     var surf: SurfaceInput;
     surf.world_pos = in.world_pos;
-    surf.world_normal = normalize(in.world_normal);
+    surf.world_normal = world_normal;
     surf.view_dir = normalize(frame.camera_pos.xyz - in.world_pos);
     surf.uv = in.uv;
     surf.base_color = d.base_color * in.vert_color;
     surf.albedo_tex = mix(vec4<f32>(1.0), tex_sample, use_tex);
     surf.time_s = frame.time_params.x;
-    surf.metallic = clamp(d.pbr_flags.x, 0.0, 1.0);
-    surf.roughness = clamp(d.pbr_flags.y, 0.05, 1.0);
+    surf.metallic = metallic;
+    surf.roughness = roughness;
     surf.p0 = d.custom_params[0];
     surf.p1 = d.custom_params[1];
     surf.p2 = d.custom_params[2];
     surf.p3 = d.custom_params[3];
 
     let shaded = shade_surface(surf);
-    var color = shaded.rgb;
+    var color = shaded.rgb * ao;
 
-    // Invoke sample_shadow_pcf unconditionally so textureSampleCompare stays in uniform control flow.
     let light_count = frame.light_count_pad.x;
     let safe_idx = min(
         min(u32(max(frame.shadow_extra.y, 0.0)), select(0u, light_count - 1u, light_count > 0u)),
@@ -209,10 +358,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
     let raw_l = -frame.lights[safe_idx].dir_range.xyz;
     let l_len = length(raw_l);
     let l_dir = select(vec3<f32>(0.0, 1.0, 0.0), raw_l / max(l_len, 1e-6), l_len > 1e-5);
-    let shadow = sample_shadow_pcf(surf.world_pos, surf.world_normal, l_dir);
+    let shadow = sample_csm_shadow(surf.world_pos, surf.world_normal, l_dir);
     let apply_shadow = d.entity_id_pad.y != 0u && frame.shadow_params.x > 0.5 && light_count > 0u;
     let shadow_factor = select(1.0, mix(1.0 - frame.shadow_extra.x * 0.45, 1.0, shadow), apply_shadow);
     color = color * shadow_factor;
+
+    let em_tex = mix(vec3<f32>(1.0), em_sample.rgb, use_em);
+    color = color + d.emissive_factor.rgb * em_tex;
 
     let fog_density = frame.fog_color_density.w;
     if (fog_density > 0.0) {{
@@ -221,10 +373,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
         color = mix(color, frame.fog_color_density.rgb, clamp(fog_factor, 0.0, 1.0));
     }}
 
-    if (frame.shadow_extra.z > 0.5) {{
-        return vec4<f32>(color, clamp(shaded.a, 0.0, 1.0));
+    var out: HdrFragmentOut;
+    if (apply_tonemap && frame.shadow_extra.z <= 0.5) {{
+        out.color = vec4<f32>(aces_tonemap(color), clamp(shaded.a, 0.0, 1.0));
+    }} else {{
+        out.color = vec4<f32>(color, clamp(shaded.a, 0.0, 1.0));
     }}
-    return vec4<f32>(aces_tonemap(color), clamp(shaded.a, 0.0, 1.0));
+    out.normal_rough = vec4<f32>(oct_encode(world_normal), roughness, metallic);
+    return out;
+}}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
+    return shade_custom_internal(in, true).color;
+}}
+
+@fragment
+fn fs_main_hdr(in: VertexOut) -> HdrFragmentOut {{
+    return shade_custom_internal(in, false);
 }}
 "#
     )
@@ -414,9 +580,11 @@ pub fn render_shader_wgsl_docs() -> String {
     out.push_str(
         "Attach a custom surface shader to any 3D mesh via `mesh.shader` (project-relative `.wgsl` path) \
 and optional `mesh.shaderParams` (`Record<string, [number, number, number, number]>`). \
-Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms` (768 bytes, including directional shadow matrices and parameters), \
-`DrawUniform` (240 bytes, with `entity_id_pad.y` = `receive_shadow`), `@group(3)` directional shadow depth/comparison bindings (`sample_shadow_pcf`), fog, \
-and either linear HDR output (when `frame.shadow_extra.z > 0.5` for `environment.postFx`) or ACES tonemapping.\n\n",
+Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms` (768 bytes, including directional shadow parameters), \
+`DrawUniform` (272 bytes, with `entity_id_pad.y` = `receive_shadow`, `emissive_factor`, and `map_flags`), \
+`@group(2)` PBR material bindings (7 slots: `t_albedo`, `s_albedo`, `t_normal`, `t_mr`, `t_emissive`, `t_ao`, `s_pbr`), \
+`@group(3)` unified CSM + spot + point shadow bindings (`t_shadow_array: texture_depth_2d_array`, `s_shadow: sampler_comparison`, `shadow_u: ShadowUniforms` at 816 bytes using `textureSampleCompareLevel` in `sample_csm_shadow` / `sample_shadow_layer_pcf`), \
+fog, `oct_encode`, and dual entry points `fs_main` (single target, ACES tonemap when `shadow_extra.z <= 0.5`) and `fs_main_hdr` (`HdrFragmentOut` MRT with linear HDR color and octahedral normal + roughness + metallic).\n\n",
     );
     out.push_str("## Entry Point Contract\n\n");
     out.push_str("Define:\n\n```wgsl\nfn shade_surface(in: SurfaceInput) -> vec4<f32>\n```\n\n");

@@ -80,6 +80,16 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 receive_shadow: true,
                 shader: None,
                 shader_params: BTreeMap::new(),
+                albedo_map: None,
+                normal_map: None,
+                metallic_roughness_map: None,
+                emissive_map: None,
+                ao_map: None,
+                metallic: None,
+                roughness: None,
+                normal_scale: None,
+                emissive: None,
+                emissive_strength: None,
             },
         )));
     assert!(validate_scene(&s, None, None).has_code("dangling-asset"));
@@ -95,6 +105,16 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 receive_shadow: true,
                 shader: None,
                 shader_params: BTreeMap::new(),
+                albedo_map: None,
+                normal_map: None,
+                metallic_roughness_map: None,
+                emissive_map: None,
+                ao_map: None,
+                metallic: None,
+                roughness: None,
+                normal_scale: None,
+                emissive: None,
+                emissive_strength: None,
             },
         )));
     assert!(validate_scene(&s2, None, None).has_code("asset-builtin-unknown"));
@@ -717,6 +737,9 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         normal_bias: 0.0,
         softness: 0.0,
         strength: 0.0,
+        cascades: 1,
+        cascade_lambda: 0.0,
+        max_distance: 10.0,
     });
     env.post_fx = Some(PostFxConfig {
         enabled: true,
@@ -732,6 +755,8 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         saturation: 3.0,
         contrast: 0.2,
         chromatic_aberration: 0.05,
+        ssao: None,
+        ssr: None,
     });
     assert!(validate_scene(&boundary_scene, None, None).ok);
 
@@ -745,6 +770,9 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         normal_bias: f32::NAN,
         softness: -0.5,
         strength: 1.5,
+        cascades: 3,
+        cascade_lambda: 0.65,
+        max_distance: 70.0,
     });
     let rep_sh = validate_scene(&bad_shadow, None, None);
     assert!(!rep_sh.ok);
@@ -783,6 +811,8 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         saturation: -0.1,
         contrast: 0.1,
         chromatic_aberration: 0.06,
+        ssao: None,
+        ssr: None,
     });
     let rep_pf = validate_scene(&bad_postfx, None, None);
     assert!(!rep_pf.ok);
@@ -793,5 +823,162 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
             .filter(|f| f.code == "postfx-config-invalid")
             .count(),
         9
+    );
+}
+
+#[test]
+fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
+    use zulvox_contract::{MeshComponent, PostFxConfig, ShadowConfig, SsaoConfig, SsrConfig};
+
+    // Valid CSM + SSAO + SSR + PBR maps & scalars.
+    let mut ok_scene = base_3d();
+    for key in ["albedo_t", "normal_t", "mr_t", "em_t", "ao_t"] {
+        ok_scene.assets.insert(
+            key.to_string(),
+            AssetDecl {
+                kind: AssetKind::Texture,
+                path: format!("assets/{key}.png"),
+            },
+        );
+    }
+    let env = ok_scene.meta.environment.as_mut().unwrap();
+    env.shadows = Some(ShadowConfig {
+        cascades: 3,
+        cascade_lambda: 0.65,
+        max_distance: 70.0,
+        ..ShadowConfig::default()
+    });
+    env.post_fx = Some(PostFxConfig {
+        ssao: Some(SsaoConfig::default()),
+        ssr: Some(SsrConfig::default()),
+        ..PostFxConfig::default()
+    });
+    ok_scene.entities.push(
+        EntityDoc::new("pbr_ok", "PBR").with_component(Component::Mesh(MeshComponent {
+            asset: "builtin:sphere".to_string(),
+            material: None,
+            color: Some("#ffffff".to_string()),
+            cast_shadow: true,
+            receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
+            albedo_map: Some("albedo_t".to_string()),
+            normal_map: Some("normal_t".to_string()),
+            metallic_roughness_map: Some("mr_t".to_string()),
+            emissive_map: Some("em_t".to_string()),
+            ao_map: Some("ao_t".to_string()),
+            metallic: Some(0.0),
+            roughness: Some(1.0),
+            normal_scale: Some(0.0),
+            emissive: Some("#ffaa22".to_string()),
+            emissive_strength: Some(0.0),
+        })),
+    );
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid v1.2 scene failed: {:?}", rep_ok.findings);
+
+    // Invalid CSM fields (3 findings).
+    let mut bad_csm = base_3d();
+    bad_csm.meta.environment.as_mut().unwrap().shadows = Some(ShadowConfig {
+        cascades: 4,
+        cascade_lambda: 1.5,
+        max_distance: 0.0,
+        ..ShadowConfig::default()
+    });
+    let rep_csm = validate_scene(&bad_csm, None, None);
+    assert_eq!(
+        rep_csm
+            .findings
+            .iter()
+            .filter(|f| f.code == "shadow-config-invalid")
+            .count(),
+        3
+    );
+
+    let mut zero_csm = base_3d();
+    zero_csm.meta.environment.as_mut().unwrap().shadows = Some(ShadowConfig {
+        cascades: 0,
+        cascade_lambda: f32::NAN,
+        max_distance: -5.0,
+        ..ShadowConfig::default()
+    });
+    assert_eq!(
+        validate_scene(&zero_csm, None, None)
+            .findings
+            .iter()
+            .filter(|f| f.code == "shadow-config-invalid")
+            .count(),
+        3
+    );
+
+    // Invalid SSAO (4 findings) and SSR (5 findings) = 9 postfx-config-invalid findings.
+    let mut bad_screenfx = base_3d();
+    bad_screenfx.meta.environment.as_mut().unwrap().post_fx = Some(PostFxConfig {
+        ssao: Some(SsaoConfig {
+            enabled: true,
+            radius: 0.0,
+            bias: -0.01,
+            intensity: f32::INFINITY,
+            samples: 4,
+        }),
+        ssr: Some(SsrConfig {
+            enabled: true,
+            max_steps: 2,
+            max_distance: -1.0,
+            thickness: 0.0,
+            max_roughness: 1.2,
+            intensity: -0.5,
+        }),
+        ..PostFxConfig::default()
+    });
+    let rep_fx = validate_scene(&bad_screenfx, None, None);
+    assert_eq!(
+        rep_fx
+            .findings
+            .iter()
+            .filter(|f| f.code == "postfx-config-invalid")
+            .count(),
+        9
+    );
+
+    // Dangling PBR maps (5) + invalid PBR scalars/emissive (5).
+    let mut bad_pbr = base_3d();
+    bad_pbr.entities.push(
+        EntityDoc::new("pbr_bad", "PBR").with_component(Component::Mesh(MeshComponent {
+            asset: "builtin:box".to_string(),
+            material: None,
+            color: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
+            albedo_map: Some("missing_a".to_string()),
+            normal_map: Some("missing_n".to_string()),
+            metallic_roughness_map: Some("missing_mr".to_string()),
+            emissive_map: Some("missing_e".to_string()),
+            ao_map: Some("missing_ao".to_string()),
+            metallic: Some(1.5),
+            roughness: Some(-0.1),
+            normal_scale: Some(-0.5),
+            emissive: Some("not-hex".to_string()),
+            emissive_strength: Some(-2.0),
+        })),
+    );
+    let rep_pbr = validate_scene(&bad_pbr, None, None);
+    assert_eq!(
+        rep_pbr
+            .findings
+            .iter()
+            .filter(|f| f.code == "dangling-asset")
+            .count(),
+        5
+    );
+    assert_eq!(
+        rep_pbr
+            .findings
+            .iter()
+            .filter(|f| f.code == "pbr-material-invalid")
+            .count(),
+        5
     );
 }

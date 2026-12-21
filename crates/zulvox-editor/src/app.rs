@@ -711,6 +711,16 @@ impl EditorApp {
             receive_shadow: true,
             shader: None,
             shader_params: std::collections::BTreeMap::new(),
+            albedo_map: None,
+            normal_map: None,
+            metallic_roughness_map: None,
+            emissive_map: None,
+            ao_map: None,
+            metallic: None,
+            roughness: None,
+            normal_scale: None,
+            emissive: None,
+            emissive_strength: None,
         }));
         let summary = format!("Added prop '{id}'");
         let res = if let (Some(rt), Some(client)) =
@@ -2030,6 +2040,45 @@ fn render_component_summary(ui: &mut Ui, comp: &Component) {
             let mut lines = vec![format!("asset: {}", m.asset)];
             if let Some(ref s) = m.shader {
                 lines.push(format!("shader: {s}"));
+            }
+            let mut maps = Vec::new();
+            if m.albedo_map.is_some() {
+                maps.push("albedo");
+            }
+            if m.normal_map.is_some() {
+                maps.push("normal");
+            }
+            if m.metallic_roughness_map.is_some() {
+                maps.push("mr");
+            }
+            if m.emissive_map.is_some() {
+                maps.push("emissive");
+            }
+            if m.ao_map.is_some() {
+                maps.push("ao");
+            }
+            if !maps.is_empty() {
+                lines.push(format!("maps: {}", maps.join(", ")));
+            }
+            if m.metallic.is_some() || m.roughness.is_some() || m.normal_scale.is_some() {
+                let mut pbr = Vec::new();
+                if let Some(met) = m.metallic {
+                    pbr.push(format!("M:{met:.2}"));
+                }
+                if let Some(rough) = m.roughness {
+                    pbr.push(format!("R:{rough:.2}"));
+                }
+                if let Some(ns) = m.normal_scale {
+                    pbr.push(format!("N:{ns:.2}"));
+                }
+                lines.push(format!("pbr: {}", pbr.join(" ")));
+            }
+            if m.emissive.is_some() || m.emissive_strength.is_some() {
+                lines.push(format!(
+                    "emissive: {} x{:.2}",
+                    m.emissive.as_deref().unwrap_or("#ffffff"),
+                    m.emissive_strength.unwrap_or(1.0)
+                ));
             }
             lines.push(format!(
                 "shadow cast/recv: {}/{}",

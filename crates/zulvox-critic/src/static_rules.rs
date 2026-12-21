@@ -229,6 +229,40 @@ pub fn validate_scene(
                     Some("/meta/environment/shadows/strength".to_string()),
                 );
             }
+            if !(1..=3).contains(&shadows.cascades) {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!("shadow cascades {} must be in 1..=3", shadows.cascades),
+                    None,
+                    Some("/meta/environment/shadows/cascades".to_string()),
+                );
+            }
+            if !shadows.cascade_lambda.is_finite() || !(0.0..=1.0).contains(&shadows.cascade_lambda)
+            {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow cascadeLambda {} must be finite and in 0.0..=1.0",
+                        shadows.cascade_lambda
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/cascadeLambda".to_string()),
+                );
+            }
+            if !shadows.max_distance.is_finite() || shadows.max_distance <= 0.0 {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow maxDistance {} must be finite and > 0",
+                        shadows.max_distance
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/maxDistance".to_string()),
+                );
+            }
         }
         if let Some(ref post_fx) = env.post_fx {
             if !post_fx.exposure.is_finite() || post_fx.exposure <= 0.0 {
@@ -310,6 +344,106 @@ pub fn validate_scene(
                     None,
                     Some("/meta/environment/postFx/chromaticAberration".to_string()),
                 );
+            }
+            if let Some(ref ssao) = post_fx.ssao {
+                if !ssao.radius.is_finite() || ssao.radius <= 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!("postFx ssao.radius {} must be finite and > 0", ssao.radius),
+                        None,
+                        Some("/meta/environment/postFx/ssao/radius".to_string()),
+                    );
+                }
+                if !ssao.bias.is_finite() || ssao.bias < 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!("postFx ssao.bias {} must be finite and >= 0", ssao.bias),
+                        None,
+                        Some("/meta/environment/postFx/ssao/bias".to_string()),
+                    );
+                }
+                if !ssao.intensity.is_finite() || ssao.intensity < 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx ssao.intensity {} must be finite and >= 0",
+                            ssao.intensity
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/ssao/intensity".to_string()),
+                    );
+                }
+                if !(8..=32).contains(&ssao.samples) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!("postFx ssao.samples {} must be in 8..=32", ssao.samples),
+                        None,
+                        Some("/meta/environment/postFx/ssao/samples".to_string()),
+                    );
+                }
+            }
+            if let Some(ref ssr) = post_fx.ssr {
+                if !(4..=128).contains(&ssr.max_steps) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!("postFx ssr.maxSteps {} must be in 4..=128", ssr.max_steps),
+                        None,
+                        Some("/meta/environment/postFx/ssr/maxSteps".to_string()),
+                    );
+                }
+                if !ssr.max_distance.is_finite() || ssr.max_distance <= 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx ssr.maxDistance {} must be finite and > 0",
+                            ssr.max_distance
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/ssr/maxDistance".to_string()),
+                    );
+                }
+                if !ssr.thickness.is_finite() || ssr.thickness <= 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx ssr.thickness {} must be finite and > 0",
+                            ssr.thickness
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/ssr/thickness".to_string()),
+                    );
+                }
+                if !ssr.max_roughness.is_finite() || !(0.0..=1.0).contains(&ssr.max_roughness) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx ssr.maxRoughness {} must be finite and in 0.0..=1.0",
+                            ssr.max_roughness
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/ssr/maxRoughness".to_string()),
+                    );
+                }
+                if !ssr.intensity.is_finite() || ssr.intensity < 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx ssr.intensity {} must be finite and >= 0",
+                            ssr.intensity
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/ssr/intensity".to_string()),
+                    );
+                }
             }
         }
     }
@@ -610,6 +744,80 @@ pub fn validate_scene(
                             mat,
                             eid,
                             &format!("/entities/{idx}/components/mesh/material"),
+                        );
+                    }
+                    for (field, map_opt) in [
+                        ("albedoMap", &mesh.albedo_map),
+                        ("normalMap", &mesh.normal_map),
+                        ("metallicRoughnessMap", &mesh.metallic_roughness_map),
+                        ("emissiveMap", &mesh.emissive_map),
+                        ("aoMap", &mesh.ao_map),
+                    ] {
+                        if let Some(key) = map_opt {
+                            check_asset_ref(
+                                &mut findings,
+                                doc,
+                                key,
+                                eid,
+                                &format!("/entities/{idx}/components/mesh/{field}"),
+                            );
+                        }
+                    }
+                    if let Some(metallic) = mesh.metallic
+                        && (!metallic.is_finite() || !(0.0..=1.0).contains(&metallic))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "pbr-material-invalid",
+                            format!("mesh metallic {metallic} must be finite and in 0.0..=1.0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/mesh/metallic")),
+                        );
+                    }
+                    if let Some(roughness) = mesh.roughness
+                        && (!roughness.is_finite() || !(0.0..=1.0).contains(&roughness))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "pbr-material-invalid",
+                            format!("mesh roughness {roughness} must be finite and in 0.0..=1.0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/mesh/roughness")),
+                        );
+                    }
+                    if let Some(normal_scale) = mesh.normal_scale
+                        && (!normal_scale.is_finite() || normal_scale < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "pbr-material-invalid",
+                            format!("mesh normalScale {normal_scale} must be finite and >= 0.0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/mesh/normalScale")),
+                        );
+                    }
+                    if let Some(ref emissive) = mesh.emissive
+                        && !is_valid_hex_color(emissive)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "pbr-material-invalid",
+                            format!("mesh emissive '{emissive}' is not a valid hex color"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/mesh/emissive")),
+                        );
+                    }
+                    if let Some(emissive_strength) = mesh.emissive_strength
+                        && (!emissive_strength.is_finite() || emissive_strength < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "pbr-material-invalid",
+                            format!(
+                                "mesh emissiveStrength {emissive_strength} must be finite and >= 0.0"
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/mesh/emissiveStrength")),
                         );
                     }
                     if let Some(ref shader_key) = mesh.shader {
