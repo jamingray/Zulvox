@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
-    AssetKind, BUILTIN_ASSETS, Component, LightKind, compose_custom_pbr_wgsl, pack_shader_params,
+    AssetKind, BUILTIN_ASSETS, Component, LightKind, PostFxConfig, SceneSpace, ShadowConfig,
+    compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -26,7 +27,9 @@ use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
+use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
+use crate::shadow::{ShadowDraw, ShadowResources, compute_light_view_proj};
 use crate::ui_pass::UiPass;
 
 const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -69,6 +72,9 @@ struct FrameUniforms {
     light_count_pad: [u32; 4],
     time_params: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
+    light_view_proj: [[f32; 4]; 4],
+    shadow_params: [f32; 4], // x=enabled(0/1), y=bias, z=normal_bias, w=texel_step*softness
+    shadow_extra: [f32; 4],  // x=strength, y=shadow_light_index, z=hdr_output(0/1), w=reserved
 }
 
 #[repr(C)]
@@ -77,13 +83,21 @@ struct DrawUniform {
     model: [[f32; 4]; 4],
     normal_mat: [[f32; 4]; 4],
     base_color: [f32; 4],
-    pbr_flags: [f32; 4], // x=metallic, y=roughness, z=unlit_2d, w=use_texture
-    entity_id_pad: [u32; 4],
+    pbr_flags: [f32; 4],     // x=metallic, y=roughness, z=unlit_2d, w=use_texture
+    entity_id_pad: [u32; 4], // x=entity_id, y=receive_shadow(0/1)
     custom_params: [[f32; 4]; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 672);
+const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 768);
 const _: () = assert!(std::mem::size_of::<DrawUniform>() == 240);
+
+struct FrameSetup {
+    uniforms: FrameUniforms,
+    shadow_active: bool,
+    shadow_cfg: ShadowConfig,
+    postfx_active: bool,
+    postfx_cfg: PostFxConfig,
+}
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -136,6 +150,7 @@ struct DrawItem {
     texture_key: String,
     custom_shader_key: Option<String>,
     is_alpha_2d: bool,
+    cast_shadow: bool,
     sort_key: (i32, i32, String),
 }
 
@@ -179,6 +194,8 @@ pub struct WgpuRenderer {
     skinned_meshes: BTreeMap<String, GpuSkinnedMesh>,
     vfx_mesh: Option<GpuDynamicMesh>,
     textures: BTreeMap<String, GpuTexture>,
+    shadow_resources: ShadowResources,
+    postfx: PostFxPass,
     ui_pass: UiPass,
     pub hovered_ui: Option<String>,
     pub pressed_ui: Option<String>,
@@ -267,9 +284,23 @@ impl WgpuRenderer {
             source: wgpu::ShaderSource::Wgsl(ID_DEPTH_SHADER_WGSL.into()),
         });
 
+        let shadow_resources = ShadowResources::new(
+            &device,
+            &frame_bgl,
+            &draws_bgl,
+            vertex_layout(),
+            ShadowConfig::default().resolution,
+        );
+        let postfx = PostFxPass::new(&device);
+
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pbr-layout"),
-            bind_group_layouts: &[Some(&frame_bgl), Some(&draws_bgl), Some(&tex_bgl)],
+            bind_group_layouts: &[
+                Some(&frame_bgl),
+                Some(&draws_bgl),
+                Some(&tex_bgl),
+                Some(&shadow_resources.shadow_bgl),
+            ],
             immediate_size: 0,
         });
         let id_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -397,6 +428,8 @@ impl WgpuRenderer {
             skinned_meshes: BTreeMap::new(),
             vfx_mesh: None,
             textures: BTreeMap::new(),
+            shadow_resources,
+            postfx,
             ui_pass,
             hovered_ui: None,
             pressed_ui: None,
@@ -410,6 +443,7 @@ impl WgpuRenderer {
             this.meshes.insert((*name).to_string(), gpu);
         }
         this.ensure_color_pipelines(OFFSCREEN_COLOR_FORMAT);
+        this.ensure_color_pipelines(HDR_COLOR_FORMAT);
         Ok(this)
     }
 
@@ -932,7 +966,7 @@ impl WgpuRenderer {
         true
     }
 
-    fn build_frame_uniforms(&self, world: &World, cam: &ResolvedCamera) -> FrameUniforms {
+    fn build_frame_setup(&self, world: &World, cam: &ResolvedCamera) -> FrameSetup {
         let env = world.scene.meta.environment.as_ref();
         let ambient_rgb = env
             .and_then(|e| e.ambient_color.as_deref())
@@ -944,8 +978,27 @@ impl WgpuRenderer {
             None => ([0.0, 0.0, 0.0, 1.0], 0.0),
         };
 
+        let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
+        let shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
+        let postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
+        let shadows_allowed = is_3d
+            && env
+                .and_then(|e| e.shadows.as_ref())
+                .map(|s| s.enabled)
+                .unwrap_or(true);
+        let postfx_active = if is_3d {
+            env.and_then(|e| e.post_fx.as_ref())
+                .map(|p| p.enabled)
+                .unwrap_or(true)
+        } else {
+            env.and_then(|e| e.post_fx.as_ref())
+                .is_some_and(|p| p.enabled)
+        };
+
+        let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         let mut light_count = 0usize;
+        let mut shadow_light: Option<(usize, Vec3)> = None;
         for ent in world.entities.values() {
             if !ent.alive || light_count >= MAX_LIGHTS {
                 continue;
@@ -957,12 +1010,34 @@ impl WgpuRenderer {
                     LightKind::Spot => 2.0,
                 };
                 let col = parse_hex_color_linear(&l.color);
-                // Directional light shines down and forward gently when rotation is identity.
+                // Directional light keeps the crisp angled default when rotation is identity.
                 let dir = if l.kind == LightKind::Directional {
-                    Vec3::new(-0.35, -0.85, -0.45).normalize()
+                    let q = Quat::from_xyzw(
+                        ent.transform.rotation[0],
+                        ent.transform.rotation[1],
+                        ent.transform.rotation[2],
+                        ent.transform.rotation[3],
+                    );
+                    let q = if q.length_squared() > 1e-6 {
+                        q.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                        (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
+                    } else {
+                        default_sun_dir
+                    }
                 } else {
                     Vec3::NEG_Y
                 };
+                if shadows_allowed
+                    && l.kind == LightKind::Directional
+                    && l.cast_shadow
+                    && shadow_light.is_none()
+                {
+                    shadow_light = Some((light_count, dir));
+                }
                 lights[light_count] = GpuLight {
                     pos_kind: [
                         ent.transform.position[0],
@@ -985,14 +1060,39 @@ impl WgpuRenderer {
         if light_count == 0 {
             lights[0] = GpuLight {
                 pos_kind: [0.0, 10.0, 0.0, 0.0],
-                dir_range: [-0.35, -0.85, -0.45, 100.0],
+                dir_range: [
+                    default_sun_dir.x,
+                    default_sun_dir.y,
+                    default_sun_dir.z,
+                    100.0,
+                ],
                 color_intensity: [1.0, 0.96, 0.9, 2.0],
                 spot_pad: [0.0; 4],
             };
             light_count = 1;
         }
 
-        FrameUniforms {
+        let (shadow_active, shadow_light_idx, light_view_proj, shadow_params, shadow_strength) =
+            if let Some((idx, dir)) = shadow_light {
+                let res = shadow_cfg.resolution.clamp(128, 4096);
+                let lvp = compute_light_view_proj(
+                    dir,
+                    Vec3::from_array(cam.basis.target),
+                    shadow_cfg.ortho_extent,
+                    res,
+                );
+                let params = [
+                    1.0,
+                    shadow_cfg.bias.max(0.0),
+                    shadow_cfg.normal_bias.max(0.0),
+                    (1.0 / res as f32) * shadow_cfg.softness.max(0.0),
+                ];
+                (true, idx, lvp, params, shadow_cfg.strength.clamp(0.0, 1.0))
+            } else {
+                (false, 0, Mat4::IDENTITY, [0.0, 0.0, 0.0, 1.0 / 2048.0], 0.0)
+            };
+
+        let uniforms = FrameUniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             camera_pos: [cam.basis.eye[0], cam.basis.eye[1], cam.basis.eye[2], 1.0],
             camera_fwd: [cam.forward.x, cam.forward.y, cam.forward.z, 0.0],
@@ -1006,6 +1106,21 @@ impl WgpuRenderer {
                 0.0,
             ],
             lights,
+            light_view_proj: light_view_proj.to_cols_array_2d(),
+            shadow_params,
+            shadow_extra: [
+                shadow_strength,
+                shadow_light_idx as f32,
+                if postfx_active { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        };
+        FrameSetup {
+            uniforms,
+            shadow_active,
+            shadow_cfg,
+            postfx_active,
+            postfx_cfg,
         }
     }
 
@@ -1083,13 +1198,14 @@ impl WgpuRenderer {
                                 normal_mat: normal_mat.to_cols_array_2d(),
                                 base_color,
                                 pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
-                                entity_id_pad: [pid, 0, 0, 0],
+                                entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
                                 custom_params,
                             },
                             buffer: DrawBuffer::Static(mesh_key),
                             texture_key: tex_key,
                             custom_shader_key,
                             is_alpha_2d: false,
+                            cast_shadow: mesh.cast_shadow,
                             sort_key: (0, 0, eid.clone()),
                         });
                     }
@@ -1109,13 +1225,14 @@ impl WgpuRenderer {
                                     normal_mat: normal_mat.to_cols_array_2d(),
                                     base_color,
                                     pbr_flags: [metallic, roughness, 0.0, 0.0],
-                                    entity_id_pad: [pid, 0, 0, 0],
+                                    entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
                                     custom_params,
                                 },
                                 buffer: DrawBuffer::Skinned(eid.clone()),
                                 texture_key: "__white".to_string(),
                                 custom_shader_key,
                                 is_alpha_2d: false,
+                                cast_shadow: mesh.cast_shadow,
                                 sort_key: (0, 0, eid.clone()),
                             });
                         }
@@ -1185,13 +1302,14 @@ impl WgpuRenderer {
                             normal_mat: normal_mat.to_cols_array_2d(),
                             base_color: [1.0, 1.0, 1.0, 1.0],
                             pbr_flags: [0.05, 0.85, 0.0, 0.0],
-                            entity_id_pad: [pid, 0, 0, 0],
+                            entity_id_pad: [pid, 1, 0, 0],
                             custom_params: [[0.0; 4]; 4],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
                         texture_key: "__white".to_string(),
                         custom_shader_key: None,
                         is_alpha_2d: false,
+                        cast_shadow: false,
                         sort_key: (-5, 0, eid.clone()),
                     });
                 }
@@ -1243,6 +1361,7 @@ impl WgpuRenderer {
                         texture_key: tex_key,
                         custom_shader_key: None,
                         is_alpha_2d: false,
+                        cast_shadow: false,
                         sort_key: (-10, 0, eid.clone()),
                     });
                 }
@@ -1297,6 +1416,7 @@ impl WgpuRenderer {
                     texture_key: tex_key,
                     custom_shader_key: None,
                     is_alpha_2d: true,
+                    cast_shadow: false,
                     sort_key: (sp.sort_layer, sp.order, eid.clone()),
                 });
             }
@@ -1316,6 +1436,7 @@ impl WgpuRenderer {
                 texture_key: "__white".to_string(),
                 custom_shader_key: None,
                 is_alpha_2d: true,
+                cast_shadow: false,
                 sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
             });
         }
@@ -1381,6 +1502,7 @@ impl WgpuRenderer {
         });
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
+        pass.set_bind_group(3, &self.shadow_resources.shadow_bg, &[]);
         #[derive(PartialEq, Eq)]
         enum ActivePipe<'a> {
             Opaque,
@@ -1494,6 +1616,7 @@ impl WgpuRenderer {
         pass.set_pipeline(&self.id_depth_pipeline);
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
+        pass.set_bind_group(3, &self.shadow_resources.shadow_bg, &[]);
         for (idx, item) in items.iter().enumerate() {
             let (vb, ib, index_count) = match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
@@ -1537,6 +1660,50 @@ impl WgpuRenderer {
         );
     }
 
+    fn encode_shadow_for_items(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        setup: &FrameSetup,
+        items: &[DrawItem],
+    ) {
+        if setup.shadow_active {
+            self.shadow_resources
+                .ensure_resolution(&self.device, setup.shadow_cfg.resolution);
+            let meshes = &self.meshes;
+            let skinned_meshes = &self.skinned_meshes;
+            let casters = items.iter().enumerate().filter_map(|(idx, item)| {
+                if !item.cast_shadow || item.is_alpha_2d {
+                    return None;
+                }
+                let (vb, ib, index_count) = match &item.buffer {
+                    DrawBuffer::Static(mesh_key) => {
+                        let gm = meshes.get(mesh_key)?;
+                        (&gm.vb, &gm.ib, gm.index_count)
+                    }
+                    DrawBuffer::Skinned(eid) => {
+                        let gs = skinned_meshes.get(eid)?;
+                        (&gs.vb, &gs.ib, gs.index_count)
+                    }
+                    DrawBuffer::Vfx => return None,
+                };
+                Some(ShadowDraw {
+                    draw_idx: idx as u32,
+                    vb,
+                    ib,
+                    index_count,
+                })
+            });
+            self.shadow_resources.encode_shadow_pass(
+                encoder,
+                &self.frame_bg,
+                &self.draws_bg,
+                casters,
+            );
+        } else {
+            self.shadow_resources.ensure_initialized(encoder);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_to_view_with_camera(
         &mut self,
@@ -1549,14 +1716,20 @@ impl WgpuRenderer {
         alpha: f32,
         override_cam: Option<&CameraOverride>,
     ) {
-        self.ensure_color_pipelines(format);
         let cam = resolve_camera(world, width, height, alpha, override_cam);
-        let frame_ubo = self.build_frame_uniforms(world, &cam);
+        let setup = self.build_frame_setup(world, &cam);
         self.queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+
+        let color_format = if setup.postfx_active {
+            HDR_COLOR_FORMAT
+        } else {
+            format
+        };
+        self.ensure_color_pipelines(color_format);
 
         let (items, _) = self.prepare_draws(world, alpha, &cam);
-        self.ensure_custom_pipelines(world, &items, format);
+        self.ensure_custom_pipelines(world, &items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1569,14 +1742,36 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-surface-encoder"),
             });
-        self.encode_color_pass(
-            &mut encoder,
-            color_view,
-            depth_view,
-            format,
-            Self::clear_color(world),
-            &items,
-        );
+        self.encode_shadow_for_items(&mut encoder, &setup, &items);
+        if setup.postfx_active {
+            self.postfx.ensure_targets(&self.device, width, height);
+            let targets = self.postfx.targets();
+            self.encode_color_pass(
+                &mut encoder,
+                &targets.hdr_color_view,
+                &targets.hdr_depth_view,
+                HDR_COLOR_FORMAT,
+                Self::clear_color(world),
+                &items,
+            );
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                color_view,
+                format,
+                &setup.postfx_cfg,
+            );
+        } else {
+            self.encode_color_pass(
+                &mut encoder,
+                color_view,
+                depth_view,
+                format,
+                Self::clear_color(world),
+                &items,
+            );
+        }
         self.ui_pass.encode(
             &self.device,
             &self.queue,
@@ -1700,12 +1895,19 @@ impl WgpuRenderer {
         let h = req.height.unwrap_or(360).clamp(16, 4096);
         let alpha = req.alpha.unwrap_or(1.0);
         let cam = resolve_camera(world, w, h, alpha, req.camera.as_ref());
-        let frame_ubo = self.build_frame_uniforms(world, &cam);
+        let setup = self.build_frame_setup(world, &cam);
         self.queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+
+        let color_format = if setup.postfx_active {
+            HDR_COLOR_FORMAT
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
+        self.ensure_color_pipelines(color_format);
 
         let (items, _) = self.prepare_draws(world, alpha, &cam);
-        self.ensure_custom_pipelines(world, &items, OFFSCREEN_COLOR_FORMAT);
+        self.ensure_custom_pipelines(world, &items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1735,14 +1937,36 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-offscreen-encoder"),
             });
-        self.encode_color_pass(
-            &mut encoder,
-            &color_view,
-            &depth_view,
-            OFFSCREEN_COLOR_FORMAT,
-            Self::clear_color(world),
-            &items,
-        );
+        self.encode_shadow_for_items(&mut encoder, &setup, &items);
+        if setup.postfx_active {
+            self.postfx.ensure_targets(&self.device, w, h);
+            let targets = self.postfx.targets();
+            self.encode_color_pass(
+                &mut encoder,
+                &targets.hdr_color_view,
+                &targets.hdr_depth_view,
+                HDR_COLOR_FORMAT,
+                Self::clear_color(world),
+                &items,
+            );
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &color_view,
+                OFFSCREEN_COLOR_FORMAT,
+                &setup.postfx_cfg,
+            );
+        } else {
+            self.encode_color_pass(
+                &mut encoder,
+                &color_view,
+                &depth_view,
+                OFFSCREEN_COLOR_FORMAT,
+                Self::clear_color(world),
+                &items,
+            );
+        }
         self.ui_pass.encode(
             &self.device,
             &self.queue,
@@ -1784,12 +2008,19 @@ impl WgpuRenderer {
         let h = req.height.unwrap_or(180).clamp(16, 1080);
         let alpha = req.alpha.unwrap_or(1.0);
         let cam = resolve_camera(world, w, h, alpha, req.camera.as_ref());
-        let frame_ubo = self.build_frame_uniforms(world, &cam);
+        let setup = self.build_frame_setup(world, &cam);
         self.queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+
+        let color_format = if setup.postfx_active {
+            HDR_COLOR_FORMAT
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
+        self.ensure_color_pipelines(color_format);
 
         let (items, id_to_entity) = self.prepare_draws(world, alpha, &cam);
-        self.ensure_custom_pipelines(world, &items, OFFSCREEN_COLOR_FORMAT);
+        self.ensure_custom_pipelines(world, &items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1835,14 +2066,36 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("inspect-color-enc"),
             });
-        self.encode_color_pass(
-            &mut enc_c,
-            &color_view,
-            &depth_view,
-            OFFSCREEN_COLOR_FORMAT,
-            Self::clear_color(world),
-            &items,
-        );
+        self.encode_shadow_for_items(&mut enc_c, &setup, &items);
+        if setup.postfx_active {
+            self.postfx.ensure_targets(&self.device, w, h);
+            let targets = self.postfx.targets();
+            self.encode_color_pass(
+                &mut enc_c,
+                &targets.hdr_color_view,
+                &targets.hdr_depth_view,
+                HDR_COLOR_FORMAT,
+                Self::clear_color(world),
+                &items,
+            );
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                &mut enc_c,
+                &color_view,
+                OFFSCREEN_COLOR_FORMAT,
+                &setup.postfx_cfg,
+            );
+        } else {
+            self.encode_color_pass(
+                &mut enc_c,
+                &color_view,
+                &depth_view,
+                OFFSCREEN_COLOR_FORMAT,
+                Self::clear_color(world),
+                &items,
+            );
+        }
         let buf_c = self.schedule_copy(&mut enc_c, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(enc_c, &buf_c, w, h, 4)?;
 
@@ -2117,7 +2370,7 @@ impl WgpuRenderer {
     }
 }
 
-fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,

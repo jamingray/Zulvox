@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v1.0.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v1.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -121,6 +121,14 @@ Zulvox `v1.0.0` freezes the `schemaVersion: 1` contract, Query API `v1.0.0`, and
 - **Streamable HTTP MCP:** Run `zulvox-mcp serve --http` for remote/multi-client Streamable HTTP transport alongside standard stdio MCP.
 - **Client installer:** Run `zulvox-mcp install` to configure MCP clients automatically.
 - **Asset generation hooks:** Opt-in `.zulvox/asset-gen.json` hooks default to disabled (`enabled: false`, `allowExternalCommands: false`). The safe built-in `procgen-local` provider remains available deterministically without invoking external commands; invoking disabled external hooks emits `asset-gen-disabled`.
+
+## v1.1.0 Real-Time Directional Shadows & HDR Post-FX
+
+Zulvox `v1.1.0` keeps `schemaVersion: 1` backwards-compatible while adding optional scene-level shadow mapping and HDR post-processing under `meta.environment`:
+
+- **`environment.shadows` (`ShadowConfig`):** Optional directional shadow map settings: `enabled` (default `true`), `resolution` (power-of-two `256..=4096`, default `2048`), `orthoExtent` (default `28.0`), `bias` (default `0.0018`), `normalBias` (default `0.035`), `softness` (default `1.25`), `strength` (`0.0..=1.0`, default `0.85`). Invalid values emit `shadow-config-invalid`.
+- **`environment.postFx` (`PostFxConfig`):** Optional linear HDR post-FX pipeline: `enabled` (default `true`), `exposure` (`> 0`, default `1.05`), `bloom` (`BloomConfig`: `enabled`, `threshold` default `1.0`, `knee` default `0.5`, `intensity` default `0.38`, `radius` default `1.5`), `vignette` (`0.0..=1.0`, default `0.18`), `saturation` (`0.0..=3.0`, default `1.04`), `contrast` (`0.2..=3.0`, default `1.0`), `chromaticAberration` (`0.0..=0.05`, default `0.0`). When `enabled` is `true` and `bloom` is omitted, the renderer applies `BloomConfig::default()`. Invalid values emit `postfx-config-invalid`.
+- **Custom WGSL shaders:** `FrameUniforms` extends to 768 bytes with `light_view_proj`, `shadow_params`, and `shadow_extra`, plus `@group(3)` depth/comparison-sampler bindings and uniform-control-flow 3x3 PCF `sample_shadow_pcf`. Fragment output returns linear HDR when `shadow_extra.z > 0.5` or ACES-tonemapped sRGB-ready RGB otherwise.
 
 ## Scene Components
 
@@ -422,7 +430,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (47)
+### Error (49)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -471,6 +479,8 @@ Example:
 - `export-preflight-failed`: Project failed static validation, UI check, or TypeScript build gate during standalone export preflight. Fix: Run `zulvox validate`, `zulvox ui-check`, and `zulvox build --require-tsc` to resolve all reported errors before exporting.
 - `export-pak-corrupted`: Embedded or sidecar `.zpak` archive failed SHA-256 integrity verification. Fix: Re-export the standalone build with `zulvox export` so the `.zpak` payload and footer checksum match.
 - `asset-gen-disabled`: External asset-generation hook invoked while hooks or external commands are disabled in `.zulvox/asset-gen.json`. Fix: Enable `enabled` and `allowExternalCommands` in `.zulvox/asset-gen.json` for trusted providers, or use the safe built-in `procgen-local` fallback.
+- `shadow-config-invalid`: An `environment.shadows` configuration has an invalid `resolution`, `orthoExtent`, `bias`, `normalBias`, `softness`, or `strength`. Fix: Use a power-of-two `resolution` in `256..=4096`, finite `orthoExtent > 0`, non-negative finite `bias`/`normalBias`/`softness`, and `strength` in `0.0..=1.0`.
+- `postfx-config-invalid`: An `environment.postFx` configuration (or nested `bloom` settings) contains non-finite or out-of-range values. Fix: Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.
 
 ### Warning (8)
 

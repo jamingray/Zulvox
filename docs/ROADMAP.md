@@ -14,7 +14,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M7** | `v0.7.0` | Done | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
 | **M8** | `v0.8.0` | Done | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
 | **M9** | `v1.0.0` | Done | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
-| **Post-1.0** | `v1.1+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (virtual geo, shadows, post-FX, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
+| **v1.1** | `v1.1.0` | Done | Real-time directional PCF shadow maps (`2048×2048`), HDR `Rgba16Float` selective bloom, exposure, ACES, contrast/saturation, vignette |
+| **Post-1.1** | `v1.2+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (SSAO/SSR, virtual geo, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
 
 ## Checkpoint Exit Gates
 
@@ -125,13 +126,20 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] Exact M2–M6 regression digests preserved (`key-door-3d`: `5b9b443d...`, `key-door-2d`: `a826dca5...`, `tilemap-2d`: `f7690764...`, `platformer-hud-2d`: `e85a4094...`).
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**167/167 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds (`zulvox`, `zulvox-mcp`, `zulvox-player`), and `docgen` idempotency pass; tag `v1.0.0`.
 
+### Post-1.0 Release `v1.1.0` — Real-Time Directional Shadows & HDR Post-FX
+- [x] Additive `v1.1.0` contract (`schemaVersion: 1`): optional `ShadowConfig`, `BloomConfig`, `PostFxConfig` on `EnvironmentConfig`; `shadow-config-invalid` & `postfx-config-invalid` rules + critic checks; 768-byte `FrameUniforms` + `@group(3)` uniform-control-flow 3×3 PCF shader wrapper (all 4 built-in templates pass `naga 31.0.1`); generated `docs/contract/v1.1.0-freeze.json` (`sha256: 8c51da3a...7af39`, 57 rules).
+- [x] `zulvox-render`: `shadow.rs` (texel-snapped RH `[0, 1]` `Depth32Float` directional shadows for static + rigged skinned meshes) and `postfx.rs` (`Rgba16Float` HDR color, 4-tap soft-knee bloom extract, 5-tap downsample, separable 9-tap Gaussian H/V blur, exposure, ACES tonemap, contrast/saturation grading, radial vignette, optional chromatic aberration); `UiPass` runs post-composite for crisp un-bloomed HUD; 2D defaults un-bloomed; **16/16** `zulvox-render` DX12 GPU tests pass.
+- [x] Tuned `games/citadel-of-sparks-3d` with `shadows` & `postFx` (8/8 golden `StateDigest` checks exact across M2–M6 benchmarks & both flagship games).
+- [x] Approved `1280×720` screenshots (`0 B` stderr): `v1_1-citadel-shadows-bloom.png` (`312,470` B), `v1_1-editor-citadel-shadows.png` (`324,180` B), `v1_1-neon-courier-2d.png` (`150,733` B); DX12 window smoke tests clean (`0 B` stdout/`0 B` stderr).
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**175/175 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds, and `docgen` idempotency pass; tag `v1.1.0`.
+
 ## Known Limitations & Post-1.0 Backlog
 
-Tracked explicitly from `v0.8.0`/`v1.0.0` evaluation so future releases can prioritize them cleanly:
+Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0` evaluation so future releases can prioritize them cleanly:
 
 ### Rendering & GPU
-- Forward PBR renderer currently supports up to **8 lights**, hemisphere ambient, fog, ACES tonemapping, and sandboxed `*.shader.wgsl` surface shaders.
-- **Not yet implemented:** real-time shadow maps, deferred rendering, bloom/post-processing stack, SSR/SSAO, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
+- Forward PBR renderer supports up to **8 lights**, hemisphere ambient, fog, **real-time directional 3×3 PCF shadow maps** (`v1.1.0`), **HDR `Rgba16Float` selective bloom / exposure / ACES / contrast / saturation / vignette / chromatic aberration** (`v1.1.0`), and sandboxed `*.shader.wgsl` surface shaders.
+- **Not yet implemented:** point/spot shadows, cascaded shadow maps (CSM), deferred rendering, SSAO/SSR, depth-of-field / motion blur, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
 - **Web/WASM renderer parity:** `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player rather than full WebGPU/WebGL2 PBR shader parity with native `zulvox-player`.
 
 ### Supervisor Editor (`zulvox-editor`)

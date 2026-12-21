@@ -5,8 +5,10 @@
 
 pub mod camera;
 pub mod geometry;
+pub mod postfx;
 pub mod renderer;
 pub mod shaders;
+pub mod shadow;
 pub mod ui_pass;
 pub mod window;
 

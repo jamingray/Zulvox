@@ -33,7 +33,7 @@ async fn streamable_http_full_lifecycle() {
     let health: Value = health_resp.json().await.expect("health json");
     assert_eq!(health["ok"], true);
     assert_eq!(health["server"], "zulvox-mcp");
-    assert_eq!(health["version"], "1.0.0");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(health["transport"], "streamable-http");
     assert_eq!(health["protocolVersion"], "2025-03-26");
     assert_eq!(health["mcpEndpoint"], "/mcp");

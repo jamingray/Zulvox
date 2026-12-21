@@ -23,7 +23,31 @@
                                      "fog":  {
                                                  "color":  "#2f4e78",
                                                  "density":  0.011
-                                             }
+                                             },
+                                     "shadows":  {
+                                                     "enabled":  true,
+                                                     "resolution":  2048,
+                                                     "orthoExtent":  26.0,
+                                                     "bias":  0.0018,
+                                                     "normalBias":  0.035,
+                                                     "softness":  1.4,
+                                                     "strength":  0.78
+                                                 },
+                                     "postFx":  {
+                                                    "enabled":  true,
+                                                    "exposure":  1.08,
+                                                    "bloom":  {
+                                                                  "enabled":  true,
+                                                                  "threshold":  0.92,
+                                                                  "knee":  0.45,
+                                                                  "intensity":  0.42,
+                                                                  "radius":  1.6
+                                                              },
+                                                    "vignette":  0.16,
+                                                    "saturation":  1.06,
+                                                    "contrast":  1.0,
+                                                    "chromaticAberration":  0.0
+                                                }
                                  },
                  "strings":  {
                                  "goal.spire":  "Ignite the Spire Beacon",
@@ -996,7 +1020,7 @@
                                                          },
                                             "mesh":  {
                                                          "asset":  "crystal_mesh",
-                                                         "castShadow":  false,
+                                                         "castShadow":  true,
                                                          "color":  "#fbbf24",
                                                          "receiveShadow":  false,
                                                          "shader":  "spark_core_shader",
@@ -1153,7 +1177,7 @@
                                                      },
                                             "mesh":  {
                                                          "asset":  "crystal_mesh",
-                                                         "castShadow":  false,
+                                                         "castShadow":  true,
                                                          "color":  "#38bdf8",
                                                          "receiveShadow":  false,
                                                          "shader":  "spark_core_shader",
