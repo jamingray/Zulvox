@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.4.0");
+    assert_eq!(snap_a.contract_version, "1.5.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -862,7 +862,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 60);
+    assert_eq!(all_rules().len(), 62);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1013,7 +1013,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 60);
+    assert_eq!(all_rules().len(), 62);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1174,7 +1174,7 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.4.0");
-    assert_eq!(all_rules().len(), 60);
+    assert_eq!(all_rules().len(), 62);
 
     let docs = render_for_ai_markdown();
     for needle in [
@@ -1188,5 +1188,202 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
         "environment.ocean",
     ] {
         assert!(docs.contains(needle), "missing '{needle}' in explain docs");
+    }
+}
+
+#[test]
+fn v15_graphics_settings_dxr_config_and_rules() {
+    use zulvox_contract::{
+        DxrConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, LowLatencyMode,
+        PresentMode, RayTracingMode, RuleSeverity, SettingsDocument, ShadowQuality, UpscalerMode,
+        UpscalerQuality, all_rules, find_rule,
+    };
+
+    // Enum defaults and upscaler quality scale factors.
+    assert_eq!(
+        GraphicsQualityPreset::default(),
+        GraphicsQualityPreset::High
+    );
+    assert_eq!(UpscalerMode::default(), UpscalerMode::Off);
+    assert_eq!(UpscalerQuality::default(), UpscalerQuality::Quality);
+    assert_eq!(LowLatencyMode::default(), LowLatencyMode::Off);
+    assert_eq!(RayTracingMode::default(), RayTracingMode::Off);
+    assert_eq!(ShadowQuality::default(), ShadowQuality::High);
+    assert_eq!(UpscalerQuality::Performance.scale(), 0.50);
+    assert_eq!(UpscalerQuality::Balanced.scale(), 0.58);
+    assert_eq!(UpscalerQuality::Quality.scale(), 0.67);
+    assert_eq!(UpscalerQuality::UltraQuality.scale(), 0.77);
+    assert_eq!(UpscalerQuality::Native.scale(), 1.00);
+
+    // Preset definitions and effective_render_scale.
+    let low = GraphicsSettings::from_preset(GraphicsQualityPreset::Low);
+    assert_eq!(low.upscaler, UpscalerMode::Off);
+    assert_eq!(low.render_scale, 0.75);
+    assert_eq!(low.effective_render_scale(), 0.75);
+    assert_eq!(low.ray_tracing, RayTracingMode::Off);
+    assert_eq!(low.shadow_quality, ShadowQuality::Low);
+    assert!(!low.ssao && !low.ssr && !low.bloom && !low.volumetric_clouds && !low.ocean);
+    assert!(!low.dof && !low.motion_blur && !low.frame_gen);
+    assert_eq!(low.low_latency, LowLatencyMode::Off);
+    assert_eq!(low.present_mode, PresentMode::Mailbox);
+
+    let med = GraphicsSettings::from_preset(GraphicsQualityPreset::Medium);
+    assert_eq!(med.upscaler, UpscalerMode::Off);
+    assert_eq!(med.render_scale, 1.0);
+    assert_eq!(med.shadow_quality, ShadowQuality::Medium);
+    assert!(med.ssao && !med.ssr && med.bloom && !med.volumetric_clouds && med.ocean);
+    assert!(!med.dof && !med.motion_blur && !med.frame_gen);
+    assert_eq!(med.low_latency, LowLatencyMode::On);
+
+    let high = GraphicsSettings::from_preset(GraphicsQualityPreset::High);
+    assert_eq!(GraphicsSettings::default(), high);
+    assert_eq!(high.upscaler, UpscalerMode::Tsr);
+    assert_eq!(high.upscaler_quality, UpscalerQuality::Quality);
+    assert_eq!(high.effective_render_scale(), 0.67);
+    assert_eq!(high.ray_tracing, RayTracingMode::Off);
+    assert_eq!(high.shadow_quality, ShadowQuality::High);
+    assert!(high.ssao && high.ssr && high.bloom && high.volumetric_clouds && high.ocean);
+    assert!(high.dof && !high.motion_blur && !high.frame_gen);
+    assert_eq!(high.low_latency, LowLatencyMode::On);
+
+    let ultra = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
+    assert_eq!(ultra.upscaler, UpscalerMode::Off);
+    assert_eq!(ultra.upscaler_quality, UpscalerQuality::Native);
+    assert_eq!(ultra.effective_render_scale(), 1.0);
+    assert_eq!(ultra.ray_tracing, RayTracingMode::RtxLighting);
+    assert_eq!(ultra.shadow_quality, ShadowQuality::Ultra);
+    assert!(ultra.ssao && ultra.ssr && ultra.bloom && ultra.volumetric_clouds && ultra.ocean);
+    assert!(ultra.dof && ultra.motion_blur && !ultra.frame_gen);
+    assert_eq!(ultra.low_latency, LowLatencyMode::Boost);
+
+    let custom = GraphicsSettings::from_preset(GraphicsQualityPreset::Custom);
+    assert_eq!(custom.quality_preset, GraphicsQualityPreset::Custom);
+    assert_eq!(custom.upscaler, high.upscaler);
+    assert_eq!(custom.upscaler_quality, high.upscaler_quality);
+    assert_eq!(custom.shadow_quality, high.shadow_quality);
+
+    // Clamping when upscaler is Off, and upscaler_quality scale when enabled.
+    let mut scale_test = GraphicsSettings::from_preset(GraphicsQualityPreset::Custom);
+    scale_test.upscaler = UpscalerMode::Off;
+    scale_test.render_scale = 0.2;
+    assert_eq!(scale_test.effective_render_scale(), 0.5);
+    scale_test.render_scale = 1.5;
+    assert_eq!(scale_test.effective_render_scale(), 1.0);
+    scale_test.upscaler = UpscalerMode::Dlss;
+    scale_test.upscaler_quality = UpscalerQuality::Performance;
+    assert_eq!(scale_test.effective_render_scale(), 0.50);
+
+    // SettingsDocument round-trip without graphics (legacy compat) and with graphics.
+    let legacy_settings_json = r#"{
+        "schemaVersion": 1,
+        "audioMaster": 0.8,
+        "audioMuted": false,
+        "presentMode": "mailbox",
+        "width": 1280,
+        "height": 720,
+        "locale": "en"
+    }"#;
+    let parsed_legacy: SettingsDocument =
+        serde_json::from_str(legacy_settings_json).expect("legacy settings parse");
+    assert_eq!(parsed_legacy.graphics, None);
+    let encoded_legacy = serde_json::to_string(&parsed_legacy).expect("serialize legacy");
+    assert!(!encoded_legacy.contains("\"graphics\""));
+
+    let mut with_gfx = SettingsDocument::default();
+    assert_eq!(with_gfx.graphics, None);
+    with_gfx.graphics = Some(ultra.clone());
+    let encoded_gfx = serde_json::to_string_pretty(&with_gfx).expect("serialize with graphics");
+    let decoded_gfx: SettingsDocument =
+        serde_json::from_str(&encoded_gfx).expect("deserialize with graphics");
+    assert_eq!(decoded_gfx, with_gfx);
+
+    // GraphicsCapabilities camelCase round-trip.
+    let caps = GraphicsCapabilities {
+        adapter: "Test GPU".to_string(),
+        backend: "dx12".to_string(),
+        vendor_id: 0x10de,
+        vendor_name: "NVIDIA".to_string(),
+        is_nvidia: true,
+        dxr_inline_rt: true,
+        streamline_interposer: false,
+        dlss_sr_available: false,
+        dlss_rr_available: false,
+        dlss_fg_available: false,
+        reflex_sdk_available: false,
+        active_upscaler: "tsr".to_string(),
+        active_ray_tracing: "rtx_lighting".to_string(),
+        active_low_latency: "on".to_string(),
+        active_frame_gen: "off".to_string(),
+        notes: vec!["DXR 1.1 ready".to_string()],
+    };
+    let caps_json = serde_json::to_string(&caps).expect("serialize caps");
+    assert!(caps_json.contains("\"dxrInlineRt\":true"));
+    assert_eq!(
+        serde_json::from_str::<GraphicsCapabilities>(&caps_json).expect("deserialize caps"),
+        caps
+    );
+
+    // DxrConfig defaults, partial JSON, legacy scene compat, and unknown field rejection.
+    let dxr = DxrConfig::default();
+    assert!(dxr.enabled);
+    assert_eq!(dxr.mode, RayTracingMode::RtxLighting);
+    assert!(dxr.shadows && dxr.reflections && dxr.gi && dxr.denoise);
+    assert_eq!(dxr.gi_rays_per_pixel, 2);
+    assert_eq!(dxr.gi_intensity, 1.0);
+    assert_eq!(dxr.reflection_max_roughness, 0.55);
+    assert_eq!(dxr.reflection_intensity, 1.0);
+    assert_eq!(dxr.max_distance, 60.0);
+    assert_eq!(dxr.path_trace_bounces, 2);
+
+    let v14_scene = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Legacy V14", "space": "3d", "environment": {} },
+        "entities": []
+    }"#;
+    let parsed_v14 = parse_scene_json(v14_scene).expect("v1.4 scene parses");
+    assert_eq!(parsed_v14.meta.environment.as_ref().unwrap().dxr, None);
+    assert!(!parsed_v14.to_canonical_json().unwrap().contains("\"dxr\""));
+
+    let partial_dxr = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "DXR Partial",
+            "space": "3d",
+            "environment": { "dxr": { "mode": "path_tracing", "pathTraceBounces": 4 } }
+        },
+        "entities": []
+    }"#;
+    let parsed_dxr = parse_scene_json(partial_dxr).expect("partial dxr parses");
+    let d = parsed_dxr
+        .meta
+        .environment
+        .as_ref()
+        .unwrap()
+        .dxr
+        .as_ref()
+        .unwrap();
+    assert!(d.enabled);
+    assert_eq!(d.mode, RayTracingMode::PathTracing);
+    assert_eq!(d.path_trace_bounces, 4);
+    assert_eq!(d.gi_rays_per_pixel, 2);
+    assert_eq!(d.max_distance, 60.0);
+    assert_eq!(
+        parse_scene_json(&parsed_dxr.to_canonical_json().unwrap()).unwrap(),
+        parsed_dxr
+    );
+
+    let bad_dxr = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad DXR", "space": "3d", "environment": { "dxr": { "extra": 1 } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(bad_dxr).is_err());
+
+    // 62-rule freeze check with v1.5.0 rules.
+    assert_eq!(all_rules().len(), 62);
+    for code in ["dxr-config-invalid", "graphics-settings-invalid"] {
+        let meta = find_rule(code).expect(code);
+        assert_eq!(meta.severity, RuleSeverity::Error);
+        assert_eq!(meta.since, "1.5.0");
     }
 }

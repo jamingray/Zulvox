@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use zulvox_contract::{
-    AssetKind, Component, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
-    RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, StringsCatalog, find_rule,
-    is_builtin_asset, parse_prefab_json,
+    AssetKind, Component, GraphicsSettings, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE,
+    PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace,
+    StringsCatalog, find_rule, is_builtin_asset, parse_prefab_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -911,6 +911,84 @@ pub fn validate_scene(
                     ),
                     None,
                     Some("/meta/environment/ocean/absorption".to_string()),
+                );
+            }
+        }
+        if let Some(ref dxr) = env.dxr {
+            if !(1..=8).contains(&dxr.gi_rays_per_pixel) {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr giRaysPerPixel {} must be in 1..=8",
+                        dxr.gi_rays_per_pixel
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/giRaysPerPixel".to_string()),
+                );
+            }
+            if !dxr.gi_intensity.is_finite() || !(0.0..=4.0).contains(&dxr.gi_intensity) {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr giIntensity {} must be finite and in 0.0..=4.0",
+                        dxr.gi_intensity
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/giIntensity".to_string()),
+                );
+            }
+            if !dxr.reflection_max_roughness.is_finite()
+                || !(0.0..=1.0).contains(&dxr.reflection_max_roughness)
+            {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr reflectionMaxRoughness {} must be finite and in 0.0..=1.0",
+                        dxr.reflection_max_roughness
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/reflectionMaxRoughness".to_string()),
+                );
+            }
+            if !dxr.reflection_intensity.is_finite()
+                || !(0.0..=2.0).contains(&dxr.reflection_intensity)
+            {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr reflectionIntensity {} must be finite and in 0.0..=2.0",
+                        dxr.reflection_intensity
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/reflectionIntensity".to_string()),
+                );
+            }
+            if !dxr.max_distance.is_finite() || !(1.0..=500.0).contains(&dxr.max_distance) {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr maxDistance {} must be finite and in 1.0..=500.0",
+                        dxr.max_distance
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/maxDistance".to_string()),
+                );
+            }
+            if !(1..=4).contains(&dxr.path_trace_bounces) {
+                push_finding(
+                    &mut findings,
+                    "dxr-config-invalid",
+                    format!(
+                        "dxr pathTraceBounces {} must be in 1..=4",
+                        dxr.path_trace_bounces
+                    ),
+                    None,
+                    Some("/meta/environment/dxr/pathTraceBounces".to_string()),
                 );
             }
         }
@@ -2323,6 +2401,24 @@ fn validate_prefab_file(
     }
     visiting.pop();
     checked.insert(norm);
+}
+
+/// Validates live/persistent [`GraphicsSettings`] against v1.5.0 bounds.
+pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationReport {
+    let mut findings = Vec::new();
+    if !settings.render_scale.is_finite() || !(0.5..=1.0).contains(&settings.render_scale) {
+        push_finding(
+            &mut findings,
+            "graphics-settings-invalid",
+            format!(
+                "renderScale {} must be finite and in 0.5..=1.0",
+                settings.render_scale
+            ),
+            None,
+            Some("/renderScale".to_string()),
+        );
+    }
+    ValidationReport::from_findings(findings)
 }
 
 fn check_localized_strings(out: &mut Vec<Finding>, doc: &SceneDocument, project_root: &Path) {

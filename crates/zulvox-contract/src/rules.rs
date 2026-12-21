@@ -441,6 +441,20 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use valid bounds: `deferred.maxLights` in `8..=64`; `virtualGeometry.clusterSize` in `16..=256`, `lodBias` in `-4.0..=4.0`, `errorThresholdPx` in `0.25..=16.0`; `gi.intensity` in `0.0..=4.0`, `maxDistance` in `1.0..=64.0`, `raysPerPixel` in `1..=16`, `bounces` in `1..=4`, power-of-two `voxelResolution` in `16..=64`; `clouds.coverage` in `0.0..=1.0`, `density` in `0.0..=4.0`, `altitude` in `10.0..=2000.0`, `thickness` in `5.0..=1000.0`, `windSpeed` in `-100.0..=100.0`, finite non-zero `windDir`, `steps` in `8..=64`, `sunScattering` in `0.0..=2.0`; finite `ocean.waterLevel`, `extent` in `10.0..=2000.0`, `waveAmplitude` in `0.0..=8.0`, `waveFrequency` in `0.02..=4.0`, `choppiness` in `0.0..=1.5`, `windSpeed` in `0.0..=20.0`, valid hex `deepColor`/`shallowColor`, `foamStrength` in `0.0..=2.0`, `absorption` in `0.01..=4.0`.",
         since: "1.4.0",
     },
+    RuleMeta {
+        code: "dxr-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `environment.dxr` hardware ray-tracing configuration contains non-finite or out-of-range values.",
+        remediation: "Use `giRaysPerPixel` in `1..=8`, finite `giIntensity` in `0.0..=4.0`, finite `reflectionMaxRoughness` in `0.0..=1.0`, finite `reflectionIntensity` in `0.0..=2.0`, finite `maxDistance` in `1.0..=500.0`, and `pathTraceBounces` in `1..=4`.",
+        since: "1.5.0",
+    },
+    RuleMeta {
+        code: "graphics-settings-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `GraphicsSettings` configuration specifies a non-finite or out-of-range `renderScale`.",
+        remediation: "Use a finite `renderScale` in `0.5..=1.0`.",
+        since: "1.5.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

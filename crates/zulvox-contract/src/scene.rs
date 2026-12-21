@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::components::Component;
 use crate::manifest::{InputMapConfig, ProjectManifest};
+use crate::persistence::RayTracingMode;
 use crate::ui::UiDocument;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -306,6 +307,82 @@ fn default_ocean_foam_strength() -> f32 {
 
 fn default_ocean_absorption() -> f32 {
     0.38
+}
+
+fn default_dxr_mode() -> RayTracingMode {
+    RayTracingMode::RtxLighting
+}
+
+fn default_dxr_gi_rays_per_pixel() -> u32 {
+    2
+}
+
+fn default_dxr_gi_intensity() -> f32 {
+    1.0
+}
+
+fn default_dxr_reflection_max_roughness() -> f32 {
+    0.55
+}
+
+fn default_dxr_reflection_intensity() -> f32 {
+    1.0
+}
+
+fn default_dxr_max_distance() -> f32 {
+    60.0
+}
+
+fn default_dxr_path_trace_bounces() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DxrConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dxr_mode")]
+    pub mode: RayTracingMode,
+    #[serde(default = "default_true")]
+    pub shadows: bool,
+    #[serde(default = "default_true")]
+    pub reflections: bool,
+    #[serde(default = "default_true")]
+    pub gi: bool,
+    #[serde(default = "default_dxr_gi_rays_per_pixel")]
+    pub gi_rays_per_pixel: u32,
+    #[serde(default = "default_dxr_gi_intensity")]
+    pub gi_intensity: f32,
+    #[serde(default = "default_dxr_reflection_max_roughness")]
+    pub reflection_max_roughness: f32,
+    #[serde(default = "default_dxr_reflection_intensity")]
+    pub reflection_intensity: f32,
+    #[serde(default = "default_dxr_max_distance")]
+    pub max_distance: f32,
+    #[serde(default = "default_true")]
+    pub denoise: bool,
+    #[serde(default = "default_dxr_path_trace_bounces")]
+    pub path_trace_bounces: u32,
+}
+
+impl Default for DxrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: default_dxr_mode(),
+            shadows: true,
+            reflections: true,
+            gi: true,
+            gi_rays_per_pixel: default_dxr_gi_rays_per_pixel(),
+            gi_intensity: default_dxr_gi_intensity(),
+            reflection_max_roughness: default_dxr_reflection_max_roughness(),
+            reflection_intensity: default_dxr_reflection_intensity(),
+            max_distance: default_dxr_max_distance(),
+            denoise: true,
+            path_trace_bounces: default_dxr_path_trace_bounces(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -760,6 +837,8 @@ pub struct EnvironmentConfig {
     pub clouds: Option<VolumetricCloudsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocean: Option<OceanConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dxr: Option<DxrConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

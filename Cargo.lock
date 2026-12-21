@@ -6185,6 +6185,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zulvox-contract",
+ "zulvox-critic",
  "zulvox-profiler",
  "zulvox-sim",
  "zulvox-ui",

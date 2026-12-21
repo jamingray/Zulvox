@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zulvox_contract::{ProjectManifest, RuleSeverity};
 
 pub use shader_critic::{ShaderCheckReport, validate_wgsl_source};
-pub use static_rules::{validate_prefab, validate_scene};
+pub use static_rules::{validate_graphics_settings, validate_prefab, validate_scene};
 pub use ui_critic::{validate_scene_ui, validate_ui};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

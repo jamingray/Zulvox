@@ -354,6 +354,7 @@ fn settings_default_clamp_and_reload() {
         width: 1920,
         height: 1080,
         locale: "es".to_string(),
+        graphics: None,
         custom,
     };
 

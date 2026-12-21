@@ -621,3 +621,276 @@ async fn profile_routes_summary_why_trace_and_diff() {
     server.trigger_shutdown();
     server.wait().await;
 }
+
+#[tokio::test]
+async fn graphics_capabilities_and_settings_routes() {
+    use std::sync::Mutex as StdMutex;
+    use zulvox_contract::{
+        GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, UpscalerMode,
+    };
+    use zulvox_query::{
+        InspectReport, InspectRequest, RenderBackend, RenderFrameRequest, RenderedFrame,
+    };
+
+    struct MockRenderBackend {
+        settings: StdMutex<Option<GraphicsSettings>>,
+    }
+
+    impl MockRenderBackend {
+        fn caps_for(settings: Option<&GraphicsSettings>) -> GraphicsCapabilities {
+            let active = settings.cloned().unwrap_or_default();
+            GraphicsCapabilities {
+                adapter: "Mock RTX".to_string(),
+                backend: "dx12".to_string(),
+                vendor_id: 0x10de,
+                vendor_name: "NVIDIA".to_string(),
+                is_nvidia: true,
+                dxr_inline_rt: true,
+                streamline_interposer: false,
+                dlss_sr_available: false,
+                dlss_rr_available: false,
+                dlss_fg_available: false,
+                reflex_sdk_available: false,
+                active_upscaler: serde_json::to_value(active.upscaler)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                active_ray_tracing: serde_json::to_value(active.ray_tracing)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                active_low_latency: serde_json::to_value(active.low_latency)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                active_frame_gen: if active.frame_gen { "on" } else { "off" }.to_string(),
+                notes: vec!["mock".to_string()],
+            }
+        }
+    }
+
+    impl RenderBackend for MockRenderBackend {
+        fn render_png(
+            &self,
+            _world: &World,
+            _req: &RenderFrameRequest,
+        ) -> Result<RenderedFrame, String> {
+            Err("unused".to_string())
+        }
+
+        fn inspect(&self, _world: &World, _req: &InspectRequest) -> Result<InspectReport, String> {
+            Err("unused".to_string())
+        }
+
+        fn adapter_info(&self) -> (String, String) {
+            ("Mock RTX".to_string(), "dx12".to_string())
+        }
+
+        fn graphics_capabilities(&self) -> Option<GraphicsCapabilities> {
+            let guard = self.settings.lock().unwrap();
+            Some(Self::caps_for(guard.as_ref()))
+        }
+
+        fn graphics_settings(&self) -> Option<GraphicsSettings> {
+            self.settings.lock().unwrap().clone()
+        }
+
+        fn set_graphics_settings(
+            &self,
+            settings: Option<GraphicsSettings>,
+        ) -> Result<GraphicsCapabilities, String> {
+            let mut guard = self.settings.lock().unwrap();
+            *guard = settings;
+            Ok(Self::caps_for(guard.as_ref()))
+        }
+    }
+
+    let client = reqwest::Client::new();
+
+    // Headless worker returns 501 no_renderer for all 3 graphics endpoints.
+    let scene_h = generate_template(ProjectTemplate::ThreeDStarter, "GfxHeadless").scene;
+    let world_h = Arc::new(Mutex::new(World::from_scene(scene_h, None, 1)));
+    let mut cfg_h = QueryServerConfig::test_worker("ses_gfx_headless".to_string(), 0);
+    cfg_h.print_ready_line = false;
+    let srv_h = start_query_server(world_h, cfg_h)
+        .await
+        .expect("start headless");
+    let hs_h = srv_h.handshake.clone();
+    assert_eq!(
+        client
+            .get(format!("{}/graphics/capabilities", hs_h.http_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        501
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/graphics/settings", hs_h.http_url))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        501
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/graphics/settings", hs_h.http_url))
+            .header("x-zulvox-session", &hs_h.session_id)
+            .header("x-zulvox-nonce", &hs_h.nonce)
+            .json(&json!({ "preset": "low" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        501
+    );
+    srv_h.trigger_shutdown();
+    srv_h.wait().await;
+
+    // Renderer-backed worker serves capabilities and accepts preset, custom, invalid, and reset.
+    let scene = generate_template(ProjectTemplate::ThreeDStarter, "GfxMock").scene;
+    let world = Arc::new(Mutex::new(World::from_scene(scene, None, 5)));
+    let mut cfg = QueryServerConfig::test_worker("ses_gfx_mock".to_string(), 0);
+    cfg.print_ready_line = false;
+    cfg.renderer = Some(Arc::new(MockRenderBackend {
+        settings: StdMutex::new(None),
+    }));
+    let server = start_query_server(world, cfg).await.expect("start server");
+    let hs = server.handshake.clone();
+
+    let index: serde_json::Value = client
+        .get(format!("{}/", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoints: Vec<&str> = index["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "GET /graphics/capabilities",
+        "GET /graphics/settings",
+        "POST /graphics/settings",
+    ] {
+        assert!(
+            endpoints.contains(&expected),
+            "missing {expected} in index: {endpoints:?}"
+        );
+    }
+
+    let caps: GraphicsCapabilities = client
+        .get(format!("{}/graphics/capabilities", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps.adapter, "Mock RTX");
+    assert!(caps.dxr_inline_rt);
+    assert_eq!(caps.active_upscaler, "tsr");
+
+    let initial: serde_json::Value = client
+        .get(format!("{}/graphics/settings", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial["override"].is_null());
+    assert_eq!(initial["capabilities"]["adapter"], "Mock RTX");
+
+    // Preset update ("ultra").
+    let r_preset: serde_json::Value = client
+        .post(format!("{}/graphics/settings", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "preset": "ultra" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_preset["ok"], true);
+    assert_eq!(r_preset["settings"]["qualityPreset"], "ultra");
+    assert_eq!(r_preset["capabilities"]["activeRayTracing"], "rtx_lighting");
+    assert_eq!(r_preset["capabilities"]["activeLowLatency"], "boost");
+
+    // Valid custom settings.
+    let mut custom = GraphicsSettings::from_preset(GraphicsQualityPreset::Custom);
+    custom.upscaler = UpscalerMode::Off;
+    custom.render_scale = 0.85;
+    let r_custom = client
+        .post(format!("{}/graphics/settings", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&custom)
+        .send()
+        .await
+        .unwrap();
+    assert!(r_custom.status().is_success());
+    let custom_val: serde_json::Value = r_custom.json().await.unwrap();
+    assert_eq!(custom_val["ok"], true);
+    assert!((custom_val["settings"]["renderScale"].as_f64().unwrap() - 0.85).abs() < 1e-6);
+    assert_eq!(custom_val["capabilities"]["activeUpscaler"], "off");
+
+    // Invalid renderScale -> 400.
+    let mut bad = custom.clone();
+    bad.render_scale = 0.25;
+    let r_bad = client
+        .post(format!("{}/graphics/settings", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&bad)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status().as_u16(), 400);
+    let bad_val: serde_json::Value = r_bad.json().await.unwrap();
+    assert_eq!(bad_val["error"]["code"], "graphics-settings-invalid");
+
+    // GET reflects current override.
+    let current: serde_json::Value = client
+        .get(format!("{}/graphics/settings", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["override"]["qualityPreset"], "custom");
+    assert!((current["override"]["renderScale"].as_f64().unwrap() - 0.85).abs() < 1e-6);
+
+    // Reset clears override.
+    let r_reset: serde_json::Value = client
+        .post(format!("{}/graphics/settings", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "reset": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_reset["ok"], true);
+    assert!(r_reset["settings"].is_null());
+
+    server.trigger_shutdown();
+    server.wait().await;
+}

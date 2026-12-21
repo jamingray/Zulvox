@@ -18,7 +18,12 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **v1.2** | `v1.2.0` | Done | Unified 11-layer shadow array (3-cascade CSM + 2 spot + 6-face point cubemap), MRT HDR SSAO/SSR, standalone external 5-map PBR textures, `pbr-shadows-gallery-3d` |
 | **v1.3** | `v1.3.0` | Done | Pure-Rust IBL environment cubemaps (4 HDR presets + `.hdr`/`.png`/`.jpg` equirect), live skybox, DoF (Vogel-disk HDR bokeh), camera-velocity Motion Blur, `ibl-chrome-atelier-3d` |
 | **v1.4** | `v1.4.0` | Done | **HD Renderer Tier:** Deferred 64-light PBR (`20 B/sample` G-Buffer), Virtual Geometry meshlets + LOD, 3D voxel RT GI, Volumetric Perlin-Worley Clouds, 6-wave Gerstner Ocean, `hd-coastal-sanctuary-3d` |
-| **Post-1.4** | `v1.5+` | Deferred | Rollback networked multiplayer & split-screen, hardware DXR ray tracing, WebGPU web parity, rich editor inspectors, compressed audio (`.ogg`/`.mp3`), `.obj`/`.fbx`/`.blend` import, macOS/mobile |
+| **v1.5** | `v1.5.0` | In Progress | Hardware DXR 1.1 Inline Ray Tracing (Shadows, Reflections, RTX Indirect Lighting & Path Tracing Preview), Live In-Game Graphics Settings Menu (`Low`/`Medium`/`High`/`Ultra`/`Custom`), Built-in Temporal Upscaler (`TSR`), Low-Latency Frame Pacer & Optional NVIDIA Streamline/NGX Runtime Probe |
+| **v1.6** | `v1.6.0` | Planned | Full Progressive Hardware DXR Path Tracer (multi-bounce MIS + NEE + Russian Roulette + Disney GGX/dielectric glass + A-Trous SVGF spatio-temporal denoiser) & Native NVIDIA Streamline 2.x SDK Bridge (`--features nvidia-streamline`, `slDLSSSetOptions`, `slDLSSDSetOptions`, `slReflexSetMarker`/`slReflexSleep`, `slDLSSGSetOptions` + `docs/NVIDIA_STREAMLINE.md`) |
+| **v1.7** | `v1.7.0` | Planned | Rich Supervisor Editor Upgrade (component editors for lights/PBR/shadows/IBL/HD/DXR/graphics presets, prefab/asset browser with drag-drop, embedded script & shader editor) |
+| **v1.8** | `v1.8.0` | Planned | External Assets & Audio Completeness (`.ogg`/`.mp3` compressed audio decoding, `KHR_materials_emissive_strength` glTF flag, `.obj`/`.fbx`/`.blend` import bridge) |
+| **v1.9** | `v1.9.0` | Planned | Rollback Networked Multiplayer & Local Split-Screen (deterministic lockstep/rollback built on `WorldSnapshot` + `StateDigest` + `InputLog`, multi-viewport split-screen) |
+| **v2.0** | `v2.0.0` | Planned | WebGPU/WebGL2 Web Export Parity & macOS (Metal) / Mobile Pipelines (PBR WebGPU browser player, macOS Metal & Android/iOS export targets, code signing helpers) |
 
 ## Checkpoint Exit Gates
 
@@ -159,21 +164,28 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 
 ## Known Limitations & Post-1.0 Backlog
 
-Tracked explicitly from `v0.8.0`–`v1.4.0` evaluation so future releases can prioritize them cleanly:
+Tracked explicitly from `v0.8.0`–`v1.4.0` evaluation and mapped onto the `v1.5.0`–`v2.0.0` release roadmap:
 
-### Rendering & GPU
-- Supports **Standard Forward PBR** (up to 8 lights) AND the opt-in **HD Renderer Tier** (`v1.4.0`, `render.profile: "hd"`): **3-target `20 B/sample` Deferred 64-Light PBR** (with hybrid forward overlay for custom WGSL shaders, skybox, clouds, ocean, VFX, sprites), **Virtual Geometry** (Morton-sorted meshlet clusters, 3-level LOD, Gribb-Hartmann frustum culling), **RT GI** (cached 3D `Rgba16Float` radiance voxel field, multi-bounce propagation, half-res GPU hemisphere raymarcher + 5×5 bilateral denoiser), **Volumetric Clouds** (3D Perlin-Worley FBM raymarch, 4-step sun shadow march, HG silver lining), **6-Wave Gerstner Ocean** (Beer-Lambert absorption, underwater refraction, shoreline/crest foam, Fresnel IBL, CSM shadows), **11-layer `Depth32Float` shadow array** (CSM + spot + point cubemap), **split-sum IBL cubemaps + live skybox**, **HDR MRT SSAO / full-res sign-crossing SSR / Vogel-disk DoF / camera-velocity Motion Blur / bloom / ACES**, and **5-map standalone PBR textures**.
-- **Not yet implemented:** hardware DXR/inline ray-traced reflections & GI (current RT GI is software GPU voxel raymarching for full `wgpu 31` portability) and GPU-driven indirect mesh-shader culling (current cluster culling runs on CPU).
-- **Web/WASM renderer parity:** `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player rather than full WebGPU/WebGL2 PBR shader parity with native `zulvox-player`.
+### `v1.5.0` (In Progress) — Hardware DXR 1.1 Inline RT, Live Graphics Settings, TSR & Streamline Probe
+- **Current baseline (`v1.4.0`):** Supports **Standard Forward PBR** (up to 8 lights) and the opt-in **HD Renderer Tier** (`render.profile: "hd"`): **3-target `20 B/sample` Deferred 64-Light PBR**, **Virtual Geometry** (Morton-sorted meshlet clusters, 3-level LOD, Gribb-Hartmann frustum culling), **RT GI** (cached 3D `Rgba16Float` radiance voxel field, multi-bounce propagation, half-res GPU hemisphere raymarcher + 5×5 bilateral denoiser), **Volumetric Clouds**, **6-Wave Gerstner Ocean**, **11-layer `Depth32Float` shadow array**, **split-sum IBL cubemaps + live skybox**, **HDR MRT SSAO / SSR / Vogel-disk DoF / Motion Blur / bloom / ACES**, and **5-map standalone PBR textures**.
+- **In progress for `v1.5.0`:** Hardware DXR 1.1 Inline Ray Tracing (Shadows, Reflections, RTX Indirect Lighting & Path Tracing Preview), live in-game Graphics Settings Menu (`Low`/`Medium`/`High`/`Ultra`/`Custom`), built-in Temporal Upscaler (`TSR`), low-latency frame pacer, and optional NVIDIA Streamline/NGX runtime capability probing.
 
-### Supervisor Editor (`zulvox-editor`)
-- Intentionally scoped as a **Supervisor Editor** (live viewport, hierarchy, transform gizmos/snap, Add Prop/Delete, Play/Pause/Step, Validate, Playtest, Activity & Diff, one-click Revert, Presence & Notes, Diagnostics).
-- **Not yet implemented:** full in-editor inspectors/editors for arbitrary component fields, visual node/shader graphs, embedded script editor, timeline/animation curve editor, and prefab asset browser/drag-drop.
+### `v1.6.0` (Planned) — Progressive DXR Path Tracer & Native NVIDIA Streamline 2.x Bridge
+- Full progressive hardware DXR path tracer (multi-bounce MIS + NEE + Russian Roulette + Disney GGX/dielectric glass + A-Trous SVGF spatio-temporal denoiser).
+- Native NVIDIA Streamline 2.x SDK bridge (`--features nvidia-streamline`, `slDLSSSetOptions`, `slDLSSDSetOptions`, `slReflexSetMarker`/`slReflexSleep`, `slDLSSGSetOptions` + `docs/NVIDIA_STREAMLINE.md`).
+- GPU-driven indirect mesh-shader culling remains a future optimization beyond current CPU cluster culling.
 
-### External Asset Formats & Audio
-- Currently imports **glTF 2.0 (`.glb`/`.gltf`)** static & rigged skeletal meshes (embedded base-color/normal/metallic-roughness/emissive/occlusion), **`.png`/`.jpeg`** textures/sprites/tilesets (including standalone external `albedoMap`/`normalMap`/`metallicRoughnessMap`/`emissiveMap`/`aoMap` slots on `MeshComponent`), **`.wav`** (PCM16/float32) audio, and **`*.shader.wgsl`** shaders.
-- **Not yet implemented:** direct `.fbx`, `.obj`, or `.blend` import, `KHR_materials_emissive_strength` glTF extension flag, and compressed `.mp3`/`.ogg` audio decoding.
+### `v1.7.0` (Planned) — Rich Supervisor Editor Upgrade
+- **Current baseline:** Scoped as a **Supervisor Editor** (live viewport, hierarchy, transform gizmos/snap, Add Prop/Delete, Play/Pause/Step, Validate, Playtest, Activity & Diff, one-click Revert, Presence & Notes, Diagnostics).
+- **Planned for `v1.7.0`:** Component editors for lights/PBR/shadows/IBL/HD/DXR/graphics presets, prefab/asset browser with drag-drop, and embedded script & shader editor.
 
-### Platforms, Distribution & Networking
-- Windows DX12 native executables (`zulvox-player.exe`, `zulvox-editor.exe`, exported `<game>.exe`) are fully verified; native Linux ELF embedding requires an offline/online Linux Rust toolchain cache (`build-linux.sh` / `Dockerfile.linux` provided for portable bundles).
-- **Not yet implemented:** macOS (Metal) & mobile (Android/iOS) export pipelines, code signing/notarization helpers, local split-screen, and networked rollback multiplayer (core sim snapshot/digest architecture is already rollback-ready).
+### `v1.8.0` (Planned) — External Assets & Audio Completeness
+- **Current baseline:** Imports **glTF 2.0 (`.glb`/`.gltf`)** static & rigged skeletal meshes, **`.png`/`.jpeg`** textures/sprites/tilesets (including standalone 5-map PBR slots), **`.wav`** (PCM16/float32) audio, and **`*.shader.wgsl`** shaders.
+- **Planned for `v1.8.0`:** `.ogg`/`.mp3` compressed audio decoding, `KHR_materials_emissive_strength` glTF flag, and `.obj`/`.fbx`/`.blend` import bridge.
+
+### `v1.9.0` (Planned) — Rollback Networked Multiplayer & Local Split-Screen
+- Deterministic lockstep/rollback networking built on `WorldSnapshot` + `StateDigest` + `InputLog`, plus multi-viewport local split-screen.
+
+### `v2.0.0` (Planned) — WebGPU/WebGL2 Web Export Parity & macOS (Metal) / Mobile Pipelines
+- **Current baseline:** Windows DX12 native executables (`zulvox-player.exe`, `zulvox-editor.exe`, exported `<game>.exe`) are fully verified; native Linux ELF embedding requires a Linux Rust toolchain cache (`build-linux.sh` / `Dockerfile.linux` provided for portable bundles); `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player.
+- **Planned for `v2.0.0`:** Full PBR WebGPU/WebGL2 browser player parity, macOS (Metal) & Android/iOS export targets, and code signing/notarization helpers.

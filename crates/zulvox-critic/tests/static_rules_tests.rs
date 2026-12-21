@@ -1406,3 +1406,117 @@ fn v14_hd_render_config_invalid_rules_positive_and_negative() {
     });
     assert!(validate_scene(&wind_inf, None, None).has_code("hd-render-config-invalid"));
 }
+
+#[test]
+fn v15_dxr_config_and_graphics_settings_rules_positive_and_negative() {
+    use zulvox_contract::{DxrConfig, GraphicsQualityPreset, GraphicsSettings};
+    use zulvox_critic::validate_graphics_settings;
+
+    // Valid default and boundary DXR configs.
+    let mut ok_scene = base_3d();
+    ok_scene.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig::default());
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid default dxr failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("dxr-config-invalid"));
+
+    let mut lo_scene = base_3d();
+    lo_scene.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        gi_rays_per_pixel: 1,
+        gi_intensity: 0.0,
+        reflection_max_roughness: 0.0,
+        reflection_intensity: 0.0,
+        max_distance: 1.0,
+        path_trace_bounces: 1,
+        ..DxrConfig::default()
+    });
+    assert!(validate_scene(&lo_scene, None, None).ok);
+
+    let mut hi_scene = base_3d();
+    hi_scene.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        gi_rays_per_pixel: 8,
+        gi_intensity: 4.0,
+        reflection_max_roughness: 1.0,
+        reflection_intensity: 2.0,
+        max_distance: 500.0,
+        path_trace_bounces: 4,
+        ..DxrConfig::default()
+    });
+    assert!(validate_scene(&hi_scene, None, None).ok);
+
+    // Invalid DXR values (all 6 fields out of range / non-finite).
+    let mut bad_lo = base_3d();
+    bad_lo.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        gi_rays_per_pixel: 0,
+        gi_intensity: -0.1,
+        reflection_max_roughness: f32::NAN,
+        reflection_intensity: -0.1,
+        max_distance: 0.5,
+        path_trace_bounces: 0,
+        ..DxrConfig::default()
+    });
+    let rep_lo = validate_scene(&bad_lo, None, None);
+    assert!(!rep_lo.ok);
+    assert_eq!(
+        rep_lo
+            .findings
+            .iter()
+            .filter(|f| f.code == "dxr-config-invalid")
+            .count(),
+        6
+    );
+
+    let mut bad_hi = base_3d();
+    bad_hi.meta.environment.as_mut().unwrap().dxr = Some(DxrConfig {
+        gi_rays_per_pixel: 9,
+        gi_intensity: 4.1,
+        reflection_max_roughness: 1.1,
+        reflection_intensity: f32::INFINITY,
+        max_distance: 500.1,
+        path_trace_bounces: 5,
+        ..DxrConfig::default()
+    });
+    let rep_hi = validate_scene(&bad_hi, None, None);
+    assert!(!rep_hi.ok);
+    assert_eq!(
+        rep_hi
+            .findings
+            .iter()
+            .filter(|f| f.code == "dxr-config-invalid")
+            .count(),
+        6
+    );
+
+    // Graphics settings positive & negative validation.
+    for preset in [
+        GraphicsQualityPreset::Low,
+        GraphicsQualityPreset::Medium,
+        GraphicsQualityPreset::High,
+        GraphicsQualityPreset::Ultra,
+        GraphicsQualityPreset::Custom,
+    ] {
+        let gs = GraphicsSettings::from_preset(preset);
+        let rep = validate_graphics_settings(&gs);
+        assert!(
+            rep.ok,
+            "preset {preset:?} failed validation: {:?}",
+            rep.findings
+        );
+    }
+    let mut edge_ok = GraphicsSettings {
+        render_scale: 0.5,
+        ..GraphicsSettings::default()
+    };
+    assert!(validate_graphics_settings(&edge_ok).ok);
+    edge_ok.render_scale = 1.0;
+    assert!(validate_graphics_settings(&edge_ok).ok);
+
+    for bad_scale in [0.49, 1.01, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let gs = GraphicsSettings {
+            render_scale: bad_scale,
+            ..GraphicsSettings::default()
+        };
+        let rep = validate_graphics_settings(&gs);
+        assert!(!rep.ok, "expected error for render_scale={bad_scale}");
+        assert!(rep.has_code("graphics-settings-invalid"));
+    }
+}

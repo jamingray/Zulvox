@@ -68,7 +68,236 @@ fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Persistent user settings (audio, display, locale, and custom keys).
+fn default_render_scale() -> f32 {
+    1.0
+}
+
+/// Overall graphics quality preset for live rendering controls (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsQualityPreset {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+    Custom,
+}
+
+/// Temporal or AI upscaling mode (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpscalerMode {
+    #[default]
+    Off,
+    Tsr,
+    Dlss,
+}
+
+/// Upscaler input resolution preset (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpscalerQuality {
+    Performance,
+    Balanced,
+    #[default]
+    Quality,
+    UltraQuality,
+    Native,
+}
+
+impl UpscalerQuality {
+    /// Returns the internal render resolution scale factor for this upscaler preset.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Performance => 0.50,
+            Self::Balanced => 0.58,
+            Self::Quality => 0.67,
+            Self::UltraQuality => 0.77,
+            Self::Native => 1.00,
+        }
+    }
+}
+
+/// Frame pacing / low-latency mode (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LowLatencyMode {
+    #[default]
+    Off,
+    On,
+    Boost,
+}
+
+/// Hardware or preview ray tracing mode (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RayTracingMode {
+    #[default]
+    Off,
+    Shadows,
+    Reflections,
+    RtxLighting,
+    PathTracing,
+}
+
+/// Shadow map quality tier (v1.5.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowQuality {
+    Off,
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+/// Persistent and live-configurable graphics settings (v1.5.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GraphicsSettings {
+    pub quality_preset: GraphicsQualityPreset,
+    pub upscaler: UpscalerMode,
+    pub upscaler_quality: UpscalerQuality,
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
+    pub ray_tracing: RayTracingMode,
+    pub shadow_quality: ShadowQuality,
+    pub ssao: bool,
+    pub ssr: bool,
+    pub bloom: bool,
+    pub volumetric_clouds: bool,
+    pub ocean: bool,
+    pub dof: bool,
+    pub motion_blur: bool,
+    pub low_latency: LowLatencyMode,
+    pub frame_gen: bool,
+    pub present_mode: PresentMode,
+}
+
+impl Default for GraphicsSettings {
+    fn default() -> Self {
+        Self::from_preset(GraphicsQualityPreset::High)
+    }
+}
+
+impl GraphicsSettings {
+    /// Builds canonical settings for the requested [`GraphicsQualityPreset`].
+    pub fn from_preset(preset: GraphicsQualityPreset) -> Self {
+        match preset {
+            GraphicsQualityPreset::Low => Self {
+                quality_preset: GraphicsQualityPreset::Low,
+                upscaler: UpscalerMode::Off,
+                upscaler_quality: UpscalerQuality::Quality,
+                render_scale: 0.75,
+                ray_tracing: RayTracingMode::Off,
+                shadow_quality: ShadowQuality::Low,
+                ssao: false,
+                ssr: false,
+                bloom: false,
+                volumetric_clouds: false,
+                ocean: false,
+                dof: false,
+                motion_blur: false,
+                low_latency: LowLatencyMode::Off,
+                frame_gen: false,
+                present_mode: PresentMode::Mailbox,
+            },
+            GraphicsQualityPreset::Medium => Self {
+                quality_preset: GraphicsQualityPreset::Medium,
+                upscaler: UpscalerMode::Off,
+                upscaler_quality: UpscalerQuality::Quality,
+                render_scale: 1.0,
+                ray_tracing: RayTracingMode::Off,
+                shadow_quality: ShadowQuality::Medium,
+                ssao: true,
+                ssr: false,
+                bloom: true,
+                volumetric_clouds: false,
+                ocean: true,
+                dof: false,
+                motion_blur: false,
+                low_latency: LowLatencyMode::On,
+                frame_gen: false,
+                present_mode: PresentMode::Mailbox,
+            },
+            GraphicsQualityPreset::High => Self {
+                quality_preset: GraphicsQualityPreset::High,
+                upscaler: UpscalerMode::Tsr,
+                upscaler_quality: UpscalerQuality::Quality,
+                render_scale: 1.0,
+                ray_tracing: RayTracingMode::Off,
+                shadow_quality: ShadowQuality::High,
+                ssao: true,
+                ssr: true,
+                bloom: true,
+                volumetric_clouds: true,
+                ocean: true,
+                dof: true,
+                motion_blur: false,
+                low_latency: LowLatencyMode::On,
+                frame_gen: false,
+                present_mode: PresentMode::Mailbox,
+            },
+            GraphicsQualityPreset::Ultra => Self {
+                quality_preset: GraphicsQualityPreset::Ultra,
+                upscaler: UpscalerMode::Off,
+                upscaler_quality: UpscalerQuality::Native,
+                render_scale: 1.0,
+                ray_tracing: RayTracingMode::RtxLighting,
+                shadow_quality: ShadowQuality::Ultra,
+                ssao: true,
+                ssr: true,
+                bloom: true,
+                volumetric_clouds: true,
+                ocean: true,
+                dof: true,
+                motion_blur: true,
+                low_latency: LowLatencyMode::Boost,
+                frame_gen: false,
+                present_mode: PresentMode::Mailbox,
+            },
+            GraphicsQualityPreset::Custom => Self {
+                quality_preset: GraphicsQualityPreset::Custom,
+                ..Self::from_preset(GraphicsQualityPreset::High)
+            },
+        }
+    }
+
+    /// Returns the effective internal render scale after applying the active upscaler mode.
+    pub fn effective_render_scale(&self) -> f32 {
+        if self.upscaler == UpscalerMode::Off {
+            self.render_scale.clamp(0.5, 1.0)
+        } else {
+            self.upscaler_quality.scale()
+        }
+    }
+}
+
+/// Reported GPU adapter, DXR, Streamline/NGX, and active graphics feature capabilities (v1.5.0).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphicsCapabilities {
+    pub adapter: String,
+    pub backend: String,
+    pub vendor_id: u32,
+    pub vendor_name: String,
+    pub is_nvidia: bool,
+    pub dxr_inline_rt: bool,
+    pub streamline_interposer: bool,
+    pub dlss_sr_available: bool,
+    pub dlss_rr_available: bool,
+    pub dlss_fg_available: bool,
+    pub reflex_sdk_available: bool,
+    pub active_upscaler: String,
+    pub active_ray_tracing: String,
+    pub active_low_latency: String,
+    pub active_frame_gen: String,
+    pub notes: Vec<String>,
+}
+
+/// Persistent user settings (audio, display, graphics, locale, and custom keys).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsDocument {
@@ -81,6 +310,8 @@ pub struct SettingsDocument {
     pub width: u32,
     pub height: u32,
     pub locale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<GraphicsSettings>,
     #[serde(default)]
     pub custom: BTreeMap<String, serde_json::Value>,
 }
@@ -96,6 +327,7 @@ impl Default for SettingsDocument {
             width: 1280,
             height: 720,
             locale: "en".to_string(),
+            graphics: None,
             custom: BTreeMap::new(),
         }
     }

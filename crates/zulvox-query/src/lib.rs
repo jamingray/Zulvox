@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, watch};
-use zulvox_contract::{Component, QUERY_API_VERSION, SceneDocument, UiNodeKind};
+use zulvox_contract::{
+    Component, GraphicsQualityPreset, GraphicsSettings, QUERY_API_VERSION, SceneDocument,
+    UiNodeKind,
+};
 use zulvox_profiler::{DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, diff_profiles};
 use zulvox_sim::{InputCommand, World, WorldSnapshot};
 
@@ -275,6 +278,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/cameras", get(get_cameras))
         .route("/camera/project", get(get_camera_project))
         .route("/camera/ray", get(get_camera_ray))
+        .route("/graphics/capabilities", get(get_graphics_capabilities))
+        .route(
+            "/graphics/settings",
+            get(get_graphics_settings).post(post_graphics_settings),
+        )
         .route("/digest", get(get_digest))
         .route("/entities", get(get_entities))
         .route("/entity/{id}", get(get_entity))
@@ -408,6 +416,9 @@ async fn get_index() -> Json<Value> {
             "GET /cameras",
             "GET /camera/project",
             "GET /camera/ray",
+            "GET /graphics/capabilities",
+            "GET /graphics/settings",
+            "POST /graphics/settings",
             "GET /digest",
             "GET /entities",
             "GET /entity/{id}",
@@ -720,6 +731,141 @@ async fn get_camera_ray(
         "width": width,
         "height": height,
     }))
+}
+
+async fn get_graphics_capabilities(State(state): State<AppState>) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    let Some(caps) = renderer.graphics_capabilities() else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This renderer backend does not expose graphics capabilities.",
+        );
+    };
+    Json(caps).into_response()
+}
+
+async fn get_graphics_settings(State(state): State<AppState>) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    let Some(caps) = renderer.graphics_capabilities() else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This renderer backend does not expose graphics settings.",
+        );
+    };
+    Json(json!({
+        "override": renderer.graphics_settings(),
+        "capabilities": caps,
+    }))
+    .into_response()
+}
+
+async fn post_graphics_settings(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    if renderer.graphics_capabilities().is_none() {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This renderer backend does not expose graphics settings.",
+        );
+    }
+
+    let next_settings = if let Some(obj) = body.as_object() {
+        if obj.contains_key("reset") {
+            if obj.len() != 1 || obj.get("reset").and_then(Value::as_bool) != Some(true) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "expected `{ \"reset\": true }`",
+                );
+            }
+            None
+        } else if obj.contains_key("preset") {
+            if obj.len() != 1 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "expected `{ \"preset\": \"low\"|\"medium\"|\"high\"|\"ultra\"|\"custom\" }`",
+                );
+            }
+            let preset: GraphicsQualityPreset = match serde_json::from_value(obj["preset"].clone())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("invalid graphics preset: {e}"),
+                    );
+                }
+            };
+            Some(GraphicsSettings::from_preset(preset))
+        } else {
+            let gs: GraphicsSettings = match serde_json::from_value(body) {
+                Ok(g) => g,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("invalid graphics settings payload: {e}"),
+                    );
+                }
+            };
+            let report = zulvox_critic::validate_graphics_settings(&gs);
+            if !report.ok {
+                let msg = report
+                    .findings
+                    .iter()
+                    .map(|f| f.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return json_error(StatusCode::BAD_REQUEST, "graphics-settings-invalid", msg);
+            }
+            Some(gs)
+        }
+    } else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "expected a JSON object for graphics settings",
+        );
+    };
+
+    match renderer.set_graphics_settings(next_settings.clone()) {
+        Ok(caps) => Json(json!({
+            "ok": true,
+            "settings": next_settings,
+            "capabilities": caps,
+        }))
+        .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "graphics_settings_failed",
+            e,
+        ),
+    }
 }
 
 async fn get_digest(State(state): State<AppState>) -> Json<Value> {

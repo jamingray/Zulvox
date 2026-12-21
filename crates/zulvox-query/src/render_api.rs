@@ -4,7 +4,9 @@
 //! allowing `zulvox-render` to plug into served workers via `RenderBackend`.
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{CameraKind, CameraProjection, Component};
+use zulvox_contract::{
+    CameraKind, CameraProjection, Component, GraphicsCapabilities, GraphicsSettings,
+};
 use zulvox_sim::World;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +141,21 @@ pub trait RenderBackend: Send + Sync {
     fn render_png(&self, world: &World, req: &RenderFrameRequest) -> Result<RenderedFrame, String>;
     fn inspect(&self, world: &World, req: &InspectRequest) -> Result<InspectReport, String>;
     fn adapter_info(&self) -> (String, String);
+
+    fn graphics_capabilities(&self) -> Option<GraphicsCapabilities> {
+        None
+    }
+
+    fn graphics_settings(&self) -> Option<GraphicsSettings> {
+        None
+    }
+
+    fn set_graphics_settings(
+        &self,
+        _settings: Option<GraphicsSettings>,
+    ) -> Result<GraphicsCapabilities, String> {
+        Err("graphics settings unsupported by this backend".to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
