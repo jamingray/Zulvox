@@ -12,8 +12,8 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{BUILTIN_ASSETS, Component, LightKind};
 use zulvox_query::{
-    FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend, RenderFrameRequest,
-    RenderedFrame, ToneStats, VisibleEntityMetrics,
+    CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
+    RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
 };
 use zulvox_sim::World;
 
@@ -131,7 +131,7 @@ struct DrawItem {
     sort_key: (i32, i32, String),
 }
 
-pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
+pub fn create_wgpu_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
@@ -405,6 +405,14 @@ impl WgpuRenderer {
 
     pub fn adapter_info(&self) -> (String, String) {
         (self.adapter_name.clone(), self.backend_name.clone())
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     fn ensure_color_pipelines(&mut self, format: wgpu::TextureFormat) {
@@ -1320,8 +1328,32 @@ impl WgpuRenderer {
         height: u32,
         alpha: f32,
     ) {
+        self.render_to_view_with_camera(
+            world,
+            surface_view,
+            depth_view,
+            format,
+            width,
+            height,
+            alpha,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view_with_camera(
+        &mut self,
+        world: &World,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+        override_cam: Option<&CameraOverride>,
+    ) {
         self.ensure_color_pipelines(format);
-        let cam = resolve_camera(world, width, height, alpha, None);
+        let cam = resolve_camera(world, width, height, alpha, override_cam);
         let frame_ubo = self.build_frame_uniforms(world, &cam);
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
@@ -1341,7 +1373,7 @@ impl WgpuRenderer {
             });
         self.encode_color_pass(
             &mut encoder,
-            surface_view,
+            color_view,
             depth_view,
             format,
             Self::clear_color(world),
@@ -1351,7 +1383,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &mut encoder,
-            surface_view,
+            color_view,
             format,
             width,
             height,

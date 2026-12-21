@@ -1099,6 +1099,22 @@ typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Ox
         "Particle emitters use the `vfx` component (`preset`, `rate`, `burst`, `lifetimeS`, `speed`, `size`, `gravity`, `spreadDeg`, `colorStart`, `colorEnd`, `maxParticles`, `loop`, `playing`, `seed`). `zulvox-vfx` simulates deterministic ChaCha8-seeded particles outside simulation `StateDigest` hashing.\n\n",
     );
 
+    out.push_str("## `@zulvox/ui` TSX/CSS Compilation\n\n");
+    out.push_str(
+        "In addition to raw `SceneDocument.ui` JSON, Zulvox compiles declarative **`@zulvox/ui` TSX + CSS** views down to canonical `UiDocument` trees (`taffy` flexbox layout, `ui-*` critic checks, and GPU `UiPass` rendering). \
+Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and menus remain deterministic, inspectable, and hot-reloadable.\n\n",
+    );
+
+    out.push_str("## Shared Workspace Service & Live Presence\n\n");
+    out.push_str(
+        "The Shared Workspace Service daemon coordinates multiple clients (CLI, MCP agents, and human editors) over a single authoritative project workspace with transaction locks, revision broadcasts, undo/redo history, and live presence (active actors, selected entities, and viewport cameras) so concurrent edits never silently clobber each other.\n\n",
+    );
+
+    out.push_str("## Supervisor Editor (`zulvox-editor`)\n\n");
+    out.push_str(
+        "`zulvox-editor` is a native `winit` + `wgpu` + `egui` desktop shell sharing `WgpuRenderer` directly with the engine viewport. It lets humans orbit and inspect the live scene with camera overrides, edit entities/components via the Shared Workspace Service, review critic diagnostics, and supervise AI-driven changes in real time.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

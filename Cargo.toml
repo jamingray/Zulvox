@@ -19,10 +19,11 @@ members = [
     "crates/zulvox-anim",
     "crates/zulvox-nav",
     "crates/zulvox-vfx",
+    "crates/zulvox-editor",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -47,6 +48,8 @@ taffy = "0.17"
 cpal = "0.18"
 wgpu = "31.0"
 winit = "0.30"
+egui = "0.38.1"
+egui-winit = "0.38.1"
 glam = "0.33"
 gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

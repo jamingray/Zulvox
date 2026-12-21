@@ -12,5 +12,5 @@ pub mod window;
 
 pub use camera::{ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera};
 pub use geometry::{CpuMesh, Vertex3D, parse_hex_color_linear};
-pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer};
+pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer, create_wgpu_instance};
 pub use window::{WindowRunOptions, run_play_window};
