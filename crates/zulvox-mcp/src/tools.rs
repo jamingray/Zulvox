@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 pub const TOOLSET_REPLAY: &str = "replay";
 pub const TOOLSET_SCRIPTS: &str = "scripts";
 pub const TOOLSET_VIEW: &str = "view";
+pub const TOOLSET_UI: &str = "ui";
+pub const TOOLSET_AUDIO: &str = "audio";
+pub const TOOLSET_PROCGEN: &str = "procgen";
+pub const TOOLSET_CRITIC: &str = "critic";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -25,6 +29,10 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "replay.verify" => Some(TOOLSET_REPLAY),
         "script.list" | "script.logs" | "script.stats" => Some(TOOLSET_SCRIPTS),
         "view.render" | "view.inspect" | "view.cameras" | "view.project" => Some(TOOLSET_VIEW),
+        "ui.read" | "ui.write" | "ui.check" => Some(TOOLSET_UI),
+        "audio.synth" | "audio.presets" | "audio.status" => Some(TOOLSET_AUDIO),
+        "procgen.mesh" | "procgen.texture" | "procgen.room" => Some(TOOLSET_PROCGEN),
+        "critic.play" | "critic.check_ui" => Some(TOOLSET_CRITIC),
         _ => None,
     }
 }
@@ -351,7 +359,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (available in M3: `replay`, `scripts`, `view`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -484,6 +492,162 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "width": { "type": "integer", "default": 1280 },
                     "height": { "type": "integer", "default": 720 },
                     "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_UI) {
+        tools.push(tool(
+            "ui.read",
+            "Read the declarative UiDocument embedded in the active (or specified) scene.",
+            json!({
+                "type": "object",
+                "properties": { "scene": { "type": "string" } }
+            }),
+        ));
+        tools.push(tool(
+            "ui.write",
+            "Replace or set scene.ui with a validated UiDocument as a revertible revision.",
+            json!({
+                "type": "object",
+                "required": ["ui"],
+                "properties": {
+                    "ui": { "type": "object", "description": "Canonical UiDocument JSON." },
+                    "scene": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "ui.check",
+            "Audit scene.ui across default viewports (1280x720, 1920x1080, 800x600) plus an optional custom viewport.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_AUDIO) {
+        tools.push(tool(
+            "audio.synth",
+            "Synthesize a deterministic procedural WAV sound effect into the project workspace.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Project-relative output .wav path (e.g. assets/pickup.wav)." },
+                    "preset": { "type": "string" },
+                    "freq": { "type": "number" },
+                    "duration": { "type": "number" },
+                    "seed": { "type": "integer", "default": 1 },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "audio.presets",
+            "List built-in deterministic procedural audio synthesis presets.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "audio.status",
+            "Return audio subsystem metadata, sample rate, presets, and project WAV assets.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_PROCGEN) {
+        tools.push(tool(
+            "procgen.mesh",
+            "Generate a deterministic watertight glTF 2.0 .glb mesh into the project workspace.",
+            json!({
+                "type": "object",
+                "required": ["kind", "path"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "path": { "type": "string", "description": "Project-relative output .glb path." },
+                    "seed": { "type": "integer", "default": 0 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "color": { "type": "string", "description": "Hex color (#RRGGBB or #RRGGBBAA)." },
+                    "metallic": { "type": "number" },
+                    "roughness": { "type": "number" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "procgen.texture",
+            "Generate a deterministic RGBA .png texture, tileset, or pixel-art sprite into the project workspace.",
+            json!({
+                "type": "object",
+                "required": ["kind", "path"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "path": { "type": "string", "description": "Project-relative output .png path." },
+                    "seed": { "type": "integer", "default": 0 },
+                    "width": { "type": "integer", "default": 0 },
+                    "height": { "type": "integer", "default": 0 },
+                    "primaryColor": { "type": "string" },
+                    "secondaryColor": { "type": "string" },
+                    "accentColor": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "procgen.room",
+            "Generate a deterministic 3D or 2D room entity layout (optionally saved as JSON in the workspace).",
+            json!({
+                "type": "object",
+                "required": ["space"],
+                "properties": {
+                    "space": { "type": "string", "enum": ["3d", "2d"] },
+                    "width": { "type": "number", "default": 16.0 },
+                    "depth": { "type": "number", "default": 16.0 },
+                    "seed": { "type": "integer", "default": 0 },
+                    "obstacles": { "type": "integer", "default": 4 },
+                    "includeGoal": { "type": "boolean", "default": true },
+                    "savePath": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_CRITIC) {
+        tools.push(tool(
+            "critic.play",
+            "Run automated deterministic headless playtesting on the latest committed scene revision with scripts attached.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 },
+                    "maxTicks": { "type": "integer", "default": 900 },
+                    "maxStuckTicks": { "type": "integer" },
+                    "allowDetours": { "type": "boolean", "default": true }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "critic.check_ui",
+            "Audit scene.ui layout, contrast, localization, overlap, overflow, and hit targets across viewports.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
                 }
             }),
         ));

@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Platformer HUD 2D",
+  "kind": "2d",
+  "startupScene": "scenes/main.scene.json",
+  "engineVersion": "0.4.0",
+  "physics": {
+    "gravity": [0.0, -18.0, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.05, 0.08, 0.15, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Platformer HUD 2D — Zulvox M4",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": { "kind": "axis2", "keys": ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], "gamepad": "left-stick" },
+        "jump": { "kind": "button", "keys": ["Space"], "gamepad": "south" }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.platformer-hud-2d",
+    "displayName": "Platformer HUD 2D",
+    "executableName": "platformer-hud-2d"
+  }
+}

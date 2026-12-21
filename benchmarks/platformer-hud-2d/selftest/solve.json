@@ -1,0 +1,19 @@
+{
+  "selfTest": 1,
+  "description": "Walk left to collect the pixel-art key, emit audio-play cues, unlock the stone door via emitTo, walk right, and reach the flag.",
+  "maxFrames": 420,
+  "steps": [
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 40 },
+    { "axis": "move", "value": [1.0, 0.0], "frames": 120 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["key-collected", "door-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "key_item": { "collected": true },
+      "door": { "unlocked": true }
+    }
+  }
+}

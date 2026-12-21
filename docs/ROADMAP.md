@@ -8,8 +8,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M1** | `v0.1.0` | Done | Deterministic 3D+2D sim core, Rapier 3D/2D physics, Workspace revisions/revert, HTTP/WS Query API, **`zulvox-mcp` v1** |
 | **M2** | `v0.2.0` | Done | TypeScript → QuickJS (`rquickjs`) scripting, static typecheck build gate, hot reload, Key-and-Door benchmark (3D & 2D) |
 | **M3** | `v0.3.0` | Done | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
-| **M4** | `v0.4.0` | Next | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
-| **M5** | `v0.5.0` | Pending | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
+| **M4** | `v0.4.0` | Done | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
+| **M5** | `v0.5.0` | Next | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
 | **M6** | `v0.6.0` | Pending | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
 | **M7** | `v0.7.0` | Pending | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
 | **M8** | `v0.8.0` | Pending | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
@@ -54,3 +54,16 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] `benchmarks/tilemap-2d`: 64×32 RGBA pixel-art atlas (`assets/tiles.png`), validated (`ok: true`, 0 errors, 0 warnings), smoke-tested (`f7690764...`), and visually verified alongside `key-door-3d` (`5b9b443d...`, unchanged from M2) and `key-door-2d` (`a826dca5...`, unchanged from M2) via `--offscreen --screenshot` and `read_file`.
 - [x] Native window smoke test (`zulvox run benchmarks/key-door-3d --window --present-mode immediate --max-render-frames 10`) exited 0 cleanly.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace` pass (**35/35**); tag `v0.3.0`.
+
+### Milestone 4 (v0.4.0) — Canonical UI Tree IR, Spatial Audio, Procgen & Automated Playtester
+- [x] `zulvox-contract` & `zulvox-sim`: `UiDocument`/`UiNode`/`UiNodeKind`/`UiStyle` (`SceneDocument.ui`), 8 `ui-*` rules + 5 `playtest-*` rules, updated `docs/for-ai/zulvox-for-ai.md`, unhashed `AudioCue` queue (`play_sound`, `drain_audio_cues`, `"audio-play"` forwarding), and `World::ui_bindings()`.
+- [x] `zulvox-ui` & `zulvox-critic::ui_critic`: GPU-free `taffy 0.17` flexbox layout, `text_key` + `{binding}` interpolation, `hit_test_ui`, WCAG 2.1 contrast, 8-rule `audit_ui_layout` across `1280×720`/`1920×1080`/`800×600`, and `validate_ui`/`validate_scene_ui`.
+- [x] `zulvox-audio`: PCM16/float32 WAV codec, ChaCha8-seeded synthesizer with 9 presets + SHA-256 `SynthReport`, 48 kHz spatial stereo mixer (`BTreeMap` voices), `NullAudioBackend`, and `CpalAudioBackend` (`cpal 0.18` with `new_or_null()` fallback).
+- [x] `zulvox-procgen`: deterministic ChaCha8-seeded glTF 2.0 `.glb` mesh generator (9 watertight grounded kinds), RGBA `.png` texture/sprite/tileset generator (9 kinds), and 3D/2D room layout generator (`generate_room`).
+- [x] `zulvox-playtest`: generic deterministic goal-seeking headless playtester (`run_playtest`) with key/pickup detours, bounded unstuck maneuvers, 0-goal smoke cap, and `playtest-*` rule findings.
+- [x] `zulvox-query` & `zulvox-render`: `GET /ui/layout`, `POST /ui/click`, `GET /audio`; SDF rounded/bordered alpha-blended `UiPass` with embedded 8×12 ASCII bitmap font atlas, hover/pressed tints, interactive window clicks (`ui-toggle-pause`, `ui-reset`), and `CpalAudioBackend::new_or_null()` playback.
+- [x] `zulvox-workspace`, `zulvox-runtime`, & `zulvox-mcp`: revisioned `read_ui`/`write_ui`, `write_binary_asset`/`list_assets`; CLI commands `ui-check`, `playtest`, `synth`, `procgen mesh|texture|room`; **32 default core MCP tools unchanged**, **51 total** with all 7 on-demand toolsets (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`) enabled.
+- [x] Showcase benchmarks (`validate`, `build --require-tsc`, `ui-check`, `playtest --seed 7` all exit 0 with 0 errors, 0 warnings, 0 `scriptErrors`) + approved `1280×720` screenshots: `dungeon-hud-3d` (122 ticks, 1/1 goals, digest `971a576ae46f72990db16337f6fc433165d566b48af0ad4ec3a51f312118e064`) and `platformer-hud-2d` (108 ticks, 1/1 goals, digest `e85a4094a7e03fd937e2a3b65d4932e869bebdf1cb40c6a51f7445998ee209ef`).
+- [x] Exact M2/M3 `StateDigest` matches preserved: `key-door-3d` (`5b9b443d7b2b6193bc567607f4b7cd38df4c4de99dda51d39f4c23b8df439580`), `key-door-2d` (`a826dca59e2c496553498de6465a4b8328d3162b2869d3e3371f882132839ff2`), `tilemap-2d` (`f76907647e936ceb09a31e8189a27b80eef1a520022b3145c88f22e6d6e877bc`).
+- [x] Native DX12 window smoke tests (`--window --present-mode mailbox --max-render-frames 15`) exited 0 cleanly with empty stdout/stderr (zero Vulkan overlay spam) for both `dungeon-hud-3d` and `platformer-hud-2d`.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace` pass (**61/61 tests** across 14 crates, 0 warnings); tag `v0.4.0`.

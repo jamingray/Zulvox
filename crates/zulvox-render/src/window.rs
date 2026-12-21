@@ -1,18 +1,26 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use glam::Vec3;
+use serde_json::json;
 use tokio::sync::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
-use zulvox_contract::{InputMapConfig, PresentMode};
-use zulvox_sim::{InputCommand, World};
+use zulvox_audio::{
+    AudioBackend, AudioClip, CpalAudioBackend, Listener, PlayRequest, load_wav_file, preset_spec,
+    synthesize,
+};
+use zulvox_contract::{Component, InputMapConfig, PresentMode};
+use zulvox_sim::{InputCommand, World, WorldSnapshot};
+use zulvox_ui::{hit_test_ui, layout_ui};
 
+use crate::camera::resolve_camera;
 use crate::renderer::{RenderError, WgpuRenderer};
 
 #[derive(Debug, Clone)]
@@ -103,6 +111,14 @@ struct PlayApp {
     opts: WindowRunOptions,
     gpu: Option<WindowGpu>,
     pressed_keys: BTreeSet<String>,
+    cursor_pos: (f32, f32),
+    hovered_ui: Option<String>,
+    active_ui: Option<String>,
+    initial_snapshot: Option<WorldSnapshot>,
+    audio: Arc<dyn AudioBackend>,
+    audio_clips: BTreeMap<String, Arc<AudioClip>>,
+    event_clips: BTreeMap<String, Arc<AudioClip>>,
+    last_event_seq: u64,
     accum_s: f64,
     last_frame: Instant,
     fps_timer: Instant,
@@ -111,7 +127,166 @@ struct PlayApp {
     init_error: Option<RenderError>,
 }
 
+fn load_audio_clip(
+    project_root: Option<&Path>,
+    cache: &mut BTreeMap<String, Arc<AudioClip>>,
+    asset: &str,
+) -> Option<Arc<AudioClip>> {
+    if let Some(cached) = cache.get(asset) {
+        return Some(Arc::clone(cached));
+    }
+    let loaded = project_root
+        .and_then(|root| {
+            let full = root.join(asset);
+            full.is_file().then(|| load_wav_file(&full).ok()).flatten()
+        })
+        .or_else(|| {
+            let preset_name = asset.strip_prefix("preset:").unwrap_or(asset);
+            preset_spec(preset_name, 1).map(|spec| synthesize(&spec))
+        })
+        .map(Arc::new)?;
+    cache.insert(asset.to_string(), Arc::clone(&loaded));
+    Some(loaded)
+}
+
+fn build_event_fallback_clips() -> BTreeMap<String, Arc<AudioClip>> {
+    let mut clips = BTreeMap::new();
+    for (event_name, preset, seed) in [
+        ("key-collected", "pickup", 1u64),
+        ("door-unlocked", "unlock", 2u64),
+        ("goal-reached", "goal", 3u64),
+        ("ui-click", "click", 4u64),
+    ] {
+        if let Some(spec) = preset_spec(preset, seed) {
+            clips.insert(event_name.to_string(), Arc::new(synthesize(&spec)));
+        }
+    }
+    clips
+}
+
+struct AutoplayAudio {
+    asset: String,
+    position: Option<[f32; 3]>,
+    volume: f32,
+    spatial: bool,
+    looped: bool,
+    max_distance: f32,
+}
+
 impl PlayApp {
+    fn sync_audio_on_startup(&mut self) {
+        let autoplay_items: Vec<AutoplayAudio> = {
+            let w = self.world.blocking_lock();
+            w.entities
+                .values()
+                .filter_map(|ent| match ent.components.get("audio") {
+                    Some(Component::Audio(a)) if ent.alive && a.autoplay => Some(AutoplayAudio {
+                        asset: a.asset.clone(),
+                        position: Some(ent.transform.position),
+                        volume: a.volume,
+                        spatial: a.spatial,
+                        looped: a.looped,
+                        max_distance: a.range.unwrap_or(20.0),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+        for item in autoplay_items {
+            if let Some(clip) = load_audio_clip(
+                self.project_root.as_deref(),
+                &mut self.audio_clips,
+                &item.asset,
+            ) {
+                self.audio.play(PlayRequest {
+                    clip,
+                    label: item.asset,
+                    position: item.position,
+                    volume: item.volume,
+                    spatial: item.spatial,
+                    looped: item.looped,
+                    max_distance: item.max_distance,
+                });
+            }
+        }
+    }
+
+    fn update_hover_ui(&mut self) {
+        let Some(ref gpu) = self.gpu else {
+            self.hovered_ui = None;
+            return;
+        };
+        let vw = gpu.config.width.max(1) as f32;
+        let vh = gpu.config.height.max(1) as f32;
+        let (cx, cy) = self.cursor_pos;
+        let w = self.world.blocking_lock();
+        self.hovered_ui = w.scene.ui.as_ref().and_then(|doc| {
+            let bindings = w.ui_bindings();
+            let layout = layout_ui(doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+            hit_test_ui(&layout, cx, cy).map(|n| n.id.clone())
+        });
+    }
+
+    fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
+        let gpu = self.gpu.as_ref()?;
+        let vw = gpu.config.width.max(1) as f32;
+        let vh = gpu.config.height.max(1) as f32;
+        let (cx, cy) = self.cursor_pos;
+        let w = self.world.blocking_lock();
+        let doc = w.scene.ui.as_ref()?;
+        let bindings = w.ui_bindings();
+        let layout = layout_ui(doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+        let hit = hit_test_ui(&layout, cx, cy)?;
+        Some((hit.id.clone(), hit.action.clone()))
+    }
+
+    fn handle_ui_click(&mut self, node_id: String, action: Option<String>) {
+        let mut play_direct_click = false;
+        {
+            let mut w = self.world.blocking_lock();
+            w.emit_event(
+                "ui-click",
+                Some("ui".to_string()),
+                Some(node_id.clone()),
+                json!({ "nodeId": node_id, "action": action }),
+            );
+            if let Some(ref act) = action {
+                w.emit_event(
+                    act.clone(),
+                    Some("ui".to_string()),
+                    Some(node_id.clone()),
+                    json!({ "nodeId": node_id }),
+                );
+                match act.as_str() {
+                    "ui-toggle-pause" => {
+                        w.clock.paused = !w.clock.paused;
+                    }
+                    "ui-reset" => {
+                        if let Some(ref snap) = self.initial_snapshot
+                            && w.restore(snap).is_ok()
+                        {
+                            self.accum_s = 0.0;
+                            self.last_event_seq = w.latest_event_seq();
+                            play_direct_click = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if play_direct_click && let Some(clip) = self.event_clips.get("ui-click") {
+            self.audio.play(PlayRequest {
+                clip: Arc::clone(clip),
+                label: "ui-click".to_string(),
+                position: None,
+                volume: 0.7,
+                spatial: false,
+                looped: false,
+                max_distance: 20.0,
+            });
+        }
+    }
+
     fn sync_move_axis(&self) {
         let mut x = 0.0_f32;
         let mut y = 0.0_f32;
@@ -165,7 +340,7 @@ impl PlayApp {
         self.last_frame = now;
         self.accum_s += frame_dt;
 
-        let (alpha, tick_rate, tick) = {
+        let (alpha, tick_rate, tick, listener, new_events, cues) = {
             let mut w = self.world.blocking_lock();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
@@ -174,12 +349,67 @@ impl PlayApp {
                     self.accum_s -= fixed_dt;
                 }
             }
+            let alpha = (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
+            let (vw, vh) = match self.gpu {
+                Some(ref gpu) => (gpu.config.width.max(1), gpu.config.height.max(1)),
+                None => (self.opts.width.max(1), self.opts.height.max(1)),
+            };
+            let cam = resolve_camera(&w, vw, vh, alpha, None);
+            let right = cam
+                .forward
+                .cross(Vec3::from_array(cam.basis.up))
+                .normalize_or(Vec3::X);
+            let listener = Listener {
+                position: cam.basis.eye,
+                right: right.to_array(),
+            };
+            let new_events = w.events_since(self.last_event_seq, None, 256);
+            if let Some(last) = new_events.last() {
+                self.last_event_seq = last.seq;
+            }
+            let cues = w.drain_audio_cues();
             (
-                (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32,
+                alpha,
                 w.clock.tick_rate,
                 w.clock.tick,
+                listener,
+                new_events,
+                cues,
             )
         };
+
+        self.audio.set_listener(listener);
+        for ev in new_events {
+            if let Some(clip) = self.event_clips.get(&ev.name) {
+                let volume = if ev.name == "ui-click" { 0.7 } else { 0.8 };
+                self.audio.play(PlayRequest {
+                    clip: Arc::clone(clip),
+                    label: ev.name,
+                    position: None,
+                    volume,
+                    spatial: false,
+                    looped: false,
+                    max_distance: 20.0,
+                });
+            }
+        }
+        for cue in cues {
+            if let Some(clip) = load_audio_clip(
+                self.project_root.as_deref(),
+                &mut self.audio_clips,
+                &cue.asset,
+            ) {
+                self.audio.play(PlayRequest {
+                    clip,
+                    label: cue.asset,
+                    position: cue.position,
+                    volume: cue.volume,
+                    spatial: cue.spatial,
+                    looped: cue.looped,
+                    max_distance: 20.0,
+                });
+            }
+        }
 
         let Some(ref mut gpu) = self.gpu else {
             return;
@@ -204,6 +434,8 @@ impl PlayApp {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         {
+            gpu.renderer.hovered_ui = self.hovered_ui.clone();
+            gpu.renderer.pressed_ui = self.active_ui.clone();
             let w = self.world.blocking_lock();
             gpu.renderer.render_to_surface(
                 &w,
@@ -381,7 +613,43 @@ impl ApplicationHandler for PlayApp {
                     gpu.surface.configure(&gpu.renderer.device, &gpu.config);
                     gpu.recreate_depth();
                 }
+                self.update_hover_ui();
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(ref gpu) = self.gpu {
+                    let size = gpu.window.inner_size();
+                    let sx = if size.width > 0 {
+                        gpu.config.width as f32 / size.width as f32
+                    } else {
+                        1.0
+                    };
+                    let sy = if size.height > 0 {
+                        gpu.config.height as f32 / size.height as f32
+                    } else {
+                        1.0
+                    };
+                    self.cursor_pos = (position.x as f32 * sx, position.y as f32 * sy);
+                    self.update_hover_ui();
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    self.active_ui = self.hit_test_cursor().map(|(id, _)| id);
+                }
+                ElementState::Released => {
+                    let prev_active = self.active_ui.take();
+                    if let Some((node_id, action)) = self.hit_test_cursor()
+                        && prev_active.as_deref() == Some(node_id.as_str())
+                    {
+                        self.handle_ui_click(node_id, action);
+                        self.update_hover_ui();
+                    }
+                }
+            },
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if code == KeyCode::Escape && event.state == ElementState::Pressed {
@@ -445,6 +713,10 @@ pub fn run_play_window(
 ) -> Result<(), RenderError> {
     let event_loop = EventLoop::new().map_err(|e| RenderError::Surface(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let (initial_snapshot, last_event_seq) = {
+        let w = world.blocking_lock();
+        (w.snapshot().ok(), w.latest_event_seq())
+    };
     let mut app = PlayApp {
         world,
         project_root,
@@ -452,6 +724,14 @@ pub fn run_play_window(
         opts,
         gpu: None,
         pressed_keys: BTreeSet::new(),
+        cursor_pos: (-1.0, -1.0),
+        hovered_ui: None,
+        active_ui: None,
+        initial_snapshot,
+        audio: CpalAudioBackend::new_or_null(),
+        audio_clips: BTreeMap::new(),
+        event_clips: build_event_fallback_clips(),
+        last_event_seq,
         accum_s: 0.0,
         last_frame: Instant::now(),
         fps_timer: Instant::now(),
@@ -459,6 +739,7 @@ pub fn run_play_window(
         total_rendered: 0,
         init_error: None,
     };
+    app.sync_audio_on_startup();
     event_loop
         .run_app(&mut app)
         .map_err(|e| RenderError::Surface(e.to_string()))?;

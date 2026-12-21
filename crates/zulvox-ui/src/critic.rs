@@ -1,0 +1,338 @@
+//! Deterministic UI layout, localization, hit-target, overflow, and WCAG contrast auditor.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use zulvox_contract::{RuleSeverity, UiDocument, UiNode, UiNodeKind, find_rule};
+
+use crate::layout::{
+    contrast_ratio, effective_font_size, layout_ui, measure_text_lines, parse_hex_rgba,
+    resolve_node_text,
+};
+
+/// Default logical viewport sizes audited by the UI critic.
+pub const DEFAULT_VIEWPORTS: &[(f32, f32)] = &[(1280.0, 720.0), (1920.0, 1080.0), (800.0, 600.0)];
+
+const DEFAULT_BACKGROUND_RGBA: [f32; 4] = [0.06, 0.08, 0.12, 1.0];
+const DEFAULT_FOREGROUND_RGBA: [f32; 4] = [0.95, 0.96, 0.98, 1.0];
+
+/// Single rule finding emitted by [`audit_ui_layout`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAuditFinding {
+    pub code: String,
+    pub severity: RuleSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub viewport: String,
+    pub message: String,
+    pub remediation: String,
+}
+
+struct NodeMeta<'a> {
+    node: &'a UiNode,
+    parent_idx: Option<usize>,
+    effective_visible: bool,
+    effective_bg: [f32; 4],
+    resolved_text: Option<String>,
+}
+
+fn push_finding(
+    out: &mut Vec<UiAuditFinding>,
+    code: &str,
+    node_id: Option<&str>,
+    viewport: &str,
+    message: impl Into<String>,
+) {
+    let meta = find_rule(code);
+    let severity = meta.map(|m| m.severity).unwrap_or(RuleSeverity::Error);
+    let remediation = meta.map(|m| m.remediation).unwrap_or("").to_string();
+    let msg = message.into();
+    out.push(UiAuditFinding {
+        code: code.to_string(),
+        severity,
+        node_id: node_id.map(ToOwned::to_owned),
+        viewport: viewport.to_string(),
+        message: format!("{code}: {msg}"),
+        remediation,
+    });
+}
+
+fn composite_over(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
+    let a = fg[3].clamp(0.0, 1.0);
+    if a >= 1.0 {
+        return fg;
+    }
+    let out_a = a + bg[3] * (1.0 - a);
+    if out_a <= 1e-6 {
+        return bg;
+    }
+    [
+        (fg[0] * a + bg[0] * bg[3] * (1.0 - a)) / out_a,
+        (fg[1] * a + bg[1] * bg[3] * (1.0 - a)) / out_a,
+        (fg[2] * a + bg[2] * bg[3] * (1.0 - a)) / out_a,
+        out_a,
+    ]
+}
+
+fn collect_meta<'a>(
+    node: &'a UiNode,
+    parent_idx: Option<usize>,
+    parent_visible: bool,
+    parent_bg: [f32; 4],
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    out: &mut Vec<NodeMeta<'a>>,
+) {
+    let effective_visible =
+        parent_visible && node.visible && node.style.display.as_deref() != Some("none");
+    let effective_bg = match node.style.background.as_deref().and_then(parse_hex_rgba) {
+        Some(bg) => composite_over(bg, parent_bg),
+        None => parent_bg,
+    };
+    let resolved_text = resolve_node_text(node, strings, bindings);
+    let idx = out.len();
+    out.push(NodeMeta {
+        node,
+        parent_idx,
+        effective_visible,
+        effective_bg,
+        resolved_text,
+    });
+    for child in &node.children {
+        collect_meta(
+            child,
+            Some(idx),
+            effective_visible,
+            effective_bg,
+            strings,
+            bindings,
+            out,
+        );
+    }
+}
+
+fn is_ancestor(metas: &[NodeMeta<'_>], ancestor: usize, mut node: usize) -> bool {
+    while let Some(parent) = metas[node].parent_idx {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn is_overlap_leaf_kind(kind: UiNodeKind) -> bool {
+    matches!(
+        kind,
+        UiNodeKind::Button
+            | UiNodeKind::Text
+            | UiNodeKind::Badge
+            | UiNodeKind::ProgressBar
+            | UiNodeKind::Image
+    )
+}
+
+/// Audits a [`UiDocument`] across `viewports` for all 8 registered `ui-*` rules.
+pub fn audit_ui_layout(
+    doc: &UiDocument,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    viewports: &[(f32, f32)],
+) -> Vec<UiAuditFinding> {
+    let mut findings = Vec::new();
+    let mut metas = Vec::new();
+    collect_meta(
+        &doc.root,
+        None,
+        true,
+        DEFAULT_BACKGROUND_RGBA,
+        strings,
+        bindings,
+        &mut metas,
+    );
+
+    // Viewport-independent rules: duplicate IDs, missing text keys, and WCAG contrast.
+    let mut seen_ids = BTreeSet::new();
+    for meta in &metas {
+        if !seen_ids.insert(meta.node.id.as_str()) {
+            push_finding(
+                &mut findings,
+                "ui-duplicate-id",
+                Some(&meta.node.id),
+                "all",
+                format!("duplicate UI node id '{}'", meta.node.id),
+            );
+        }
+        if let Some(ref key) = meta.node.text_key
+            && !strings.contains_key(key)
+        {
+            push_finding(
+                &mut findings,
+                "ui-missing-text-key",
+                Some(&meta.node.id),
+                "all",
+                format!("node '{}' references missing textKey '{key}'", meta.node.id),
+            );
+        }
+        if meta.effective_visible && meta.resolved_text.as_deref().is_some_and(|t| !t.is_empty()) {
+            let fg = meta
+                .node
+                .style
+                .color
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(DEFAULT_FOREGROUND_RGBA);
+            let font_size = effective_font_size(&meta.node.style);
+            let min_ratio = if font_size >= 24.0 { 3.0 } else { 4.5 };
+            let ratio = contrast_ratio(fg, meta.effective_bg);
+            if ratio < min_ratio {
+                push_finding(
+                    &mut findings,
+                    "ui-low-contrast",
+                    Some(&meta.node.id),
+                    "all",
+                    format!(
+                        "node '{}' contrast ratio {ratio:.2}:1 is below {min_ratio:.1}:1 (fontSize={font_size:.1})",
+                        meta.node.id
+                    ),
+                );
+            }
+        }
+    }
+
+    // Viewport-dependent layout rules.
+    for &(vw, vh) in viewports {
+        let vp_label = format!("{vw:.0}x{vh:.0}");
+        let Ok(layout) = layout_ui(doc, vw, vh, strings, bindings) else {
+            continue;
+        };
+        debug_assert_eq!(layout.nodes.len(), metas.len());
+
+        for (idx, cnode) in layout.nodes.iter().enumerate() {
+            if !cnode.visible {
+                continue;
+            }
+            let meta = &metas[idx];
+            let style = &meta.node.style;
+
+            if cnode.kind != UiNodeKind::Spacer {
+                if cnode.width <= 0.5 || cnode.height <= 0.5 {
+                    push_finding(
+                        &mut findings,
+                        "ui-zero-size",
+                        Some(&cnode.id),
+                        &vp_label,
+                        format!(
+                            "node '{}' laid out to {:.1}x{:.1}px at {vp_label}",
+                            cnode.id, cnode.width, cnode.height
+                        ),
+                    );
+                }
+                if cnode.x < -1.0
+                    || cnode.y < -1.0
+                    || cnode.x + cnode.width > vw + 1.0
+                    || cnode.y + cnode.height > vh + 1.0
+                {
+                    push_finding(
+                        &mut findings,
+                        "ui-offscreen",
+                        Some(&cnode.id),
+                        &vp_label,
+                        format!(
+                            "node '{}' rect ({:.1}, {:.1}, {:.1}x{:.1}) extends outside {vp_label}",
+                            cnode.id, cnode.x, cnode.y, cnode.width, cnode.height
+                        ),
+                    );
+                }
+            }
+
+            if (cnode.kind == UiNodeKind::Button || cnode.action.is_some())
+                && (cnode.width < 32.0 || cnode.height < 24.0)
+            {
+                push_finding(
+                    &mut findings,
+                    "ui-tiny-hit-target",
+                    Some(&cnode.id),
+                    &vp_label,
+                    format!(
+                        "interactive node '{}' is {:.1}x{:.1}px (minimum recommended 32x24)",
+                        cnode.id, cnode.width, cnode.height
+                    ),
+                );
+            }
+
+            if let Some(ref text) = cnode.text
+                && !text.is_empty()
+            {
+                let pad = style.padding.unwrap_or([0.0; 4]);
+                let pad_x = (if pad[1].is_finite() {
+                    pad[1].max(0.0)
+                } else {
+                    0.0
+                }) + (if pad[3].is_finite() {
+                    pad[3].max(0.0)
+                } else {
+                    0.0
+                });
+                let pad_y = (if pad[0].is_finite() {
+                    pad[0].max(0.0)
+                } else {
+                    0.0
+                }) + (if pad[2].is_finite() {
+                    pad[2].max(0.0)
+                } else {
+                    0.0
+                });
+                let border_2 = cnode.border_width * 2.0;
+                let inner_w = (cnode.width - pad_x - border_2).max(0.0);
+                let inner_h = (cnode.height - pad_y - border_2).max(0.0);
+                let (tw, th) = measure_text_lines(text, cnode.font_size);
+                if tw > inner_w + 2.0 || th > inner_h + 2.0 {
+                    push_finding(
+                        &mut findings,
+                        "ui-text-overflow",
+                        Some(&cnode.id),
+                        &vp_label,
+                        format!(
+                            "node '{}' text ({tw:.1}x{th:.1}px) overflows inner box ({inner_w:.1}x{inner_h:.1}px)",
+                            cnode.id
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Pairwise overlap check between visible non-ancestor/descendant leaf widget nodes.
+        for (i, a) in layout.nodes.iter().enumerate() {
+            if !a.visible || !is_overlap_leaf_kind(a.kind) || a.width <= 0.0 || a.height <= 0.0 {
+                continue;
+            }
+            for (j, b) in layout.nodes.iter().enumerate().skip(i + 1) {
+                if !b.visible || !is_overlap_leaf_kind(b.kind) || b.width <= 0.0 || b.height <= 0.0
+                {
+                    continue;
+                }
+                if is_ancestor(&metas, i, j) || is_ancestor(&metas, j, i) {
+                    continue;
+                }
+                let overlap_w = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let overlap_h = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                if overlap_w > 2.0 && overlap_h > 2.0 {
+                    push_finding(
+                        &mut findings,
+                        "ui-overlap",
+                        Some(&b.id),
+                        &vp_label,
+                        format!(
+                            "nodes '{}' and '{}' overlap by {:.1}x{:.1}px at {vp_label}",
+                            a.id, b.id, overlap_w, overlap_h
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    findings
+}

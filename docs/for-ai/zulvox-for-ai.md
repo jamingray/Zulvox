@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -39,6 +39,27 @@ Rendering lives strictly inside `zulvox-render` (`wgpu` 3D PBR + 2D sprites/tile
 - **Offscreen GPU capture:** `zulvox run <proj> --offscreen [--screenshot out.png] [--serve]` renders PNG frames without opening a window.
 - **Query API visual endpoints:** `GET /frame.png`, `POST /render`, `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`.
 - **MCP `view` toolset:** Enable via `tools.enable(["view"])` for `view.render`, `view.inspect`, `view.cameras`, and `view.project` (after `play.start({ offscreen: true })`).
+
+## UI Tree IR (`SceneDocument.ui`)
+
+Scenes may declare an optional `ui` tree (`UiDocument`: `schemaVersion`, `id`, `name`, `root`) using `UiNode` widgets (`container`, `panel`, `text`, `button`, `badge`, `progress-bar`, `image`, `spacer`) styled via `UiStyle` flexbox properties (`display`, `direction`, `alignItems`, `justifyContent`, `position`, offsets, dimensions/percentages, `flexGrow`, `padding`, `gap`, colors, border, `fontSize`, `opacity`).
+
+- **Layout & Critic:** `zulvox-ui` computes deterministic layout rectangles with `taffy`, resolves `textKey` and `{binding}` templates against `World::ui_bindings()`, and flags `ui-*` rules (`ui-duplicate-id`, `ui-missing-text-key`, `ui-offscreen`, `ui-overlap`, `ui-tiny-hit-target`, `ui-text-overflow`, `ui-low-contrast`, `ui-zero-size`).
+
+## Spatial Audio (`AudioCue` / `zulvox-audio`)
+
+Audio playback stays strictly outside `StateDigest` hashing so sound hardware never affects simulation determinism.
+
+- **Simulation cues:** `World::play_sound(...)` and `audio-play` events (reading optional `asset`, `position`, `volume`, `spatial`, `loop` from event `data`) queue `AudioCue` entries drained by the runtime via `World::drain_audio_cues()`.
+- **Mixer & synthesis:** `zulvox-audio` provides deterministic procedural synth presets and optional `cpal` audio output with spatial distance attenuation.
+
+## Procedural Generation (`zulvox-procgen`)
+
+`zulvox-procgen` generates deterministic seeded assets directly from parameters (meshes, procedural textures, and room/level layouts) using `rand_chacha` so generated scenes and props are reproducible across runs.
+
+## Automated Playtesting (`critic.play`)
+
+`zulvox-playtest` drives scripted/goal-seeking inputs against headless `zulvox-sim` worlds to catch gameplay defects early and emit `playtest-*` findings (`playtest-no-player`, `playtest-goal-unreachable`, `playtest-softlock-stuck`, `playtest-fell-out`, `playtest-script-error`).
 
 ## Scene Components
 
@@ -261,7 +282,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (27)
+### Error (36)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -290,9 +311,22 @@ Example:
 - `input-conflict`: Two actions in the same input context bind the same keyboard key. Fix: Assign distinct key bindings to each action within the same context.
 - `missing-string`: A `goal.labelKey` or `hud.textKey` references a key missing from `meta.strings`. Fix: Add the missing key and localized display text to `scene.meta.strings`.
 - `script-module-missing`: A `script.module` references a module file that does not exist inside the project. Fix: Create the TypeScript/JavaScript behaviour file under the project folder or fix `script.module`.
+- `ui-duplicate-id`: Two or more UI nodes in `scene.ui` share the same `id`. Fix: Assign a unique stable string `id` to every node in the UI tree.
+- `ui-missing-text-key`: A UI node's `textKey` references a key missing from `meta.strings`. Fix: Add the missing localization key and display text to `scene.meta.strings`.
+- `ui-offscreen`: A visible UI node lays out partially or fully outside the viewport bounds. Fix: Adjust position, size, margins, or parent flex layout so the node stays inside the viewport.
+- `ui-overlap`: Two sibling visible UI leaf nodes overlap unintentionally. Fix: Use flex layout (`gap`, `direction`) or adjust absolute offsets so interactive and text nodes do not collide.
+- `playtest-no-player`: Automated playtesting could not locate a controllable player entity in the scene. Fix: Add an entity with a `controller` component and a `spawn` component marked `"for": "player"`.
+- `playtest-goal-unreachable`: Automated playtesting could not reach one or more scene goals within the time/tick budget. Fix: Verify collider geometry, jump/step heights, movement speed, and goal trigger placement.
+- `playtest-softlock-stuck`: The simulated player stopped making positional progress and became soft-locked or wedged. Fix: Clear tight collider seams, increase doorway/step clearances, or adjust controller slope limits.
+- `playtest-fell-out`: The simulated player fell below `meta.bounds.min[1]` during playtesting. Fix: Extend floor geometry, add guard rails/kill-plane respawns, or expand playable bounds appropriately.
+- `playtest-script-error`: One or more QuickJS gameplay script runtime errors occurred during automated playtesting. Fix: Inspect the reported script error stack/module, fix the exception or budget overrun, and re-run playtesting.
 
-### Warning (2)
+### Warning (6)
 
 - `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
 - `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
+- `ui-tiny-hit-target`: An interactive UI node (e.g. `button`) is smaller than the minimum recommended hit target size. Fix: Increase `width`/`height` or `minWidth`/`minHeight` (and padding) so buttons are easy to click or tap.
+- `ui-text-overflow`: A UI node's text content exceeds its laid-out bounding box. Fix: Widen the container, reduce `fontSize`, or shorten the localized text string.
+- `ui-low-contrast`: A UI node's foreground `color` has insufficient contrast against its effective `background`. Fix: Adjust `color` or `background` hex values to meet WCAG contrast readability guidelines.
+- `ui-zero-size`: A visible UI node resolved to zero width or zero height during layout. Fix: Provide explicit `width`/`height`, `flexGrow`, content, or non-zero parent bounds.
 

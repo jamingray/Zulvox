@@ -13,16 +13,24 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use zulvox_audio::{SAMPLE_RATE, SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    EntityDoc, component_meta, find_rule, render_for_ai_markdown, search_explain,
+    EntityDoc, SceneSpace, UiDocument, component_meta, find_rule, parse_scene_json,
+    render_for_ai_markdown, search_explain,
 };
-use zulvox_critic::validate_scene;
+use zulvox_critic::{validate_scene, validate_scene_ui};
+use zulvox_playtest::{PlaytestConfig, run_playtest};
+use zulvox_procgen::{
+    MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_mesh, generate_room, generate_texture,
+};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
+use zulvox_ui::{DEFAULT_VIEWPORTS, parse_hex_rgba};
 use zulvox_workspace::Workspace;
 
 use crate::tools::{
-    TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_VIEW, build_tool_list, toolset_for_tool,
+    TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_PROCGEN, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_UI,
+    TOOLSET_VIEW, build_tool_list, toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -78,6 +86,50 @@ impl ZulvoxMcpServer {
 
     fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         args.get(key).and_then(|v| v.as_str())
+    }
+
+    fn srgb_to_linear(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    async fn run_ui_check(&self, args: &Value) -> CallToolResponse {
+        let scene_rel = Self::arg_opt_str(args, "scene");
+        let mut viewports = DEFAULT_VIEWPORTS.to_vec();
+        if let (Some(w), Some(h)) = (
+            args.get("width").and_then(|v| v.as_u64()),
+            args.get("height").and_then(|v| v.as_u64()),
+        ) {
+            let custom = (w.max(1) as f32, h.max(1) as f32);
+            if !viewports
+                .iter()
+                .any(|&(vw, vh)| (vw - custom.0).abs() < 0.5 && (vh - custom.1).abs() < 0.5)
+            {
+                viewports.push(custom);
+            }
+        }
+        let mut bindings = BTreeMap::new();
+        if let Some(obj) = args.get("bindings").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    bindings.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let st = self.state.lock().await;
+        let Some(ref ws) = st.workspace else {
+            return Self::err_json("no_project", "Call project.open or project.create first.");
+        };
+        match ws.read_scene(scene_rel) {
+            Ok(doc) => {
+                let rep = validate_scene_ui(&doc, &bindings, Some(&viewports));
+                Self::ok_json(serde_json::to_value(rep).expect("ui report serializes"))
+            }
+            Err(e) => Self::err_json("ui_check_failed", e.to_string()),
+        }
     }
 
     async fn dispatch_tool(&self, name: &str, args: Value) -> Result<CallToolResponse, McpError> {
@@ -841,7 +893,16 @@ impl ZulvoxMcpServer {
                 let mut enabled = Vec::new();
                 for item in list {
                     if let Some(ts) = item.as_str()
-                        && (ts == TOOLSET_REPLAY || ts == TOOLSET_SCRIPTS || ts == TOOLSET_VIEW)
+                        && matches!(
+                            ts,
+                            TOOLSET_REPLAY
+                                | TOOLSET_SCRIPTS
+                                | TOOLSET_VIEW
+                                | TOOLSET_UI
+                                | TOOLSET_AUDIO
+                                | TOOLSET_PROCGEN
+                                | TOOLSET_CRITIC
+                        )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
                         enabled.push(ts.to_string());
@@ -937,6 +998,382 @@ impl ZulvoxMcpServer {
                 let res = verify_replay_world(&mut world, &replay);
                 Ok(Self::ok_json(
                     serde_json::to_value(res).expect("replay result serializes"),
+                ))
+            }
+            "ui.read" => {
+                let scene = Self::arg_opt_str(&args, "scene");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_ui(scene) {
+                    Ok(ui) => Ok(Self::ok_json(json!({
+                        "scene": scene.unwrap_or(ws.active_scene_path()),
+                        "ui": ui,
+                    }))),
+                    Err(e) => Ok(Self::err_json("ui_read_failed", e.to_string())),
+                }
+            }
+            "ui.write" => {
+                let ui_val = match args.get("ui") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'ui' object")),
+                };
+                let doc: UiDocument = match serde_json::from_value(ui_val) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                };
+                let scene = Self::arg_opt_str(&args, "scene");
+                let summary = Self::arg_opt_str(&args, "summary").unwrap_or("Updated scene UI");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.write_ui(scene, doc, &actor, summary) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("ui write outcome serializes"),
+                    )),
+                    Err(zulvox_workspace::WorkspaceError::ValidationRefused(rep)) => {
+                        Ok(Self::err_json(
+                            "validation_refused",
+                            serde_json::to_string(&rep).unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(Self::err_json("ui_write_failed", e.to_string())),
+                }
+            }
+            "ui.check" | "critic.check_ui" => Ok(self.run_ui_check(&args).await),
+            "audio.presets" => Ok(Self::ok_json(json!({ "presets": list_presets() }))),
+            "audio.status" => {
+                let st = self.state.lock().await;
+                let wav_assets: Vec<String> = match st.workspace {
+                    Some(ref ws) => ws
+                        .list_assets()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.to_ascii_lowercase().ends_with(".wav"))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                Ok(Self::ok_json(json!({
+                    "sampleRate": SAMPLE_RATE,
+                    "presets": list_presets(),
+                    "wavAssets": wav_assets,
+                    "activeWorker": st.active_worker,
+                    "backend": "null+cpal",
+                })))
+            }
+            "audio.synth" => {
+                let rel_path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(1);
+                let mut spec = if let Some(preset) = Self::arg_opt_str(&args, "preset") {
+                    match preset_spec(preset, seed) {
+                        Some(s) => s,
+                        None => {
+                            return Ok(Self::err_json(
+                                "unknown_preset",
+                                format!(
+                                    "unknown preset '{preset}'; valid presets: {}",
+                                    list_presets().join(", ")
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    SynthSpec {
+                        seed,
+                        ..Default::default()
+                    }
+                };
+                if let Some(freq) = args.get("freq").and_then(|v| v.as_f64()) {
+                    spec.freq_hz = freq as f32;
+                    spec.notes_hz = None;
+                }
+                if let Some(duration) = args.get("duration").and_then(|v| v.as_f64()) {
+                    spec.duration_s = duration as f32;
+                }
+                let summary = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Synthesized audio asset '{rel_path}'"));
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "zulvox-synth-{}.wav",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let mut report = match synthesize_to_wav_file(&spec, &tmp_path) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Ok(Self::err_json("audio_synth_failed", e.to_string()));
+                    }
+                };
+                let wav_bytes = match fs::read(&tmp_path) {
+                    Ok(b) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        b
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Ok(Self::err_json("audio_synth_io", e.to_string()));
+                    }
+                };
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.write_binary_asset(&rel_path, &wav_bytes, &actor, &summary) {
+                    Ok(rev_id) => {
+                        report.path = rel_path.replace('\\', "/");
+                        let mut out =
+                            serde_json::to_value(&report).expect("synth report serializes");
+                        out["ok"] = Value::Bool(true);
+                        out["revisionId"] = Value::String(rev_id);
+                        Ok(Self::ok_json(out))
+                    }
+                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                }
+            }
+            "procgen.mesh" => {
+                let kind = match Self::arg_str(&args, "kind") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let rel_path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let mut spec = MeshGenSpec {
+                    kind,
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+                    ..Default::default()
+                };
+                if let Some(arr) = args.get("scale").and_then(|v| v.as_array())
+                    && arr.len() == 3
+                    && let (Some(x), Some(y), Some(z)) =
+                        (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                {
+                    spec.scale = [x as f32, y as f32, z as f32];
+                }
+                if let Some(hex) = Self::arg_opt_str(&args, "color") {
+                    let Some(rgba) = parse_hex_rgba(hex) else {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!("invalid hex color '{hex}'"),
+                        ));
+                    };
+                    spec.color = [
+                        Self::srgb_to_linear(rgba[0]),
+                        Self::srgb_to_linear(rgba[1]),
+                        Self::srgb_to_linear(rgba[2]),
+                        rgba[3],
+                    ];
+                }
+                if let Some(m) = args.get("metallic").and_then(|v| v.as_f64()) {
+                    spec.metallic = m as f32;
+                }
+                if let Some(r) = args.get("roughness").and_then(|v| v.as_f64()) {
+                    spec.roughness = r as f32;
+                }
+                let mesh = match generate_mesh(&spec) {
+                    Ok(m) => m,
+                    Err(e) => return Ok(Self::err_json("procgen_mesh_failed", e.to_string())),
+                };
+                let summary = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Generated mesh '{}' at '{rel_path}'", spec.kind));
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.write_binary_asset(&rel_path, &mesh.glb_bytes, &actor, &summary) {
+                    Ok(rev_id) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "revisionId": rev_id,
+                        "path": rel_path.replace('\\', "/"),
+                        "kind": mesh.kind,
+                        "vertexCount": mesh.vertex_count,
+                        "triangleCount": mesh.triangle_count,
+                        "boundsMin": mesh.bounds_min,
+                        "boundsMax": mesh.bounds_max,
+                        "bytes": mesh.glb_bytes.len(),
+                    }))),
+                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                }
+            }
+            "procgen.texture" => {
+                let kind = match Self::arg_str(&args, "kind") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let rel_path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let spec = TextureGenSpec {
+                    kind,
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+                    width: args.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    height: args.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    primary_color: Self::arg_opt_str(&args, "primaryColor").map(ToOwned::to_owned),
+                    secondary_color: Self::arg_opt_str(&args, "secondaryColor")
+                        .map(ToOwned::to_owned),
+                    accent_color: Self::arg_opt_str(&args, "accentColor").map(ToOwned::to_owned),
+                };
+                let tex = match generate_texture(&spec) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Self::err_json("procgen_texture_failed", e.to_string())),
+                };
+                let summary = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        format!("Generated texture '{}' at '{rel_path}'", spec.kind)
+                    });
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.write_binary_asset(&rel_path, &tex.png_bytes, &actor, &summary) {
+                    Ok(rev_id) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "revisionId": rev_id,
+                        "path": rel_path.replace('\\', "/"),
+                        "kind": tex.kind,
+                        "width": tex.width,
+                        "height": tex.height,
+                        "bytes": tex.png_bytes.len(),
+                    }))),
+                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                }
+            }
+            "procgen.room" => {
+                let space_str = match Self::arg_str(&args, "space") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let space = match space_str.to_ascii_lowercase().as_str() {
+                    "3d" => SceneSpace::ThreeD,
+                    "2d" => SceneSpace::TwoD,
+                    other => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!("invalid space '{other}'; expected '3d' or '2d'"),
+                        ));
+                    }
+                };
+                let spec = RoomGenSpec {
+                    space,
+                    width: args.get("width").and_then(|v| v.as_f64()).unwrap_or(16.0) as f32,
+                    depth: args.get("depth").and_then(|v| v.as_f64()).unwrap_or(16.0) as f32,
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+                    obstacle_count: args.get("obstacles").and_then(|v| v.as_u64()).unwrap_or(4)
+                        as usize,
+                    include_goal: args
+                        .get("includeGoal")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                };
+                let room = generate_room(&spec);
+                let mut out = serde_json::to_value(&room).expect("room serializes");
+                out["ok"] = Value::Bool(true);
+                if let Some(save_path) = Self::arg_opt_str(&args, "savePath") {
+                    let bytes =
+                        serde_json::to_vec_pretty(&room).expect("room pretty JSON serializes");
+                    let mut st = self.state.lock().await;
+                    let actor = st.actor.clone();
+                    let Some(ref mut ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    match ws.write_binary_asset(
+                        save_path,
+                        &bytes,
+                        &actor,
+                        &format!("Generated {space_str} room layout at '{save_path}'"),
+                    ) {
+                        Ok(rev_id) => {
+                            out["savedPath"] = Value::String(save_path.replace('\\', "/"));
+                            out["revisionId"] = Value::String(rev_id);
+                        }
+                        Err(e) => return Ok(Self::err_json("asset_write_failed", e.to_string())),
+                    }
+                }
+                Ok(Self::ok_json(out))
+            }
+            "critic.play" => {
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut cfg = PlaytestConfig::default();
+                if let Some(t) = args.get("maxTicks").and_then(|v| v.as_u64()) {
+                    cfg.max_ticks = t;
+                }
+                if let Some(s) = args.get("maxStuckTicks").and_then(|v| v.as_u64()) {
+                    cfg.max_stuck_ticks = s;
+                }
+                if let Some(d) = args.get("allowDetours").and_then(|v| v.as_bool()) {
+                    cfg.allow_detours = d;
+                }
+                let (snap_path, project_root, manifest) = {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    match ws.snapshot_scene_path(scene_rel) {
+                        Ok(p) => (p, ws.root().to_path_buf(), ws.manifest().clone()),
+                        Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
+                    }
+                };
+                let raw = match fs::read_to_string(&snap_path) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
+                };
+                let scene = match parse_scene_json(&raw) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_invalid", e.to_string())),
+                };
+                let has_scripts = scene
+                    .entities
+                    .iter()
+                    .any(|e| e.components.contains_key("script"));
+                let mut world = World::from_scene(scene, Some(&manifest), seed);
+                if has_scripts {
+                    match QuickJsScriptEngine::new(Some(project_root), ScriptConfig::default()) {
+                        Ok(eng) => {
+                            if let Err(e) = world.attach_script_engine(Box::new(eng)) {
+                                return Ok(Self::err_json("script_init_failed", e));
+                            }
+                        }
+                        Err(e) => return Ok(Self::err_json("script_init_failed", e)),
+                    }
+                }
+                let report = run_playtest(&mut world, &cfg);
+                Ok(Self::ok_json(
+                    serde_json::to_value(report).expect("playtest report serializes"),
                 ))
             }
             _ => Err(McpError::invalid_params(

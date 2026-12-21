@@ -519,3 +519,202 @@ fn ortho_pixel_snap_keeps_followed_player_locked_with_zero_relative_shake() {
         );
     }
 }
+
+#[test]
+fn ui_overlay_renders_distinct_pixels_and_reacts_to_binding_updates() {
+    let dir = repo_root().join("benchmarks").join("key-door-3d");
+    let mut world = load_world(&dir, 7, true);
+    let mut renderer =
+        WgpuRenderer::new_offscreen(Some(dir)).expect("init offscreen wgpu renderer for ui test");
+
+    let req = RenderFrameRequest {
+        width: Some(1280),
+        height: Some(720),
+        ..Default::default()
+    };
+
+    let png_no_ui = renderer
+        .render_png(&world, &req)
+        .expect("render scene without ui");
+
+    world
+        .scene
+        .meta
+        .strings
+        .insert("hud_title".to_string(), "ZULVOX HUD [v1.0]".to_string());
+    world.scene.meta.strings.insert(
+        "hud_goals".to_string(),
+        "Goals: {goalsReached}/{goalsTotal} (100% = ok!)".to_string(),
+    );
+    let ui_doc: zulvox_contract::UiDocument = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1,
+        "id": "demo_hud",
+        "name": "Demo HUD",
+        "root": {
+            "id": "root",
+            "kind": "container",
+            "style": {
+                "direction": "column",
+                "justifyContent": "space-between",
+                "padding": [24.0, 24.0, 24.0, 24.0]
+            },
+            "children": [
+                {
+                    "id": "top_panel",
+                    "kind": "panel",
+                    "style": {
+                        "direction": "column",
+                        "width": 420.0,
+                        "padding": [16.0, 16.0, 16.0, 16.0],
+                        "gap": 10.0,
+                        "background": "#0f172ad9",
+                        "borderColor": "#38bdf8",
+                        "borderWidth": 2.0,
+                        "borderRadius": 10.0
+                    },
+                    "children": [
+                        {
+                            "id": "title_row",
+                            "kind": "container",
+                            "style": {
+                                "direction": "row",
+                                "alignItems": "center",
+                                "justifyContent": "space-between",
+                                "gap": 12.0
+                            },
+                            "children": [
+                                {
+                                    "id": "hud_title",
+                                    "kind": "text",
+                                    "textKey": "hud_title",
+                                    "style": { "fontSize": 20.0, "color": "#f8fafc" }
+                                },
+                                {
+                                    "id": "mode_badge",
+                                    "kind": "badge",
+                                    "text": "3D",
+                                    "style": {
+                                        "width": 48.0,
+                                        "height": 26.0,
+                                        "background": "#0284c7",
+                                        "color": "#ffffff",
+                                        "fontSize": 14.0,
+                                        "borderRadius": 6.0
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "id": "goals_label",
+                            "kind": "text",
+                            "textKey": "hud_goals",
+                            "style": { "fontSize": 15.0, "color": "#cbd5e1" }
+                        },
+                        {
+                            "id": "goal_progress",
+                            "kind": "progress-bar",
+                            "value": 0.45,
+                            "max": 1.0,
+                            "style": {
+                                "width": 384.0,
+                                "height": 18.0,
+                                "background": "#1e293b",
+                                "color": "#22c55e",
+                                "borderColor": "#475569",
+                                "borderWidth": 1.0,
+                                "borderRadius": 6.0
+                            }
+                        },
+                        {
+                            "id": "btn_row",
+                            "kind": "container",
+                            "style": { "direction": "row", "gap": 10.0 },
+                            "children": [
+                                {
+                                    "id": "pause_btn",
+                                    "kind": "button",
+                                    "text": "Pause",
+                                    "action": "ui-toggle-pause",
+                                    "style": {
+                                        "width": 120.0,
+                                        "height": 36.0,
+                                        "background": "#2563eb",
+                                        "borderColor": "#93c5fd",
+                                        "borderWidth": 1.5,
+                                        "borderRadius": 6.0,
+                                        "color": "#ffffff",
+                                        "fontSize": 16.0
+                                    }
+                                },
+                                {
+                                    "id": "reset_btn",
+                                    "kind": "button",
+                                    "text": "Reset",
+                                    "action": "ui-reset",
+                                    "style": {
+                                        "width": 120.0,
+                                        "height": 36.0,
+                                        "background": "#334155",
+                                        "borderColor": "#94a3b8",
+                                        "borderWidth": 1.5,
+                                        "borderRadius": 6.0,
+                                        "color": "#f8fafc",
+                                        "fontSize": 16.0
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "hint_panel",
+                    "kind": "panel",
+                    "style": {
+                        "width": 380.0,
+                        "padding": [10.0, 14.0, 10.0, 14.0],
+                        "background": "#0f172acc",
+                        "borderColor": "#475569",
+                        "borderWidth": 1.0,
+                        "borderRadius": 8.0
+                    },
+                    "children": [
+                        {
+                            "id": "hint_text",
+                            "kind": "text",
+                            "text": "Move: WASD / Arrows | +, - : 0-9",
+                            "style": { "fontSize": 14.0, "color": "#e2e8f0" }
+                        }
+                    ]
+                }
+            ]
+        }
+    }))
+    .expect("parse ui doc");
+    world.scene.ui = Some(ui_doc);
+
+    let png_ui_0 = renderer
+        .render_png(&world, &req)
+        .expect("render scene with ui (0 goals)");
+    assert_ne!(
+        png_no_ui.png_bytes, png_ui_0.png_bytes,
+        "UI overlay must visibly alter rendered PNG"
+    );
+
+    if let Ok(out_path) = std::env::var("ZULVOX_SAVE_UI_SCREENSHOT") {
+        let p = PathBuf::from(out_path);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&p, &png_ui_0.png_bytes).expect("write ui screenshot");
+    }
+
+    // Mutate goals_reached binding without moving camera or entities -> pixels must update.
+    assert!(world.reach_goal("exit", None, None));
+    let png_ui_1 = renderer
+        .render_png(&world, &req)
+        .expect("render scene with ui (1 goal)");
+    assert_ne!(
+        png_ui_0.png_bytes, png_ui_1.png_bytes,
+        "updating goalsReached binding must change rendered UI pixels"
+    );
+}

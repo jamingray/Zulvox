@@ -221,6 +221,152 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     let tools4 = mcp.call("tools/list", json!({}));
     assert_eq!(tools4["result"]["tools"].as_array().unwrap().len(), 40);
 
+    let en4 = mcp.call_tool(
+        "tools.enable",
+        json!({ "toolsets": ["ui", "audio", "procgen", "critic"] }),
+    );
+    assert_eq!(en4["ok"], true);
+    let tools5 = mcp.call("tools/list", json!({}));
+    assert_eq!(tools5["result"]["tools"].as_array().unwrap().len(), 51);
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_e2e_m4_ui_audio_procgen_playtest() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m4-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m4-game");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m4", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    let default_tools = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        default_tools["result"]["tools"].as_array().unwrap().len(),
+        32
+    );
+
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter" }),
+    );
+    let en = mcp.call_tool(
+        "tools.enable",
+        json!({ "toolsets": ["ui", "audio", "procgen", "critic"] }),
+    );
+    assert_eq!(en["ok"], true);
+
+    let mesh = mcp.call_tool(
+        "procgen.mesh",
+        json!({
+            "kind": "crystal",
+            "path": "assets/crystal.glb",
+            "seed": 7,
+            "color": "#38bdf8"
+        }),
+    );
+    assert_eq!(mesh["ok"], true);
+    let glb_bytes = std::fs::read(proj.join("assets/crystal.glb")).expect("crystal.glb exists");
+    assert!(glb_bytes.starts_with(b"glTF"), "expected glTF magic header");
+
+    let tex = mcp.call_tool(
+        "procgen.texture",
+        json!({
+            "kind": "dungeon-tileset",
+            "path": "assets/tiles.png",
+            "seed": 7
+        }),
+    );
+    assert_eq!(tex["ok"], true);
+    let png_bytes = std::fs::read(proj.join("assets/tiles.png")).expect("tiles.png exists");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected PNG magic header"
+    );
+
+    let sfx = mcp.call_tool(
+        "audio.synth",
+        json!({
+            "path": "assets/pickup.wav",
+            "preset": "pickup",
+            "seed": 7
+        }),
+    );
+    assert_eq!(sfx["ok"], true);
+    let wav_bytes = std::fs::read(proj.join("assets/pickup.wav")).expect("pickup.wav exists");
+    assert!(wav_bytes.starts_with(b"RIFF"), "expected RIFF WAV header");
+
+    let ui_doc = json!({
+        "schemaVersion": 1,
+        "id": "hud",
+        "name": "HUD",
+        "root": {
+            "id": "root",
+            "kind": "container",
+            "style": { "position": "relative", "widthPct": 100.0, "heightPct": 100.0 },
+            "children": [
+                {
+                    "id": "panel_obj",
+                    "kind": "panel",
+                    "style": {
+                        "position": "absolute",
+                        "top": 16.0,
+                        "left": 16.0,
+                        "width": 280.0,
+                        "direction": "column",
+                        "gap": 8.0,
+                        "padding": [12.0, 16.0, 12.0, 16.0],
+                        "background": "#0b1220cc",
+                        "borderColor": "#38bdf866",
+                        "borderWidth": 1.0,
+                        "borderRadius": 8.0
+                    },
+                    "children": [
+                        {
+                            "id": "lbl_title",
+                            "kind": "text",
+                            "text": "Reach the Exit",
+                            "style": { "fontSize": 18.0, "color": "#f8fafc" }
+                        },
+                        {
+                            "id": "bar_goal",
+                            "kind": "progress-bar",
+                            "value": 0.0,
+                            "max": 1.0,
+                            "style": {
+                                "width": 244.0,
+                                "height": 10.0,
+                                "background": "#1e293b",
+                                "color": "#38bdf8"
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let ui_write = mcp.call_tool("ui.write", json!({ "ui": ui_doc }));
+    assert!(ui_write["revisionId"].as_str().is_some());
+
+    let ui_check = mcp.call_tool("ui.check", json!({}));
+    assert_eq!(ui_check["ok"], true, "ui.check failed: {ui_check}");
+    assert_eq!(ui_check["errors"], 0, "ui.check errors: {ui_check}");
+    assert_eq!(ui_check["warnings"], 0, "ui.check warnings: {ui_check}");
+
+    let play = mcp.call_tool("critic.play", json!({ "seed": 7, "maxTicks": 400 }));
+    assert_eq!(play["ok"], true, "critic.play failed: {play}");
+
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }

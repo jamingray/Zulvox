@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zulvox_contract::{
-    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, apply_scene_patch,
-    generate_template, parse_manifest_json, parse_scene_json,
+    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, UiDocument,
+    apply_scene_patch, generate_template, parse_manifest_json, parse_scene_json,
 };
-use zulvox_critic::{ValidationReport, validate_scene};
+use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 
 const META_DIR: &str = ".zulvox";
 const HEAD_FILE: &str = "head.json";
@@ -341,6 +341,116 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    /// Lists all `.png`, `.glb`, `.wav`, and other asset files under `assets/` (POSIX relative paths, sorted).
+    pub fn list_assets(&self) -> Result<Vec<String>, WorkspaceError> {
+        let assets_dir = self.root.join("assets");
+        if !assets_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        self.walk_assets(&assets_dir, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn walk_assets(&self, dir: &Path, out: &mut Vec<String>) -> Result<(), WorkspaceError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                self.walk_assets(&path, out)?;
+            } else if path.is_file()
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes binary asset bytes atomically inside the project root, snapshots it in a revision,
+    /// and logs a journal entry.
+    pub fn write_binary_asset(
+        &mut self,
+        rel_path: &str,
+        bytes: &[u8],
+        actor: &str,
+        summary: &str,
+    ) -> Result<String, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        if clean == META_DIR || clean.starts_with(&format!("{META_DIR}/")) {
+            return Err(WorkspaceError::InvalidPath(rel_path.to_string()));
+        }
+        let full = self.root.join(&clean);
+        write_atomic(&full, bytes)?;
+        self.commit_revision(
+            actor,
+            "asset.write",
+            summary.to_string(),
+            vec![clean],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    pub fn read_ui(&self, scene_rel: Option<&str>) -> Result<Option<UiDocument>, WorkspaceError> {
+        Ok(self.read_scene(scene_rel)?.ui)
+    }
+
+    /// Replaces or sets `scene.ui`, validates both scene and UI across default viewports,
+    /// and commits the change as a revertible revision.
+    pub fn write_ui(
+        &mut self,
+        scene_rel: Option<&str>,
+        doc: UiDocument,
+        actor: &str,
+        summary: &str,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let original = self.read_scene(Some(&rel))?;
+        let op = if original.ui.is_some() {
+            "replace"
+        } else {
+            "add"
+        };
+        let ops = serde_json::json!([
+            { "op": op, "path": "/ui", "value": doc }
+        ]);
+        let outcome = apply_scene_patch(&original, &ops)?;
+        let scene_report = validate_scene(&outcome.scene, Some(&self.root), Some(&self.manifest));
+        let ui_report = validate_scene_ui(&outcome.scene, &BTreeMap::new(), None);
+        let mut findings = scene_report.findings;
+        findings.extend(ui_report.findings);
+        let report = ValidationReport::from_findings(findings);
+        if !report.ok {
+            return Err(WorkspaceError::ValidationRefused(report));
+        }
+
+        let canonical = outcome.scene.to_canonical_json()?;
+        write_atomic(&self.root.join(&rel), format!("{canonical}\n").as_bytes())?;
+
+        let mut inv = BTreeMap::new();
+        inv.insert(rel.clone(), outcome.inverse_patch.clone());
+
+        let revision_id = self.commit_revision(
+            actor,
+            "ui.write",
+            summary.to_string(),
+            vec![rel.clone()],
+            inv,
+            BTreeMap::new(),
+            None,
+        )?;
+
+        Ok(EditOutcome {
+            revision_id,
+            scene_path: rel,
+            inverse_patch: outcome.inverse_patch,
+            validation: report,
+        })
     }
 
     pub fn read_script(&self, rel_path: &str) -> Result<String, WorkspaceError> {

@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Dungeon HUD 3D",
+  "kind": "3d",
+  "startupScene": "scenes/main.scene.json",
+  "engineVersion": "0.4.0",
+  "physics": {
+    "gravity": [0.0, -9.81, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.05, 0.07, 0.12, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Dungeon HUD 3D — Zulvox M4",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": { "kind": "axis2", "keys": ["KeyW", "KeyS", "KeyA", "KeyD"], "gamepad": "left-stick" },
+        "jump": { "kind": "button", "keys": ["Space"], "gamepad": "south" }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.dungeon-hud-3d",
+    "displayName": "Dungeon HUD 3D",
+    "executableName": "dungeon-hud-3d"
+  }
+}

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, watch};
-use zulvox_contract::{Component, QUERY_API_VERSION, SceneDocument};
+use zulvox_contract::{Component, QUERY_API_VERSION, SceneDocument, UiNodeKind};
 use zulvox_sim::{InputCommand, World, WorldSnapshot};
 
 pub use render_api::{
@@ -289,6 +289,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/live/reload/module", post(post_reload_module))
         .route("/scripts", get(get_scripts))
         .route("/scripts/logs", get(get_script_logs))
+        .route("/ui/layout", get(get_ui_layout))
+        .route("/ui/click", post(post_ui_click))
+        .route("/audio", get(get_audio))
         .route("/schema", get(get_schema_list))
         .route("/schema/{name}", get(get_schema_by_name))
         .route("/shutdown", post(post_shutdown))
@@ -413,6 +416,9 @@ async fn get_index() -> Json<Value> {
             "POST /live/reload/module",
             "GET /scripts",
             "GET /scripts/logs",
+            "GET /ui/layout",
+            "POST /ui/click",
+            "GET /audio",
             "GET /schema",
             "GET /schema/{name}",
             "POST /shutdown",
@@ -1019,6 +1025,113 @@ async fn get_script_logs(
     Json(json!({
         "logs": logs,
         "errors": errors,
+    }))
+}
+
+#[derive(Deserialize)]
+struct UiLayoutQuery {
+    width: Option<f32>,
+    height: Option<f32>,
+}
+
+async fn get_ui_layout(State(state): State<AppState>, Query(q): Query<UiLayoutQuery>) -> Response {
+    let width = q.width.unwrap_or(1280.0);
+    let height = q.height.unwrap_or(720.0);
+    let w = state.world.lock().await;
+    let Some(doc) = w.scene.ui.as_ref() else {
+        return Json(json!({
+            "layout": Value::Null,
+            "findings": [],
+        }))
+        .into_response();
+    };
+    let bindings = w.ui_bindings();
+    let layout = match zulvox_ui::layout_ui(doc, width, height, &w.scene.meta.strings, &bindings) {
+        Ok(l) => l,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+    };
+    let findings =
+        zulvox_ui::audit_ui_layout(doc, &w.scene.meta.strings, &bindings, &[(width, height)]);
+    Json(json!({
+        "layout": layout,
+        "findings": findings,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UiClickRequest {
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+    width: Option<f32>,
+    height: Option<f32>,
+    id: Option<String>,
+}
+
+async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickRequest>) -> Response {
+    let width = req.width.unwrap_or(1280.0);
+    let height = req.height.unwrap_or(720.0);
+    let mut w = state.world.lock().await;
+    let Some(doc) = w.scene.ui.as_ref() else {
+        return Json(json!({
+            "ok": true,
+            "clicked": false,
+            "nodeId": Value::Null,
+            "action": Value::Null,
+        }))
+        .into_response();
+    };
+    let bindings = w.ui_bindings();
+    let layout = match zulvox_ui::layout_ui(doc, width, height, &w.scene.meta.strings, &bindings) {
+        Ok(l) => l,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+    };
+    let hit = if let Some(ref target_id) = req.id {
+        layout.nodes.iter().find(|n| {
+            n.id == *target_id && n.visible && (n.kind == UiNodeKind::Button || n.action.is_some())
+        })
+    } else {
+        zulvox_ui::hit_test_ui(&layout, req.x, req.y)
+    };
+    let Some((node_id, action)) = hit.map(|n| (n.id.clone(), n.action.clone())) else {
+        return Json(json!({
+            "ok": true,
+            "clicked": false,
+            "nodeId": Value::Null,
+            "action": Value::Null,
+        }))
+        .into_response();
+    };
+    w.emit_event(
+        "ui-click",
+        Some("ui".to_string()),
+        Some(node_id.clone()),
+        json!({ "nodeId": node_id, "action": action }),
+    );
+    if let Some(ref act) = action {
+        w.emit_event(
+            act.clone(),
+            Some("ui".to_string()),
+            Some(node_id.clone()),
+            json!({ "nodeId": node_id }),
+        );
+    }
+    Json(json!({
+        "ok": true,
+        "clicked": true,
+        "nodeId": node_id,
+        "action": action,
+    }))
+    .into_response()
+}
+
+async fn get_audio(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(json!({
+        "pendingCues": w.pending_audio_cues,
+        "cueCount": w.pending_audio_cues.len(),
     }))
 }
 

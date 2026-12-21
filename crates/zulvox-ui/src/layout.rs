@@ -1,0 +1,623 @@
+//! Deterministic flexbox UI layout using `taffy`, string/binding resolution,
+//! hit testing, and WCAG 2.1 color contrast helpers.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use taffy::prelude::*;
+use taffy::{AlignItems, Display, FlexDirection, JustifyContent, NodeId, Position, TaffyTree};
+use thiserror::Error;
+use zulvox_contract::{UiDocument, UiNode, UiNodeKind, UiStyle};
+
+/// Default logical font size when `UiStyle.font_size` is omitted.
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+/// Deterministic monospace-equivalent glyph advance width ratio (`font_size * 0.6`).
+pub const CHAR_WIDTH_FACTOR: f32 = 0.6;
+/// Deterministic line height ratio (`font_size * 1.25`).
+pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
+
+/// Errors returned by [`layout_ui`].
+#[derive(Debug, Error)]
+pub enum UiError {
+    #[error("invalid viewport dimensions: {width}x{height}")]
+    InvalidViewport { width: f32, height: f32 },
+    #[error("layout engine error: {0}")]
+    Layout(String),
+}
+
+/// Flattened, viewport-space computed UI node emitted in pre-order paint traversal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputedUiNode {
+    pub id: String,
+    pub kind: UiNodeKind,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
+    pub font_size: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub border_width: f32,
+    pub border_radius: f32,
+    pub opacity: f32,
+    pub depth: usize,
+}
+
+/// Result of laying out a [`UiDocument`] at a given logical viewport size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiLayoutResult {
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub doc_id: String,
+    pub nodes: Vec<ComputedUiNode>,
+}
+
+struct LeafMeasureContext {
+    resolved_text: Option<String>,
+    font_size: f32,
+}
+
+struct BuildEntry<'a> {
+    node: &'a UiNode,
+    taffy_id: NodeId,
+    resolved_text: Option<String>,
+    effective_visible: bool,
+    font_size: f32,
+    border_width: f32,
+    border_radius: f32,
+    opacity: f32,
+    depth: usize,
+    children: Vec<usize>,
+}
+
+pub(crate) fn effective_font_size(style: &UiStyle) -> f32 {
+    style
+        .font_size
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+/// Computes the deterministic bounding size `(width, height)` for unwrapped text lines.
+pub(crate) fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let fs = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        DEFAULT_FONT_SIZE
+    };
+    let char_w = fs * CHAR_WIDTH_FACTOR;
+    let line_h = fs * LINE_HEIGHT_FACTOR;
+    let mut line_count = 0usize;
+    let mut max_chars = 0usize;
+    for line in text.split('\n') {
+        line_count += 1;
+        let chars = line.chars().count();
+        if chars > max_chars {
+            max_chars = chars;
+        }
+    }
+    (max_chars as f32 * char_w, line_count as f32 * line_h)
+}
+
+/// Resolves `text_key` via `strings` (falling back to literal `text`), then substitutes `{key}` placeholders from `bindings`.
+pub(crate) fn resolve_node_text(
+    node: &UiNode,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+) -> Option<String> {
+    let raw = if let Some(ref key) = node.text_key {
+        strings
+            .get(key)
+            .map(String::as_str)
+            .or(node.text.as_deref())
+    } else {
+        node.text.as_deref()
+    }?;
+    Some(interpolate_bindings(raw, bindings))
+}
+
+fn interpolate_bindings(template: &str, bindings: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            rest = after_open;
+            continue;
+        };
+        let inner = &after_open[..close];
+        if let Some(nested) = inner.find('{') {
+            out.push('{');
+            rest = &after_open[nested..];
+            continue;
+        }
+        if !inner.is_empty()
+            && let Some(val) = bindings.get(inner)
+        {
+            out.push_str(val);
+        } else {
+            out.push('{');
+            out.push_str(inner);
+            out.push('}');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn dimension_from_px_or_pct(px: Option<f32>, pct: Option<f32>, default: Dimension) -> Dimension {
+    if let Some(v) = px.filter(|v| v.is_finite()) {
+        Dimension::length(v)
+    } else if let Some(p) = pct.filter(|p| p.is_finite()) {
+        // `widthPct` / `heightPct` are CSS percentages (0..=100); taffy expects 0..=1.
+        Dimension::percent(p / 100.0)
+    } else {
+        default
+    }
+}
+
+fn inset_length(val: Option<f32>) -> LengthPercentageAuto {
+    match val.filter(|v| v.is_finite()) {
+        Some(v) => LengthPercentageAuto::length(v),
+        None => LengthPercentageAuto::auto(),
+    }
+}
+
+fn build_taffy_style(
+    ui: &UiStyle,
+    effective_visible: bool,
+    is_root: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Style {
+    let display = if !effective_visible || ui.display.as_deref() == Some("none") {
+        Display::None
+    } else {
+        Display::Flex
+    };
+
+    let flex_direction = match ui.direction.as_deref() {
+        Some("column") => FlexDirection::Column,
+        Some("row") | None => FlexDirection::Row,
+        Some(_) => FlexDirection::Row,
+    };
+
+    let align_items = match ui.align_items.as_deref() {
+        Some("start") | Some("flex-start") => AlignItems::START,
+        Some("center") => AlignItems::CENTER,
+        Some("end") | Some("flex-end") => AlignItems::END,
+        Some("stretch") => AlignItems::STRETCH,
+        _ => AlignItems::NORMAL,
+    };
+
+    let justify_content = match ui.justify_content.as_deref() {
+        Some("start") | Some("flex-start") => JustifyContent::START,
+        Some("center") => JustifyContent::CENTER,
+        Some("end") | Some("flex-end") => JustifyContent::END,
+        Some("space-between") => JustifyContent::SPACE_BETWEEN,
+        Some("space-around") => JustifyContent::SPACE_AROUND,
+        Some("space-evenly") => JustifyContent::SPACE_EVENLY,
+        Some("stretch") => JustifyContent::STRETCH,
+        _ => JustifyContent::NORMAL,
+    };
+
+    let position = match ui.position.as_deref() {
+        Some("absolute") => Position::Absolute,
+        _ => Position::Relative,
+    };
+
+    let default_w = if is_root {
+        Dimension::length(viewport_w)
+    } else {
+        Dimension::auto()
+    };
+    let default_h = if is_root {
+        Dimension::length(viewport_h)
+    } else {
+        Dimension::auto()
+    };
+
+    let size = Size {
+        width: dimension_from_px_or_pct(ui.width, ui.width_pct, default_w),
+        height: dimension_from_px_or_pct(ui.height, ui.height_pct, default_h),
+    };
+
+    let min_size = Size {
+        width: inset_length(ui.min_width),
+        height: inset_length(ui.min_height),
+    };
+
+    let flex_grow = ui
+        .flex_grow
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    let pad = ui.padding.unwrap_or([0.0; 4]);
+    let padding = Rect {
+        top: LengthPercentage::length(if pad[0].is_finite() {
+            pad[0].max(0.0)
+        } else {
+            0.0
+        }),
+        right: LengthPercentage::length(if pad[1].is_finite() {
+            pad[1].max(0.0)
+        } else {
+            0.0
+        }),
+        bottom: LengthPercentage::length(if pad[2].is_finite() {
+            pad[2].max(0.0)
+        } else {
+            0.0
+        }),
+        left: LengthPercentage::length(if pad[3].is_finite() {
+            pad[3].max(0.0)
+        } else {
+            0.0
+        }),
+    };
+
+    let bw = ui
+        .border_width
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let border = Rect {
+        top: LengthPercentage::length(bw),
+        right: LengthPercentage::length(bw),
+        bottom: LengthPercentage::length(bw),
+        left: LengthPercentage::length(bw),
+    };
+
+    let gap_px = ui.gap.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    let gap = Size {
+        width: LengthPercentage::length(gap_px),
+        height: LengthPercentage::length(gap_px),
+    };
+
+    Style {
+        display,
+        position,
+        inset: Rect {
+            top: inset_length(ui.top),
+            right: inset_length(ui.right),
+            bottom: inset_length(ui.bottom),
+            left: inset_length(ui.left),
+        },
+        size,
+        min_size,
+        padding,
+        border,
+        gap,
+        align_items,
+        justify_content,
+        flex_direction,
+        flex_grow,
+        ..Style::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tree<'a>(
+    tree: &mut TaffyTree<LeafMeasureContext>,
+    entries: &mut Vec<BuildEntry<'a>>,
+    node: &'a UiNode,
+    parent_visible: bool,
+    is_root: bool,
+    depth: usize,
+    viewport_w: f32,
+    viewport_h: f32,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+) -> Result<usize, UiError> {
+    let effective_visible =
+        parent_visible && node.visible && node.style.display.as_deref() != Some("none");
+    let resolved_text = resolve_node_text(node, strings, bindings);
+    let font_size = effective_font_size(&node.style);
+    let border_width = node
+        .style
+        .border_width
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let border_radius = node
+        .style
+        .border_radius
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let opacity = node
+        .style
+        .opacity
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+
+    let entry_idx = entries.len();
+    entries.push(BuildEntry {
+        node,
+        taffy_id: NodeId::from(0usize),
+        resolved_text: resolved_text.clone(),
+        effective_visible,
+        font_size,
+        border_width,
+        border_radius,
+        opacity,
+        depth,
+        children: Vec::with_capacity(node.children.len()),
+    });
+
+    let mut child_entry_indices = Vec::with_capacity(node.children.len());
+    let mut child_taffy_ids = Vec::with_capacity(node.children.len());
+    for child in &node.children {
+        let idx = build_tree(
+            tree,
+            entries,
+            child,
+            effective_visible,
+            false,
+            depth + 1,
+            viewport_w,
+            viewport_h,
+            strings,
+            bindings,
+        )?;
+        child_entry_indices.push(idx);
+        child_taffy_ids.push(entries[idx].taffy_id);
+    }
+
+    let style = build_taffy_style(
+        &node.style,
+        effective_visible,
+        is_root,
+        viewport_w,
+        viewport_h,
+    );
+    let taffy_id = if child_taffy_ids.is_empty() {
+        tree.new_leaf_with_context(
+            style,
+            LeafMeasureContext {
+                resolved_text,
+                font_size,
+            },
+        )
+    } else {
+        tree.new_with_children(style, &child_taffy_ids)
+    }
+    .map_err(|e| UiError::Layout(format!("{e}")))?;
+
+    entries[entry_idx].taffy_id = taffy_id;
+    entries[entry_idx].children = child_entry_indices;
+    Ok(entry_idx)
+}
+
+fn collect_layout(
+    tree: &TaffyTree<LeafMeasureContext>,
+    entries: &[BuildEntry<'_>],
+    entry_idx: usize,
+    parent_x: f32,
+    parent_y: f32,
+    out: &mut Vec<ComputedUiNode>,
+) -> Result<(), UiError> {
+    let entry = &entries[entry_idx];
+    let layout = tree
+        .layout(entry.taffy_id)
+        .map_err(|e| UiError::Layout(format!("{e}")))?;
+    let abs_x = parent_x + layout.location.x;
+    let abs_y = parent_y + layout.location.y;
+
+    out.push(ComputedUiNode {
+        id: entry.node.id.clone(),
+        kind: entry.node.kind,
+        x: abs_x,
+        y: abs_y,
+        width: layout.size.width,
+        height: layout.size.height,
+        visible: entry.effective_visible,
+        text: entry.resolved_text.clone(),
+        text_key: entry.node.text_key.clone(),
+        action: entry.node.action.clone(),
+        value: entry.node.value,
+        max: entry.node.max,
+        font_size: entry.font_size,
+        background: entry.node.style.background.clone(),
+        border_color: entry.node.style.border_color.clone(),
+        color: entry.node.style.color.clone(),
+        border_width: entry.border_width,
+        border_radius: entry.border_radius,
+        opacity: entry.opacity,
+        depth: entry.depth,
+    });
+
+    for &child_idx in &entry.children {
+        collect_layout(tree, entries, child_idx, abs_x, abs_y, out)?;
+    }
+    Ok(())
+}
+
+/// Computes absolute flexbox layout rectangles for `doc` at `(viewport_w, viewport_h)`.
+///
+/// Nodes are returned in pre-order depth traversal so later/deeper nodes paint on top.
+pub fn layout_ui(
+    doc: &UiDocument,
+    viewport_w: f32,
+    viewport_h: f32,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+) -> Result<UiLayoutResult, UiError> {
+    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0
+    {
+        return Err(UiError::InvalidViewport {
+            width: viewport_w,
+            height: viewport_h,
+        });
+    }
+
+    let mut tree: TaffyTree<LeafMeasureContext> = TaffyTree::new();
+    let mut entries = Vec::new();
+    let root_idx = build_tree(
+        &mut tree,
+        &mut entries,
+        &doc.root,
+        true,
+        true,
+        0,
+        viewport_w,
+        viewport_h,
+        strings,
+        bindings,
+    )?;
+    let root_taffy = entries[root_idx].taffy_id;
+
+    let available = Size {
+        width: AvailableSpace::Definite(viewport_w),
+        height: AvailableSpace::Definite(viewport_h),
+    };
+    tree.compute_layout_with_measure(root_taffy, available, |inputs, _node_id, ctx, style| {
+        taffy::compute_leaf_layout(
+            inputs,
+            style,
+            |_calc, _basis| 0.0,
+            |known, _avail| {
+                let Some(leaf) = ctx else {
+                    return Size::ZERO;
+                };
+                let (tw, th) = match leaf.resolved_text.as_deref() {
+                    Some(text) => measure_text_lines(text, leaf.font_size),
+                    None => (0.0, 0.0),
+                };
+                Size {
+                    width: known.width.unwrap_or(tw),
+                    height: known.height.unwrap_or(th),
+                }
+            },
+        )
+    })
+    .map_err(|e| UiError::Layout(format!("{e}")))?;
+
+    let mut nodes = Vec::with_capacity(entries.len());
+    collect_layout(&tree, &entries, root_idx, 0.0, 0.0, &mut nodes)?;
+
+    Ok(UiLayoutResult {
+        viewport_width: viewport_w,
+        viewport_height: viewport_h,
+        doc_id: doc.id.clone(),
+        nodes,
+    })
+}
+
+/// Returns the deepest/topmost visible interactive node (`Button` or `action.is_some()`) containing `(px, py)`.
+pub fn hit_test_ui(layout: &UiLayoutResult, px: f32, py: f32) -> Option<&ComputedUiNode> {
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    layout.nodes.iter().rev().find(|n| {
+        n.visible
+            && (n.kind == UiNodeKind::Button || n.action.is_some())
+            && n.width > 0.0
+            && n.height > 0.0
+            && px >= n.x
+            && px <= n.x + n.width
+            && py >= n.y
+            && py <= n.y + n.height
+    })
+}
+
+/// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (case-insensitive) into sRGB `[r, g, b, a]` in `0.0..=1.0`.
+pub fn parse_hex_rgba(s: &str) -> Option<[f32; 4]> {
+    let hex = s.trim().strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let nibble = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!(),
+        }
+    };
+    let bytes = hex.as_bytes();
+    let to_f = |v: u8| v as f32 / 255.0;
+    match bytes.len() {
+        3 => Some([
+            to_f(nibble(bytes[0]) * 17),
+            to_f(nibble(bytes[1]) * 17),
+            to_f(nibble(bytes[2]) * 17),
+            1.0,
+        ]),
+        4 => Some([
+            to_f(nibble(bytes[0]) * 17),
+            to_f(nibble(bytes[1]) * 17),
+            to_f(nibble(bytes[2]) * 17),
+            to_f(nibble(bytes[3]) * 17),
+        ]),
+        6 => Some([
+            to_f((nibble(bytes[0]) << 4) | nibble(bytes[1])),
+            to_f((nibble(bytes[2]) << 4) | nibble(bytes[3])),
+            to_f((nibble(bytes[4]) << 4) | nibble(bytes[5])),
+            1.0,
+        ]),
+        8 => Some([
+            to_f((nibble(bytes[0]) << 4) | nibble(bytes[1])),
+            to_f((nibble(bytes[2]) << 4) | nibble(bytes[3])),
+            to_f((nibble(bytes[4]) << 4) | nibble(bytes[5])),
+            to_f((nibble(bytes[6]) << 4) | nibble(bytes[7])),
+        ]),
+        _ => None,
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * srgb_to_linear(rgb[0])
+        + 0.7152 * srgb_to_linear(rgb[1])
+        + 0.0722 * srgb_to_linear(rgb[2])
+}
+
+/// Computes the WCAG 2.1 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` between sRGB foreground and background colors.
+///
+/// Semi-transparent foreground colors are alpha-composited over `bg` before luminance computation.
+pub fn contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let a = fg[3].clamp(0.0, 1.0);
+    let eff_fg = [
+        fg[0].clamp(0.0, 1.0) * a + bg[0].clamp(0.0, 1.0) * (1.0 - a),
+        fg[1].clamp(0.0, 1.0) * a + bg[1].clamp(0.0, 1.0) * (1.0 - a),
+        fg[2].clamp(0.0, 1.0) * a + bg[2].clamp(0.0, 1.0) * (1.0 - a),
+    ];
+    let eff_bg = [
+        bg[0].clamp(0.0, 1.0),
+        bg[1].clamp(0.0, 1.0),
+        bg[2].clamp(0.0, 1.0),
+    ];
+    let l1 = relative_luminance(eff_fg);
+    let l2 = relative_luminance(eff_bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}

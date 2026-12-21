@@ -25,6 +25,7 @@ use crate::geometry::{
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
 use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
+use crate::ui_pass::UiPass;
 
 const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -137,6 +138,9 @@ pub struct WgpuRenderer {
     nearest_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, GpuMesh>,
     textures: BTreeMap<String, GpuTexture>,
+    ui_pass: UiPass,
+    pub hovered_ui: Option<String>,
+    pub pressed_ui: Option<String>,
 }
 
 impl WgpuRenderer {
@@ -326,6 +330,7 @@ impl WgpuRenderer {
             ..wgpu::SamplerDescriptor::default()
         });
 
+        let ui_pass = UiPass::new(&device, &queue);
         let mut this = Self {
             device,
             queue,
@@ -347,6 +352,9 @@ impl WgpuRenderer {
             nearest_sampler,
             meshes: BTreeMap::new(),
             textures: BTreeMap::new(),
+            ui_pass,
+            hovered_ui: None,
+            pressed_ui: None,
         };
 
         // Upload 1x1 white fallback texture and all built-in primitives.
@@ -999,6 +1007,18 @@ impl WgpuRenderer {
             Self::clear_color(world),
             &items,
         );
+        self.ui_pass.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            surface_view,
+            format,
+            width,
+            height,
+            world,
+            self.hovered_ui.as_deref(),
+            self.pressed_ui.as_deref(),
+        );
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
@@ -1151,6 +1171,18 @@ impl WgpuRenderer {
             OFFSCREEN_COLOR_FORMAT,
             Self::clear_color(world),
             &items,
+        );
+        self.ui_pass.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &color_view,
+            OFFSCREEN_COLOR_FORMAT,
+            w,
+            h,
+            world,
+            self.hovered_ui.as_deref(),
+            self.pressed_ui.as_deref(),
         );
         let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;

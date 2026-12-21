@@ -7,6 +7,7 @@ pub mod camera;
 pub mod geometry;
 pub mod renderer;
 pub mod shaders;
+pub mod ui_pass;
 pub mod window;
 
 pub use camera::{ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera};

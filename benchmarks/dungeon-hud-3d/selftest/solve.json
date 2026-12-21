@@ -1,0 +1,20 @@
+{
+  "selfTest": 1,
+  "description": "Collect the golden dungeon key, emit audio-play cues, unlock the archway door via emitTo, and reach the crystal beacon.",
+  "maxFrames": 420,
+  "steps": [
+    { "axis": "move", "value": [1.0, 0.0], "frames": 36 },
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 36 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 105 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["key-collected", "door-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "key_item": { "collected": true },
+      "door": { "unlocked": true }
+    }
+  }
+}

@@ -3,6 +3,7 @@
 //! Dynamic playtesting (`critic.play`) and UI Critic (`critic.check_ui`) land in M4.
 
 pub mod static_rules;
+pub mod ui_critic;
 
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use zulvox_contract::{ProjectManifest, RuleSeverity};
 
 pub use static_rules::validate_scene;
+pub use ui_critic::{validate_scene_ui, validate_ui};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

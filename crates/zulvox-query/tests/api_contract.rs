@@ -85,3 +85,193 @@ async fn enforces_nonce_stamps_step_raycast_and_snapshot() {
     server.trigger_shutdown();
     server.wait().await;
 }
+
+#[tokio::test]
+async fn ui_layout_click_and_audio_routes() {
+    let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "UiAudioApi").scene;
+    let client = reqwest::Client::new();
+
+    // Without UI document -> layout is null, findings empty.
+    let world_no_ui = Arc::new(Mutex::new(World::from_scene(scene.clone(), None, 1)));
+    let mut cfg0 = QueryServerConfig::test_worker("ses_no_ui".to_string(), 0);
+    cfg0.print_ready_line = false;
+    let srv0 = start_query_server(world_no_ui, cfg0)
+        .await
+        .expect("start no-ui server");
+    let r_empty: serde_json::Value = client
+        .get(format!(
+            "{}/ui/layout?width=1280&height=720",
+            srv0.handshake.http_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r_empty["layout"].is_null());
+    assert_eq!(r_empty["findings"].as_array().unwrap().len(), 0);
+    srv0.trigger_shutdown();
+    srv0.wait().await;
+
+    // Attach a HUD with text bindings and a clickable button.
+    scene.meta.strings.insert(
+        "hud_goals".to_string(),
+        "Goals: {goalsReached}/{goalsTotal}".to_string(),
+    );
+    scene.ui = Some(
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "id": "main_hud",
+            "name": "Main HUD",
+            "root": {
+                "id": "root",
+                "kind": "container",
+                "style": { "direction": "column", "padding": [16.0, 16.0, 16.0, 16.0], "gap": 8.0 },
+                "children": [
+                    {
+                        "id": "hud_panel",
+                        "kind": "panel",
+                        "style": {
+                            "direction": "column",
+                            "width": 260.0,
+                            "padding": [12.0, 12.0, 12.0, 12.0],
+                            "gap": 8.0,
+                            "background": "#0f172acc",
+                            "borderColor": "#38bdf8",
+                            "borderWidth": 2.0,
+                            "borderRadius": 8.0
+                        },
+                        "children": [
+                            {
+                                "id": "goals_text",
+                                "kind": "text",
+                                "textKey": "hud_goals",
+                                "style": { "fontSize": 16.0, "color": "#f8fafc" }
+                            },
+                            {
+                                "id": "pause_btn",
+                                "kind": "button",
+                                "text": "Pause",
+                                "action": "ui-toggle-pause",
+                                "style": {
+                                    "width": 120.0,
+                                    "height": 36.0,
+                                    "background": "#2563eb",
+                                    "color": "#ffffff",
+                                    "fontSize": 16.0
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .expect("parse UiDocument"),
+    );
+
+    let mut world = World::from_scene(scene, None, 7);
+    world.play_sound("pickup", Some([1.0, 0.0, -2.0]), 0.8, true, false);
+    let world = Arc::new(Mutex::new(world));
+    let mut cfg = QueryServerConfig::test_worker("ses_ui_audio".to_string(), 0);
+    cfg.print_ready_line = false;
+    let server = start_query_server(world, cfg).await.expect("start server");
+    let hs = server.handshake.clone();
+
+    // GET /ui/layout resolves binding and returns zero findings for a clean HUD.
+    let layout_resp: serde_json::Value = client
+        .get(format!("{}/ui/layout?width=1280&height=720", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nodes = layout_resp["layout"]["nodes"].as_array().unwrap();
+    let goals_node = nodes.iter().find(|n| n["id"] == "goals_text").unwrap();
+    assert_eq!(goals_node["text"], "Goals: 0/1");
+    let btn_node = nodes.iter().find(|n| n["id"] == "pause_btn").unwrap();
+    let bx = btn_node["x"].as_f64().unwrap() + btn_node["width"].as_f64().unwrap() * 0.5;
+    let by = btn_node["y"].as_f64().unwrap() + btn_node["height"].as_f64().unwrap() * 0.5;
+    assert_eq!(layout_resp["findings"].as_array().unwrap().len(), 0);
+
+    // POST /ui/click by coordinates hits pause_btn and emits ui-click + ui-toggle-pause.
+    let click_xy: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "x": bx, "y": by, "width": 1280.0, "height": 720.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_xy["ok"], true);
+    assert_eq!(click_xy["clicked"], true);
+    assert_eq!(click_xy["nodeId"], "pause_btn");
+    assert_eq!(click_xy["action"], "ui-toggle-pause");
+
+    // POST /ui/click by explicit id also works.
+    let click_id: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "id": "pause_btn" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_id["clicked"], true);
+    assert_eq!(click_id["nodeId"], "pause_btn");
+
+    // POST /ui/click missing empty space returns clicked=false.
+    let click_miss: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "x": 1200.0, "y": 680.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_miss["ok"], true);
+    assert_eq!(click_miss["clicked"], false);
+
+    // GET /events confirms both ui-click and action events were emitted.
+    let events_resp: serde_json::Value = client
+        .get(format!("{}/events", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = events_resp["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(names.iter().filter(|&&n| n == "ui-click").count(), 2);
+    assert_eq!(names.iter().filter(|&&n| n == "ui-toggle-pause").count(), 2);
+
+    // GET /audio exposes queued cues and count.
+    let audio_resp: serde_json::Value = client
+        .get(format!("{}/audio", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audio_resp["cueCount"], 1);
+    assert_eq!(audio_resp["pendingCues"][0]["asset"], "pickup");
+
+    server.trigger_shutdown();
+    server.wait().await;
+}

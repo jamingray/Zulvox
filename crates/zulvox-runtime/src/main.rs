@@ -1,5 +1,6 @@
 mod selftest;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
@@ -9,18 +10,25 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
+use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
     PresentMode, ProjectManifest, ProjectTemplate, SceneSpace, default_input_map_2d,
     default_input_map_3d, generate_template, parse_manifest_json, parse_scene_json,
     render_for_ai_markdown,
 };
-use zulvox_critic::validate_scene_json;
+use zulvox_critic::{validate_scene_json, validate_scene_ui};
+use zulvox_playtest::{PlaytestConfig, run_playtest};
+use zulvox_procgen::{
+    MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_room, list_mesh_kinds, list_texture_kinds,
+    write_mesh_glb, write_texture_png,
+};
 use zulvox_query::{
     QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
 };
 use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
+use zulvox_ui::{DEFAULT_VIEWPORTS, parse_hex_rgba};
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +74,107 @@ enum Commands {
         #[command(subcommand)]
         action: ReplayCommands,
     },
+    /// Audit a scene's declarative UI tree across default viewports (plus an optional custom viewport).
+    UiCheck {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+    },
+    /// Run automated deterministic headless playtesting against a project or scene.
+    Playtest {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value_t = 900)]
+        max_ticks: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synthesize a deterministic procedural WAV sound effect and print its SynthReport JSON.
+    Synth(Box<SynthArgs>),
+    /// Generate deterministic procedural meshes (.glb), textures (.png), or room layouts (.json).
+    Procgen {
+        #[command(subcommand)]
+        action: ProcgenCommands,
+    },
+}
+
+#[derive(clap::Args)]
+struct SynthArgs {
+    /// Output `.wav` file path.
+    out: PathBuf,
+    /// Optional built-in preset name (e.g. pickup, unlock, goal, click, jump, hit, laser, footstep, ambient-hum).
+    #[arg(long)]
+    preset: Option<String>,
+    /// Override base oscillator frequency in Hz.
+    #[arg(long)]
+    freq: Option<f32>,
+    /// Override duration in seconds.
+    #[arg(long)]
+    duration: Option<f32>,
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+}
+
+#[derive(Subcommand)]
+enum ProcgenCommands {
+    /// Generate a watertight outward-wound grounded glTF 2.0 `.glb` mesh.
+    Mesh(Box<ProcgenMeshArgs>),
+    /// Generate a deterministic RGBA `.png` texture or pixel-art sprite/tileset.
+    Texture(Box<ProcgenTextureArgs>),
+    /// Generate a deterministic 3D or 2D room entity layout JSON.
+    Room(Box<ProcgenRoomArgs>),
+}
+
+#[derive(clap::Args)]
+struct ProcgenMeshArgs {
+    kind: String,
+    out: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Scale vector `X,Y,Z` (e.g. `1,2,1`).
+    #[arg(long)]
+    scale: Option<String>,
+    /// Hex color (e.g. `#RRGGBB` or `#RRGGBBAA`).
+    #[arg(long)]
+    color: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct ProcgenTextureArgs {
+    kind: String,
+    out: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value_t = 0)]
+    width: u32,
+    #[arg(long, default_value_t = 0)]
+    height: u32,
+    #[arg(long)]
+    primary: Option<String>,
+    #[arg(long)]
+    secondary: Option<String>,
+    #[arg(long)]
+    accent: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct ProcgenRoomArgs {
+    space: String,
+    out: PathBuf,
+    #[arg(long, default_value_t = 16.0)]
+    width: f32,
+    #[arg(long, default_value_t = 16.0)]
+    depth: f32,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value_t = 4)]
+    obstacles: usize,
 }
 
 #[derive(clap::Args)]
@@ -303,6 +412,24 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
         Commands::Replay {
             action: ReplayCommands::Verify { target, replay },
         } => cmd_replay_verify(&target, &replay).map(DispatchOutcome::Exit),
+        Commands::UiCheck {
+            path,
+            json,
+            width,
+            height,
+        } => cmd_ui_check(&path, json, width, height).map(DispatchOutcome::Exit),
+        Commands::Playtest {
+            path,
+            seed,
+            max_ticks,
+            json,
+        } => cmd_playtest(&path, seed, max_ticks, json).map(DispatchOutcome::Exit),
+        Commands::Synth(args) => cmd_synth(*args).map(DispatchOutcome::Exit),
+        Commands::Procgen { action } => match action {
+            ProcgenCommands::Mesh(args) => cmd_procgen_mesh(*args).map(DispatchOutcome::Exit),
+            ProcgenCommands::Texture(args) => cmd_procgen_texture(*args).map(DispatchOutcome::Exit),
+            ProcgenCommands::Room(args) => cmd_procgen_room(*args).map(DispatchOutcome::Exit),
+        },
     }
 }
 
@@ -814,4 +941,285 @@ fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, Stri
     } else {
         Ok(ExitCode::from(1))
     }
+}
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn parse_scale_vec3(raw: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid --scale '{raw}'; expected X,Y,Z"));
+    }
+    let x = parts[0]
+        .parse::<f32>()
+        .map_err(|_| format!("invalid scale X '{}'", parts[0]))?;
+    let y = parts[1]
+        .parse::<f32>()
+        .map_err(|_| format!("invalid scale Y '{}'", parts[1]))?;
+    let z = parts[2]
+        .parse::<f32>()
+        .map_err(|_| format!("invalid scale Z '{}'", parts[2]))?;
+    Ok([x, y, z])
+}
+
+fn cmd_ui_check(path: &Path, json: bool, width: u32, height: u32) -> Result<ExitCode, String> {
+    let (_project_root, _manifest, scene_path) = resolve_target(path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let mut viewports = DEFAULT_VIEWPORTS.to_vec();
+    let custom = (width.max(1) as f32, height.max(1) as f32);
+    if !viewports
+        .iter()
+        .any(|&(vw, vh)| (vw - custom.0).abs() < 0.5 && (vh - custom.1).abs() < 0.5)
+    {
+        viewports.push(custom);
+    }
+
+    let report = validate_scene_ui(&scene, &BTreeMap::new(), Some(&viewports));
+    if json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize UI report: {e}"))?;
+        println!("{out}");
+    } else if report.ok {
+        println!(
+            "UI OK: {} (0 errors, {} warnings)",
+            scene_path.display(),
+            report.warnings
+        );
+        for f in &report.findings {
+            println!("  [{:?}] {}", f.severity, f.message);
+        }
+    } else {
+        println!(
+            "UI FAIL: {} ({} errors, {} warnings)",
+            scene_path.display(),
+            report.errors,
+            report.warnings
+        );
+        for f in &report.findings {
+            println!(
+                "  [{:?}] {} — Fix: {}",
+                f.severity, f.message, f.remediation
+            );
+        }
+    }
+
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_playtest(path: &Path, seed: u64, max_ticks: u64, json: bool) -> Result<ExitCode, String> {
+    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
+    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
+
+    let cfg = PlaytestConfig {
+        max_ticks,
+        ..Default::default()
+    };
+    let report = run_playtest(&mut world, &cfg);
+    if json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize playtest report: {e}"))?;
+        println!("{out}");
+    } else if report.ok {
+        println!(
+            "PLAYTEST OK: {} (ticks: {}, goals: {}/{}, scriptErrors: {}, digest: {})",
+            scene_path.display(),
+            report.ticks,
+            report.goals_reached.len(),
+            report.goals_total,
+            report.script_errors,
+            report.digest.overall
+        );
+    } else {
+        println!(
+            "PLAYTEST FAIL: {} (ticks: {}, goals: {}/{}, scriptErrors: {}, findings: {})",
+            scene_path.display(),
+            report.ticks,
+            report.goals_reached.len(),
+            report.goals_total,
+            report.script_errors,
+            report.findings.len()
+        );
+        for f in &report.findings {
+            println!(
+                "  [{:?}] {} — Fix: {}",
+                f.severity, f.message, f.remediation
+            );
+        }
+    }
+
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_synth(args: SynthArgs) -> Result<ExitCode, String> {
+    let mut spec = if let Some(ref preset) = args.preset {
+        preset_spec(preset, args.seed).ok_or_else(|| {
+            format!(
+                "unknown preset '{preset}'; expected one of: {}",
+                list_presets().join(", ")
+            )
+        })?
+    } else {
+        SynthSpec {
+            seed: args.seed,
+            ..Default::default()
+        }
+    };
+    if let Some(freq) = args.freq {
+        spec.freq_hz = freq;
+        spec.notes_hz = None;
+    }
+    if let Some(duration) = args.duration {
+        spec.duration_s = duration;
+    }
+    let report = synthesize_to_wav_file(&spec, &args.out).map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).expect("synth report serializes")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_procgen_mesh(args: ProcgenMeshArgs) -> Result<ExitCode, String> {
+    let mut spec = MeshGenSpec {
+        kind: args.kind.clone(),
+        seed: args.seed,
+        ..Default::default()
+    };
+    if let Some(ref s) = args.scale {
+        spec.scale = parse_scale_vec3(s)?;
+    }
+    if let Some(ref c) = args.color {
+        let rgba = parse_hex_rgba(c).ok_or_else(|| {
+            format!("invalid --color '{c}'; expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA")
+        })?;
+        spec.color = [
+            srgb_to_linear_channel(rgba[0]),
+            srgb_to_linear_channel(rgba[1]),
+            srgb_to_linear_channel(rgba[2]),
+            rgba[3],
+        ];
+    }
+    let generated = write_mesh_glb(&spec, &args.out)
+        .map_err(|e| format!("{e} (valid mesh kinds: {})", list_mesh_kinds().join(", ")))?;
+    let summary = serde_json::json!({
+        "ok": true,
+        "path": args.out.to_string_lossy(),
+        "kind": generated.kind,
+        "vertexCount": generated.vertex_count,
+        "triangleCount": generated.triangle_count,
+        "boundsMin": generated.bounds_min,
+        "boundsMax": generated.bounds_max,
+        "bytes": generated.glb_bytes.len(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("mesh summary serializes")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_procgen_texture(args: ProcgenTextureArgs) -> Result<ExitCode, String> {
+    let spec = TextureGenSpec {
+        kind: args.kind.clone(),
+        seed: args.seed,
+        width: args.width,
+        height: args.height,
+        primary_color: args.primary,
+        secondary_color: args.secondary,
+        accent_color: args.accent,
+    };
+    let generated = write_texture_png(&spec, &args.out).map_err(|e| {
+        format!(
+            "{e} (valid texture kinds: {})",
+            list_texture_kinds().join(", ")
+        )
+    })?;
+    let summary = serde_json::json!({
+        "ok": true,
+        "path": args.out.to_string_lossy(),
+        "kind": generated.kind,
+        "width": generated.width,
+        "height": generated.height,
+        "bytes": generated.png_bytes.len(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("texture summary serializes")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_procgen_room(args: ProcgenRoomArgs) -> Result<ExitCode, String> {
+    let space = match args.space.to_ascii_lowercase().as_str() {
+        "3d" => SceneSpace::ThreeD,
+        "2d" => SceneSpace::TwoD,
+        other => {
+            return Err(format!(
+                "invalid room space '{other}'; expected '3d' or '2d'"
+            ));
+        }
+    };
+    let spec = RoomGenSpec {
+        space,
+        width: args.width,
+        depth: args.depth,
+        seed: args.seed,
+        obstacle_count: args.obstacles,
+        include_goal: true,
+    };
+    let room = generate_room(&spec);
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(&room)
+        .map_err(|e| format!("failed to serialize room: {e}"))?;
+    fs::write(&args.out, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", args.out.display()))?;
+    let summary = serde_json::json!({
+        "ok": true,
+        "path": args.out.to_string_lossy(),
+        "space": space.as_str(),
+        "entityCount": room.entities.len(),
+        "bounds": room.bounds,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("room summary serializes")
+    );
+    Ok(ExitCode::SUCCESS)
 }
