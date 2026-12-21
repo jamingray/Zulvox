@@ -1157,6 +1157,15 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **MCP `export` toolset:** Enable via `tools.enable([\"export\"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.\n\n",
     );
 
+    out.push_str("## v1.0.0 Release & Ecosystem\n\n");
+    out.push_str(
+        "Zulvox `v1.0.0` freezes the `schemaVersion: 1` contract, Query API `v1.0.0`, and MCP protocol `2025-03-26`.\n\n\
+- **Contract freeze:** Verify canonical schemas, built-in assets, component kinds, and rule codes with `zulvox contract-freeze` (e.g. `--check docs/contract/v1.0.0-freeze.json`).\n\
+- **Streamable HTTP MCP:** Run `zulvox-mcp serve --http` for remote/multi-client Streamable HTTP transport alongside standard stdio MCP.\n\
+- **Client installer:** Run `zulvox-mcp install` to configure MCP clients automatically.\n\
+- **Asset generation hooks:** Opt-in `.zulvox/asset-gen.json` hooks default to disabled (`enabled: false`, `allowExternalCommands: false`). The safe built-in `procgen-local` provider remains available deterministically without invoking external commands; invoking disabled external hooks emits `asset-gen-disabled`.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

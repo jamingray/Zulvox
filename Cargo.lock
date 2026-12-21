@@ -5972,7 +5972,7 @@ checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
 
 [[package]]
 name = "zulvox-anim"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "glam 0.33.12",
  "gltf",
@@ -5984,7 +5984,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-audio"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "hex",
@@ -5996,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-contract"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "json-patch",
@@ -6009,7 +6009,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-critic"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "naga",
  "schemars",
@@ -6021,7 +6021,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-editor"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "clap",
@@ -6050,7 +6050,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-export"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "schemars",
@@ -6067,7 +6067,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-mcp"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "reqwest",
  "rmcp",
@@ -6096,7 +6096,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-nav"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6107,7 +6107,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-physics"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "rapier2d",
  "rapier3d",
@@ -6120,7 +6120,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-player"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -6138,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-playtest"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6150,7 +6150,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-procgen"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "rand_chacha 0.10.1",
@@ -6162,7 +6162,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-profiler"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "schemars",
  "serde",
@@ -6171,7 +6171,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-query"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6190,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-render"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "glam 0.33.12",
@@ -6219,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-runtime"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "reqwest",
@@ -6249,7 +6249,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-script"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -6268,7 +6268,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-sim"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "rand_chacha 0.10.1",
@@ -6287,7 +6287,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-terrain"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "rand_chacha 0.10.1",
  "serde",
@@ -6297,7 +6297,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-ui"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -6311,7 +6311,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-vfx"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "rand_chacha 0.10.1",
@@ -6324,7 +6324,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-workspace"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "hex",

@@ -399,6 +399,13 @@ static RULES: &[RuleMeta] = &[
         remediation: "Re-export the standalone build with `zulvox export` so the `.zpak` payload and footer checksum match.",
         since: "0.8.0",
     },
+    RuleMeta {
+        code: "asset-gen-disabled",
+        severity: RuleSeverity::Error,
+        summary: "External asset-generation hook invoked while hooks or external commands are disabled in `.zulvox/asset-gen.json`.",
+        remediation: "Enable `enabled` and `allowExternalCommands` in `.zulvox/asset-gen.json` for trusted providers, or use the safe built-in `procgen-local` fallback.",
+        since: "1.0.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

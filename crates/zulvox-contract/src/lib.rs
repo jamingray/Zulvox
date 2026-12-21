@@ -4,8 +4,10 @@
 //! RFC 6902 patching with inverse patches, rule metadata, self-documentation
 //! (`explain.*`), and starter project templates live here.
 
+pub mod asset_gen;
 pub mod components;
 pub mod explain;
+pub mod freeze;
 pub mod manifest;
 pub mod patch;
 pub mod persistence;
@@ -16,6 +18,10 @@ pub mod shader;
 pub mod templates;
 pub mod ui;
 
+pub use asset_gen::{
+    AssetGenHooksConfig, AssetGenKind, AssetGenProviderConfig, AssetGenRequest, AssetGenResult,
+    DEFAULT_PROCGEN_PROVIDER_ID,
+};
 pub use components::{
     AnimatorComponent, AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind,
     CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
@@ -28,6 +34,7 @@ pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
     render_for_ai_markdown, search_explain,
 };
+pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
 pub use manifest::{
     ApplicationMeta, DEFAULT_TICK_RATE, InputActionDecl, InputActionKind, InputMapConfig,
     MAX_TICK_RATE, MIN_TICK_RATE, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
@@ -58,6 +65,12 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Query API semantic version.
 pub const QUERY_API_VERSION: &str = "1.0.0";
+
+/// Frozen canonical contract semantic version.
+pub const CONTRACT_FROZEN_VERSION: &str = "1.0.0";
+
+/// Supported Model Context Protocol (MCP) specification revision.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// Scrubs non-finite float values (`NaN`, `±Infinity`) to `0.0`, returning `(value, was_scrubbed)`.
 #[inline]

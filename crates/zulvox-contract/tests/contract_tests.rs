@@ -509,3 +509,69 @@ fn m7_persistence_checksum_settings_strings_and_rules() {
         assert_eq!(meta.severity, sev);
     }
 }
+
+#[test]
+fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
+    use zulvox_contract::{
+        CONTRACT_FROZEN_VERSION, MCP_PROTOCOL_VERSION, build_contract_freeze_snapshot,
+        contract_freeze_sha256,
+    };
+
+    let snap_a = build_contract_freeze_snapshot();
+    let snap_b = build_contract_freeze_snapshot();
+    assert_eq!(snap_a, snap_b);
+    assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
+    assert_eq!(snap_a.contract_version, "1.0.0");
+    assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
+    assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
+    assert_eq!(snap_a.contract_sha256.len(), 64);
+    assert!(
+        snap_a
+            .contract_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    assert_eq!(snap_a.contract_sha256, contract_freeze_sha256());
+
+    let expected_schemas = [
+        "AssetGenHooksConfig",
+        "PrefabDocument",
+        "ProjectManifest",
+        "SaveSlotDocument",
+        "SceneDocument",
+        "SettingsDocument",
+        "StringsCatalog",
+        "UiDocument",
+    ];
+    assert_eq!(snap_a.schemas.len(), expected_schemas.len());
+    for name in expected_schemas {
+        assert!(
+            snap_a.schemas.contains_key(name),
+            "missing frozen schema '{name}'"
+        );
+    }
+}
+
+#[test]
+fn m9_asset_gen_hooks_defaults_and_rule() {
+    use zulvox_contract::{
+        AssetGenHooksConfig, DEFAULT_PROCGEN_PROVIDER_ID, RuleSeverity, SCHEMA_VERSION, find_rule,
+    };
+
+    assert_eq!(DEFAULT_PROCGEN_PROVIDER_ID, "procgen-local");
+
+    let cfg = AssetGenHooksConfig::default();
+    assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+    assert!(!cfg.enabled);
+    assert!(!cfg.allow_external_commands);
+    assert!(cfg.providers.is_empty());
+
+    let encoded = serde_json::to_string_pretty(&cfg).expect("serialize asset-gen config");
+    let decoded: AssetGenHooksConfig =
+        serde_json::from_str(&encoded).expect("deserialize asset-gen config");
+    assert_eq!(decoded, cfg);
+
+    let rule = find_rule("asset-gen-disabled").expect("asset-gen-disabled rule exists");
+    assert_eq!(rule.severity, RuleSeverity::Error);
+    assert_eq!(rule.since, "1.0.0");
+}
