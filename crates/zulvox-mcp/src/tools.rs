@@ -5,6 +5,7 @@ use rmcp::model::{JsonObject, Tool};
 use serde_json::{Value, json};
 
 pub const TOOLSET_REPLAY: &str = "replay";
+pub const TOOLSET_SCRIPTS: &str = "scripts";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -21,11 +22,12 @@ fn tool(name: &'static str, desc: &'static str, schema: Value) -> Tool {
 pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "replay.verify" => Some(TOOLSET_REPLAY),
+        "script.list" | "script.logs" | "script.stats" => Some(TOOLSET_SCRIPTS),
         _ => None,
     }
 }
 
-/// Builds the active MCP tool list: 28 default core tools plus any enabled optional toolsets.
+/// Builds the active MCP tool list: 32 default core tools plus any enabled optional toolsets.
 pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
     let mut tools = vec![
         // Project & Scene (6)
@@ -297,10 +299,56 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                 }
             }),
         ),
+        tool(
+            "play.reload_module",
+            "Hot-reload a TypeScript/JavaScript behaviour module on the running worker while preserving ctx.state.",
+            json!({
+                "type": "object",
+                "required": ["module"],
+                "properties": {
+                    "module": { "type": "string" },
+                    "source": { "type": "string" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        // Scripts (3 core)
+        tool(
+            "script.read",
+            "Read a project-relative TypeScript or JavaScript gameplay script file.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "script.write",
+            "Write a project-relative TypeScript or JavaScript gameplay script as a revertible revision and run static typechecking.",
+            json!({
+                "type": "object",
+                "required": ["path", "content"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "script.check",
+            "Run strict tsc + Oxc typechecking and sandbox validation on all TypeScript files in the open project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "requireTsc": { "type": "boolean", "default": false }
+                }
+            }),
+        ),
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (available in M1: `replay`).",
+            "Enable one or more optional domain toolsets for this session (available in M2: `replay`, `scripts`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -349,6 +397,33 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "replayPath": { "type": "string" },
                     "scene": { "type": "string" }
                 }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_SCRIPTS) {
+        tools.push(tool(
+            "script.list",
+            "List all `.ts` and `.js` gameplay script files inside the open project.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "script.logs",
+            "Read script console logs and runtime errors from the running headless worker.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "default": 100 },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "script.stats",
+            "Inspect loaded modules, disabled modules, active instances, and call counts from the running worker.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
             }),
         ));
     }

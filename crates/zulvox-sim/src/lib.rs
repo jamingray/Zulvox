@@ -7,13 +7,18 @@
 pub mod digest;
 pub mod replay;
 pub mod rng;
+pub mod script_api;
 pub mod world;
 
 pub use digest::{StateDigest, compute_digest};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
+    verify_replay_world,
 };
 pub use rng::DeterministicRng;
+pub use script_api::{
+    ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
+};
 pub use world::{
     EntityState, InputCommand, InputState, SimClock, SimError, SimEvent, World, WorldSnapshot,
     WorldSummary,

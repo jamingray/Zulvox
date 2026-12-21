@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.2.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -20,6 +20,16 @@ Zulvox is an AI-first, deterministic 3D mesh + 2D game engine written in Rust an
 - `builtin:plane`
 - `builtin:quad`
 - `builtin:pixel`
+
+## Gameplay Scripting (`@zulvox/api` / QuickJS)
+
+Gameplay behaviours are written in strict **TypeScript** (ES2020 lib only — zero DOM/Node globals), typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Oxc, and executed in an isolated embedded **QuickJS** (`rquickjs`) VM.
+
+- **Lifecycle exports:** `init(ctx)`, `update(ctx, dt)`, `updateAll(ctx, dt, batch)`, `onTrigger(ctx, other, phase)`, `onCollision(ctx, other, phase)`, `onEvent(ctx, event)`.
+- **Deterministic sandbox:** `Math.random()` uses per-tick ChaCha8 streams (`(seed, streamId, tick, drawIndex)`); `Date.now()` and `performance.now()` return simulation time in milliseconds; `eval` and DOM/Node globals are blocked statically and at runtime.
+- **Budgets & isolation:** Per-call interrupt budgets and heap limits stop runaway scripts and disable only the offending module.
+- **Batch & typed-array performance:** Prefer `updateAll(ctx, dt, batch)` + `ctx.world.positions(entities)` (`Float32Array`), `ctx.world.nearestMany(from, to, radius)` (`Int32Array`), `ctx.world.raycastMany(from, dir, maxDist?)` (`Float32Array`), and targeted `ctx.events.emitTo(target, name, data)`.
+- **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play.reload_module`).
 
 ## Scene Components
 

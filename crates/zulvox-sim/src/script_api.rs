@@ -1,0 +1,64 @@
+use serde::{Deserialize, Serialize};
+
+use crate::world::{SimEvent, World};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptLogEntry {
+    pub tick: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    pub level: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptRuntimeError {
+    pub tick: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub module: String,
+    pub hook: String,
+    pub message: String,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptReloadResult {
+    pub ok: bool,
+    pub module: String,
+    pub reloaded_entities: Vec<String>,
+    pub preserved_state_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptStats {
+    pub loaded_modules: Vec<String>,
+    pub active_instances: usize,
+    pub disabled_modules: Vec<String>,
+    pub last_tick_calls: u64,
+    pub total_errors: usize,
+}
+
+/// Pluggable deterministic scripting backend attached to a `World` (`zulvox-script` in M2).
+pub trait ScriptEngine: Send {
+    fn init_world(&mut self, world: &mut World) -> Result<(), String>;
+    fn step_scripts(&mut self, world: &mut World, dt: f32, tick_events: &[SimEvent]);
+    fn on_entity_despawned(&mut self, world: &mut World, entity_id: &str);
+    fn reload_module(
+        &mut self,
+        world: &mut World,
+        module_path: &str,
+        new_source: Option<&str>,
+    ) -> ScriptReloadResult;
+    fn on_world_restored(&mut self, world: &mut World) -> Result<(), String>;
+    fn stats(&self) -> ScriptStats;
+}

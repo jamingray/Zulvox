@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    Component, ControllerKind, ProjectManifest, SceneDocument, SceneSpace, TransformDoc,
+    Component, ControllerKind, EntityDoc, ProjectManifest, SceneDocument, SceneSpace, TransformDoc,
     apply_scene_patch, scrub_quat, scrub_vec3,
 };
 use zulvox_critic::ValidationReport;
@@ -12,8 +12,17 @@ use zulvox_physics::{ContactEventKind, PhysicsSnapshot, PhysicsWorld, RaycastHit
 use crate::digest::{StateDigest, compute_digest};
 use crate::replay::{DigestCheckpoint, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
+use crate::script_api::{
+    ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
+};
 
 const MAX_EVENT_HISTORY: usize = 512;
+const MAX_SCRIPT_LOGS: usize = 512;
+const MAX_SCRIPT_ERRORS: usize = 256;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Error)]
 pub enum SimError {
@@ -25,6 +34,8 @@ pub enum SimError {
     EntityNotFound(String),
     #[error("scene validation failed with {0} error(s)")]
     ValidationFailed(usize),
+    #[error("script error: {0}")]
+    Script(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +59,10 @@ pub struct EntityState {
     #[serde(default)]
     pub tags: Vec<String>,
     pub alive: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default = "default_true")]
+    pub collider_enabled: bool,
     /// Previous tick transform for smooth unlocked-FPS render interpolation (M3+).
     pub prev_transform: TransformDoc,
     /// Current authoritative tick transform.
@@ -70,6 +85,8 @@ pub struct SimEvent {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default)]
+    pub targeted: bool,
     #[serde(default)]
     pub data: serde_json::Value,
 }
@@ -208,6 +225,16 @@ pub struct WorldSnapshot {
     pub events: Vec<SimEvent>,
     pub state_revision: u64,
     pub nonfinite_scrubbed: u64,
+    #[serde(default)]
+    pub active_sensor_pairs: BTreeSet<(String, String)>,
+    #[serde(default)]
+    pub script_initialized: BTreeSet<String>,
+    #[serde(default)]
+    pub script_disabled_modules: BTreeSet<String>,
+    #[serde(default)]
+    pub script_rng_draws: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub next_spawn_seq: u64,
     pub physics: PhysicsSnapshot,
 }
 
@@ -243,6 +270,14 @@ pub struct World {
     events: VecDeque<SimEvent>,
     pub state_revision: u64,
     pub nonfinite_scrubbed: u64,
+    pub active_sensor_pairs: BTreeSet<(String, String)>,
+    pub script_initialized: BTreeSet<String>,
+    pub script_disabled_modules: BTreeSet<String>,
+    pub script_rng_draws: BTreeMap<String, u64>,
+    pub next_spawn_seq: u64,
+    pub script_logs: VecDeque<ScriptLogEntry>,
+    pub script_errors: VecDeque<ScriptRuntimeError>,
+    script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
     recorded_checkpoints: Vec<DigestCheckpoint>,
@@ -265,6 +300,8 @@ impl World {
                     parent: ent.parent.clone(),
                     tags: ent.tags.clone(),
                     alive: true,
+                    visible: true,
+                    collider_enabled: true,
                     prev_transform: ent.transform,
                     transform: ent.transform,
                     linear_velocity: [0.0, 0.0, 0.0],
@@ -312,10 +349,275 @@ impl World {
             events: VecDeque::with_capacity(MAX_EVENT_HISTORY),
             state_revision: 0,
             nonfinite_scrubbed: 0,
+            active_sensor_pairs: BTreeSet::new(),
+            script_initialized: BTreeSet::new(),
+            script_disabled_modules: BTreeSet::new(),
+            script_rng_draws: BTreeMap::new(),
+            next_spawn_seq: 1,
+            script_logs: VecDeque::with_capacity(MAX_SCRIPT_LOGS),
+            script_errors: VecDeque::with_capacity(MAX_SCRIPT_ERRORS),
+            script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
             recorded_checkpoints: Vec::new(),
         }
+    }
+
+    /// Attaches a deterministic scripting backend and initializes all scripted entities in the scene.
+    pub fn attach_script_engine(
+        &mut self,
+        mut engine: Box<dyn ScriptEngine>,
+    ) -> Result<(), String> {
+        engine.init_world(self)?;
+        self.script_engine = Some(engine);
+        Ok(())
+    }
+
+    /// Hot-reloads a script module while preserving `script_state` on every entity.
+    pub fn reload_script_module(
+        &mut self,
+        module_path: &str,
+        new_source: Option<&str>,
+    ) -> Result<ScriptReloadResult, SimError> {
+        let Some(mut engine) = self.script_engine.take() else {
+            return Err(SimError::Script(
+                "no script engine attached to this world".to_string(),
+            ));
+        };
+        let res = engine.reload_module(self, module_path, new_source);
+        self.script_engine = Some(engine);
+        Ok(res)
+    }
+
+    pub fn script_stats(&self) -> Option<ScriptStats> {
+        let mut s = self.script_engine.as_ref()?.stats();
+        s.disabled_modules = self.script_disabled_modules.iter().cloned().collect();
+        s.active_instances = self
+            .entities
+            .values()
+            .filter(|e| e.alive && e.components.contains_key("script"))
+            .count();
+        Some(s)
+    }
+
+    pub fn push_script_log(&mut self, entry: ScriptLogEntry) {
+        if self.script_logs.len() >= MAX_SCRIPT_LOGS {
+            self.script_logs.pop_front();
+        }
+        self.script_logs.push_back(entry);
+    }
+
+    pub fn push_script_error(&mut self, err: ScriptRuntimeError) {
+        if self.script_errors.len() >= MAX_SCRIPT_ERRORS {
+            self.script_errors.pop_front();
+        }
+        self.script_errors.push_back(err);
+    }
+
+    pub fn next_script_random(&mut self, stream_id: &str) -> f64 {
+        let draw_idx = self
+            .script_rng_draws
+            .entry(stream_id.to_string())
+            .or_insert(0);
+        let idx = *draw_idx;
+        *draw_idx += 1;
+        self.rng.next_f64(stream_id, self.clock.tick, idx)
+    }
+
+    pub fn set_entity_position(&mut self, id: &str, position: [f32; 3]) -> Result<(), SimError> {
+        let (clean_pos, scrubbed) = scrub_vec3(position);
+        self.nonfinite_scrubbed += scrubbed;
+        let rot = {
+            let ent = self
+                .entities
+                .get_mut(id)
+                .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+            ent.transform.position = clean_pos;
+            ent.transform.rotation
+        };
+        self.physics.set_pose(id, clean_pos, rot);
+        self.state_revision += 1;
+        Ok(())
+    }
+
+    pub fn set_entity_rotation(&mut self, id: &str, rotation: [f32; 4]) -> Result<(), SimError> {
+        let (clean_rot, scrubbed) = scrub_quat(rotation);
+        self.nonfinite_scrubbed += scrubbed;
+        let pos = {
+            let ent = self
+                .entities
+                .get_mut(id)
+                .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+            ent.transform.rotation = clean_rot;
+            ent.transform.position
+        };
+        self.physics.set_pose(id, pos, clean_rot);
+        self.state_revision += 1;
+        Ok(())
+    }
+
+    pub fn set_entity_scale(&mut self, id: &str, scale: [f32; 3]) -> Result<(), SimError> {
+        let (clean_scale, scrubbed) = scrub_vec3(scale);
+        self.nonfinite_scrubbed += scrubbed;
+        let ent = self
+            .entities
+            .get_mut(id)
+            .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+        ent.transform.scale = clean_scale;
+        self.state_revision += 1;
+        Ok(())
+    }
+
+    pub fn set_entity_visible(&mut self, id: &str, visible: bool) -> Result<(), SimError> {
+        let ent = self
+            .entities
+            .get_mut(id)
+            .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+        ent.visible = visible;
+        self.state_revision += 1;
+        Ok(())
+    }
+
+    pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let ok = self.physics.set_collider_enabled(id, enabled);
+        if let Some(ent) = self.entities.get_mut(id) {
+            ent.collider_enabled = enabled;
+            self.state_revision += 1;
+            return ok || ent.components.contains_key("collider");
+        }
+        false
+    }
+
+    pub fn set_sensor(&mut self, id: &str, is_sensor: bool) -> bool {
+        let ok = self.physics.set_sensor(id, is_sensor);
+        if ok
+            && let Some(ent) = self.entities.get_mut(id)
+            && let Some(Component::Collider(c)) = ent.components.get_mut("collider")
+        {
+            c.is_trigger = is_sensor;
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn set_linear_velocity(&mut self, id: &str, vel: [f32; 3]) -> bool {
+        let (clean_vel, scrubbed) = scrub_vec3(vel);
+        self.nonfinite_scrubbed += scrubbed;
+        let ok = self.physics.set_linear_velocity(id, clean_vel);
+        if ok && let Some(ent) = self.entities.get_mut(id) {
+            ent.linear_velocity = clean_vel;
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn apply_impulse(&mut self, id: &str, impulse: [f32; 3]) -> bool {
+        let (clean_imp, scrubbed) = scrub_vec3(impulse);
+        self.nonfinite_scrubbed += scrubbed;
+        let ok = self.physics.apply_impulse(id, clean_imp);
+        if ok {
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn overlaps(&self, id: &str) -> Vec<String> {
+        self.physics.overlaps(id)
+    }
+
+    pub fn reach_goal(
+        &mut self,
+        goal_id: &str,
+        source: Option<String>,
+        target: Option<String>,
+    ) -> bool {
+        if self.goals_reached.insert(goal_id.to_string()) {
+            self.emit_event(
+                "goal-reached",
+                source,
+                target,
+                serde_json::json!({ "goalId": goal_id }),
+            );
+            self.state_revision += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn spawn_entity(&mut self, mut doc: EntityDoc) -> Result<String, SimError> {
+        if doc.id.trim().is_empty() || self.entities.contains_key(&doc.id) {
+            let seq = self.next_spawn_seq;
+            self.next_spawn_seq += 1;
+            doc.id = format!("spawn_{seq}");
+        }
+        let (clean_pos, c1) = scrub_vec3(doc.transform.position);
+        let (clean_rot, c2) = scrub_quat(doc.transform.rotation);
+        let (clean_scale, c3) = scrub_vec3(doc.transform.scale);
+        self.nonfinite_scrubbed += c1 + c2 + c3;
+        doc.transform = TransformDoc {
+            position: clean_pos,
+            rotation: clean_rot,
+            scale: clean_scale,
+        };
+
+        let rb = doc.components.get("rigidbody").and_then(|c| match c {
+            Component::RigidBody(r) => Some(r),
+            _ => None,
+        });
+        let col = doc.components.get("collider").and_then(|c| match c {
+            Component::Collider(c) => Some(c),
+            _ => None,
+        });
+        let ctrl = doc.components.get("controller").and_then(|c| match c {
+            Component::Controller(c) => Some(c),
+            _ => None,
+        });
+        self.physics
+            .upsert_entity(&doc.id, &doc.transform, rb, col, ctrl);
+
+        let id = doc.id.clone();
+        self.entities.insert(
+            id.clone(),
+            EntityState {
+                id: id.clone(),
+                name: doc.name,
+                parent: doc.parent,
+                tags: doc.tags,
+                alive: true,
+                visible: true,
+                collider_enabled: true,
+                prev_transform: doc.transform,
+                transform: doc.transform,
+                linear_velocity: [0.0, 0.0, 0.0],
+                grounded: false,
+                components: doc.components.0,
+                script_state: BTreeMap::new(),
+            },
+        );
+        self.state_revision += 1;
+        Ok(id)
+    }
+
+    pub fn despawn_entity(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if !ent.alive {
+            return false;
+        }
+        ent.alive = false;
+        ent.visible = false;
+        ent.collider_enabled = false;
+        self.physics.remove_entity(id);
+        self.script_initialized.remove(id);
+        self.active_sensor_pairs.retain(|(a, b)| a != id && b != id);
+        if let Some(mut engine) = self.script_engine.take() {
+            engine.on_entity_despawned(self, id);
+            self.script_engine = Some(engine);
+        }
+        self.state_revision += 1;
+        true
     }
 
     pub fn enable_recording(&mut self, on: bool) {
@@ -384,12 +686,34 @@ impl World {
         target: Option<String>,
         data: serde_json::Value,
     ) {
+        self.push_event(name, source, target, false, data);
+    }
+
+    pub fn emit_targeted_event(
+        &mut self,
+        name: impl Into<String>,
+        source: Option<String>,
+        target: String,
+        data: serde_json::Value,
+    ) {
+        self.push_event(name, source, Some(target), true, data);
+    }
+
+    fn push_event(
+        &mut self,
+        name: impl Into<String>,
+        source: Option<String>,
+        target: Option<String>,
+        targeted: bool,
+        data: serde_json::Value,
+    ) {
         let ev = SimEvent {
             seq: self.next_event_seq,
             tick: self.clock.tick,
             name: name.into(),
             source,
             target,
+            targeted,
             data,
         };
         self.next_event_seq += 1;
@@ -451,6 +775,7 @@ impl World {
         for ent in self.entities.values_mut() {
             ent.prev_transform = ent.transform;
         }
+        self.script_rng_draws.clear();
 
         // 2. Advance fixed tick clock.
         self.clock.tick += 1;
@@ -559,10 +884,24 @@ impl World {
         }
 
         // 6. Emit contact, trigger, and goal events deterministically.
+        let events_before = self.latest_event_seq();
+        let mut entered_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut exited_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
         for pe in physics_events {
+            let pair = if pe.entity_a <= pe.entity_b {
+                (pe.entity_a.clone(), pe.entity_b.clone())
+            } else {
+                (pe.entity_b.clone(), pe.entity_a.clone())
+            };
             let ev_name = match pe.kind {
-                ContactEventKind::Start if pe.is_sensor => "trigger-enter",
-                ContactEventKind::End if pe.is_sensor => "trigger-exit",
+                ContactEventKind::Start if pe.is_sensor => {
+                    entered_sensors_this_tick.insert(pair);
+                    "trigger-enter"
+                }
+                ContactEventKind::End if pe.is_sensor => {
+                    exited_sensors_this_tick.insert(pair);
+                    "trigger-exit"
+                }
                 ContactEventKind::Start => "contact-start",
                 ContactEventKind::End => "contact-end",
             };
@@ -579,14 +918,51 @@ impl World {
             }
         }
 
-        // Also check active sensor overlaps so kinematic controllers entering goals always fire.
+        // Diff active sensor pairs so kinematic controllers entering/exiting sensors always emit transitions.
         let active = self.physics.active_contacts();
+        let mut current_sensors: BTreeSet<(String, String)> = BTreeSet::new();
         for ac in active {
             if ac.is_sensor {
+                let pair = if ac.entity_a <= ac.entity_b {
+                    (ac.entity_a.clone(), ac.entity_b.clone())
+                } else {
+                    (ac.entity_b.clone(), ac.entity_a.clone())
+                };
+                current_sensors.insert(pair);
                 self.check_trigger_and_goal(&ac.entity_a, &ac.entity_b);
                 self.check_trigger_and_goal(&ac.entity_b, &ac.entity_a);
             }
         }
+        let newly_entered: Vec<(String, String)> = current_sensors
+            .difference(&self.active_sensor_pairs)
+            .cloned()
+            .collect();
+        for pair in newly_entered {
+            if !entered_sensors_this_tick.contains(&pair) {
+                self.emit_event(
+                    "trigger-enter",
+                    Some(pair.0.clone()),
+                    Some(pair.1.clone()),
+                    serde_json::json!({ "isSensor": true }),
+                );
+            }
+        }
+        let newly_exited: Vec<(String, String)> = self
+            .active_sensor_pairs
+            .difference(&current_sensors)
+            .cloned()
+            .collect();
+        for pair in newly_exited {
+            if !exited_sensors_this_tick.contains(&pair) {
+                self.emit_event(
+                    "trigger-exit",
+                    Some(pair.0.clone()),
+                    Some(pair.1.clone()),
+                    serde_json::json!({ "isSensor": true }),
+                );
+            }
+        }
+        self.active_sensor_pairs = current_sensors;
 
         // 7. Out-of-bounds fell-out check for player entities.
         if let Some(bounds) = self.scene.meta.bounds {
@@ -594,7 +970,8 @@ impl World {
                 .entities
                 .iter()
                 .filter(|(id, e)| {
-                    !self.player_fell_out.contains(*id)
+                    e.alive
+                        && !self.player_fell_out.contains(*id)
                         && e.components.contains_key("controller")
                         && e.transform.position[1] < bounds.min[1]
                 })
@@ -609,6 +986,13 @@ impl World {
                     serde_json::json!({ "minY": bounds.min[1] }),
                 );
             }
+        }
+
+        // 7b. Run deterministic gameplay scripts (M2 QuickJS engine) via take-and-restore.
+        let tick_events = self.events_since(events_before, None, MAX_EVENT_HISTORY);
+        if let Some(mut engine) = self.script_engine.take() {
+            engine.step_scripts(self, dt, &tick_events);
+            self.script_engine = Some(engine);
         }
 
         // 8. Clear per-tick input edge flags and tick timed holds.
@@ -697,6 +1081,11 @@ impl World {
             events: self.events.iter().cloned().collect(),
             state_revision: self.state_revision,
             nonfinite_scrubbed: self.nonfinite_scrubbed,
+            active_sensor_pairs: self.active_sensor_pairs.clone(),
+            script_initialized: self.script_initialized.clone(),
+            script_disabled_modules: self.script_disabled_modules.clone(),
+            script_rng_draws: self.script_rng_draws.clone(),
+            next_spawn_seq: self.next_spawn_seq,
             physics,
         })
     }
@@ -716,6 +1105,16 @@ impl World {
         self.events = snap.events.iter().cloned().collect();
         self.state_revision = snap.state_revision;
         self.nonfinite_scrubbed = snap.nonfinite_scrubbed;
+        self.active_sensor_pairs = snap.active_sensor_pairs.clone();
+        self.script_initialized = snap.script_initialized.clone();
+        self.script_disabled_modules = snap.script_disabled_modules.clone();
+        self.script_rng_draws = snap.script_rng_draws.clone();
+        self.next_spawn_seq = snap.next_spawn_seq;
+        if let Some(mut engine) = self.script_engine.take() {
+            let res = engine.on_world_restored(self);
+            self.script_engine = Some(engine);
+            res.map_err(SimError::Script)?;
+        }
         Ok(())
     }
 
@@ -743,6 +1142,16 @@ impl World {
                 .get(&ent.id)
                 .map(|old| old.script_state.clone())
                 .unwrap_or_default();
+            let prev_vis = self
+                .entities
+                .get(&ent.id)
+                .map(|old| old.visible)
+                .unwrap_or(true);
+            let prev_col = self
+                .entities
+                .get(&ent.id)
+                .map(|old| old.collider_enabled)
+                .unwrap_or(true);
             next_entities.insert(
                 ent.id.clone(),
                 EntityState {
@@ -751,6 +1160,8 @@ impl World {
                     parent: ent.parent.clone(),
                     tags: ent.tags.clone(),
                     alive: true,
+                    visible: prev_vis,
+                    collider_enabled: prev_col,
                     prev_transform: prev_t,
                     transform: ent.transform,
                     linear_velocity: [0.0, 0.0, 0.0],

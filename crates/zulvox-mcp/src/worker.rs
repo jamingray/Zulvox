@@ -55,7 +55,12 @@ impl ManagedWorker {
         Ok(PathBuf::from(exe_name))
     }
 
-    pub fn spawn(scene_or_project: &Path, session_id: String, seed: u64) -> Result<Self, String> {
+    pub fn spawn(
+        scene_or_project: &Path,
+        project_root: Option<&Path>,
+        session_id: String,
+        seed: u64,
+    ) -> Result<Self, String> {
         let bin = Self::resolve_zulvox_bin()?;
         let mut cmd = Command::new(&bin);
         cmd.arg("run")
@@ -70,8 +75,11 @@ impl ManagedWorker {
             .arg(&session_id)
             .arg("--session-kind")
             .arg("test")
-            .arg("--parent-pipe")
-            .stdin(Stdio::piped())
+            .arg("--parent-pipe");
+        if let Some(root) = project_root {
+            cmd.arg("--project-root").arg(root);
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 

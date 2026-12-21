@@ -76,6 +76,9 @@ pub struct RevisionRecord {
     /// Map of relative scene path -> inverse RFC 6902 patch restoring pre-revision contents.
     #[serde(default)]
     pub inverse_patches: BTreeMap<String, serde_json::Value>,
+    /// Map of relative text/script file path -> previous file contents (`None` if newly created).
+    #[serde(default)]
+    pub previous_text_files: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverted_revision: Option<String>,
 }
@@ -110,6 +113,13 @@ pub struct EditOutcome {
     pub scene_path: String,
     pub inverse_patch: serde_json::Value,
     pub validation: ValidationReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptWriteOutcome {
+    pub revision_id: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +242,7 @@ impl Workspace {
             format!("Created project from template '{template_name}'"),
             vec!["zulvox.project.json".to_string(), generated.scene_path],
             BTreeMap::new(),
+            BTreeMap::new(),
             None,
         )?;
         Ok(ws)
@@ -304,6 +315,81 @@ impl Workspace {
         Ok(())
     }
 
+    /// Lists all `.ts` and `.js` script files inside the project (POSIX relative paths, sorted).
+    pub fn list_scripts(&self) -> Result<Vec<String>, WorkspaceError> {
+        let mut out = Vec::new();
+        self.walk_scripts(&self.root, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn walk_scripts(&self, dir: &Path, out: &mut Vec<String>) -> Result<(), WorkspaceError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == META_DIR || name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                self.walk_scripts(&path, out)?;
+            } else if let Some(fname) = name.to_str()
+                && ((fname.ends_with(".ts") && !fname.ends_with(".d.ts")) || fname.ends_with(".js"))
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_script(&self, rel_path: &str) -> Result<String, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        let full = self.root.join(&clean);
+        if !full.is_file() {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "script not found: {clean}"
+            )));
+        }
+        Ok(fs::read_to_string(&full)?)
+    }
+
+    pub fn write_script(
+        &mut self,
+        actor: &str,
+        rel_path: &str,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<ScriptWriteOutcome, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        let full = self.root.join(&clean);
+        let prev = if full.is_file() {
+            Some(fs::read_to_string(&full)?)
+        } else {
+            None
+        };
+        write_atomic(&full, content.as_bytes())?;
+
+        let mut prev_files = BTreeMap::new();
+        prev_files.insert(clean.clone(), prev);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Wrote script '{clean}'"));
+        let revision_id = self.commit_revision(
+            actor,
+            "script.write",
+            msg,
+            vec![clean.clone()],
+            BTreeMap::new(),
+            prev_files,
+            None,
+        )?;
+        Ok(ScriptWriteOutcome {
+            revision_id,
+            path: clean,
+        })
+    }
+
     pub fn set_active_scene(&mut self, scene_rel: &str) -> Result<SceneDocument, WorkspaceError> {
         let clean = normalize_rel_path(scene_rel)?;
         let doc = self.read_scene(Some(&clean))?;
@@ -373,6 +459,7 @@ impl Workspace {
             summary.to_string(),
             vec![rel.clone()],
             inv,
+            BTreeMap::new(),
             None,
         )?;
 
@@ -509,20 +596,39 @@ impl Workspace {
             ));
         }
         let rec: RevisionRecord = serde_json::from_str(&fs::read_to_string(&rec_path)?)?;
-        if rec.inverse_patches.is_empty() {
+        if rec.inverse_patches.is_empty() && rec.previous_text_files.is_empty() {
             return Err(WorkspaceError::CannotRevert(format!(
-                "revision '{target_revision_id}' has no inverse patches"
+                "revision '{target_revision_id}' has no inverse patches or previous file snapshots"
             )));
         }
 
         let mut changed = Vec::new();
         let mut new_inverses = BTreeMap::new();
+        let mut new_prev_files = BTreeMap::new();
         for (rel, inv_ops) in &rec.inverse_patches {
             let current = self.read_scene(Some(rel))?;
             let reverted = apply_scene_patch(&current, inv_ops)?;
             let canonical = reverted.scene.to_canonical_json()?;
             write_atomic(&self.root.join(rel), format!("{canonical}\n").as_bytes())?;
             new_inverses.insert(rel.clone(), reverted.inverse_patch);
+            changed.push(rel.clone());
+        }
+        for (rel, old_content) in &rec.previous_text_files {
+            let full = self.root.join(rel);
+            let cur_content = if full.is_file() {
+                Some(fs::read_to_string(&full)?)
+            } else {
+                None
+            };
+            match old_content {
+                Some(text) => write_atomic(&full, text.as_bytes())?,
+                None => {
+                    if full.is_file() {
+                        fs::remove_file(&full)?;
+                    }
+                }
+            }
+            new_prev_files.insert(rel.clone(), cur_content);
             changed.push(rel.clone());
         }
 
@@ -532,10 +638,12 @@ impl Workspace {
             format!("Reverted {target_revision_id} ({})", rec.summary),
             changed,
             new_inverses,
+            new_prev_files,
             Some(target_revision_id.to_string()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_revision(
         &mut self,
         actor: &str,
@@ -543,6 +651,7 @@ impl Workspace {
         summary: String,
         changed_files: Vec<String>,
         inverse_patches: BTreeMap<String, serde_json::Value>,
+        previous_text_files: BTreeMap<String, Option<String>>,
         reverted_revision: Option<String>,
     ) -> Result<String, WorkspaceError> {
         let payload = changed_files.join(",");
@@ -573,6 +682,7 @@ impl Workspace {
             timestamp_unix_s: now,
             changed_files: changed_files.clone(),
             inverse_patches,
+            previous_text_files,
             reverted_revision: reverted_revision.clone(),
         };
         write_atomic(

@@ -40,7 +40,7 @@ pub fn compute_digest(
     for (id, ent) in entities {
         h_tx.update((id.len() as u64).to_le_bytes());
         h_tx.update(id.as_bytes());
-        h_tx.update([u8::from(ent.alive)]);
+        h_tx.update([u8::from(ent.alive), u8::from(ent.visible)]);
         for v in ent.transform.position {
             hash_f32(&mut h_tx, v);
         }
@@ -56,7 +56,7 @@ pub fn compute_digest(
         for v in ent.linear_velocity {
             hash_f32(&mut h_ph, v);
         }
-        h_ph.update([u8::from(ent.grounded)]);
+        h_ph.update([u8::from(ent.grounded), u8::from(ent.collider_enabled)]);
 
         h_sc.update((id.len() as u64).to_le_bytes());
         h_sc.update(id.as_bytes());

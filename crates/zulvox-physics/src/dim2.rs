@@ -299,6 +299,53 @@ impl Physics2D {
         }
     }
 
+    pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(&ch) = self.entity_colliders.get(id) else {
+            return false;
+        };
+        let Some(col) = self.colliders.get_mut(ch) else {
+            return false;
+        };
+        col.set_enabled(enabled);
+        true
+    }
+
+    pub fn set_sensor(&mut self, id: &str, is_sensor: bool) -> bool {
+        let Some(&ch) = self.entity_colliders.get(id) else {
+            return false;
+        };
+        let Some(col) = self.colliders.get_mut(ch) else {
+            return false;
+        };
+        col.set_sensor(is_sensor);
+        true
+    }
+
+    pub fn set_linear_velocity(&mut self, id: &str, velocity: [f32; 2]) -> bool {
+        let Some(&bh) = self.entity_bodies.get(id) else {
+            return false;
+        };
+        let Some(body) = self.bodies.get_mut(bh) else {
+            return false;
+        };
+        body.set_linvel(Vec2::new(velocity[0], velocity[1]), true);
+        true
+    }
+
+    pub fn apply_impulse(&mut self, id: &str, impulse: [f32; 2]) -> bool {
+        let Some(&bh) = self.entity_bodies.get(id) else {
+            return false;
+        };
+        let Some(body) = self.bodies.get_mut(bh) else {
+            return false;
+        };
+        if !body.is_dynamic() {
+            return false;
+        }
+        body.apply_impulse(Vec2::new(impulse[0], impulse[1]), true);
+        true
+    }
+
     pub fn move_character(
         &mut self,
         id: &str,
@@ -339,9 +386,12 @@ impl Physics2D {
             ..KinematicCharacterController::default()
         };
 
+        let enabled_pred =
+            |_h: ColliderHandle, col: &rapier2d::geometry::Collider| col.is_enabled();
         let filter = QueryFilter::default()
             .exclude_rigid_body(bh)
-            .exclude_sensors();
+            .exclude_sensors()
+            .predicate(&enabled_pred);
         let qp = self.broad_phase.as_query_pipeline(
             self.narrow_phase.query_dispatcher(),
             &self.bodies,
@@ -452,11 +502,17 @@ impl Physics2D {
     pub fn active_contacts(&self) -> Vec<PhysicsContactEvent> {
         let mut out = Vec::new();
         for (id, &ch) in &self.entity_colliders {
+            if self.colliders.get(ch).is_some_and(|c| !c.is_enabled()) {
+                continue;
+            }
             for pair in self.narrow_phase.intersection_pairs_with(ch) {
                 if !pair.2 {
                     continue;
                 }
                 let other_h = if pair.0 == ch { pair.1 } else { pair.0 };
+                if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
+                    continue;
+                }
                 let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
                     continue;
                 };
@@ -479,6 +535,9 @@ impl Physics2D {
                 } else {
                     pair.collider1
                 };
+                if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
+                    continue;
+                }
                 let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
                     continue;
                 };
@@ -512,7 +571,9 @@ impl Physics2D {
         }
         let d_norm = d / d_len;
         let ray = Ray::new(Vec2::new(from[0], from[1]), d_norm);
-        let mut filter = QueryFilter::default();
+        let enabled_pred =
+            |_h: ColliderHandle, col: &rapier2d::geometry::Collider| col.is_enabled();
+        let mut filter = QueryFilter::default().predicate(&enabled_pred);
         if let Some(ex) = exclude_entity
             && let Some(&ch) = self.entity_colliders.get(ex)
         {

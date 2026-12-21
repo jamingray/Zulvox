@@ -153,6 +153,49 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_collider_enabled(id, enabled),
+            PhysicsInner::Dim2(p) => p.set_collider_enabled(id, enabled),
+        }
+    }
+
+    pub fn set_sensor(&mut self, id: &str, is_sensor: bool) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_sensor(id, is_sensor),
+            PhysicsInner::Dim2(p) => p.set_sensor(id, is_sensor),
+        }
+    }
+
+    pub fn set_linear_velocity(&mut self, id: &str, velocity: [f32; 3]) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_linear_velocity(id, velocity),
+            PhysicsInner::Dim2(p) => p.set_linear_velocity(id, [velocity[0], velocity[1]]),
+        }
+    }
+
+    pub fn apply_impulse(&mut self, id: &str, impulse: [f32; 3]) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.apply_impulse(id, impulse),
+            PhysicsInner::Dim2(p) => p.apply_impulse(id, [impulse[0], impulse[1]]),
+        }
+    }
+
+    /// Returns sorted unique entity IDs currently overlapping or contacting `id`.
+    pub fn overlaps(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for ev in self.active_contacts() {
+            if ev.entity_a == id {
+                out.push(ev.entity_b);
+            } else if ev.entity_b == id {
+                out.push(ev.entity_a);
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Moves a character-controller entity by `desired_delta` using Rapier's kinematic sweep solver.
     pub fn move_character(
         &mut self,

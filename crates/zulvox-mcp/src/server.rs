@@ -17,10 +17,11 @@ use zulvox_contract::{
     EntityDoc, component_meta, find_rule, render_for_ai_markdown, search_explain,
 };
 use zulvox_critic::validate_scene;
-use zulvox_sim::{ReplayFile, verify_replay};
+use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck_project};
+use zulvox_sim::{ReplayFile, World, verify_replay_world};
 use zulvox_workspace::Workspace;
 
-use crate::tools::{TOOLSET_REPLAY, build_tool_list, toolset_for_tool};
+use crate::tools::{TOOLSET_REPLAY, TOOLSET_SCRIPTS, build_tool_list, toolset_for_tool};
 use crate::worker::ManagedWorker;
 
 struct ServerState {
@@ -460,7 +461,7 @@ impl ZulvoxMcpServer {
             "play.start" => {
                 let scene = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let target_path = {
+                let (target_path, project_root) = {
                     let st = self.state.lock().await;
                     let Some(ref ws) = st.workspace else {
                         return Ok(Self::err_json(
@@ -469,12 +470,17 @@ impl ZulvoxMcpServer {
                         ));
                     };
                     match ws.snapshot_scene_path(scene) {
-                        Ok(p) => p,
+                        Ok(p) => (p, ws.root().to_path_buf()),
                         Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
                     }
                 };
                 let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
-                match ManagedWorker::spawn(&target_path, session_id.clone(), seed) {
+                match ManagedWorker::spawn(
+                    &target_path,
+                    Some(&project_root),
+                    session_id.clone(),
+                    seed,
+                ) {
                     Ok(worker) => {
                         let out = json!({
                             "ok": true,
@@ -619,6 +625,129 @@ impl ZulvoxMcpServer {
                 )
                 .await
             }
+            "play.reload_module" => {
+                let module = match Self::arg_str(&args, "module") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let mut body = json!({ "module": module });
+                if let Some(src) = Self::arg_opt_str(&args, "source") {
+                    body["source"] = Value::String(src.to_string());
+                }
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/live/reload/module",
+                    Some(body),
+                )
+                .await
+            }
+            "script.read" => {
+                let path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_script(path) {
+                    Ok(content) => Ok(Self::ok_json(json!({ "path": path, "content": content }))),
+                    Err(e) => Ok(Self::err_json("script_read_failed", e.to_string())),
+                }
+            }
+            "script.write" => {
+                let path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let content = match Self::arg_str(&args, "content") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let summary = Self::arg_opt_str(&args, "summary");
+                let (write_res, root) = {
+                    let mut st = self.state.lock().await;
+                    let actor = st.actor.clone();
+                    let Some(ref mut ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    (
+                        ws.write_script(&actor, path, content, summary),
+                        ws.root().to_path_buf(),
+                    )
+                };
+                match write_res {
+                    Ok(outcome) => {
+                        let tc = typecheck_project(&root, false);
+                        Ok(Self::ok_json(json!({
+                            "ok": tc.ok,
+                            "revisionId": outcome.revision_id,
+                            "path": outcome.path,
+                            "typecheck": tc,
+                        })))
+                    }
+                    Err(e) => Ok(Self::err_json("script_write_failed", e.to_string())),
+                }
+            }
+            "script.check" => {
+                let require_tsc = args
+                    .get("requireTsc")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let root = {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    ws.root().to_path_buf()
+                };
+                let tc = typecheck_project(&root, require_tsc);
+                Ok(Self::ok_json(
+                    serde_json::to_value(tc).expect("typecheck serializes"),
+                ))
+            }
+            "script.list" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.list_scripts() {
+                    Ok(scripts) => Ok(Self::ok_json(json!({ "scripts": scripts }))),
+                    Err(e) => Ok(Self::err_json("script_list_failed", e.to_string())),
+                }
+            }
+            "script.logs" => {
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    &format!("/scripts/logs?limit={limit}"),
+                    None,
+                )
+                .await
+            }
+            "script.stats" => {
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    "/scripts",
+                    None,
+                )
+                .await
+            }
             "tools.enable" => {
                 let list = match args.get("toolsets").and_then(|v| v.as_array()) {
                     Some(a) => a,
@@ -628,7 +757,7 @@ impl ZulvoxMcpServer {
                 let mut enabled = Vec::new();
                 for item in list {
                     if let Some(ts) = item.as_str()
-                        && ts == TOOLSET_REPLAY
+                        && (ts == TOOLSET_REPLAY || ts == TOOLSET_SCRIPTS)
                     {
                         st.enabled_toolsets.insert(ts.to_string());
                         enabled.push(ts.to_string());
@@ -690,7 +819,7 @@ impl ZulvoxMcpServer {
                         "Call project.open or project.create first.",
                     ));
                 };
-                let scene = match ws.read_scene(scene_rel) {
+                let mut scene = match ws.read_scene(scene_rel) {
                     Ok(s) => s,
                     Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
                 };
@@ -702,7 +831,26 @@ impl ZulvoxMcpServer {
                     Ok(r) => r,
                     Err(e) => return Ok(Self::err_json("replay_invalid", e.to_string())),
                 };
-                let res = verify_replay(scene, Some(ws.manifest()), &replay);
+                scene.meta.tick_rate = Some(replay.tick_rate);
+                let has_scripts = scene
+                    .entities
+                    .iter()
+                    .any(|e| e.components.contains_key("script"));
+                let mut world = World::from_scene(scene, Some(ws.manifest()), replay.seed);
+                if has_scripts {
+                    match QuickJsScriptEngine::new(
+                        Some(ws.root().to_path_buf()),
+                        ScriptConfig::default(),
+                    ) {
+                        Ok(eng) => {
+                            if let Err(e) = world.attach_script_engine(Box::new(eng)) {
+                                return Ok(Self::err_json("script_init_failed", e));
+                            }
+                        }
+                        Err(e) => return Ok(Self::err_json("script_init_failed", e)),
+                    }
+                }
+                let res = verify_replay_world(&mut world, &replay);
                 Ok(Self::ok_json(
                     serde_json::to_value(res).expect("replay result serializes"),
                 ))
@@ -798,7 +946,10 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
         let r3 = Resource::new("zulvox://scene/active", "Active Scene JSON")
             .with_description("Canonical JSON of the currently active scene.")
             .with_mime_type("application/json");
-        Ok(ListResourcesResult::with_all_items(vec![r1, r2, r3]))
+        let r4 = Resource::new("zulvox://docs/api.d.ts", "Zulvox @zulvox/api Declarations")
+            .with_description("Canonical TypeScript declarations for QuickJS gameplay scripts.")
+            .with_mime_type("text/typescript");
+        Ok(ListResourcesResult::with_all_items(vec![r1, r2, r3, r4]))
     }
 
     async fn read_resource(
@@ -807,6 +958,13 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         match request.uri.as_str() {
+            "zulvox://docs/api.d.ts" => {
+                let text = render_api_dts().to_string();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, request.uri).with_mime_type("text/typescript"),
+                ])
+                .into())
+            }
             "zulvox://docs/for-ai" => {
                 let text = render_for_ai_markdown();
                 Ok(ReadResourceResult::new(vec![

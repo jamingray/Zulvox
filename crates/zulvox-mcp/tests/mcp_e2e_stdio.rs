@@ -123,7 +123,12 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
 
     let tools = mcp.call("tools/list", json!({}));
     let list = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 28, "expected 28 lean core default tools");
+    assert_eq!(list.len(), 32, "expected 32 lean core default tools");
+
+    // Verify canonical @zulvox/api resource is exposed
+    let res_dts = mcp.call("resources/read", json!({ "uri": "zulvox://docs/api.d.ts" }));
+    let dts_text = res_dts["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(dts_text.contains("declare module \"@zulvox/api\""));
 
     // 3D lifecycle
     mcp.call_tool(
@@ -204,7 +209,209 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["replay"] }));
     assert_eq!(en["ok"], true);
     let tools2 = mcp.call("tools/list", json!({}));
-    assert_eq!(tools2["result"]["tools"].as_array().unwrap().len(), 29);
+    assert_eq!(tools2["result"]["tools"].as_array().unwrap().len(), 33);
+
+    let en2 = mcp.call_tool("tools.enable", json!({ "toolsets": ["scripts"] }));
+    assert_eq!(en2["ok"], true);
+    let tools3 = mcp.call("tools/list", json!({}));
+    assert_eq!(tools3["result"]["tools"].as_array().unwrap().len(), 36);
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_e2e_scripted_key_door_and_hot_reload() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m2-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("kd-mcp");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m2", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter" }),
+    );
+
+    // Write key + door scripts via MCP (commit rev + strict typecheck)
+    let key_write = mcp.call_tool(
+        "script.write",
+        json!({
+            "path": "scripts/key.ts",
+            "content": r#"import type { EntityHandle, ScriptContext } from "@zulvox/api";
+export function init(ctx: ScriptContext): void {
+  if (typeof ctx.state.collected !== "boolean") ctx.state.collected = false;
+}
+export function onTrigger(ctx: ScriptContext, other: EntityHandle, phase: "enter" | "exit"): void {
+  if (phase !== "enter" || ctx.state.collected || !other.hasTag("player")) return;
+  ctx.state.collected = true;
+  ctx.entity.visible = false;
+  ctx.entity.setColliderEnabled(false);
+  ctx.events.emit("key-collected", { by: other.id });
+  ctx.events.emitTo("door", "unlock", { keyId: "brass" });
+}
+"#
+        }),
+    );
+    assert_eq!(key_write["ok"], true, "key.ts failed check: {key_write}");
+
+    let door_write = mcp.call_tool(
+        "script.write",
+        json!({
+            "path": "scripts/door.ts",
+            "content": r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+export function init(ctx: ScriptContext): void {
+  if (typeof ctx.state.unlocked !== "boolean") ctx.state.unlocked = false;
+  if (typeof ctx.state.ticks !== "number") ctx.state.ticks = 0;
+}
+export function update(ctx: ScriptContext, _dt: number): void {
+  ctx.state.ticks = (ctx.state.ticks as number) + 1;
+}
+export function onEvent(ctx: ScriptContext, event: SimEventData): void {
+  if (event.name !== "unlock" || ctx.state.unlocked) return;
+  ctx.state.unlocked = true;
+  ctx.entity.visible = false;
+  ctx.entity.setColliderEnabled(false);
+  ctx.events.emit("door-unlocked", {});
+}
+"#
+        }),
+    );
+    let door_rev = door_write["revisionId"].as_str().unwrap().to_string();
+    assert_eq!(door_write["ok"], true, "door.ts failed check: {door_write}");
+
+    // Add key, left/right walls, and door across the path to goal_finish (at [0, 1, -6]).
+    mcp.call_tool(
+        "entity.add",
+        json!({
+            "entity": {
+                "id": "key_item",
+                "name": "Key",
+                "tags": ["key"],
+                "transform": { "position": [3.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "mesh": { "asset": "builtin:sphere", "color": "#f4c430" },
+                    "collider": { "shape": "sphere", "radius": 0.8, "isTrigger": true },
+                    "script": { "module": "scripts/key.ts", "props": {} }
+                }
+            }
+        }),
+    );
+    mcp.call_tool(
+        "entity.add",
+        json!({
+            "entity": {
+                "id": "door",
+                "name": "Door",
+                "tags": ["door"],
+                "transform": { "position": [0.0, 1.5, -3.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "mesh": { "asset": "builtin:box", "color": "#c94a4a" },
+                    "rigidbody": { "kind": "static" },
+                    "collider": { "shape": "box", "size": [10.0, 3.0, 0.8], "isTrigger": false },
+                    "script": { "module": "scripts/door.ts", "props": {} }
+                }
+            }
+        }),
+    );
+
+    let sc = mcp.call_tool("script.check", json!({ "requireTsc": true }));
+    assert_eq!(sc["ok"], true, "script.check failed: {sc}");
+    assert_eq!(sc["engine"], "tsc+oxc");
+
+    // 1. Blocked check without key
+    mcp.call_tool("play.start", json!({ "seed": 11 }));
+    let blocked = mcp.call_tool(
+        "play.step",
+        json!({
+            "ticks": 80,
+            "inputs": [{ "action": "move", "axis": [0.0, 1.0], "frames": 80 }]
+        }),
+    );
+    assert!(blocked["goalsReached"].as_array().unwrap().is_empty());
+    mcp.call_tool("play.stop", json!({}));
+
+    // 2. Solve + hot reload preserving state
+    mcp.call_tool("play.start", json!({ "seed": 11 }));
+    mcp.call_tool(
+        "play.step",
+        json!({
+            "ticks": 35,
+            "inputs": [{ "action": "move", "axis": [1.0, 0.0], "frames": 35 }]
+        }),
+    );
+    mcp.call_tool(
+        "play.step",
+        json!({
+            "ticks": 35,
+            "inputs": [{ "action": "move", "axis": [-1.0, 0.0], "frames": 35 }]
+        }),
+    );
+    let step_goal = mcp.call_tool(
+        "play.step",
+        json!({
+            "ticks": 90,
+            "inputs": [{ "action": "move", "axis": [0.0, 1.0], "frames": 90 }]
+        }),
+    );
+    assert!(
+        step_goal["goalsReached"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "finish"),
+        "expected finish reached after unlocking door: {step_goal}"
+    );
+    let door_before = mcp.call_tool("play.query", json!({ "path": "/entity/door" }));
+    let ticks_before = door_before["scriptState"]["ticks"].as_i64().unwrap();
+    assert_eq!(door_before["scriptState"]["unlocked"], true);
+    assert_eq!(ticks_before, 160);
+
+    // Hot-reload door.ts to add +10 per tick while preserving ticks=160 and unlocked=true.
+    let reload = mcp.call_tool(
+        "play.reload_module",
+        json!({
+            "module": "scripts/door.ts",
+            "source": r#"import type { ScriptContext } from "@zulvox/api";
+export function update(ctx: ScriptContext, _dt: number): void {
+  ctx.state.ticks = (ctx.state.ticks as number) + 10;
+}
+"#
+        }),
+    );
+    assert_eq!(reload["ok"], true, "reload failed: {reload}");
+    assert_eq!(reload["preservedStateCount"], 1);
+    mcp.call_tool("play.step", json!({ "ticks": 1 }));
+    let door_after = mcp.call_tool("play.query", json!({ "path": "/entity/door" }));
+    assert_eq!(door_after["scriptState"]["unlocked"], true);
+    assert_eq!(door_after["scriptState"]["ticks"], 170);
+
+    let stats = mcp.call_tool("script.stats", json!({}));
+    assert!(stats["loadedModules"].as_array().unwrap().len() >= 2);
+    let _logs = mcp.call_tool("script.logs", json!({ "limit": 10 }));
+
+    mcp.call_tool("play.stop", json!({}));
+
+    // Revert the door.ts script revision cleanly
+    mcp.call_tool("revert", json!({ "revisionId": door_rev }));
+    let listed = mcp.call_tool("script.list", json!({}));
+    assert!(
+        !listed["scripts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "scripts/door.ts")
+    );
 
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);

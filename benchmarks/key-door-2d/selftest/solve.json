@@ -1,0 +1,19 @@
+{
+  "selfTest": 1,
+  "description": "Walk left to collect the 2D key, unlock the door via targeted emitTo, walk right, and reach the exit.",
+  "maxFrames": 400,
+  "steps": [
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 35 },
+    { "axis": "move", "value": [1.0, 0.0], "frames": 120 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["key-collected", "door-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "key_item": { "collected": true },
+      "door": { "unlocked": true }
+    }
+  }
+}

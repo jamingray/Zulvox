@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Key and Door 2D Main",
+    "space": "2d",
+    "bounds": {
+      "min": [-30.0, -10.0, -10.0],
+      "max": [30.0, 20.0, 10.0]
+    },
+    "strings": {
+      "goal.exit": "Escape Through the 2D Door"
+    }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 2.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "camera": { "kind": "ortho-2d", "projection": "orthographic", "orthoSize": 12.0, "pixelsPerUnit": 16.0, "pixelSnap": true, "primary": true, "target": "player", "near": 0.1, "far": 100.0 }
+      }
+    },
+    {
+      "id": "floor",
+      "name": "Floor",
+      "tags": ["ground"],
+      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#2b3a4a", "size": [40.0, 1.0], "sortLayer": 0 },
+        "rigidbody": { "kind": "static", "friction": 0.8, "restitution": 0.0 },
+        "collider": { "shape": "rect2d", "size": [40.0, 1.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Player",
+      "tags": ["player"],
+      "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "spawn": { "for": "player" },
+        "sprite": { "color": "#4cc9f0", "size": [0.8, 1.6], "sortLayer": 2 },
+        "collider": { "shape": "capsule2d", "radius": 0.4, "height": 1.6, "isTrigger": false, "friction": 0.0 },
+        "controller": { "kind": "character2d", "speed": 6.0, "jump": 9.0, "stepHeight": 0.25, "slopeLimitDeg": 45.0 }
+      }
+    },
+    {
+      "id": "key_item",
+      "name": "Brass Key",
+      "tags": ["key", "pickup"],
+      "transform": { "position": [-3.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#f4c430", "size": [0.8, 0.8], "sortLayer": 1 },
+        "collider": { "shape": "circle2d", "radius": 0.8, "isTrigger": true },
+        "script": { "module": "scripts/key.ts", "props": { "doorId": "door", "keyId": "brass" } }
+      }
+    },
+    {
+      "id": "door",
+      "name": "Locked Door",
+      "tags": ["door"],
+      "transform": { "position": [3.0, 1.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#c94a4a", "size": [0.8, 3.0], "sortLayer": 1 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [0.8, 3.0, 1.0], "isTrigger": false },
+        "script": { "module": "scripts/door.ts", "props": { "requiredKey": "brass" } }
+      }
+    },
+    {
+      "id": "goal_exit",
+      "name": "Exit Goal",
+      "tags": ["goal"],
+      "transform": { "position": [6.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#52b788", "size": [1.2, 2.0], "sortLayer": 1 },
+        "collider": { "shape": "rect2d", "size": [1.2, 2.0, 1.0], "isTrigger": true },
+        "trigger": { "event": "goal-reached", "once": true },
+        "goal": { "id": "exit", "labelKey": "goal.exit", "order": 1 }
+      }
+    }
+  ]
+}

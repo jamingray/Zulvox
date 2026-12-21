@@ -1,5 +1,6 @@
 /target
 **/.zulvox/
+node_modules/
 *.log
 *.zprof
 *.trace.json

@@ -15,7 +15,8 @@ use zulvox_contract::{
 };
 use zulvox_critic::validate_scene_json;
 use zulvox_query::{QueryServerConfig, SessionKind, start_query_server};
-use zulvox_sim::{ReplayFile, World, verify_replay};
+use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
+use zulvox_sim::{ReplayFile, World, verify_replay_world};
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +42,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Validate a project, scene, and strict TypeScript scripts against @zulvox/api.
+    Build {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        require_tsc: bool,
+    },
     /// Generate docs/for-ai/zulvox-for-ai.md directly from zulvox-contract metadata.
     Docgen {
         #[arg(long, default_value = "docs/for-ai/zulvox-for-ai.md")]
@@ -50,7 +59,10 @@ enum Commands {
     Run {
         /// Project directory, zulvox.project.json, or *.scene.json path.
         path: PathBuf,
-        /// Run with no window/GPU (required in M1).
+        /// Optional explicit project root for resolving scripts when `path` is a revision snapshot scene.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        /// Run with no window/GPU (required in M1/M2).
         #[arg(long, default_value_t = true)]
         headless: bool,
         /// Start the loopback HTTP/WS Query API server.
@@ -150,9 +162,15 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 },
         } => cmd_project_init(&dir, &template, name.as_deref()),
         Commands::Validate { path, json } => cmd_validate(&path, json),
+        Commands::Build {
+            path,
+            json,
+            require_tsc,
+        } => cmd_build(&path, json, require_tsc),
         Commands::Docgen { out } => cmd_docgen(&out),
         Commands::Run {
             path,
+            project_root,
             headless: _,
             serve,
             port,
@@ -167,6 +185,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         } => {
             cmd_run(
                 &path,
+                project_root.as_deref(),
                 serve,
                 port,
                 seed,
@@ -312,6 +331,60 @@ fn cmd_validate(path: &Path, json: bool) -> Result<ExitCode, String> {
     }
 }
 
+fn cmd_build(path: &Path, json: bool, require_tsc: bool) -> Result<ExitCode, String> {
+    let (project_root, manifest, scene_path) = resolve_target(path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let validation = validate_scene_json(&raw, project_root.as_deref(), manifest.as_ref());
+    let root = project_root
+        .or_else(|| scene_path.parent().map(ToOwned::to_owned))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let typecheck = typecheck_project(&root, require_tsc);
+    let ok = validation.ok && typecheck.ok;
+
+    if json {
+        let out = serde_json::json!({
+            "ok": ok,
+            "validation": validation,
+            "typecheck": typecheck,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else if ok {
+        println!(
+            "BUILD OK: {} (scripts checked: {}, engine: {})",
+            root.display(),
+            typecheck.files_checked.len(),
+            typecheck.engine
+        );
+    } else {
+        println!(
+            "BUILD FAIL: {} (validation errors: {}, script diagnostics: {}, engine: {})",
+            root.display(),
+            validation.errors,
+            typecheck.diagnostics.len(),
+            typecheck.engine
+        );
+        for f in &validation.findings {
+            println!("  [scene/{:?}] {}", f.severity, f.message);
+        }
+        for d in &typecheck.diagnostics {
+            println!(
+                "  [script/{}] {}:{}:{} {} {}",
+                d.severity, d.file, d.line, d.col, d.code, d.message
+            );
+        }
+    }
+
+    if ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
 fn cmd_docgen(out: &Path) -> Result<ExitCode, String> {
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
@@ -325,9 +398,29 @@ fn cmd_docgen(out: &Path) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn detect_project_root(
+    explicit: Option<&Path>,
+    resolved: Option<PathBuf>,
+    scene_path: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if resolved.is_some() {
+        return resolved;
+    }
+    for anc in scene_path.ancestors().skip(1) {
+        if anc.join("zulvox.project.json").is_file() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     path: &Path,
+    explicit_project_root: Option<&Path>,
     serve: bool,
     port: u16,
     seed: u64,
@@ -339,14 +432,23 @@ async fn cmd_run(
     self_test: Option<&str>,
     self_test_out: Option<&Path>,
 ) -> Result<ExitCode, String> {
-    let (project_root, manifest, scene_path) = resolve_target(path)?;
+    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
+    let project_root = detect_project_root(explicit_project_root, resolved_root, &scene_path);
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
     let scene_name = scene.meta.name.clone();
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
 
     let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    if has_scripts || serve {
+        let engine = QuickJsScriptEngine::new(project_root.clone(), ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
     if save_replay.is_some() {
         world.enable_recording(true);
     }
@@ -461,10 +563,11 @@ fn save_replay_file(world: &World, scene_name: &str, path: &Path) -> Result<(), 
 }
 
 fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, String> {
-    let (_root, manifest, scene_path) = resolve_target(target)?;
+    let (resolved_root, manifest, scene_path) = resolve_target(target)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
     let raw_scene = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
-    let scene = parse_scene_json(&raw_scene)
+    let mut scene = parse_scene_json(&raw_scene)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
 
     let raw_replay = fs::read_to_string(replay_path)
@@ -472,7 +575,17 @@ fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, Stri
     let replay: ReplayFile = serde_json::from_str(&raw_replay)
         .map_err(|e| format!("invalid replay {}: {e}", replay_path.display()))?;
 
-    let result = verify_replay(scene, manifest.as_ref(), &replay);
+    scene.meta.tick_rate = Some(replay.tick_rate);
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
+    let mut world = World::from_scene(scene, manifest.as_ref(), replay.seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
+    let result = verify_replay_world(&mut world, &replay);
     println!(
         "{}",
         serde_json::to_string_pretty(&result).expect("replay result serializes")

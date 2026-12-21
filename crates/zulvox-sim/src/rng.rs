@@ -38,4 +38,10 @@ impl DeterministicRng {
         let v = self.next_u64(stream_id, tick, draw_index) >> 40;
         (v as f32) / ((1u32 << 24) as f32)
     }
+
+    /// Returns a deterministic 53-bit precision float in `[0.0, 1.0)` (for JS `Math.random`).
+    pub fn next_f64(&self, stream_id: &str, tick: u64, draw_index: u64) -> f64 {
+        let v = self.next_u64(stream_id, tick, draw_index) >> 11;
+        (v as f64) / ((1u64 << 53) as f64)
+    }
 }

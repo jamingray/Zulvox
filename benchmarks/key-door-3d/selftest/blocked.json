@@ -1,0 +1,13 @@
+{
+  "selfTest": 1,
+  "description": "Walking straight at the locked 3D door without the key must not reach the exit.",
+  "maxFrames": 300,
+  "steps": [
+    { "axis": "move", "value": [0.0, 1.0], "frames": 90 }
+  ],
+  "expect": {
+    "maxGoals": 0,
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0
+  }
+}

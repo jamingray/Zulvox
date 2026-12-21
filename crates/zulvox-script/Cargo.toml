@@ -1,0 +1,21 @@
+[package]
+name = "zulvox-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TypeScript -> Oxc transpiler, strict tsc build gate, and sandboxed embedded QuickJS (rquickjs) runtime for Zulvox."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-sim.workspace = true
+rquickjs.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_codegen.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_transformer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

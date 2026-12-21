@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Key and Door 3D Main",
+    "space": "3d",
+    "bounds": {
+      "min": [-30.0, -10.0, -30.0],
+      "max": [30.0, 20.0, 30.0]
+    },
+    "strings": {
+      "goal.exit": "Escape Through the Door"
+    }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "sun",
+      "name": "Sun Light",
+      "transform": { "position": [0.0, 12.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "light": { "kind": "directional", "color": "#fff6e5", "intensity": 2.5, "castShadow": true }
+      }
+    },
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 6.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "camera": { "kind": "follow", "projection": "perspective", "fov": 60.0, "primary": true, "target": "player", "distance": 10.0, "near": 0.1, "far": 200.0 }
+      }
+    },
+    {
+      "id": "floor",
+      "name": "Floor",
+      "tags": ["ground"],
+      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#2b3a4a", "castShadow": false, "receiveShadow": true },
+        "rigidbody": { "kind": "static", "friction": 0.8, "restitution": 0.0 },
+        "collider": { "shape": "box", "size": [40.0, 1.0, 40.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Player",
+      "tags": ["player"],
+      "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "spawn": { "for": "player" },
+        "mesh": { "asset": "builtin:capsule", "color": "#4cc9f0" },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.8, "isTrigger": false, "friction": 0.0 },
+        "controller": { "kind": "character3d", "speed": 6.0, "jump": 7.0, "stepHeight": 0.35, "slopeLimitDeg": 45.0 }
+      }
+    },
+    {
+      "id": "key_item",
+      "name": "Brass Key",
+      "tags": ["key", "pickup"],
+      "transform": { "position": [3.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:sphere", "color": "#f4c430" },
+        "collider": { "shape": "sphere", "radius": 0.8, "isTrigger": true },
+        "script": { "module": "scripts/key.ts", "props": { "doorId": "door", "keyId": "brass" } }
+      }
+    },
+    {
+      "id": "wall_left",
+      "name": "Left Wall",
+      "tags": ["wall"],
+      "transform": { "position": [-4.0, 1.5, -4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#4a5568" },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [6.0, 3.0, 0.8], "isTrigger": false }
+      }
+    },
+    {
+      "id": "wall_right",
+      "name": "Right Wall",
+      "tags": ["wall"],
+      "transform": { "position": [4.0, 1.5, -4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#4a5568" },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [6.0, 3.0, 0.8], "isTrigger": false }
+      }
+    },
+    {
+      "id": "door",
+      "name": "Locked Door",
+      "tags": ["door"],
+      "transform": { "position": [0.0, 1.5, -4.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#c94a4a" },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [2.0, 3.0, 0.8], "isTrigger": false },
+        "script": { "module": "scripts/door.ts", "props": { "requiredKey": "brass" } }
+      }
+    },
+    {
+      "id": "goal_exit",
+      "name": "Exit Goal",
+      "tags": ["goal"],
+      "transform": { "position": [0.0, 1.0, -7.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#52b788", "castShadow": false },
+        "collider": { "shape": "cylinder", "radius": 1.0, "height": 2.0, "isTrigger": true },
+        "trigger": { "event": "goal-reached", "once": true },
+        "goal": { "id": "exit", "labelKey": "goal.exit", "order": 1 }
+      }
+    }
+  ]
+}

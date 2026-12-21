@@ -262,6 +262,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/raycast", post(post_raycast))
         .route("/snapshot", get(get_snapshot).post(post_snapshot))
         .route("/live/patch", post(post_live_patch))
+        .route("/live/reload/module", post(post_reload_module))
+        .route("/scripts", get(get_scripts))
+        .route("/scripts/logs", get(get_script_logs))
         .route("/schema", get(get_schema_list))
         .route("/schema/{name}", get(get_schema_by_name))
         .route("/shutdown", post(post_shutdown))
@@ -374,6 +377,9 @@ async fn get_index() -> Json<Value> {
             "GET /snapshot",
             "POST /snapshot",
             "POST /live/patch",
+            "POST /live/reload/module",
+            "GET /scripts",
+            "GET /scripts/logs",
             "GET /schema",
             "GET /schema/{name}",
             "POST /shutdown",
@@ -670,6 +676,78 @@ async fn post_live_patch(State(state): State<AppState>, Json(ops): Json<Value>) 
         .into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct ReloadModuleRequest {
+    module: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+async fn post_reload_module(
+    State(state): State<AppState>,
+    Json(req): Json<ReloadModuleRequest>,
+) -> Response {
+    let mut w = state.world.lock().await;
+    match w.reload_script_module(&req.module, req.source.as_deref()) {
+        Ok(res) if res.ok => {
+            Json(serde_json::to_value(res).expect("reload serializes")).into_response()
+        }
+        Ok(res) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::to_value(res).expect("reload serializes")),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, "reload_failed", e.to_string()),
+    }
+}
+
+async fn get_scripts(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    match w.script_stats() {
+        Some(stats) => Json(serde_json::to_value(stats).expect("stats serialize")),
+        None => Json(json!({
+            "loadedModules": [],
+            "activeInstances": 0,
+            "disabledModules": [],
+            "lastTickCalls": 0,
+            "totalErrors": 0
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScriptLogsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_script_logs(
+    State(state): State<AppState>,
+    Query(q): Query<ScriptLogsQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 512);
+    let w = state.world.lock().await;
+    let logs: Vec<_> = w
+        .script_logs
+        .iter()
+        .rev()
+        .take(limit)
+        .rev()
+        .cloned()
+        .collect();
+    let errors: Vec<_> = w
+        .script_errors
+        .iter()
+        .rev()
+        .take(limit)
+        .rev()
+        .cloned()
+        .collect();
+    Json(json!({
+        "logs": logs,
+        "errors": errors,
+    }))
 }
 
 async fn get_schema_list() -> Json<Value> {

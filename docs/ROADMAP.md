@@ -6,8 +6,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | :--- | :--- | :--- | :--- |
 | **M0** | `v0.0.1` | Done | Repo governance, workspace skeleton, `zulvox-contract`, static rule engine v1, `zulvox validate` & `docgen` |
 | **M1** | `v0.1.0` | Done | Deterministic 3D+2D sim core, Rapier 3D/2D physics, Workspace revisions/revert, HTTP/WS Query API, **`zulvox-mcp` v1** |
-| **M2** | `v0.2.0` | Next | TypeScript → QuickJS (`rquickjs`) scripting, static typecheck build gate, hot reload, Key-and-Door benchmark (3D & 2D) |
-| **M3** | `v0.3.0` | Pending | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
+| **M2** | `v0.2.0` | Done | TypeScript → QuickJS (`rquickjs`) scripting, static typecheck build gate, hot reload, Key-and-Door benchmark (3D & 2D) |
+| **M3** | `v0.3.0` | Next | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
 | **M4** | `v0.4.0` | Pending | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
 | **M5** | `v0.5.0` | Pending | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
 | **M6** | `v0.6.0` | Pending | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
@@ -35,3 +35,12 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] `zulvox-mcp`: native `rmcp` `stdio` server with 28 default core tools + on-demand `replay` toolset + 3 `zulvox://` resources + ephemeral worker supervisor (`CREATE_NO_WINDOW`).
 - [x] 4 benchmark projects (`physics-drop-3d`, `physics-drop-2d`, `goal-walk-3d`, `goal-walk-2d`) validated (0 errors, 0 warnings), self-tested with recorded SHA-256 digests (`24004bbe...`, `a0d5bdf9...`, `61220b76...`, `264d0635...`), passing determinism (30/60/120 Hz), snapshot/restore, 4-worker concurrency, replay verification, and end-to-end `zulvox-mcp` stdio lifecycle test.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass (23/23); tag `v0.1.0`.
+
+### Milestone 2 (`v0.2.0`) — TypeScript → QuickJS Scripting, Build Gate & Hot Reload
+- [x] `tools/ts/`: local TypeScript `7.1.2` toolchain for strict `tsc --noEmit` checking (ES2020 lib only, zero DOM/Node globals).
+- [x] `zulvox-physics`: `set_collider_enabled`, `set_sensor`, `set_linear_velocity`, `apply_impulse`, `overlaps`, and enabled-collider filtering in `move_character`, `raycast`, and `active_contacts`.
+- [x] `zulvox-sim`: `ScriptEngine` trait, ChaCha8 `next_f64`, targeted `emitTo` events, reliable sensor enter/exit diffing, visibility/collider/spawn/despawn mutations, `script_logs`/`script_errors`, `WorldSnapshot` restore hook, and `verify_replay_world`.
+- [x] `zulvox-script`: canonical `@zulvox/api` declarations, Oxc TS → ES2020 transpiler with post-strip sandbox import/global allowlisting, `tsc+oxc` project checker, and sandboxed embedded QuickJS (`rquickjs 0.15`) VM with deterministic `Math.random`/`Date.now`/`performance.now`, memory & interrupt budgets, batch `updateAll`, `Float32Array`/`Int32Array` bulk queries (`positions`, `nearestMany`, `raycastMany`), module error isolation, and state-preserving hot reload.
+- [x] `zulvox-workspace`, `zulvox-query`, `zulvox-runtime`, `zulvox-contract`, `zulvox-mcp`: revisioned script read/write/revert, Query API routes (`POST /live/reload/module`, `GET /scripts`, `GET /scripts/logs`), `zulvox build --require-tsc --json`, 32 default core MCP tools + optional `scripts` toolset (36 total with `replay` + `scripts`) + `zulvox://docs/api.d.ts`.
+- [x] `key-door-3d` and `key-door-2d` pass `zulvox build --require-tsc --json` (`engine: "tsc+oxc"`), `blocked` (`maxGoals: 0`), `solve` (`goals: ["exit"]`), and `replay verify` (`5b9b443d...`, `a826dca5...`); all 4 M1 benchmarks re-verified cleanly.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass (30/30); tag `v0.2.0`.

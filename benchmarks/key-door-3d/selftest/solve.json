@@ -1,0 +1,20 @@
+{
+  "selfTest": 1,
+  "description": "Collect the brass key, unlock the door via targeted emitTo, walk through, and reach the exit.",
+  "maxFrames": 400,
+  "steps": [
+    { "axis": "move", "value": [1.0, 0.0], "frames": 35 },
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 35 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 90 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["key-collected", "door-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "key_item": { "collected": true },
+      "door": { "unlocked": true }
+    }
+  }
+}

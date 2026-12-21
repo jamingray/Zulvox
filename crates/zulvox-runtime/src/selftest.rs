@@ -89,11 +89,17 @@ pub struct SelfTestExpect {
     #[serde(default)]
     pub goals: Option<usize>,
     #[serde(default)]
+    pub max_goals: Option<usize>,
+    #[serde(default)]
     pub events: Option<Vec<String>>,
     #[serde(default)]
     pub max_nonfinite: Option<u64>,
     #[serde(default)]
+    pub max_script_errors: Option<usize>,
+    #[serde(default)]
     pub entity_moved: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    pub script_state: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +111,7 @@ pub struct SelfTestReport {
     pub tick_rate: u32,
     pub goals_reached: Vec<String>,
     pub nonfinite_scrubbed: u64,
+    pub script_errors: usize,
     pub digest: StateDigest,
     pub failures: Vec<String>,
 }
@@ -137,9 +144,12 @@ pub fn load_scenario(
                     steps: vec![SelfTestStep::Frames(FramesStep { frames: 180 })],
                     expect: SelfTestExpect {
                         goals: None,
+                        max_goals: None,
                         events: None,
                         max_nonfinite: Some(0),
+                        max_script_errors: Some(0),
                         entity_moved: None,
+                        script_state: None,
                     },
                 },
             ));
@@ -241,6 +251,16 @@ pub fn execute_self_test(
         ));
     }
 
+    if let Some(max_goals) = scenario.expect.max_goals
+        && world.goals_reached.len() > max_goals
+    {
+        failures.push(format!(
+            "expected at most {max_goals} goal(s) reached, got {} ({:?})",
+            world.goals_reached.len(),
+            world.goals_reached
+        ));
+    }
+
     if let Some(ref req_events) = scenario.expect.events {
         for ev_name in req_events {
             if world.events_since(0, Some(ev_name), 1).is_empty() {
@@ -255,6 +275,38 @@ pub fn execute_self_test(
             "nonfinite_scrubbed={} exceeded max_nonfinite={max_nf}",
             world.nonfinite_scrubbed
         ));
+    }
+
+    let max_se = scenario.expect.max_script_errors.unwrap_or(0);
+    if world.script_errors.len() > max_se {
+        let msgs: Vec<String> = world
+            .script_errors
+            .iter()
+            .map(|e| format!("{}:{}: {}", e.module, e.hook, e.message))
+            .collect();
+        failures.push(format!(
+            "script_errors={} exceeded max_script_errors={max_se}: {}",
+            world.script_errors.len(),
+            msgs.join("; ")
+        ));
+    }
+
+    if let Some(ref expect_states) = scenario.expect.script_state {
+        for (eid, fields) in expect_states {
+            let Some(ent) = world.entities.get(eid) else {
+                failures.push(format!("script_state references unknown entity '{eid}'"));
+                continue;
+            };
+            for (k, expected_val) in fields {
+                let actual = ent.script_state.get(k);
+                if actual != Some(expected_val) {
+                    failures.push(format!(
+                        "entity '{eid}' script_state['{k}'] expected {expected_val}, got {:?}",
+                        actual
+                    ));
+                }
+            }
+        }
     }
 
     if let Some(ref moved) = scenario.expect.entity_moved {
@@ -283,6 +335,7 @@ pub fn execute_self_test(
         tick_rate: world.clock.tick_rate,
         goals_reached: world.goals_reached.iter().cloned().collect(),
         nonfinite_scrubbed: world.nonfinite_scrubbed,
+        script_errors: world.script_errors.len(),
         digest: world.digest(),
         failures,
     }

@@ -56,7 +56,11 @@ pub fn verify_replay(
     let mut scene = scene;
     scene.meta.tick_rate = Some(replay.tick_rate);
     let mut world = World::from_scene(scene, manifest, replay.seed);
+    verify_replay_world(&mut world, replay)
+}
 
+/// Replays a `ReplayFile` against an already-constructed `World` (for example with scripts attached).
+pub fn verify_replay_world(world: &mut World, replay: &ReplayFile) -> ReplayVerifyResult {
     let mut input_idx = 0usize;
     let mut cp_idx = 0usize;
 
