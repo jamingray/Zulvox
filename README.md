@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (M0–M7 CLI, Editor & MCP)
+## Quick Start (M0–M8 CLI, Editor, Exporter & MCP)
 
 ```powershell
 cargo test --workspace
@@ -44,10 +44,14 @@ cargo run -p zulvox-runtime -- profile-diff .\before.json .\after.json --json
 cargo run -p zulvox-runtime -- shader check .\benchmarks\shader-sanctum-3d\assets\shaders\crystal_pulse.shader.wgsl
 cargo run -p zulvox-runtime -- prefab list .\benchmarks\shader-sanctum-3d
 cargo run -p zulvox-runtime -- strings check .\benchmarks\shader-sanctum-3d
+cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target windows --out .\dist\sanctum-win --profile release
+cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target web --out .\dist\sanctum-web
+cargo run -p zulvox-runtime -- export-verify .\dist\sanctum-web --json
+cargo run -p zulvox-runtime -- export-matrix --out .\dist\matrix --targets windows,linux,web --profile release
 cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
 ```
 
-To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically; when `zulvox-editor.exe` or `zulvox workspace serve` is running, `zulvox-mcp` auto-discovers `.zulvox/service.json` and reports live `mcp-agent` presence). Zulvox exposes **32 default core tools** and **78 total tools** when all 16 on-demand toolsets are enabled via `tools.enable(...)`: `replay`, `scripts`, `view` (with `play.start({ "offscreen": true })` for `view.render`, `view.inspect`, `view.cameras`, `view.project`), `ui` (`ui.read`, `ui.write`, `ui.check`, `ui.compile_tsx`), `audio` (`audio.synth`, `audio.presets`, `audio.status`), `procgen` (`procgen.mesh`, `procgen.texture`, `procgen.room`), `critic` (`critic.play`, `critic.check_ui`), `anim` (`anim.clips`, `critic.feel`), `nav` (`nav.path`, `nav.summary`), `terrain` (`terrain.sample`, `terrain.add_op`), `vfx` (`vfx.presets`, `vfx.burst`), `workspace` (`workspace.presence`, `workspace.revision`), `profile` (`profile.summary`, `profile.why`, `profile.diff`, `profile.trace`), `shader` (`shader.check`, `shader.templates`), `prefab` (`prefab.list`, `prefab.create`, `prefab.instantiate`), and `persistence` (`save.list`, `save.read`, `save.write`, `settings.read`, `settings.write`, `strings.audit`, `strings.set`), plus the `zulvox://docs/ui.d.ts` and `zulvox://docs/shader-wgsl` resources. All logs go to `stderr`.
+To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically; when `zulvox-editor.exe` or `zulvox workspace serve` is running, `zulvox-mcp` auto-discovers `.zulvox/service.json` and reports live `mcp-agent` presence). Zulvox exposes **32 default core tools** and **81 total tools** when all 17 on-demand toolsets are enabled via `tools.enable(...)`: `replay`, `scripts`, `view` (with `play.start({ "offscreen": true })` for `view.render`, `view.inspect`, `view.cameras`, `view.project`), `ui` (`ui.read`, `ui.write`, `ui.check`, `ui.compile_tsx`), `audio` (`audio.synth`, `audio.presets`, `audio.status`), `procgen` (`procgen.mesh`, `procgen.texture`, `procgen.room`), `critic` (`critic.play`, `critic.check_ui`), `anim` (`anim.clips`, `critic.feel`), `nav` (`nav.path`, `nav.summary`), `terrain` (`terrain.sample`, `terrain.add_op`), `vfx` (`vfx.presets`, `vfx.burst`), `workspace` (`workspace.presence`, `workspace.revision`), `profile` (`profile.summary`, `profile.why`, `profile.diff`, `profile.trace`), `shader` (`shader.check`, `shader.templates`), `prefab` (`prefab.list`, `prefab.create`, `prefab.instantiate`), `persistence` (`save.list`, `save.read`, `save.write`, `settings.read`, `settings.write`, `strings.audit`, `strings.set`), and `export` (`export.targets`, `export.build`, `export.verify`), plus the `zulvox://docs/ui.d.ts` and `zulvox://docs/shader-wgsl` resources. All logs go to `stderr`.
 
 ## Documentation
 

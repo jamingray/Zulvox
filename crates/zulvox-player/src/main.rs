@@ -1,1 +1,362 @@
-fn main() {}
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Parser;
+use zulvox_contract::{ProjectManifest, parse_manifest_json, parse_scene_json};
+use zulvox_export::{extract_embedded_to_cache, extract_pak_file_to_cache, verify_pak_file};
+use zulvox_playtest::selftest::{execute_self_test, load_scenario};
+use zulvox_playtest::{PlaytestConfig, run_playtest};
+use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
+use zulvox_sim::World;
+
+#[cfg(feature = "window")]
+use std::sync::Arc;
+#[cfg(feature = "window")]
+use zulvox_contract::PresentMode;
+#[cfg(feature = "window")]
+use zulvox_query::{RenderBackend, RenderFrameRequest};
+#[cfg(feature = "window")]
+use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "zulvox-player",
+    version,
+    about = "Standalone Zulvox player binary for executing exported ZPAK bundles and projects"
+)]
+struct Cli {
+    /// Explicit .zpak archive file (or executable with an embedded ZPAK trailer).
+    #[arg(long)]
+    pak: Option<PathBuf>,
+    /// Explicit project directory containing zulvox.project.json (useful for dev/tests).
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Verify the embedded pak (or --pak path), print PakVerifyReport JSON to stdout, and exit 0/1.
+    #[arg(long)]
+    verify_pak: bool,
+    /// Run a deterministic self-test scenario (`smoke`, name under `selftest/`, or path).
+    #[arg(long)]
+    self_test: Option<String>,
+    /// Optional output JSON file path for --self-test or --playtest.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Run automated deterministic headless playtesting and print PlaytestReport JSON to stdout.
+    #[arg(long)]
+    playtest: bool,
+    /// Maximum fixed simulation ticks for --playtest.
+    #[arg(long, default_value_t = 900)]
+    max_ticks: u64,
+    /// Deterministic world seed.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Fixed simulation tick count to advance headlessly (or before --offscreen/--screenshot).
+    #[arg(long)]
+    frames: Option<u64>,
+    /// Open the native Play window (requires the `window` feature).
+    #[arg(long)]
+    window: bool,
+    /// Swapchain presentation mode override (`vsync`, `mailbox`, `immediate`).
+    #[arg(long)]
+    present_mode: Option<String>,
+    /// Optional render FPS cap override for --window.
+    #[arg(long)]
+    fps_cap: Option<u32>,
+    /// Override window or offscreen screenshot width in pixels.
+    #[arg(long)]
+    width: Option<u32>,
+    /// Override window or offscreen screenshot height in pixels.
+    #[arg(long)]
+    height: Option<u32>,
+    /// Exit cleanly after rendering this many frames in --window mode.
+    #[arg(long)]
+    max_render_frames: Option<u64>,
+    /// Initialize an offscreen wgpu renderer (requires the `window` feature).
+    #[arg(long)]
+    offscreen: bool,
+    /// Capture a PNG screenshot via the offscreen wgpu renderer (implies --offscreen).
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    // Strictly route logs to stderr so JSON stdout output stays clean.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("warn,wgpu_hal::vulkan::instance=off")
+            }),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, String> {
+    if cli.verify_pak {
+        let target = match cli.pak {
+            Some(ref p) => p.clone(),
+            None => std::env::current_exe()
+                .map_err(|e| format!("failed to locate current executable: {e}"))?,
+        };
+        let report = verify_pak_file(&target);
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize PakVerifyReport: {e}"))?;
+        println!("{json}");
+        return Ok(if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    if cli.self_test.is_some() && cli.playtest {
+        return Err("--self-test and --playtest cannot be used together".to_string());
+    }
+
+    #[cfg(not(feature = "window"))]
+    if cli.window || cli.offscreen || cli.screenshot.is_some() {
+        return Err(
+            "this zulvox-player binary was built without the 'window' feature; rebuild with default features to use --window, --offscreen, or --screenshot"
+                .to_string(),
+        );
+    }
+
+    let project_root = resolve_project_root(cli.pak.as_deref(), cli.project.as_deref())?;
+    let (manifest, scene_path) = load_manifest(&project_root)?;
+    let raw_scene = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw_scene)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let scene_name = scene.meta.name.clone();
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
+
+    let mut world = World::from_scene(scene, Some(&manifest), cli.seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
+
+    #[cfg(feature = "window")]
+    let need_offscreen = (cli.offscreen || cli.screenshot.is_some()) && !cli.window;
+    #[cfg(feature = "window")]
+    let offscreen_renderer = if need_offscreen {
+        Some(
+            SharedWgpuRenderer::new_offscreen(Some(project_root.clone()))
+                .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    #[cfg(feature = "window")]
+    let render_width = cli.width.unwrap_or(manifest.window.width).max(64);
+    #[cfg(feature = "window")]
+    let render_height = cli.height.unwrap_or(manifest.window.height).max(64);
+
+    if let Some(ref scenario_arg) = cli.self_test {
+        let (sc_name, scenario) = load_scenario(scenario_arg, Some(&project_root))?;
+        let report = execute_self_test(&mut world, sc_name, &scenario);
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize SelfTestReport: {e}"))?;
+        if let Some(ref out_path) = cli.out {
+            write_json_file(out_path, &json)?;
+        }
+        #[cfg(feature = "window")]
+        if let Some(ref spath) = cli.screenshot
+            && let Some(ref renderer) = offscreen_renderer
+        {
+            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+        }
+        println!("{json}");
+        return Ok(if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    if cli.playtest {
+        let cfg = PlaytestConfig {
+            max_ticks: cli.max_ticks,
+            ..Default::default()
+        };
+        let report = run_playtest(&mut world, &cfg);
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize PlaytestReport: {e}"))?;
+        if let Some(ref out_path) = cli.out {
+            write_json_file(out_path, &json)?;
+        }
+        #[cfg(feature = "window")]
+        if let Some(ref spath) = cli.screenshot
+            && let Some(ref renderer) = offscreen_renderer
+        {
+            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+        }
+        println!("{json}");
+        return Ok(if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    #[cfg(feature = "window")]
+    {
+        let open_window =
+            cli.window || (cli.frames.is_none() && !cli.offscreen && cli.screenshot.is_none());
+        if open_window {
+            if let Some(count) = cli.frames {
+                world.step_n(count);
+            }
+            let present_mode = match cli.present_mode.as_deref() {
+                Some(raw) => parse_present_mode(raw)?,
+                None => manifest.window.present_mode,
+            };
+            let fps_cap = cli.fps_cap.or(manifest.window.fps_cap);
+            let title = if manifest.window.title.is_empty() {
+                format!("Zulvox — {scene_name}")
+            } else {
+                manifest.window.title.clone()
+            };
+            let input_map = manifest.input.clone();
+            let opts = WindowRunOptions {
+                present_mode,
+                fps_cap,
+                width: render_width,
+                height: render_height,
+                title,
+                max_frames: cli.max_render_frames,
+            };
+            let shared = Arc::new(tokio::sync::Mutex::new(world));
+            run_play_window(shared, Some(project_root), input_map, opts)
+                .map_err(|e| e.to_string())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let count = cli.frames.unwrap_or(0);
+        if count > 0 {
+            world.step_n(count);
+        }
+        if let Some(ref spath) = cli.screenshot
+            && let Some(ref renderer) = offscreen_renderer
+        {
+            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+        }
+    }
+
+    #[cfg(not(feature = "window"))]
+    {
+        let _ = scene_name;
+        let count = cli.frames.unwrap_or(60);
+        world.step_n(count);
+    }
+
+    let summary = serde_json::json!({
+        "summary": world.summary(),
+        "digest": world.digest(),
+    });
+    let json = serde_json::to_string_pretty(&summary)
+        .map_err(|e| format!("failed to serialize summary: {e}"))?;
+    println!("{json}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(pak_path) = pak {
+        let (cache_dir, _manifest) = extract_pak_file_to_cache(pak_path)
+            .map_err(|e| format!("failed to extract pak {}: {e}", pak_path.display()))?;
+        return Ok(cache_dir);
+    }
+
+    if let Some(project_dir) = project {
+        let manifest_path = project_dir.join("zulvox.project.json");
+        if !manifest_path.is_file() {
+            return Err(format!(
+                "no zulvox.project.json found in {}",
+                project_dir.display()
+            ));
+        }
+        return Ok(project_dir.to_path_buf());
+    }
+
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
+    match extract_embedded_to_cache(&exe_path)
+        .map_err(|e| format!("failed to extract embedded pak from {}: {e}", exe_path.display()))?
+    {
+        Some((cache_dir, _manifest)) => Ok(cache_dir),
+        None => Err(
+            "no embedded ZPAK bundle found in this executable; pass --pak <file.zpak>, --project <dir>, or run an exported standalone binary"
+                .to_string(),
+        ),
+    }
+}
+
+fn load_manifest(project_root: &Path) -> Result<(ProjectManifest, PathBuf), String> {
+    let manifest_path = project_root.join("zulvox.project.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let manifest = parse_manifest_json(&raw)
+        .map_err(|e| format!("invalid manifest {}: {e}", manifest_path.display()))?;
+    let scene_path = project_root.join(&manifest.startup_scene);
+    Ok((manifest, scene_path))
+}
+
+fn write_json_file(out_path: &Path, json: &str) -> Result<(), String> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))
+}
+
+#[cfg(feature = "window")]
+fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "vsync" | "fifo" => Ok(PresentMode::Vsync),
+        "mailbox" => Ok(PresentMode::Mailbox),
+        "immediate" | "uncapped" => Ok(PresentMode::Immediate),
+        other => Err(format!(
+            "unknown --present-mode '{other}'; expected one of: vsync, mailbox, immediate"
+        )),
+    }
+}
+
+#[cfg(feature = "window")]
+fn write_screenshot(
+    renderer: &SharedWgpuRenderer,
+    world: &World,
+    width: u32,
+    height: u32,
+    out_path: &Path,
+) -> Result<(), String> {
+    let req = RenderFrameRequest {
+        width: Some(width.max(64)),
+        height: Some(height.max(64)),
+        ..Default::default()
+    };
+    let frame = renderer.render_png(world, &req)?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, &frame.png_bytes)
+        .map_err(|e| format!("failed to write screenshot {}: {e}", out_path.display()))
+}

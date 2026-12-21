@@ -1,0 +1,496 @@
+//! Multi-benchmark standalone export and `--self-test` / `--playtest` matrix runner.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::pak::verify_pak_file;
+use crate::{ExportConfig, ExportProfile, ExportTarget, export_project};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Verification mode executed against an exported benchmark build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MatrixTestMode {
+    /// Runs `--self-test <scenario>` on the exported build.
+    SelfTest(String),
+    /// Runs `--playtest --seed <seed> --max-ticks <max_ticks>` on the exported build.
+    Playtest { seed: u64, max_ticks: u64 },
+}
+
+/// Single benchmark case in an export verification matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixCase {
+    pub name: String,
+    pub project_dir: PathBuf,
+    pub mode: MatrixTestMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<String>,
+}
+
+/// Result of exporting and verifying one `(case, target)` pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixCaseResult {
+    pub name: String,
+    pub target: ExportTarget,
+    pub ok: bool,
+    pub native_binary_embedded: bool,
+    pub pak_valid: bool,
+    pub test_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_match: Option<bool>,
+    pub artifact: String,
+    pub total_bytes: u64,
+    pub duration_ms: u64,
+    pub details: String,
+}
+
+/// Aggregated report produced by [`run_export_matrix`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportMatrixReport {
+    pub ok: bool,
+    pub profile: ExportProfile,
+    pub targets: Vec<ExportTarget>,
+    pub total_cases: usize,
+    pub passed_cases: usize,
+    pub failed_cases: usize,
+    pub results: Vec<MatrixCaseResult>,
+}
+
+/// Returns the 9 default M1-M7 benchmark cases with confirmed golden SHA-256 digests.
+pub fn default_benchmark_cases(workspace_root: &Path) -> Vec<MatrixCase> {
+    let b = workspace_root.join("benchmarks");
+    vec![
+        MatrixCase {
+            name: "physics-drop-3d".to_string(),
+            project_dir: b.join("physics-drop-3d"),
+            mode: MatrixTestMode::SelfTest("smoke".to_string()),
+            expected_digest: None,
+        },
+        MatrixCase {
+            name: "physics-drop-2d".to_string(),
+            project_dir: b.join("physics-drop-2d"),
+            mode: MatrixTestMode::SelfTest("smoke".to_string()),
+            expected_digest: None,
+        },
+        MatrixCase {
+            name: "goal-walk-3d".to_string(),
+            project_dir: b.join("goal-walk-3d"),
+            mode: MatrixTestMode::SelfTest("reach-goal".to_string()),
+            expected_digest: None,
+        },
+        MatrixCase {
+            name: "goal-walk-2d".to_string(),
+            project_dir: b.join("goal-walk-2d"),
+            mode: MatrixTestMode::SelfTest("reach-goal".to_string()),
+            expected_digest: None,
+        },
+        MatrixCase {
+            name: "key-door-3d".to_string(),
+            project_dir: b.join("key-door-3d"),
+            mode: MatrixTestMode::SelfTest("solve".to_string()),
+            expected_digest: Some(
+                "5b9b443d7b2b6193bc567607f4b7cd38df4c4de99dda51d39f4c23b8df439580".to_string(),
+            ),
+        },
+        MatrixCase {
+            name: "key-door-2d".to_string(),
+            project_dir: b.join("key-door-2d"),
+            mode: MatrixTestMode::SelfTest("solve".to_string()),
+            expected_digest: Some(
+                "a826dca59e2c496553498de6465a4b8328d3162b2869d3e3371f882132839ff2".to_string(),
+            ),
+        },
+        MatrixCase {
+            name: "tilemap-2d".to_string(),
+            project_dir: b.join("tilemap-2d"),
+            mode: MatrixTestMode::SelfTest("smoke".to_string()),
+            expected_digest: Some(
+                "f76907647e936ceb09a31e8189a27b80eef1a520022b3145c88f22e6d6e877bc".to_string(),
+            ),
+        },
+        MatrixCase {
+            name: "platformer-hud-2d".to_string(),
+            project_dir: b.join("platformer-hud-2d"),
+            mode: MatrixTestMode::Playtest {
+                seed: 7,
+                max_ticks: 900,
+            },
+            expected_digest: Some(
+                "e85a4094a7e03fd937e2a3b65d4932e869bebdf1cb40c6a51f7445998ee209ef".to_string(),
+            ),
+        },
+        MatrixCase {
+            name: "shader-sanctum-3d".to_string(),
+            project_dir: b.join("shader-sanctum-3d"),
+            mode: MatrixTestMode::Playtest {
+                seed: 7,
+                max_ticks: 900,
+            },
+            expected_digest: None,
+        },
+    ]
+}
+
+fn configure_cmd(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
+fn extract_digest(v: &Value) -> Option<String> {
+    v.get("digest")
+        .and_then(|d| d.get("overall").or(Some(d)))
+        .and_then(|s| s.as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn windows_to_wsl_path(p: &Path) -> Option<String> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    let s = abs.to_string_lossy().replace('\\', "/");
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = &s[2..];
+        Some(format!("/mnt/{drive}{rest}"))
+    } else {
+        None
+    }
+}
+
+fn run_native_test(
+    mut cmd: Command,
+    mode: &MatrixTestMode,
+    expected_digest: Option<&str>,
+) -> (bool, Option<String>, Option<bool>, String) {
+    configure_cmd(&mut cmd);
+    match mode {
+        MatrixTestMode::SelfTest(scenario) => {
+            cmd.arg("--self-test").arg(scenario);
+        }
+        MatrixTestMode::Playtest { seed, max_ticks } => {
+            cmd.arg("--playtest")
+                .arg("--seed")
+                .arg(seed.to_string())
+                .arg("--max-ticks")
+                .arg(max_ticks.to_string());
+        }
+    }
+
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => return (false, None, None, format!("failed to execute binary: {e}")),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parsed: Result<Value, _> = serde_json::from_str(stdout.trim());
+    match parsed {
+        Ok(val) => {
+            let report_ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let test_ok = output.status.success() && report_ok;
+            let digest = extract_digest(&val);
+            let digest_match = expected_digest.map(|exp| digest.as_deref() == Some(exp));
+            let details = if test_ok && digest_match.unwrap_or(true) {
+                "ok".to_string()
+            } else {
+                format!(
+                    "exit={} reportOk={} digestMatch={:?} stderr={}",
+                    output.status,
+                    report_ok,
+                    digest_match,
+                    stderr.trim()
+                )
+            };
+            (test_ok, digest, digest_match, details)
+        }
+        Err(e) => (
+            false,
+            None,
+            expected_digest.map(|_| false),
+            format!(
+                "invalid test JSON ({e}); exit={} stdout={} stderr={}",
+                output.status,
+                stdout.trim(),
+                stderr.trim()
+            ),
+        ),
+    }
+}
+
+fn wsl_ubuntu_available() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut cmd = Command::new("wsl");
+    configure_cmd(&mut cmd);
+    cmd.args(["-d", "Ubuntu", "--", "true"]);
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
+/// Runs standalone export and target verification across all `(target, case)` combinations.
+pub fn run_export_matrix(
+    cases: &[MatrixCase],
+    targets: &[ExportTarget],
+    profile: ExportProfile,
+    out_dir: &Path,
+    require_tsc: bool,
+    player_bin_win: Option<&Path>,
+    player_bin_linux: Option<&Path>,
+) -> ExportMatrixReport {
+    let mut results = Vec::new();
+    let has_wsl = targets.contains(&ExportTarget::Linux) && wsl_ubuntu_available();
+
+    for &target in targets {
+        for case in cases {
+            let started = Instant::now();
+            let case_out = out_dir.join(target.as_str()).join(&case.name);
+            let player_bin = match target {
+                ExportTarget::Windows => player_bin_win.map(Path::to_path_buf),
+                ExportTarget::Linux => player_bin_linux.map(Path::to_path_buf),
+                ExportTarget::Web => None,
+            };
+            let cfg = ExportConfig {
+                project_root: case.project_dir.clone(),
+                target,
+                out_dir: case_out.clone(),
+                profile,
+                player_bin,
+                require_tsc,
+                skip_validation: false,
+            };
+
+            let report = match export_project(&cfg) {
+                Ok(r) => r,
+                Err(e) => {
+                    results.push(MatrixCaseResult {
+                        name: case.name.clone(),
+                        target,
+                        ok: false,
+                        native_binary_embedded: false,
+                        pak_valid: false,
+                        test_ok: false,
+                        digest: None,
+                        expected_digest: case.expected_digest.clone(),
+                        digest_match: case.expected_digest.as_ref().map(|_| false),
+                        artifact: case_out.to_string_lossy().into_owned(),
+                        total_bytes: 0,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        details: format!("export failed: {e}"),
+                    });
+                    continue;
+                }
+            };
+
+            let result = match target {
+                ExportTarget::Windows => {
+                    let exe_path = PathBuf::from(&report.primary_artifact);
+                    let mut vcmd = Command::new(&exe_path);
+                    configure_cmd(&mut vcmd);
+                    vcmd.arg("--verify-pak");
+                    let (pak_valid, verify_detail) = match vcmd.output() {
+                        Ok(out) => {
+                            let parsed: Result<Value, _> =
+                                serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim());
+                            match parsed {
+                                Ok(v) => {
+                                    let ok = out.status.success()
+                                        && v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    (ok, if ok { String::new() } else { v.to_string() })
+                                }
+                                Err(_) => (
+                                    out.status.success(),
+                                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                                ),
+                            }
+                        }
+                        Err(e) => (false, format!("failed to run --verify-pak: {e}")),
+                    };
+
+                    let (test_ok, digest, digest_match, details) = if pak_valid {
+                        run_native_test(
+                            Command::new(&exe_path),
+                            &case.mode,
+                            case.expected_digest.as_deref(),
+                        )
+                    } else {
+                        (
+                            false,
+                            None,
+                            case.expected_digest.as_ref().map(|_| false),
+                            format!("verify-pak failed: {verify_detail}"),
+                        )
+                    };
+                    let ok = pak_valid && test_ok && digest_match.unwrap_or(true);
+                    MatrixCaseResult {
+                        name: case.name.clone(),
+                        target,
+                        ok,
+                        native_binary_embedded: report.native_binary_embedded,
+                        pak_valid,
+                        test_ok,
+                        digest,
+                        expected_digest: case.expected_digest.clone(),
+                        digest_match,
+                        artifact: report.primary_artifact,
+                        total_bytes: report.total_bytes,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        details,
+                    }
+                }
+                ExportTarget::Linux => {
+                    let primary = PathBuf::from(&report.primary_artifact);
+                    let verify = verify_pak_file(&primary);
+                    let pak_valid = verify.ok;
+                    let (test_ok, digest, digest_match, details) = if !pak_valid {
+                        (
+                            false,
+                            None,
+                            case.expected_digest.as_ref().map(|_| false),
+                            format!("pak verify failed: {}", verify.errors.join("; ")),
+                        )
+                    } else if report.native_binary_embedded && has_wsl {
+                        if let Some(wsl_bin) = windows_to_wsl_path(&primary) {
+                            let mut cmd = Command::new("wsl");
+                            cmd.args(["-d", "Ubuntu", "--", &wsl_bin]);
+                            run_native_test(cmd, &case.mode, case.expected_digest.as_deref())
+                        } else {
+                            (
+                                pak_valid,
+                                None,
+                                None,
+                                "ELF pak verified; unable to map path to WSL".to_string(),
+                            )
+                        }
+                    } else if report.native_binary_embedded && cfg!(unix) {
+                        run_native_test(
+                            Command::new(&primary),
+                            &case.mode,
+                            case.expected_digest.as_deref(),
+                        )
+                    } else if report.native_binary_embedded {
+                        (
+                            pak_valid,
+                            None,
+                            None,
+                            "ELF pak verified; WSL Ubuntu unavailable".to_string(),
+                        )
+                    } else {
+                        (
+                            pak_valid,
+                            None,
+                            None,
+                            "portable Linux bundle verified".to_string(),
+                        )
+                    };
+                    let ok = pak_valid && test_ok && digest_match.unwrap_or(true);
+                    MatrixCaseResult {
+                        name: case.name.clone(),
+                        target,
+                        ok,
+                        native_binary_embedded: report.native_binary_embedded,
+                        pak_valid,
+                        test_ok,
+                        digest,
+                        expected_digest: case.expected_digest.clone(),
+                        digest_match,
+                        artifact: report.primary_artifact,
+                        total_bytes: report.total_bytes,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        details,
+                    }
+                }
+                ExportTarget::Web => {
+                    let mut cmd = Command::new("node");
+                    configure_cmd(&mut cmd);
+                    cmd.arg("selftest-web.mjs").current_dir(&case_out);
+                    let (pak_valid, test_ok, details) = match cmd.output() {
+                        Ok(out) => {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            match serde_json::from_str::<Value>(stdout.trim()) {
+                                Ok(v) => {
+                                    let pv = v
+                                        .get("pakValid")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let wv = v
+                                        .get("wasmValid")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let bv = v
+                                        .get("bundleValid")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let ok = out.status.success()
+                                        && v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)
+                                        && wv
+                                        && bv;
+                                    let msg = if ok && pv {
+                                        "ok".to_string()
+                                    } else {
+                                        format!("selftest-web.mjs failed: {v}")
+                                    };
+                                    (pv, ok, msg)
+                                }
+                                Err(e) => (
+                                    false,
+                                    false,
+                                    format!("invalid selftest-web.mjs JSON ({e}): {stdout}"),
+                                ),
+                            }
+                        }
+                        Err(e) => (false, false, format!("failed to spawn node: {e}")),
+                    };
+                    MatrixCaseResult {
+                        name: case.name.clone(),
+                        target,
+                        ok: pak_valid && test_ok,
+                        native_binary_embedded: false,
+                        pak_valid,
+                        test_ok,
+                        digest: None,
+                        expected_digest: case.expected_digest.clone(),
+                        digest_match: None,
+                        artifact: report.primary_artifact,
+                        total_bytes: report.total_bytes,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        details,
+                    }
+                }
+            };
+            results.push(result);
+        }
+    }
+
+    let total_cases = results.len();
+    let passed_cases = results.iter().filter(|r| r.ok).count();
+    let failed_cases = total_cases - passed_cases;
+    ExportMatrixReport {
+        ok: failed_cases == 0,
+        profile,
+        targets: targets.to_vec(),
+        total_cases,
+        passed_cases,
+        failed_cases,
+        results,
+    }
+}

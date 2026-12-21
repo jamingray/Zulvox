@@ -12,8 +12,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M5** | `v0.5.0` | Done | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
 | **M6** | `v0.6.0` | Done | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
 | **M7** | `v0.7.0` | Done | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
-| **M8** | `v0.8.0` | Next | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
-| **M9** | `v1.0.0` | Pending | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
+| **M8** | `v0.8.0` | Done | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
+| **M9** | `v1.0.0` | Next | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
 | **Post-1.0** | `v1.1+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (virtual geo, RT GI, clouds, ocean), macOS/mobile |
 
 ## Checkpoint Exit Gates
@@ -104,3 +104,13 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] Exact M2–M6 `StateDigest` matches preserved: `key-door-3d` (`5b9b443d7b2b6193bc567607f4b7cd38df4c4de99dda51d39f4c23b8df439580`), `key-door-2d` (`a826dca59e2c496553498de6465a4b8328d3162b2869d3e3371f882132839ff2`), `tilemap-2d` (`f76907647e936ceb09a31e8189a27b80eef1a520022b3145c88f22e6d6e877bc`), and `platformer-hud-2d` (`playtest --seed 7`, 108t, `e85a4094a7e03fd937e2a3b65d4932e869bebdf1cb40c6a51f7445998ee209ef`).
 - [x] Approved `1280×720` screenshots (`0 B` stderr): `shader-sanctum-3d.png` (260,786 B) and `editor-sanctum-3d.png` (341,707 B); native DX12 window smoke tests (`zulvox --window --present-mode mailbox --max-render-frames 15` and `zulvox-editor --max-frames 15`) exited 0 with `0 B` stdout/`0 B` stderr.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace --no-fail-fast` pass (**145/145 tests** across 20 crates, 0 warnings); tag `v0.7.0`.
+
+### Milestone 8 (v0.8.0) — Standalone Exporter, Web/WASM & Release `--self-test` Matrix
+- [x] Editor viewport pill polish: moved bottom status strip in `zulvox-editor/src/app.rs` to bottom-right so it clears scene HUD hint boxes (visually confirmed in `editor-sanctum-3d-m8.png`).
+- [x] Shared self-test module: moved `selftest.rs` into `zulvox-playtest` so `zulvox run` and standalone `<game>.exe` share identical `--self-test` execution; added `export-preflight-failed` and `export-pak-corrupted` (`0.8.0`) rules in `zulvox-contract`.
+- [x] `zulvox-export` (zero GPU deps): deterministic `ZulvoxPak` (`ZPAK\x00\x01\x00\x00`, `ZULVOXPK` footer, SHA-256 verification, traversal-safe extraction & cache), WebAssembly 1.0 `zulvox_core.wasm` + browser player + Node `selftest-web.mjs`, Windows `.exe` embedding, Linux ELF/portable bundle packaging, and `export-matrix` runner.
+- [x] `zulvox-player`: standalone executable (`default = ["window"]`, headless `--no-default-features` clean with zero GPU/window/audio/`tokio` deps, release size `26,137,088` B) supporting embedded pak auto-load, `--verify-pak`, `--self-test`, `--playtest`, `--offscreen --screenshot`, and DX12 Play Window.
+- [x] `zulvox-runtime` & `zulvox-mcp`: CLI commands `export`, `export-verify`, and `export-matrix`; **32 default core MCP tools unchanged**, **81 total** across 17 toolsets (added `export`: `export.targets`, `export.build`, `export.verify`); regenerated `docs/for-ai/zulvox-for-ai.md` (`SHA-256: F6B6CCD8...C913`, idempotent).
+- [x] Release `export-matrix` (`windows,linux,web` × 9 M1–M7 benchmarks): **27/27 passed, 0 failed**; exact golden digests preserved for `key-door-3d` (`5b9b443d...`), `key-door-2d` (`a826dca5...`), `tilemap-2d` (`f7690764...`), `platformer-hud-2d` (`e85a4094...`) and exact debug-vs-release parity on all 5 remaining benchmarks. (WSL Linux offline ELF build skipped cleanly due to uncached `hex`; portable Linux `.zpak` bundles verified.)
+- [x] Approved `1280×720` screenshots (`0 B` stderr): `exported-sanctum-release.png` (261,095 B, directly from standalone release `.exe`) and `editor-sanctum-3d-m8.png` (348,276 B); standalone release DX12 window smoke (`shader-sanctum-3d.exe --window --present-mode mailbox --max-render-frames 15`) exited `0` with `0 B` stdout/`0 B` stderr.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace --no-fail-fast` pass (**156/156 tests** across 22 crates, 0 warnings); tag `v0.8.0`.

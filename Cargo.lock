@@ -6061,7 +6061,6 @@ dependencies = [
  "uuid",
  "zulvox-contract",
  "zulvox-critic",
- "zulvox-playtest",
  "zulvox-script",
  "zulvox-ui",
 ]
@@ -6083,6 +6082,7 @@ dependencies = [
  "zulvox-audio",
  "zulvox-contract",
  "zulvox-critic",
+ "zulvox-export",
  "zulvox-nav",
  "zulvox-playtest",
  "zulvox-procgen",
@@ -6232,6 +6232,7 @@ dependencies = [
  "zulvox-audio",
  "zulvox-contract",
  "zulvox-critic",
+ "zulvox-export",
  "zulvox-nav",
  "zulvox-playtest",
  "zulvox-procgen",

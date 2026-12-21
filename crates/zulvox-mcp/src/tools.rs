@@ -20,6 +20,7 @@ pub const TOOLSET_PROFILE: &str = "profile";
 pub const TOOLSET_SHADER: &str = "shader";
 pub const TOOLSET_PREFAB: &str = "prefab";
 pub const TOOLSET_PERSISTENCE: &str = "persistence";
+pub const TOOLSET_EXPORT: &str = "export";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -54,6 +55,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "prefab.list" | "prefab.create" | "prefab.instantiate" => Some(TOOLSET_PREFAB),
         "save.list" | "save.read" | "save.write" | "settings.read" | "settings.write"
         | "strings.audit" | "strings.set" => Some(TOOLSET_PERSISTENCE),
+        "export.targets" | "export.build" | "export.verify" => Some(TOOLSET_EXPORT),
         _ => None,
     }
 }
@@ -380,7 +382,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -405,7 +407,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                                 "profile",
                                 "shader",
                                 "prefab",
-                                "persistence"
+                                "persistence",
+                                "export"
                             ]
                         }
                     }
@@ -1019,6 +1022,42 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "key": { "type": "string" },
                     "value": { "type": "string" },
                     "summary": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_EXPORT) {
+        tools.push(tool(
+            "export.targets",
+            "List supported standalone export targets (`windows`, `linux`, `web`), resolved native `zulvox-player` binaries, and ZPAK/WASM capabilities.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "export.build",
+            "Run preflight validation, pack a deterministic `.zpak` archive, and emit a standalone `windows`, `linux`, or `web` export bundle.",
+            json!({
+                "type": "object",
+                "required": ["target", "outDir"],
+                "properties": {
+                    "dir": { "type": "string", "description": "Optional project directory (defaults to the open workspace root)." },
+                    "target": { "type": "string", "enum": ["windows", "linux", "web"] },
+                    "outDir": { "type": "string", "description": "Output directory for standalone export artifacts." },
+                    "profile": { "type": "string", "enum": ["release", "debug"], "default": "release" },
+                    "playerBin": { "type": "string", "description": "Optional explicit path to a prebuilt `zulvox-player` binary." },
+                    "requireTsc": { "type": "boolean", "default": false },
+                    "skipValidation": { "type": "boolean", "default": false }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "export.verify",
+            "Verify a standalone executable with embedded `.zpak`, standalone `.zpak` archive, or Web/WASM export directory.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Path to exported executable, `.zpak`, or Web bundle directory." }
                 }
             }),
         ));

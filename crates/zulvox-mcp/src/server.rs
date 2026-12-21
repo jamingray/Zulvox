@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -21,6 +22,10 @@ use zulvox_contract::{
     render_for_ai_markdown, render_shader_wgsl_docs, search_explain, shader_template_source,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui, validate_wgsl_source};
+use zulvox_export::{
+    ExportConfig, ExportError, ExportProfile, ExportTarget, ZPAK_FORMAT_VERSION, export_project,
+    resolve_player_binary, verify_export_target,
+};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_mesh, generate_room, generate_texture,
@@ -37,10 +42,10 @@ use zulvox_workspace::{
 };
 
 use crate::tools::{
-    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB,
-    TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER,
-    TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list,
-    toolset_for_tool,
+    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_NAV, TOOLSET_PERSISTENCE,
+    TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS,
+    TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE,
+    build_tool_list, toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1397,6 +1402,7 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_SHADER
                                 | TOOLSET_PREFAB
                                 | TOOLSET_PERSISTENCE
+                                | TOOLSET_EXPORT
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -2863,6 +2869,159 @@ impl ZulvoxMcpServer {
                         "value": value,
                     }))),
                     Err(e) => Ok(Self::err_json("strings_set_failed", e.to_string())),
+                }
+            }
+            "export.targets" => {
+                let win_rel =
+                    resolve_player_binary(ExportTarget::Windows, ExportProfile::Release, None);
+                let win_dbg =
+                    resolve_player_binary(ExportTarget::Windows, ExportProfile::Debug, None);
+                let linux_rel =
+                    resolve_player_binary(ExportTarget::Linux, ExportProfile::Release, None);
+                let linux_dbg =
+                    resolve_player_binary(ExportTarget::Linux, ExportProfile::Debug, None);
+                let opt_str = |p: &Option<PathBuf>| {
+                    p.as_ref()
+                        .map(|path| Value::String(path.to_string_lossy().into_owned()))
+                        .unwrap_or(Value::Null)
+                };
+                Ok(Self::ok_json(json!({
+                    "ok": true,
+                    "zpakFormatVersion": ZPAK_FORMAT_VERSION,
+                    "capabilities": {
+                        "zpak": true,
+                        "embeddedExecutable": true,
+                        "wasm": true,
+                    },
+                    "targets": [
+                        {
+                            "target": "windows",
+                            "nativeEmbedSupported": true,
+                            "releasePlayerAvailable": win_rel.is_some(),
+                            "releasePlayerPath": opt_str(&win_rel),
+                            "debugPlayerAvailable": win_dbg.is_some(),
+                            "debugPlayerPath": opt_str(&win_dbg),
+                        },
+                        {
+                            "target": "linux",
+                            "nativeEmbedSupported": true,
+                            "portableFallbackSupported": true,
+                            "releasePlayerAvailable": linux_rel.is_some(),
+                            "releasePlayerPath": opt_str(&linux_rel),
+                            "debugPlayerAvailable": linux_dbg.is_some(),
+                            "debugPlayerPath": opt_str(&linux_dbg),
+                        },
+                        {
+                            "target": "web",
+                            "nativeEmbedSupported": false,
+                            "wasmSupported": true,
+                            "bundleFiles": [
+                                "game.zpak",
+                                "game.bundle.json",
+                                "zulvox_core.wasm",
+                                "index.html",
+                                "styles.css",
+                                "zulvox-web.js",
+                                "selftest-web.mjs"
+                            ],
+                        }
+                    ],
+                })))
+            }
+            "export.build" => {
+                let target_raw = match Self::arg_str(&args, "target") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let target = match target_raw.trim().to_ascii_lowercase().as_str() {
+                    "windows" => ExportTarget::Windows,
+                    "linux" => ExportTarget::Linux,
+                    "web" => ExportTarget::Web,
+                    other => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!(
+                                "unknown export target '{other}'; expected windows, linux, or web"
+                            ),
+                        ));
+                    }
+                };
+                let out_dir = match Self::arg_str(&args, "outDir") {
+                    Ok(v) => PathBuf::from(v),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let profile_raw = Self::arg_opt_str(&args, "profile").unwrap_or("release");
+                let profile = match profile_raw.trim().to_ascii_lowercase().as_str() {
+                    "release" => ExportProfile::Release,
+                    "debug" => ExportProfile::Debug,
+                    other => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!("unknown export profile '{other}'; expected release or debug"),
+                        ));
+                    }
+                };
+                let project_root = if let Some(dir) = Self::arg_opt_str(&args, "dir") {
+                    PathBuf::from(dir)
+                } else {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first, or pass 'dir'.",
+                        ));
+                    };
+                    ws.root().to_path_buf()
+                };
+                let player_bin = Self::arg_opt_str(&args, "playerBin").map(PathBuf::from);
+                let require_tsc = args
+                    .get("requireTsc")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let skip_validation = args
+                    .get("skipValidation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let cfg = ExportConfig {
+                    project_root,
+                    target,
+                    out_dir,
+                    profile,
+                    player_bin,
+                    require_tsc,
+                    skip_validation,
+                };
+                let result = tokio::task::spawn_blocking(move || export_project(&cfg)).await;
+                match result {
+                    Ok(Ok(report)) => Ok(Self::ok_json(
+                        serde_json::to_value(report).expect("export report serializes"),
+                    )),
+                    Ok(Err(ExportError::PreflightFailed(msg))) => {
+                        Ok(Self::err_json("export_preflight_failed", msg))
+                    }
+                    Ok(Err(ExportError::PakCorrupted(msg))) => {
+                        Ok(Self::err_json("export_pak_corrupted", msg))
+                    }
+                    Ok(Err(ExportError::UnsupportedTarget(msg))) => {
+                        Ok(Self::err_json("export_unsupported_target", msg))
+                    }
+                    Ok(Err(e)) => Ok(Self::err_json("export_build_failed", e.to_string())),
+                    Err(e) => Ok(Self::err_json("export_task_failed", e.to_string())),
+                }
+            }
+            "export.verify" => {
+                let path_raw = match Self::arg_str(&args, "path") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let target_path = PathBuf::from(path_raw);
+                let result =
+                    tokio::task::spawn_blocking(move || verify_export_target(&target_path)).await;
+                match result {
+                    Ok(Ok(val)) => Ok(Self::ok_json(val)),
+                    Ok(Err(e)) => Ok(Self::err_json("export_verify_failed", e.to_string())),
+                    Err(e) => Ok(Self::err_json("export_task_failed", e.to_string())),
                 }
             }
             _ => Err(McpError::invalid_params(

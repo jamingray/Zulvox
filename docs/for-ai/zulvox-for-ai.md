@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.7.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.8.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -104,6 +104,14 @@ Reusable entity subtrees are stored as `PrefabDocument` JSON (`schemaVersion`, `
 ## Flight Recorder Profiler (`zulvox-profiler`)
 
 `zulvox-profiler` is a zero-GPU ring-buffer tick profiler (`DEFAULT_RING_CAPACITY = 600`) capturing per-tick `TickSample` timings, computing `ProfileSummary`, diagnosing root causes via `ProfileWhyReport`, and comparing baseline vs. current runs via `diff_profiles`.
+
+## Standalone Export & Packaging (`zulvox-export` / `zulvox-player`)
+
+Projects export to deterministic standalone bundles targeting `windows`, `linux`, or `web` using the checksummed **`ZPAK`** archive format (magic header + SHA-256-verified footer).
+
+- **CLI commands:** `zulvox export` (preflight + bundle), `zulvox export-verify` (verify `.zpak` integrity and optional smoke/self-test), and `zulvox export-matrix` (multi-target build matrix).
+- **Standalone player:** `zulvox-player` boots an exported `.zpak` directly with zero editor/MCP/workspace dependencies (`--no-default-features` omits window/GPU crates for headless verification).
+- **MCP `export` toolset:** Enable via `tools.enable(["export"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.
 
 ## Scene Components
 
@@ -405,7 +413,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (44)
+### Error (46)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -451,6 +459,8 @@ Example:
 - `shader-sandbox-violation`: A custom WGSL surface shader uses a forbidden directive, binding, storage/atomic qualifier, or raw unbounded loop. Fix: Remove `@compute`/`@vertex`/`@fragment`, `@group`/`@binding`, `var<storage|uniform|workgroup>`, `texture_storage_`, `atomic<`, and raw `loop {` blocks.
 - `prefab-missing`: An entity or prefab declaration references a `*.prefab.json` file that does not exist inside the project. Fix: Create the missing prefab file at the declared relative path or update the reference.
 - `prefab-cycle`: A prefab definition recursively references itself directly or indirectly. Fix: Break the circular prefab reference so instantiation forms a finite tree.
+- `export-preflight-failed`: Project failed static validation, UI check, or TypeScript build gate during standalone export preflight. Fix: Run `zulvox validate`, `zulvox ui-check`, and `zulvox build --require-tsc` to resolve all reported errors before exporting.
+- `export-pak-corrupted`: Embedded or sidecar `.zpak` archive failed SHA-256 integrity verification. Fix: Re-export the standalone build with `zulvox export` so the `.zpak` payload and footer checksum match.
 
 ### Warning (8)
 

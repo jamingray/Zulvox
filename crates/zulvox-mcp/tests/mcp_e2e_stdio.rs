@@ -1263,3 +1263,140 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn mcp_stdio_e2e_m8_export() {
+    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_zulvox-mcp"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let player_bin = bin_dir.join(if cfg!(windows) {
+        "zulvox-player.exe"
+    } else {
+        "zulvox-player"
+    });
+    assert!(
+        player_bin.is_file(),
+        "expected zulvox-player binary at {} (build zulvox-player first)",
+        player_bin.display()
+    );
+
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m8-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m8-game");
+    let web_out = tmp_root.join("out-web");
+    let win_out = tmp_root.join("out-win");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m8", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    // 1. Default core tool count must remain EXACTLY 32.
+    let default_tools = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        default_tools["result"]["tools"].as_array().unwrap().len(),
+        32,
+        "expected 32 lean core default tools"
+    );
+
+    // 2. Enabling all 17 toolsets yields EXACTLY 81 tools.
+    let en = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export"
+            ]
+        }),
+    );
+    assert_eq!(en["ok"], true);
+    let all_tools = mcp.call("tools/list", json!({}));
+    let all_list = all_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        all_list.len(),
+        81,
+        "expected 81 total tools across 17 toolsets"
+    );
+    for expected in ["export.targets", "export.build", "export.verify"] {
+        assert!(
+            all_list.iter().any(|t| t["name"] == expected),
+            "missing M8 tool '{expected}' in tools/list"
+        );
+    }
+
+    // 3. export.targets reports windows, linux, and web.
+    let targets = mcp.call_tool("export.targets", json!({}));
+    assert_eq!(targets["ok"], true, "export.targets failed: {targets}");
+    assert_eq!(targets["capabilities"]["zpak"], true);
+    assert_eq!(targets["capabilities"]["wasm"], true);
+    let target_arr = targets["targets"].as_array().unwrap();
+    assert_eq!(target_arr.len(), 3, "expected 3 export targets: {targets}");
+    for expected in ["windows", "linux", "web"] {
+        assert!(
+            target_arr.iter().any(|t| t["target"] == expected),
+            "missing target '{expected}': {targets}"
+        );
+    }
+
+    // 4. Create a fresh 3d-starter project and export web + verify.
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter", "name": "M8 E2E" }),
+    );
+    let web_build = mcp.call_tool(
+        "export.build",
+        json!({
+            "target": "web",
+            "outDir": web_out,
+        }),
+    );
+    assert_eq!(
+        web_build["ok"], true,
+        "web export.build failed: {web_build}"
+    );
+    let web_verify = mcp.call_tool("export.verify", json!({ "path": web_out }));
+    assert_eq!(
+        web_verify["ok"], true,
+        "web export.verify failed: {web_verify}"
+    );
+    assert_eq!(web_verify["wasmValid"], true, "wasm invalid: {web_verify}");
+    assert_eq!(web_verify["pakValid"], true, "pak invalid: {web_verify}");
+
+    // 5. Export windows standalone exe with embedded pak and verify.
+    let win_build = mcp.call_tool(
+        "export.build",
+        json!({
+            "target": "windows",
+            "outDir": win_out,
+            "profile": "debug",
+            "playerBin": player_bin,
+        }),
+    );
+    assert_eq!(
+        win_build["ok"], true,
+        "windows export.build failed: {win_build}"
+    );
+    assert_eq!(win_build["nativeBinaryEmbedded"], true);
+    let win_exe = win_build["primaryArtifact"].as_str().unwrap();
+    let win_verify = mcp.call_tool("export.verify", json!({ "path": win_exe }));
+    assert_eq!(
+        win_verify["ok"], true,
+        "windows export.verify failed: {win_verify}"
+    );
+    assert_eq!(
+        win_verify["embedded"], true,
+        "expected embedded=true: {win_verify}"
+    );
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

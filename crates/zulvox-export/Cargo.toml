@@ -10,7 +10,6 @@ zulvox-contract.workspace = true
 zulvox-critic.workspace = true
 zulvox-script.workspace = true
 zulvox-ui.workspace = true
-zulvox-playtest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

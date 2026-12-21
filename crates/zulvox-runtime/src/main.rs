@@ -16,6 +16,10 @@ use zulvox_contract::{
     parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
+use zulvox_export::{
+    ExportConfig, ExportProfile, ExportTarget, default_benchmark_cases, export_project,
+    run_export_matrix, verify_export_target,
+};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
@@ -149,6 +153,76 @@ enum Commands {
         #[command(subcommand)]
         action: SaveCommands,
     },
+    /// Export a Zulvox project into a standalone Windows, Linux, or Web/WASM bundle.
+    Export(Box<ExportArgs>),
+    /// Verify a standalone exported executable, `.zpak` archive, or Web/WASM bundle directory.
+    ExportVerify(Box<ExportVerifyArgs>),
+    /// Run standalone export and verification across the M1-M7 benchmark matrix.
+    ExportMatrix(Box<ExportMatrixArgs>),
+}
+
+#[derive(clap::Args)]
+struct ExportArgs {
+    /// Project directory containing `zulvox.project.json`.
+    project: PathBuf,
+    /// Target platform (`windows`, `linux`, or `web`).
+    #[arg(long)]
+    target: String,
+    /// Output directory for packaged standalone artifacts.
+    #[arg(long)]
+    out: PathBuf,
+    /// Build profile for resolving native `zulvox-player` (`release` or `debug`).
+    #[arg(long, default_value = "release")]
+    profile: String,
+    /// Optional explicit path to a prebuilt `zulvox-player` binary.
+    #[arg(long)]
+    player_bin: Option<PathBuf>,
+    /// Require `tsc` during script typecheck preflight.
+    #[arg(long)]
+    require_tsc: bool,
+    /// Skip preflight scene, UI, TypeScript, and strings checks.
+    #[arg(long)]
+    skip_validation: bool,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ExportVerifyArgs {
+    /// Exported executable, `.zpak` archive, or Web bundle directory to verify.
+    target_path: PathBuf,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ExportMatrixArgs {
+    /// Output directory root for per-target exported benchmark artifacts.
+    #[arg(long)]
+    out: PathBuf,
+    /// Comma-separated export targets (`windows`, `linux`, `web`).
+    #[arg(long, default_value = "windows,linux,web")]
+    targets: String,
+    /// Build profile for resolving native `zulvox-player` (`release` or `debug`).
+    #[arg(long, default_value = "release")]
+    profile: String,
+    /// Optional explicit path to a Windows `zulvox-player.exe` binary.
+    #[arg(long)]
+    player_bin: Option<PathBuf>,
+    /// Optional explicit path to a Linux ELF `zulvox-player` binary.
+    #[arg(long)]
+    linux_player_bin: Option<PathBuf>,
+    /// Optional comma-separated subset of benchmark names (defaults to all 9).
+    #[arg(long)]
+    benchmarks: Option<String>,
+    /// Require `tsc` during preflight typechecking.
+    #[arg(long)]
+    require_tsc: bool,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -719,6 +793,9 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 cmd_save_inspect(&file, json).map(DispatchOutcome::Exit)
             }
         },
+        Commands::Export(args) => cmd_export(*args).map(DispatchOutcome::Exit),
+        Commands::ExportVerify(args) => cmd_export_verify(*args).map(DispatchOutcome::Exit),
+        Commands::ExportMatrix(args) => cmd_export_matrix(*args).map(DispatchOutcome::Exit),
     }
 }
 
@@ -2150,6 +2227,300 @@ fn cmd_save_inspect(file: &Path, json: bool) -> Result<ExitCode, String> {
         );
     }
     if valid {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn parse_export_target(raw: &str) -> Result<ExportTarget, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" => Ok(ExportTarget::Windows),
+        "linux" => Ok(ExportTarget::Linux),
+        "web" | "wasm" => Ok(ExportTarget::Web),
+        other => Err(format!(
+            "unknown export target '{other}'; expected one of: windows, linux, web"
+        )),
+    }
+}
+
+fn parse_export_profile(raw: &str) -> Result<ExportProfile, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "release" => Ok(ExportProfile::Release),
+        "debug" => Ok(ExportProfile::Debug),
+        other => Err(format!(
+            "unknown export profile '{other}'; expected one of: release, debug"
+        )),
+    }
+}
+
+fn detect_workspace_root() -> Result<PathBuf, String> {
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("failed to read current directory: {e}"))?;
+    for anc in cwd.ancestors() {
+        if anc.join("Cargo.toml").is_file() && anc.join("benchmarks").is_dir() {
+            return Ok(anc.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("Cargo.toml").is_file() && anc.join("benchmarks").is_dir() {
+                return Ok(anc.to_path_buf());
+            }
+        }
+    }
+    Err(format!(
+        "could not locate Zulvox workspace root (Cargo.toml + benchmarks/) from {}",
+        cwd.display()
+    ))
+}
+
+fn cmd_export(args: ExportArgs) -> Result<ExitCode, String> {
+    let target = parse_export_target(&args.target)?;
+    let profile = parse_export_profile(&args.profile)?;
+    let project_root = if args
+        .project
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "zulvox.project.json")
+    {
+        args.project
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        args.project
+    };
+
+    let cfg = ExportConfig {
+        project_root,
+        target,
+        out_dir: args.out,
+        profile,
+        player_bin: args.player_bin,
+        require_tsc: args.require_tsc,
+        skip_validation: args.skip_validation,
+    };
+
+    match export_project(&cfg) {
+        Ok(report) => {
+            if args.json {
+                let text = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("failed to serialize export report: {e}"))?;
+                println!("{text}");
+            } else {
+                let status = if report.ok { "OK" } else { "FAIL" };
+                println!(
+                    "EXPORT {status}: {} -> {} (target={}, profile={}, embedded={}, entries={}, bytes={}, sha256={})",
+                    report.project_name,
+                    report.primary_artifact,
+                    report.target.as_str(),
+                    report.profile.as_str(),
+                    report.native_binary_embedded,
+                    report.entry_count,
+                    report.total_bytes,
+                    report.archive_sha256
+                );
+                for art in &report.artifacts {
+                    println!("  + {art}");
+                }
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Err(err) => {
+            if args.json {
+                let val = serde_json::json!({
+                    "ok": false,
+                    "target": target.as_str(),
+                    "profile": profile.as_str(),
+                    "error": err.to_string(),
+                });
+                let text = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("failed to serialize export error: {e}"))?;
+                println!("{text}");
+            } else {
+                println!("EXPORT FAIL ({}): {err}", target.as_str());
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn cmd_export_verify(args: ExportVerifyArgs) -> Result<ExitCode, String> {
+    match verify_export_target(&args.target_path) {
+        Ok(val) => {
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if args.json {
+                let text = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("failed to serialize export verify report: {e}"))?;
+                println!("{text}");
+            } else {
+                let status = if ok { "OK" } else { "FAIL" };
+                if val.get("wasmValid").is_some() {
+                    let wasm_valid = val
+                        .get("wasmValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let pak_valid = val
+                        .get("pakValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let bundle_valid = val
+                        .get("bundleValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    println!(
+                        "EXPORT VERIFY {status}: {} (type=web, wasmValid={wasm_valid}, pakValid={pak_valid}, bundleValid={bundle_valid})",
+                        args.target_path.display()
+                    );
+                } else {
+                    let embedded = val
+                        .get("embedded")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let entries = val.get("entryCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let bytes = val.get("pakByteLen").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let sha = val
+                        .get("archiveSha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    println!(
+                        "EXPORT VERIFY {status}: {} (embedded={embedded}, entries={entries}, bytes={bytes}, sha256={sha})",
+                        args.target_path.display()
+                    );
+                }
+                if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
+                    for e in errs {
+                        if let Some(s) = e.as_str() {
+                            println!("  [error] {s}");
+                        } else {
+                            println!("  [error] {e}");
+                        }
+                    }
+                }
+            }
+            if ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Err(err) => {
+            if args.json {
+                let val = serde_json::json!({
+                    "ok": false,
+                    "path": args.target_path.to_string_lossy(),
+                    "error": err.to_string(),
+                });
+                let text = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("failed to serialize export verify error: {e}"))?;
+                println!("{text}");
+            } else {
+                println!("EXPORT VERIFY FAIL: {} — {err}", args.target_path.display());
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn cmd_export_matrix(args: ExportMatrixArgs) -> Result<ExitCode, String> {
+    let profile = parse_export_profile(&args.profile)?;
+    let mut targets = Vec::new();
+    for raw in args.targets.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let target = parse_export_target(trimmed)?;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return Err("no valid export targets supplied to --targets".to_string());
+    }
+
+    let workspace_root = detect_workspace_root()?;
+    let all_cases = default_benchmark_cases(&workspace_root);
+    let cases = if let Some(ref csv) = args.benchmarks {
+        let requested: Vec<&str> = csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if requested.is_empty() {
+            return Err("no valid benchmark names supplied to --benchmarks".to_string());
+        }
+        let valid_names: Vec<&str> = all_cases.iter().map(|c| c.name.as_str()).collect();
+        for name in &requested {
+            if !valid_names.contains(name) {
+                return Err(format!(
+                    "unknown benchmark '{name}'; valid benchmarks: {}",
+                    valid_names.join(", ")
+                ));
+            }
+        }
+        all_cases
+            .into_iter()
+            .filter(|c| requested.contains(&c.name.as_str()))
+            .collect()
+    } else {
+        all_cases
+    };
+
+    let report = run_export_matrix(
+        &cases,
+        &targets,
+        profile,
+        &args.out,
+        args.require_tsc,
+        args.player_bin.as_deref(),
+        args.linux_player_bin.as_deref(),
+    );
+
+    if args.json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize export matrix report: {e}"))?;
+        println!("{text}");
+    } else {
+        let status = if report.ok { "OK" } else { "FAIL" };
+        let target_names: Vec<&str> = report.targets.iter().map(|t| t.as_str()).collect();
+        println!(
+            "EXPORT MATRIX {status}: profile={} targets=[{}] passed={}/{} failed={}",
+            report.profile.as_str(),
+            target_names.join(","),
+            report.passed_cases,
+            report.total_cases,
+            report.failed_cases
+        );
+        for res in &report.results {
+            let row_status = if res.ok { "PASS" } else { "FAIL" };
+            let digest_state = match res.digest_match {
+                Some(true) => "match",
+                Some(false) => "mismatch",
+                None => "-",
+            };
+            println!(
+                "  {row_status}  {:<7}  {:<20}  embedded={:<5}  pak={:<5}  test={:<5}  digest={:<8}  bytes={:<10}  ms={:<6}  {}",
+                res.target.as_str(),
+                res.name,
+                res.native_binary_embedded,
+                res.pak_valid,
+                res.test_ok,
+                digest_state,
+                res.total_bytes,
+                res.duration_ms,
+                res.details
+            );
+        }
+    }
+
+    if report.ok {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))
