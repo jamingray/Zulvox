@@ -47,10 +47,11 @@ pub use persistence::{
 pub use prefab::{InstantiatedPrefab, PrefabDocument, instantiate_prefab, parse_prefab_json};
 pub use rules::{RuleMeta, RuleSeverity, all_rules, find_rule};
 pub use scene::{
-    AssetDecl, AssetKind, BloomConfig, Bounds3, DofConfig, EntityDoc, EnvironmentConfig, FogConfig,
-    IblConfig, IblPreset, MotionBlurConfig, PostFxConfig, SceneBudgets, SceneDocument, SceneMeta,
-    SceneSpace, ShadowConfig, SsaoConfig, SsrConfig, TransformDoc, parse_manifest_json,
-    parse_scene_json,
+    AssetDecl, AssetKind, BloomConfig, Bounds3, DeferredConfig, DofConfig, EntityDoc,
+    EnvironmentConfig, FogConfig, IblConfig, IblPreset, MotionBlurConfig, OceanConfig,
+    PostFxConfig, RtGiConfig, SceneBudgets, SceneDocument, SceneMeta, SceneSpace, ShadowConfig,
+    SsaoConfig, SsrConfig, TransformDoc, VirtualGeometryConfig, VolumetricCloudsConfig,
+    parse_manifest_json, parse_scene_json,
 };
 pub use shader::{
     SURFACE_INPUT_WGSL, ShaderTemplateMeta, compose_custom_pbr_wgsl, list_shader_templates,
@@ -69,7 +70,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "1.3.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "1.4.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

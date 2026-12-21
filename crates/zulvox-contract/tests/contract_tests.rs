@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.3.0");
+    assert_eq!(snap_a.contract_version, "1.4.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -862,7 +862,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 59);
+    assert_eq!(all_rules().len(), 60);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1013,7 +1013,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 59);
+    assert_eq!(all_rules().len(), 60);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1021,4 +1021,172 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     assert!(docs.contains("environment.ibl"));
     assert!(docs.contains("environment.postFx.dof"));
     assert!(docs.contains("environment.postFx.motionBlur"));
+}
+
+#[test]
+fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
+    use zulvox_contract::{
+        DeferredConfig, OceanConfig, RtGiConfig, RuleSeverity, VirtualGeometryConfig,
+        VolumetricCloudsConfig, all_rules, find_rule,
+    };
+
+    // Legacy v1.3.0 scene omitting HD renderer configs parses cleanly and omits None fields.
+    let v13_scene = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Legacy V13",
+            "space": "3d",
+            "environment": {
+                "ibl": { "preset": "studio" }
+            }
+        },
+        "entities": []
+    }"#;
+    let doc = parse_scene_json(v13_scene).expect("v1.3 scene parses under v1.4");
+    let env = doc.meta.environment.as_ref().unwrap();
+    assert_eq!(env.deferred, None);
+    assert_eq!(env.virtual_geometry, None);
+    assert_eq!(env.gi, None);
+    assert_eq!(env.clouds, None);
+    assert_eq!(env.ocean, None);
+    let encoded_v13 = doc.to_canonical_json().unwrap();
+    for key in [
+        "\"deferred\"",
+        "\"virtualGeometry\"",
+        "\"gi\"",
+        "\"clouds\"",
+        "\"ocean\"",
+    ] {
+        assert!(!encoded_v13.contains(key), "legacy output leaked {key}");
+    }
+
+    // Defaults match v1.4.0 specification.
+    let deferred = DeferredConfig::default();
+    assert!(deferred.enabled);
+    assert_eq!(deferred.max_lights, 64);
+
+    let vg = VirtualGeometryConfig::default();
+    assert!(vg.enabled);
+    assert_eq!(vg.cluster_size, 64);
+    assert_eq!(vg.lod_bias, 0.0);
+    assert_eq!(vg.error_threshold_px, 1.5);
+    assert!(vg.frustum_cull);
+
+    let gi = RtGiConfig::default();
+    assert!(gi.enabled);
+    assert_eq!(gi.intensity, 1.0);
+    assert_eq!(gi.max_distance, 20.0);
+    assert_eq!(gi.rays_per_pixel, 4);
+    assert_eq!(gi.bounces, 2);
+    assert_eq!(gi.voxel_resolution, 32);
+
+    let clouds = VolumetricCloudsConfig::default();
+    assert!(clouds.enabled);
+    assert_eq!(clouds.coverage, 0.52);
+    assert_eq!(clouds.density, 0.85);
+    assert_eq!(clouds.altitude, 120.0);
+    assert_eq!(clouds.thickness, 65.0);
+    assert_eq!(clouds.wind_speed, 4.0);
+    assert_eq!(clouds.wind_dir, [1.0, 0.35]);
+    assert_eq!(clouds.steps, 32);
+    assert_eq!(clouds.sun_scattering, 0.75);
+
+    let ocean = OceanConfig::default();
+    assert!(ocean.enabled);
+    assert_eq!(ocean.water_level, 0.0);
+    assert_eq!(ocean.extent, 240.0);
+    assert_eq!(ocean.wave_amplitude, 0.42);
+    assert_eq!(ocean.wave_frequency, 0.22);
+    assert_eq!(ocean.choppiness, 0.65);
+    assert_eq!(ocean.wind_speed, 1.2);
+    assert_eq!(ocean.deep_color, "#062844");
+    assert_eq!(ocean.shallow_color, "#188996");
+    assert_eq!(ocean.foam_strength, 0.75);
+    assert_eq!(ocean.absorption, 0.38);
+
+    // Partial JSON fills defaults cleanly and full roundtrip is lossless.
+    let modern_v14 = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Modern V14",
+            "space": "3d",
+            "environment": {
+                "deferred": { "maxLights": 32 },
+                "virtualGeometry": { "clusterSize": 128, "frustumCull": false },
+                "gi": { "raysPerPixel": 8, "voxelResolution": 64 },
+                "clouds": { "coverage": 0.6, "windDir": [0.0, 1.0] },
+                "ocean": { "waterLevel": -2.5, "deepColor": "#041a30" }
+            }
+        },
+        "entities": []
+    }"##;
+    let parsed = parse_scene_json(modern_v14).expect("v1.4 scene parses");
+    let env = parsed.meta.environment.as_ref().unwrap();
+    let d = env.deferred.as_ref().unwrap();
+    assert!(d.enabled);
+    assert_eq!(d.max_lights, 32);
+    let v = env.virtual_geometry.as_ref().unwrap();
+    assert!(v.enabled);
+    assert_eq!(v.cluster_size, 128);
+    assert_eq!(v.lod_bias, 0.0);
+    assert_eq!(v.error_threshold_px, 1.5);
+    assert!(!v.frustum_cull);
+    let g = env.gi.as_ref().unwrap();
+    assert!(g.enabled);
+    assert_eq!(g.intensity, 1.0);
+    assert_eq!(g.max_distance, 20.0);
+    assert_eq!(g.rays_per_pixel, 8);
+    assert_eq!(g.bounces, 2);
+    assert_eq!(g.voxel_resolution, 64);
+    let c = env.clouds.as_ref().unwrap();
+    assert!(c.enabled);
+    assert_eq!(c.coverage, 0.6);
+    assert_eq!(c.density, 0.85);
+    assert_eq!(c.wind_dir, [0.0, 1.0]);
+    assert_eq!(c.steps, 32);
+    let o = env.ocean.as_ref().unwrap();
+    assert!(o.enabled);
+    assert_eq!(o.water_level, -2.5);
+    assert_eq!(o.extent, 240.0);
+    assert_eq!(o.deep_color, "#041a30");
+    assert_eq!(o.shallow_color, "#188996");
+
+    let rt = parse_scene_json(&parsed.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, parsed);
+
+    // Unknown fields are rejected on all 5 structs.
+    for snippet in [
+        r#""deferred": { "extra": 1 }"#,
+        r#""virtualGeometry": { "extra": 1 }"#,
+        r#""gi": { "extra": 1 }"#,
+        r#""clouds": { "extra": 1 }"#,
+        r#""ocean": { "extra": 1 }"#,
+    ] {
+        let bad = format!(
+            r#"{{"schemaVersion":1,"meta":{{"name":"Bad","space":"3d","environment":{{{snippet}}}}},"entities":[]}}"#
+        );
+        assert!(
+            parse_scene_json(&bad).is_err(),
+            "expected err for {snippet}"
+        );
+    }
+
+    let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
+    assert_eq!(rule.severity, RuleSeverity::Error);
+    assert_eq!(rule.since, "1.4.0");
+    assert_eq!(all_rules().len(), 60);
+
+    let docs = render_for_ai_markdown();
+    for needle in [
+        "v1.4.0",
+        "\"hd\"",
+        "hd-render-config-invalid",
+        "environment.deferred",
+        "environment.virtualGeometry",
+        "environment.gi",
+        "environment.clouds",
+        "environment.ocean",
+    ] {
+        assert!(docs.contains(needle), "missing '{needle}' in explain docs");
+    }
 }

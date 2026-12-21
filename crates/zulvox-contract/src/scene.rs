@@ -208,6 +208,265 @@ fn default_motion_blur_max_velocity() -> f32 {
     0.06
 }
 
+fn default_deferred_max_lights() -> u32 {
+    64
+}
+
+fn default_vg_cluster_size() -> u32 {
+    64
+}
+
+fn default_vg_error_threshold_px() -> f32 {
+    1.5
+}
+
+fn default_gi_intensity() -> f32 {
+    1.0
+}
+
+fn default_gi_max_distance() -> f32 {
+    20.0
+}
+
+fn default_gi_rays_per_pixel() -> u32 {
+    4
+}
+
+fn default_gi_bounces() -> u32 {
+    2
+}
+
+fn default_gi_voxel_resolution() -> u32 {
+    32
+}
+
+fn default_clouds_coverage() -> f32 {
+    0.52
+}
+
+fn default_clouds_density() -> f32 {
+    0.85
+}
+
+fn default_clouds_altitude() -> f32 {
+    120.0
+}
+
+fn default_clouds_thickness() -> f32 {
+    65.0
+}
+
+fn default_clouds_wind_speed() -> f32 {
+    4.0
+}
+
+fn default_clouds_wind_dir() -> [f32; 2] {
+    [1.0, 0.35]
+}
+
+fn default_clouds_steps() -> u32 {
+    32
+}
+
+fn default_clouds_sun_scattering() -> f32 {
+    0.75
+}
+
+fn default_ocean_extent() -> f32 {
+    240.0
+}
+
+fn default_ocean_wave_amplitude() -> f32 {
+    0.42
+}
+
+fn default_ocean_wave_frequency() -> f32 {
+    0.22
+}
+
+fn default_ocean_choppiness() -> f32 {
+    0.65
+}
+
+fn default_ocean_wind_speed() -> f32 {
+    1.2
+}
+
+fn default_ocean_deep_color() -> String {
+    "#062844".to_string()
+}
+
+fn default_ocean_shallow_color() -> String {
+    "#188996".to_string()
+}
+
+fn default_ocean_foam_strength() -> f32 {
+    0.75
+}
+
+fn default_ocean_absorption() -> f32 {
+    0.38
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeferredConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_deferred_max_lights")]
+    pub max_lights: u32,
+}
+
+impl Default for DeferredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_lights: default_deferred_max_lights(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VirtualGeometryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_vg_cluster_size")]
+    pub cluster_size: u32,
+    #[serde(default)]
+    pub lod_bias: f32,
+    #[serde(default = "default_vg_error_threshold_px")]
+    pub error_threshold_px: f32,
+    #[serde(default = "default_true")]
+    pub frustum_cull: bool,
+}
+
+impl Default for VirtualGeometryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cluster_size: default_vg_cluster_size(),
+            lod_bias: 0.0,
+            error_threshold_px: default_vg_error_threshold_px(),
+            frustum_cull: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RtGiConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_gi_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_gi_max_distance")]
+    pub max_distance: f32,
+    #[serde(default = "default_gi_rays_per_pixel")]
+    pub rays_per_pixel: u32,
+    #[serde(default = "default_gi_bounces")]
+    pub bounces: u32,
+    #[serde(default = "default_gi_voxel_resolution")]
+    pub voxel_resolution: u32,
+}
+
+impl Default for RtGiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: default_gi_intensity(),
+            max_distance: default_gi_max_distance(),
+            rays_per_pixel: default_gi_rays_per_pixel(),
+            bounces: default_gi_bounces(),
+            voxel_resolution: default_gi_voxel_resolution(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumetricCloudsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_clouds_coverage")]
+    pub coverage: f32,
+    #[serde(default = "default_clouds_density")]
+    pub density: f32,
+    #[serde(default = "default_clouds_altitude")]
+    pub altitude: f32,
+    #[serde(default = "default_clouds_thickness")]
+    pub thickness: f32,
+    #[serde(default = "default_clouds_wind_speed")]
+    pub wind_speed: f32,
+    #[serde(default = "default_clouds_wind_dir")]
+    pub wind_dir: [f32; 2],
+    #[serde(default = "default_clouds_steps")]
+    pub steps: u32,
+    #[serde(default = "default_clouds_sun_scattering")]
+    pub sun_scattering: f32,
+}
+
+impl Default for VolumetricCloudsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            coverage: default_clouds_coverage(),
+            density: default_clouds_density(),
+            altitude: default_clouds_altitude(),
+            thickness: default_clouds_thickness(),
+            wind_speed: default_clouds_wind_speed(),
+            wind_dir: default_clouds_wind_dir(),
+            steps: default_clouds_steps(),
+            sun_scattering: default_clouds_sun_scattering(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OceanConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub water_level: f32,
+    #[serde(default = "default_ocean_extent")]
+    pub extent: f32,
+    #[serde(default = "default_ocean_wave_amplitude")]
+    pub wave_amplitude: f32,
+    #[serde(default = "default_ocean_wave_frequency")]
+    pub wave_frequency: f32,
+    #[serde(default = "default_ocean_choppiness")]
+    pub choppiness: f32,
+    #[serde(default = "default_ocean_wind_speed")]
+    pub wind_speed: f32,
+    #[serde(default = "default_ocean_deep_color")]
+    pub deep_color: String,
+    #[serde(default = "default_ocean_shallow_color")]
+    pub shallow_color: String,
+    #[serde(default = "default_ocean_foam_strength")]
+    pub foam_strength: f32,
+    #[serde(default = "default_ocean_absorption")]
+    pub absorption: f32,
+}
+
+impl Default for OceanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            water_level: 0.0,
+            extent: default_ocean_extent(),
+            wave_amplitude: default_ocean_wave_amplitude(),
+            wave_frequency: default_ocean_wave_frequency(),
+            choppiness: default_ocean_choppiness(),
+            wind_speed: default_ocean_wind_speed(),
+            deep_color: default_ocean_deep_color(),
+            shallow_color: default_ocean_shallow_color(),
+            foam_strength: default_ocean_foam_strength(),
+            absorption: default_ocean_absorption(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum IblPreset {
@@ -491,6 +750,16 @@ pub struct EnvironmentConfig {
     pub post_fx: Option<PostFxConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ibl: Option<IblConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_geometry: Option<VirtualGeometryConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gi: Option<RtGiConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<VolumetricCloudsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocean: Option<OceanConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

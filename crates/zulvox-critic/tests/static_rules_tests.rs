@@ -1160,3 +1160,249 @@ fn v13_ibl_dof_and_motion_blur_rules_positive_and_negative() {
         7
     );
 }
+
+#[test]
+fn v14_hd_render_config_invalid_rules_positive_and_negative() {
+    use zulvox_contract::{
+        DeferredConfig, OceanConfig, RtGiConfig, VirtualGeometryConfig, VolumetricCloudsConfig,
+    };
+
+    // Valid defaults with render.profile = "hd".
+    let tpl = generate_template(ProjectTemplate::ThreeDStarter, "HD Test");
+    let mut manifest = tpl.manifest;
+    manifest.render.profile = "hd".to_string();
+    let mut ok_scene = tpl.scene;
+    let env = ok_scene.meta.environment.as_mut().unwrap();
+    env.deferred = Some(DeferredConfig::default());
+    env.virtual_geometry = Some(VirtualGeometryConfig::default());
+    env.gi = Some(RtGiConfig::default());
+    env.clouds = Some(VolumetricCloudsConfig::default());
+    env.ocean = Some(OceanConfig::default());
+    let rep_ok = validate_scene(&ok_scene, None, Some(&manifest));
+    assert!(rep_ok.ok, "valid v1.4 scene failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("hd-render-config-invalid"));
+
+    // Valid lower and upper boundary values across all 5 structs.
+    let mut lo_scene = base_3d();
+    let lo_env = lo_scene.meta.environment.as_mut().unwrap();
+    lo_env.deferred = Some(DeferredConfig {
+        enabled: false,
+        max_lights: 8,
+    });
+    lo_env.virtual_geometry = Some(VirtualGeometryConfig {
+        enabled: true,
+        cluster_size: 16,
+        lod_bias: -4.0,
+        error_threshold_px: 0.25,
+        frustum_cull: false,
+    });
+    lo_env.gi = Some(RtGiConfig {
+        enabled: true,
+        intensity: 0.0,
+        max_distance: 1.0,
+        rays_per_pixel: 1,
+        bounces: 1,
+        voxel_resolution: 16,
+    });
+    lo_env.clouds = Some(VolumetricCloudsConfig {
+        enabled: true,
+        coverage: 0.0,
+        density: 0.0,
+        altitude: 10.0,
+        thickness: 5.0,
+        wind_speed: -100.0,
+        wind_dir: [-1.0, 0.0],
+        steps: 8,
+        sun_scattering: 0.0,
+    });
+    lo_env.ocean = Some(OceanConfig {
+        enabled: true,
+        water_level: -50.0,
+        extent: 10.0,
+        wave_amplitude: 0.0,
+        wave_frequency: 0.02,
+        choppiness: 0.0,
+        wind_speed: 0.0,
+        deep_color: "#000".to_string(),
+        shallow_color: "#00ff88cc".to_string(),
+        foam_strength: 0.0,
+        absorption: 0.01,
+    });
+    assert!(validate_scene(&lo_scene, None, None).ok);
+
+    let mut hi_scene = base_3d();
+    let hi_env = hi_scene.meta.environment.as_mut().unwrap();
+    hi_env.deferred = Some(DeferredConfig {
+        enabled: true,
+        max_lights: 64,
+    });
+    hi_env.virtual_geometry = Some(VirtualGeometryConfig {
+        enabled: true,
+        cluster_size: 256,
+        lod_bias: 4.0,
+        error_threshold_px: 16.0,
+        frustum_cull: true,
+    });
+    hi_env.gi = Some(RtGiConfig {
+        enabled: true,
+        intensity: 4.0,
+        max_distance: 64.0,
+        rays_per_pixel: 16,
+        bounces: 4,
+        voxel_resolution: 64,
+    });
+    hi_env.clouds = Some(VolumetricCloudsConfig {
+        enabled: true,
+        coverage: 1.0,
+        density: 4.0,
+        altitude: 2000.0,
+        thickness: 1000.0,
+        wind_speed: 100.0,
+        wind_dir: [0.0, 2.5],
+        steps: 64,
+        sun_scattering: 2.0,
+    });
+    hi_env.ocean = Some(OceanConfig {
+        enabled: true,
+        water_level: 100.0,
+        extent: 2000.0,
+        wave_amplitude: 8.0,
+        wave_frequency: 4.0,
+        choppiness: 1.5,
+        wind_speed: 20.0,
+        deep_color: "#062844".to_string(),
+        shallow_color: "#188996".to_string(),
+        foam_strength: 2.0,
+        absorption: 4.0,
+    });
+    assert!(validate_scene(&hi_scene, None, None).ok);
+
+    // Invalid deferred (1), virtualGeometry (3), gi (5), clouds (8), ocean (10) = 27 findings.
+    let mut bad_scene = base_3d();
+    let bad_env = bad_scene.meta.environment.as_mut().unwrap();
+    bad_env.deferred = Some(DeferredConfig {
+        enabled: true,
+        max_lights: 7,
+    });
+    bad_env.virtual_geometry = Some(VirtualGeometryConfig {
+        enabled: true,
+        cluster_size: 15,
+        lod_bias: 4.5,
+        error_threshold_px: 0.2,
+        frustum_cull: true,
+    });
+    bad_env.gi = Some(RtGiConfig {
+        enabled: true,
+        intensity: -0.1,
+        max_distance: 65.0,
+        rays_per_pixel: 0,
+        bounces: 5,
+        voxel_resolution: 24,
+    });
+    bad_env.clouds = Some(VolumetricCloudsConfig {
+        enabled: true,
+        coverage: 1.1,
+        density: f32::NAN,
+        altitude: 9.0,
+        thickness: 1001.0,
+        wind_speed: 101.0,
+        wind_dir: [0.0, 0.0],
+        steps: 7,
+        sun_scattering: 2.1,
+    });
+    bad_env.ocean = Some(OceanConfig {
+        enabled: true,
+        water_level: f32::INFINITY,
+        extent: 9.0,
+        wave_amplitude: 8.1,
+        wave_frequency: 0.01,
+        choppiness: 1.6,
+        wind_speed: 20.1,
+        deep_color: "blue".to_string(),
+        shallow_color: "#12345".to_string(),
+        foam_strength: -0.1,
+        absorption: 0.005,
+    });
+    let rep_bad = validate_scene(&bad_scene, None, None);
+    assert!(!rep_bad.ok);
+    assert_eq!(
+        rep_bad
+            .findings
+            .iter()
+            .filter(|f| f.code == "hd-render-config-invalid")
+            .count(),
+        27
+    );
+
+    // Non-finite, upper-bound, and non-power-of-two edge cases.
+    let mut bad_edge = base_3d();
+    let edge_env = bad_edge.meta.environment.as_mut().unwrap();
+    edge_env.deferred = Some(DeferredConfig {
+        enabled: true,
+        max_lights: 65,
+    });
+    edge_env.virtual_geometry = Some(VirtualGeometryConfig {
+        enabled: true,
+        cluster_size: 257,
+        lod_bias: f32::NAN,
+        error_threshold_px: 16.5,
+        frustum_cull: false,
+    });
+    edge_env.gi = Some(RtGiConfig {
+        enabled: true,
+        intensity: 4.1,
+        max_distance: f32::INFINITY,
+        rays_per_pixel: 17,
+        bounces: 0,
+        voxel_resolution: 128,
+    });
+    edge_env.clouds = Some(VolumetricCloudsConfig {
+        enabled: true,
+        coverage: -0.01,
+        density: 4.1,
+        altitude: 2001.0,
+        thickness: f32::NAN,
+        wind_speed: -101.0,
+        wind_dir: [f32::NAN, 1.0],
+        steps: 65,
+        sun_scattering: -0.1,
+    });
+    edge_env.ocean = Some(OceanConfig {
+        enabled: true,
+        water_level: f32::NAN,
+        extent: 2001.0,
+        wave_amplitude: -0.1,
+        wave_frequency: 4.1,
+        choppiness: -0.1,
+        wind_speed: -0.1,
+        deep_color: "#gggggg".to_string(),
+        shallow_color: "188996".to_string(),
+        foam_strength: 2.1,
+        absorption: 4.1,
+    });
+    let rep_edge = validate_scene(&bad_edge, None, None);
+    assert!(!rep_edge.ok);
+    assert_eq!(
+        rep_edge
+            .findings
+            .iter()
+            .filter(|f| f.code == "hd-render-config-invalid")
+            .count(),
+        27
+    );
+
+    // Additional gi voxel_resolution below lower bound (8) and clouds wind_dir overflow/infinite.
+    let mut gi_low = base_3d();
+    gi_low.meta.environment.as_mut().unwrap().gi = Some(RtGiConfig {
+        voxel_resolution: 8,
+        ..RtGiConfig::default()
+    });
+    assert!(validate_scene(&gi_low, None, None).has_code("hd-render-config-invalid"));
+
+    let mut wind_inf = base_3d();
+    wind_inf.meta.environment.as_mut().unwrap().clouds = Some(VolumetricCloudsConfig {
+        wind_dir: [f32::MAX, 0.0],
+        ..VolumetricCloudsConfig::default()
+    });
+    assert!(validate_scene(&wind_inf, None, None).has_code("hd-render-config-invalid"));
+}

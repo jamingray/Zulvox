@@ -1263,6 +1263,19 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **Custom WGSL shader wrapper v1.3.0:** `FrameUniforms` remains 768 bytes and `DrawUniform` remains 272 bytes; `ShadowUniforms` extends to 832 bytes by appending `ibl_params: vec4<f32>` at bytes `816..832` (`x = ibl_intensity`, `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`). `@group(3)` extends to 7 bindings (`t_shadow_array`, `s_shadow`, `shadow_u`, `t_ibl_irradiance`, `t_ibl_prefilter`, `t_brdf_lut`, `s_ibl`) with `rotate_ibl_dir` and `fresnel_schlick_roughness` split-sum sampling when `shadow_u.ibl_params.x > 0.0`.\n\n",
     );
 
+    out.push_str(
+        "## v1.4.0 HD Renderer Tier (Deferred, Virtual Geometry, RT-GI, Clouds & Ocean)\n\n",
+    );
+    out.push_str(
+        "Zulvox `v1.4.0` extends `schemaVersion: 1` additively (100% backwards-compatible with `v1.0.0`–`v1.3.0` scenes) while keeping `FrameUniforms` (768 B), `DrawUniform` (272 B), `ShadowUniforms` (832 B), and `@group(0)`..`@group(3)` unchanged:\n\n\
+- **Render profile (`manifest.render.profile`):** Supports `\"standard\"` (default forward renderer) and `\"hd\"` (HD renderer tier enabling deferred G-buffer, virtual geometry, ray-traced/voxel GI, volumetric clouds, and ocean passes).\n\
+- **`environment.deferred` (`DeferredConfig`):** Optional deferred G-buffer lighting configuration: `enabled` (default `true`), `maxLights` (`8..=64`, default `64`). Invalid values emit `hd-render-config-invalid`.\n\
+- **`environment.virtualGeometry` (`VirtualGeometryConfig`):** Optional clustered virtual geometry LOD/culling configuration: `enabled` (default `true`), `clusterSize` (`16..=256`, default `64`), `lodBias` (`-4.0..=4.0`, default `0.0`), `errorThresholdPx` (`0.25..=16.0`, default `1.5`), `frustumCull` (default `true`). Invalid values emit `hd-render-config-invalid`.\n\
+- **`environment.gi` (`RtGiConfig`):** Optional ray-traced/voxel global illumination configuration: `enabled` (default `true`), `intensity` (`0.0..=4.0`, default `1.0`), `maxDistance` (`1.0..=64.0`, default `20.0`), `raysPerPixel` (`1..=16`, default `4`), `bounces` (`1..=4`, default `2`), `voxelResolution` (power-of-two `16..=64`, default `32`). Invalid values emit `hd-render-config-invalid`.\n\
+- **`environment.clouds` (`VolumetricCloudsConfig`):** Optional raymarched volumetric clouds configuration: `enabled` (default `true`), `coverage` (`0.0..=1.0`, default `0.52`), `density` (`0.0..=4.0`, default `0.85`), `altitude` (`10.0..=2000.0`, default `120.0`), `thickness` (`5.0..=1000.0`, default `65.0`), `windSpeed` (`-100.0..=100.0`, default `4.0`), `windDir` (finite non-zero `[x, z]`, default `[1.0, 0.35]`), `steps` (`8..=64`, default `32`), `sunScattering` (`0.0..=2.0`, default `0.75`). Invalid values emit `hd-render-config-invalid`.\n\
+- **`environment.ocean` (`OceanConfig`):** Optional Gerstner/FFT ocean surface configuration: `enabled` (default `true`), `waterLevel` (finite, default `0.0`), `extent` (`10.0..=2000.0`, default `240.0`), `waveAmplitude` (`0.0..=8.0`, default `0.42`), `waveFrequency` (`0.02..=4.0`, default `0.22`), `choppiness` (`0.0..=1.5`, default `0.65`), `windSpeed` (`0.0..=20.0`, default `1.2`), `deepColor` (valid hex, default `\"#062844\"`), `shallowColor` (valid hex, default `\"#188996\"`), `foamStrength` (`0.0..=2.0`, default `0.75`), `absorption` (`0.01..=4.0`, default `0.38`). Invalid values emit `hd-render-config-invalid`.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

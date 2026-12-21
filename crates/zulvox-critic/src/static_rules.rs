@@ -589,6 +589,331 @@ pub fn validate_scene(
                 );
             }
         }
+        if let Some(ref deferred) = env.deferred
+            && !(8..=64).contains(&deferred.max_lights)
+        {
+            push_finding(
+                &mut findings,
+                "hd-render-config-invalid",
+                format!(
+                    "deferred maxLights {} must be in 8..=64",
+                    deferred.max_lights
+                ),
+                None,
+                Some("/meta/environment/deferred/maxLights".to_string()),
+            );
+        }
+        if let Some(ref vg) = env.virtual_geometry {
+            if !(16..=256).contains(&vg.cluster_size) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "virtualGeometry clusterSize {} must be in 16..=256",
+                        vg.cluster_size
+                    ),
+                    None,
+                    Some("/meta/environment/virtualGeometry/clusterSize".to_string()),
+                );
+            }
+            if !vg.lod_bias.is_finite() || !(-4.0..=4.0).contains(&vg.lod_bias) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "virtualGeometry lodBias {} must be finite and in -4.0..=4.0",
+                        vg.lod_bias
+                    ),
+                    None,
+                    Some("/meta/environment/virtualGeometry/lodBias".to_string()),
+                );
+            }
+            if !vg.error_threshold_px.is_finite() || !(0.25..=16.0).contains(&vg.error_threshold_px)
+            {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "virtualGeometry errorThresholdPx {} must be finite and in 0.25..=16.0",
+                        vg.error_threshold_px
+                    ),
+                    None,
+                    Some("/meta/environment/virtualGeometry/errorThresholdPx".to_string()),
+                );
+            }
+        }
+        if let Some(ref gi) = env.gi {
+            if !gi.intensity.is_finite() || !(0.0..=4.0).contains(&gi.intensity) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "gi intensity {} must be finite and in 0.0..=4.0",
+                        gi.intensity
+                    ),
+                    None,
+                    Some("/meta/environment/gi/intensity".to_string()),
+                );
+            }
+            if !gi.max_distance.is_finite() || !(1.0..=64.0).contains(&gi.max_distance) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "gi maxDistance {} must be finite and in 1.0..=64.0",
+                        gi.max_distance
+                    ),
+                    None,
+                    Some("/meta/environment/gi/maxDistance".to_string()),
+                );
+            }
+            if !(1..=16).contains(&gi.rays_per_pixel) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!("gi raysPerPixel {} must be in 1..=16", gi.rays_per_pixel),
+                    None,
+                    Some("/meta/environment/gi/raysPerPixel".to_string()),
+                );
+            }
+            if !(1..=4).contains(&gi.bounces) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!("gi bounces {} must be in 1..=4", gi.bounces),
+                    None,
+                    Some("/meta/environment/gi/bounces".to_string()),
+                );
+            }
+            if !(16..=64).contains(&gi.voxel_resolution) || !gi.voxel_resolution.is_power_of_two() {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "gi voxelResolution {} must be a power of two in 16..=64",
+                        gi.voxel_resolution
+                    ),
+                    None,
+                    Some("/meta/environment/gi/voxelResolution".to_string()),
+                );
+            }
+        }
+        if let Some(ref clouds) = env.clouds {
+            if !clouds.coverage.is_finite() || !(0.0..=1.0).contains(&clouds.coverage) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds coverage {} must be finite and in 0.0..=1.0",
+                        clouds.coverage
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/coverage".to_string()),
+                );
+            }
+            if !clouds.density.is_finite() || !(0.0..=4.0).contains(&clouds.density) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds density {} must be finite and in 0.0..=4.0",
+                        clouds.density
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/density".to_string()),
+                );
+            }
+            if !clouds.altitude.is_finite() || !(10.0..=2000.0).contains(&clouds.altitude) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds altitude {} must be finite and in 10.0..=2000.0",
+                        clouds.altitude
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/altitude".to_string()),
+                );
+            }
+            if !clouds.thickness.is_finite() || !(5.0..=1000.0).contains(&clouds.thickness) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds thickness {} must be finite and in 5.0..=1000.0",
+                        clouds.thickness
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/thickness".to_string()),
+                );
+            }
+            if !clouds.wind_speed.is_finite() || !(-100.0..=100.0).contains(&clouds.wind_speed) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds windSpeed {} must be finite and in -100.0..=100.0",
+                        clouds.wind_speed
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/windSpeed".to_string()),
+                );
+            }
+            let [wx, wz] = clouds.wind_dir;
+            let len_sq = wx * wx + wz * wz;
+            if !wx.is_finite() || !wz.is_finite() || !len_sq.is_finite() || len_sq <= 1e-12 {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds windDir {:?} must be finite with non-zero length",
+                        clouds.wind_dir
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/windDir".to_string()),
+                );
+            }
+            if !(8..=64).contains(&clouds.steps) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!("clouds steps {} must be in 8..=64", clouds.steps),
+                    None,
+                    Some("/meta/environment/clouds/steps".to_string()),
+                );
+            }
+            if !clouds.sun_scattering.is_finite() || !(0.0..=2.0).contains(&clouds.sun_scattering) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "clouds sunScattering {} must be finite and in 0.0..=2.0",
+                        clouds.sun_scattering
+                    ),
+                    None,
+                    Some("/meta/environment/clouds/sunScattering".to_string()),
+                );
+            }
+        }
+        if let Some(ref ocean) = env.ocean {
+            if !ocean.water_level.is_finite() {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!("ocean waterLevel {} must be finite", ocean.water_level),
+                    None,
+                    Some("/meta/environment/ocean/waterLevel".to_string()),
+                );
+            }
+            if !ocean.extent.is_finite() || !(10.0..=2000.0).contains(&ocean.extent) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean extent {} must be finite and in 10.0..=2000.0",
+                        ocean.extent
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/extent".to_string()),
+                );
+            }
+            if !ocean.wave_amplitude.is_finite() || !(0.0..=8.0).contains(&ocean.wave_amplitude) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean waveAmplitude {} must be finite and in 0.0..=8.0",
+                        ocean.wave_amplitude
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/waveAmplitude".to_string()),
+                );
+            }
+            if !ocean.wave_frequency.is_finite() || !(0.02..=4.0).contains(&ocean.wave_frequency) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean waveFrequency {} must be finite and in 0.02..=4.0",
+                        ocean.wave_frequency
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/waveFrequency".to_string()),
+                );
+            }
+            if !ocean.choppiness.is_finite() || !(0.0..=1.5).contains(&ocean.choppiness) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean choppiness {} must be finite and in 0.0..=1.5",
+                        ocean.choppiness
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/choppiness".to_string()),
+                );
+            }
+            if !ocean.wind_speed.is_finite() || !(0.0..=20.0).contains(&ocean.wind_speed) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean windSpeed {} must be finite and in 0.0..=20.0",
+                        ocean.wind_speed
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/windSpeed".to_string()),
+                );
+            }
+            if !is_valid_hex_color(&ocean.deep_color) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean deepColor '{}' is not a valid hex color",
+                        ocean.deep_color
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/deepColor".to_string()),
+                );
+            }
+            if !is_valid_hex_color(&ocean.shallow_color) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean shallowColor '{}' is not a valid hex color",
+                        ocean.shallow_color
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/shallowColor".to_string()),
+                );
+            }
+            if !ocean.foam_strength.is_finite() || !(0.0..=2.0).contains(&ocean.foam_strength) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean foamStrength {} must be finite and in 0.0..=2.0",
+                        ocean.foam_strength
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/foamStrength".to_string()),
+                );
+            }
+            if !ocean.absorption.is_finite() || !(0.01..=4.0).contains(&ocean.absorption) {
+                push_finding(
+                    &mut findings,
+                    "hd-render-config-invalid",
+                    format!(
+                        "ocean absorption {} must be finite and in 0.01..=4.0",
+                        ocean.absorption
+                    ),
+                    None,
+                    Some("/meta/environment/ocean/absorption".to_string()),
+                );
+            }
+        }
     }
 
     // 4. Asset declaration checks
