@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.extract": "Reach the Extraction Pad",
+    "hud.title": "Neon Courier 2D",
+    "hud.objective": "Take keycard, unlock gate, extract",
+    "hud.progress": "Goals: {goalsReached}/{goalsTotal}",
+    "hud.controls": "Arrows Move | Avoid Drones",
+    "hud.pause": "Pause",
+    "hud.reset": "Reset"
+  }
+}

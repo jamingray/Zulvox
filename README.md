@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (M0–M8 CLI, Editor, Exporter & MCP)
+## Quick Start (`v1.0.0` CLI, Editor, Exporter & MCP)
 
 ```powershell
 cargo test --workspace
@@ -48,15 +48,37 @@ cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target wi
 cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target web --out .\dist\sanctum-web
 cargo run -p zulvox-runtime -- export-verify .\dist\sanctum-web --json
 cargo run -p zulvox-runtime -- export-matrix --out .\dist\matrix --targets windows,linux,web --profile release
+cargo run -p zulvox-runtime -- contract-freeze --check .\docs\contract\v1.0.0-freeze.json
+cargo run -p zulvox-runtime -- assets hooks .\games\citadel-of-sparks-3d --json
+cargo run -p zulvox-runtime -- playtest .\games\citadel-of-sparks-3d --seed 7 --json
+cargo run -p zulvox-runtime -- playtest .\games\neon-courier-2d --seed 11 --json
 cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
 ```
 
-To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically; when `zulvox-editor.exe` or `zulvox workspace serve` is running, `zulvox-mcp` auto-discovers `.zulvox/service.json` and reports live `mcp-agent` presence). Zulvox exposes **32 default core tools** and **81 total tools** when all 17 on-demand toolsets are enabled via `tools.enable(...)`: `replay`, `scripts`, `view` (with `play.start({ "offscreen": true })` for `view.render`, `view.inspect`, `view.cameras`, `view.project`), `ui` (`ui.read`, `ui.write`, `ui.check`, `ui.compile_tsx`), `audio` (`audio.synth`, `audio.presets`, `audio.status`), `procgen` (`procgen.mesh`, `procgen.texture`, `procgen.room`), `critic` (`critic.play`, `critic.check_ui`), `anim` (`anim.clips`, `critic.feel`), `nav` (`nav.path`, `nav.summary`), `terrain` (`terrain.sample`, `terrain.add_op`), `vfx` (`vfx.presets`, `vfx.burst`), `workspace` (`workspace.presence`, `workspace.revision`), `profile` (`profile.summary`, `profile.why`, `profile.diff`, `profile.trace`), `shader` (`shader.check`, `shader.templates`), `prefab` (`prefab.list`, `prefab.create`, `prefab.instantiate`), `persistence` (`save.list`, `save.read`, `save.write`, `settings.read`, `settings.write`, `strings.audit`, `strings.set`), and `export` (`export.targets`, `export.build`, `export.verify`), plus the `zulvox://docs/ui.d.ts` and `zulvox://docs/shader-wgsl` resources. All logs go to `stderr`.
+### Registering `zulvox-mcp` (Antigravity, Claude, Cursor, Codex)
+
+Build release binaries (`cargo build --release -p zulvox-player -p zulvox-mcp -p zulvox-runtime`) and install non-destructively (adds `mcpServers.zulvox` and, for Antigravity, the canonical `SKILL.md` skill):
+
+```powershell
+.\target\release\zulvox-mcp.exe install --client antigravity --dry-run
+.\target\release\zulvox-mcp.exe install --client antigravity
+# Or run Streamable HTTP MCP (MCP 2025-03-26, loopback default):
+.\target\release\zulvox-mcp.exe serve --http --port 7777
+```
+
+Keep `zulvox.exe` and `zulvox-player.exe` alongside `zulvox-mcp.exe` so ephemeral headless/offscreen workers and standalone Windows exports resolve automatically. When `zulvox-editor.exe` or `zulvox workspace serve` is running, `zulvox-mcp` auto-discovers `.zulvox/service.json` and reports live `mcp-agent` presence. Zulvox exposes **32 default core tools** and **84 total tools** across 18 on-demand toolsets via `tools.enable(...)`: `replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, and `asset_gen` (`assets.hooks_status`, `assets.hooks_configure`, `assets.generate`), plus `zulvox://docs/for-ai`, `zulvox://docs/api.d.ts`, `zulvox://docs/ui.d.ts`, and `zulvox://docs/shader-wgsl`. All logs go to `stderr`.
+
+### Flagship Showcase Games (`v1.0.0`)
+
+- [games/citadel-of-sparks-3d](games/citadel-of-sparks-3d) — 3D action-adventure/puzzle platformer (terrain, rigged `hero`/`guardian`, custom WGSL shaders, 4× prefabs, TS script, `@zulvox/ui` HUD, `en`/`es` strings, VFX, audio).
+- [games/neon-courier-2d](games/neon-courier-2d) — 2D pixel-art top-down stealth heist (tilemap, patrolling drones, 4× prefabs, TS script, `@zulvox/ui` HUD, `en`/`es` strings, VFX, audio).
 
 ## Documentation
 
+- [docs/CONTRACT_V1.md](docs/CONTRACT_V1.md) — `v1.0.0` contract stability policy (`schemaVersion: 1`).
+- [docs/skills/zulvox/SKILL.md](docs/skills/zulvox/SKILL.md) — Canonical Antigravity `zulvox` skill guide.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture, crate DAG, coordinate conventions, and invariants.
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Living milestone plan and exit-gate ledger (M0–M9 + Post-1.0).
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Milestone exit-gate ledger (M0–M9) and **Known Limitations & Post-1.0 Backlog**.
 - [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0005`).
 - [docs/for-ai/zulvox-for-ai.md](docs/for-ai/zulvox-for-ai.md) — Auto-generated single-file AI reference.
 

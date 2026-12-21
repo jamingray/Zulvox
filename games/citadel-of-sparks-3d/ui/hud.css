@@ -1,0 +1,105 @@
+/* Citadel of Sparks 3D HUD tokens */
+:root {
+  --citadel-bg: #0f172ad9;
+  --citadel-surface: #1e293be8;
+  --citadel-cyan: #38bdf8;
+  --citadel-cyan-border: #38bdf888;
+  --citadel-amber: #fbbf24;
+  --citadel-amber-border: #fbbf24aa;
+  --citadel-text: #f8fafc;
+  --citadel-muted: #cbd5e1;
+  --citadel-track: #1e293b;
+}
+
+.hud-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.panel-top {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 360px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  background: var(--citadel-bg);
+  border: 1px solid var(--citadel-cyan-border);
+  border-radius: 10px;
+}
+
+.title {
+  font-size: 17px;
+  color: var(--citadel-amber);
+}
+
+.objective {
+  font-size: 12px;
+  height: 18px;
+  color: var(--citadel-muted);
+}
+
+.progress-label {
+  font-size: 12px;
+  height: 18px;
+  color: var(--citadel-cyan);
+}
+
+.progress-track {
+  width: 330px;
+  height: 10px;
+  background: var(--citadel-track);
+  border: 1px solid var(--citadel-cyan-border);
+  border-radius: 5px;
+  color: var(--citadel-cyan);
+}
+
+.footer-left {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  flex-direction: row;
+  gap: 10px;
+  align-items: center;
+}
+
+.controls-badge {
+  height: 34px;
+  padding: 6px 12px;
+  background: var(--citadel-bg);
+  border: 1px solid var(--citadel-cyan-border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--citadel-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-row {
+  flex-direction: row;
+  gap: 8px;
+}
+
+.btn-pause,
+.btn-reset {
+  min-width: 84px;
+  height: 34px;
+  padding: 6px 12px;
+  background: var(--citadel-surface);
+  border-width: 1px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--citadel-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-pause {
+  border-color: var(--citadel-cyan-border);
+}
+
+.btn-reset {
+  border-color: var(--citadel-amber-border);
+}

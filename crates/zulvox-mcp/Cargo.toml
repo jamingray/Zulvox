@@ -3,7 +3,7 @@ name = "zulvox-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Native Zulvox MCP server over stdio with progressive toolsets and isolated headless worker supervisor."
+description = "Native Zulvox MCP server over stdio and Streamable HTTP with progressive toolsets, client installer, and isolated headless worker supervisor."
 
 [[bin]]
 name = "zulvox-mcp"
@@ -25,6 +25,8 @@ zulvox-terrain.workspace = true
 zulvox-vfx.workspace = true
 zulvox-export.workspace = true
 rmcp.workspace = true
+axum.workspace = true
+clap.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true

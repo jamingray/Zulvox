@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Citadel of Sparks 3D",
+  "kind": "3d",
+  "startupScene": "scenes/citadel.scene.json",
+  "engineVersion": "1.0.0",
+  "physics": {
+    "gravity": [0.0, -9.81, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.16, 0.28, 0.46, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Citadel of Sparks 3D",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": { "kind": "axis2", "keys": ["KeyW", "KeyS", "KeyA", "KeyD"], "gamepad": "left-stick" },
+        "jump": { "kind": "button", "keys": ["Space"], "gamepad": "south" }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.citadel-of-sparks-3d",
+    "displayName": "Citadel of Sparks 3D",
+    "executableName": "citadel-of-sparks-3d"
+  }
+}

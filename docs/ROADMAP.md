@@ -13,8 +13,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M6** | `v0.6.0` | Done | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
 | **M7** | `v0.7.0` | Done | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
 | **M8** | `v0.8.0` | Done | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
-| **M9** | `v1.0.0` | Next | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
-| **Post-1.0** | `v1.1+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (virtual geo, RT GI, clouds, ocean), macOS/mobile |
+| **M9** | `v1.0.0` | Done | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
+| **Post-1.0** | `v1.1+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (virtual geo, shadows, post-FX, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
 
 ## Checkpoint Exit Gates
 
@@ -114,3 +114,34 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] Release `export-matrix` (`windows,linux,web` × 9 M1–M7 benchmarks): **27/27 passed, 0 failed**; exact golden digests preserved for `key-door-3d` (`5b9b443d...`), `key-door-2d` (`a826dca5...`), `tilemap-2d` (`f7690764...`), `platformer-hud-2d` (`e85a4094...`) and exact debug-vs-release parity on all 5 remaining benchmarks. (WSL Linux offline ELF build skipped cleanly due to uncached `hex`; portable Linux `.zpak` bundles verified.)
 - [x] Approved `1280×720` screenshots (`0 B` stderr): `exported-sanctum-release.png` (261,095 B, directly from standalone release `.exe`) and `editor-sanctum-3d-m8.png` (348,276 B); standalone release DX12 window smoke (`shader-sanctum-3d.exe --window --present-mode mailbox --max-render-frames 15`) exited `0` with `0 B` stdout/`0 B` stderr.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace --no-fail-fast` pass (**156/156 tests** across 22 crates, 0 warnings); tag `v0.8.0`.
+
+### Milestone 9 (`v1.0.0` GA) — Contract Freeze, Streamable HTTP MCP, `zulvox-mcp install`, Asset-Gen Hooks & Flagship Games
+- [x] Contract freeze: bumped workspace to `1.0.0`, added `zulvox-contract::freeze` + `docs/CONTRACT_V1.md` + `docs/contract/v1.0.0-freeze.json` (`sha256: 47a0d1c3...2540`, 7 built-in assets, 18 components, 55 rules, 8 schemas), verified via `zulvox contract-freeze --check`.
+- [x] Streamable HTTP MCP (`2025-03-26`) & `zulvox-mcp install`: loopback-default `POST/GET/DELETE /mcp` + `GET /health`, session lifecycle, SSE negotiation, `NonLoopbackBind` refusal, non-destructive `mcpServers.zulvox` JSON merge (`antigravity|claude|cursor|codex|all`), embedded canonical `docs/skills/zulvox/SKILL.md`.
+- [x] Opt-in asset-gen hooks: `AssetGenHooksConfig` (disabled by default), `asset-gen-disabled` (`1.0.0`) rule, `Workspace::{read_asset_gen_config, write_asset_gen_config, run_asset_gen_hook}` (`procgen-local` fallback + timeout-enforced external command runner), `zulvox assets hooks|generate`, MCP `asset_gen` toolset (**32 default core tools unchanged**, **84 total** across 18 toolsets).
+- [x] Two flagship games passing full M0–M9 verification (`validate`, `build --require-tsc`, `ui compile --check`, `ui-check`, `shader check`, `strings check`, `feel`, `selftest solve`, `playtest`, `profile --why`), exported to standalone release Windows `.exe` and Web/WASM bundles with exact digest parity, approved `1280×720` screenshots (`flagship-citadel-3d.png`, `flagship-neon-courier-2d.png`), and `0 B` stderr DX12 window smokes:
+  - `games/citadel-of-sparks-3d`: `solve` (`5517842e...`, 186f), `playtest --seed 7` (`a6f45931...`, 95t).
+  - `games/neon-courier-2d`: `solve` (`3ce1b649...`, 192f), `playtest --seed 11` (`08681f77...`, 111t).
+- [x] Exact M2–M6 regression digests preserved (`key-door-3d`: `5b9b443d...`, `key-door-2d`: `a826dca5...`, `tilemap-2d`: `f7690764...`, `platformer-hud-2d`: `e85a4094...`).
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**167/167 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds (`zulvox`, `zulvox-mcp`, `zulvox-player`), and `docgen` idempotency pass; tag `v1.0.0`.
+
+## Known Limitations & Post-1.0 Backlog
+
+Tracked explicitly from `v0.8.0`/`v1.0.0` evaluation so future releases can prioritize them cleanly:
+
+### Rendering & GPU
+- Forward PBR renderer currently supports up to **8 lights**, hemisphere ambient, fog, ACES tonemapping, and sandboxed `*.shader.wgsl` surface shaders.
+- **Not yet implemented:** real-time shadow maps, deferred rendering, bloom/post-processing stack, SSR/SSAO, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
+- **Web/WASM renderer parity:** `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player rather than full WebGPU/WebGL2 PBR shader parity with native `zulvox-player`.
+
+### Supervisor Editor (`zulvox-editor`)
+- Intentionally scoped as a **Supervisor Editor** (live viewport, hierarchy, transform gizmos/snap, Add Prop/Delete, Play/Pause/Step, Validate, Playtest, Activity & Diff, one-click Revert, Presence & Notes, Diagnostics).
+- **Not yet implemented:** full in-editor inspectors/editors for arbitrary component fields, visual node/shader graphs, embedded script editor, timeline/animation curve editor, and prefab asset browser/drag-drop.
+
+### External Asset Formats & Audio
+- Currently imports **glTF 2.0 (`.glb`/`.gltf`)** static & rigged skeletal meshes (embedded base-color/metallic/roughness), **`.png`/`.jpeg`** textures/sprites/tilesets, **`.wav`** (PCM16/float32) audio, and **`*.shader.wgsl`** shaders.
+- **Not yet implemented:** direct `.fbx`, `.obj`, or `.blend` import, standalone external normal/roughness/metallic texture slots on `MeshComponent`, and compressed `.mp3`/`.ogg` audio decoding.
+
+### Platforms, Distribution & Networking
+- Windows DX12 native executables (`zulvox-player.exe`, `zulvox-editor.exe`, exported `<game>.exe`) are fully verified; native Linux ELF embedding requires an offline/online Linux Rust toolchain cache (`build-linux.sh` / `Dockerfile.linux` provided for portable bundles).
+- **Not yet implemented:** macOS (Metal) & mobile (Android/iOS) export pipelines, code signing/notarization helpers, local split-screen, and networked rollback multiplayer (core sim snapshot/digest architecture is already rollback-ready).

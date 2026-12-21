@@ -1,0 +1,21 @@
+{
+  "selfTest": 1,
+  "description": "Collect the Spark Relic, emit audio cues, unseal the Citadel gate via emitTo, and ignite the Spire Beacon.",
+  "maxFrames": 480,
+  "steps": [
+    { "axis": "move", "value": [1.0, 0.0], "frames": 34 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 28 },
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 34 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 90 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["relic-collected", "gate-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "spark_relic": { "collected": true },
+      "citadel_gate": { "unlocked": true }
+    }
+  }
+}

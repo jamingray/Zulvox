@@ -17,8 +17,9 @@ use tokio::sync::Mutex;
 use zulvox_anim::load_skinned_gltf;
 use zulvox_audio::{SAMPLE_RATE, SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    EntityDoc, SCHEMA_VERSION, SaveSlotDocument, SceneSpace, SettingsDocument, TerrainOp,
-    UiDocument, component_meta, find_rule, list_shader_templates, parse_scene_json,
+    AssetGenKind, AssetGenProviderConfig, AssetGenRequest, DEFAULT_PROCGEN_PROVIDER_ID, EntityDoc,
+    MCP_PROTOCOL_VERSION, SCHEMA_VERSION, SaveSlotDocument, SceneSpace, SettingsDocument,
+    TerrainOp, UiDocument, component_meta, find_rule, list_shader_templates, parse_scene_json,
     render_for_ai_markdown, render_shader_wgsl_docs, search_explain, shader_template_source,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui, validate_wgsl_source};
@@ -42,10 +43,10 @@ use zulvox_workspace::{
 };
 
 use crate::tools::{
-    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_NAV, TOOLSET_PERSISTENCE,
-    TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS,
-    TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE,
-    build_tool_list, toolset_for_tool,
+    TOOLSET_ANIM, TOOLSET_ASSET_GEN, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_NAV,
+    TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY,
+    TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW,
+    TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1403,6 +1404,7 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_PREFAB
                                 | TOOLSET_PERSISTENCE
                                 | TOOLSET_EXPORT
+                                | TOOLSET_ASSET_GEN
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -3024,6 +3026,154 @@ impl ZulvoxMcpServer {
                     Err(e) => Ok(Self::err_json("export_task_failed", e.to_string())),
                 }
             }
+            "assets.hooks_status" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let config_path = ws.root().join(".zulvox").join("asset-gen.json");
+                let config_exists = config_path.is_file();
+                match ws.read_asset_gen_config() {
+                    Ok(cfg) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "configPath": config_path.display().to_string(),
+                        "configExists": config_exists,
+                        "config": cfg,
+                        "defaultProvider": DEFAULT_PROCGEN_PROVIDER_ID,
+                        "builtinProviders": [
+                            {
+                                "id": DEFAULT_PROCGEN_PROVIDER_ID,
+                                "kinds": ["mesh", "texture", "audio", "shader"],
+                                "enabled": true,
+                                "network": false,
+                                "description": "Deterministic built-in local procedural asset generator (glTF mesh, RGBA PNG texture, WAV SFX, WGSL surface shader)."
+                            }
+                        ],
+                    }))),
+                    Err(e) => Ok(Self::err_json("asset_gen_status_failed", e.to_string())),
+                }
+            }
+            "assets.hooks_configure" => {
+                let Some(enabled) = args.get("enabled").and_then(|v| v.as_bool()) else {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "missing required boolean argument 'enabled'",
+                    ));
+                };
+                let Some(allow_external_commands) =
+                    args.get("allowExternalCommands").and_then(|v| v.as_bool())
+                else {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "missing required boolean argument 'allowExternalCommands'",
+                    ));
+                };
+                let providers_override: Option<Vec<AssetGenProviderConfig>> =
+                    match args.get("providers") {
+                        None | Some(Value::Null) => None,
+                        Some(val) => match serde_json::from_value(val.clone()) {
+                            Ok(parsed) => Some(parsed),
+                            Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                        },
+                    };
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let mut cfg = match ws.read_asset_gen_config() {
+                    Ok(c) => c,
+                    Err(e) => return Ok(Self::err_json("asset_gen_config_failed", e.to_string())),
+                };
+                cfg.schema_version = SCHEMA_VERSION;
+                cfg.enabled = enabled;
+                cfg.allow_external_commands = allow_external_commands;
+                if let Some(providers) = providers_override {
+                    cfg.providers = providers;
+                }
+                match ws.write_asset_gen_config(&cfg) {
+                    Ok(path) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "config": cfg,
+                    }))),
+                    Err(e) => Ok(Self::err_json("asset_gen_config_failed", e.to_string())),
+                }
+            }
+            "assets.generate" => {
+                let kind_raw = match Self::arg_str(&args, "kind") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
+                    "mesh" => AssetGenKind::Mesh,
+                    "texture" => AssetGenKind::Texture,
+                    "audio" => AssetGenKind::Audio,
+                    "shader" => AssetGenKind::Shader,
+                    other => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!(
+                                "unknown asset kind '{other}'; expected mesh, texture, audio, or shader"
+                            ),
+                        ));
+                    }
+                };
+                let prompt = match Self::arg_str(&args, "prompt") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let out_path = match Self::arg_str(&args, "outPath") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let provider = Self::arg_opt_str(&args, "provider");
+                let style = Self::arg_opt_str(&args, "style").map(ToOwned::to_owned);
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let params: BTreeMap<String, Value> = match args.get("params") {
+                    None | Some(Value::Null) => BTreeMap::new(),
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(map) => map,
+                        Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                    },
+                };
+                let req = AssetGenRequest {
+                    kind,
+                    prompt,
+                    out_path,
+                    seed,
+                    style,
+                    params,
+                };
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.run_asset_gen_hook(&req, provider, &actor) {
+                    Ok(res) => Ok(Self::ok_json(
+                        serde_json::to_value(res).expect("asset gen result serializes"),
+                    )),
+                    Err(WorkspaceError::AssetGenDisabled(msg)) => {
+                        Ok(Self::err_json("asset-gen-disabled", msg))
+                    }
+                    Err(WorkspaceError::AssetGenProviderMissing(msg)) => {
+                        Ok(Self::err_json("asset_gen_provider_missing", msg))
+                    }
+                    Err(WorkspaceError::AssetGenFailed(msg)) => {
+                        Ok(Self::err_json("asset_gen_failed", msg))
+                    }
+                    Err(e) => Ok(Self::err_json("asset_gen_failed", e.to_string())),
+                }
+            }
             _ => Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),
                 None,
@@ -3061,6 +3211,150 @@ impl ZulvoxMcpServer {
             Err(e) => Ok(Self::err_json("worker_error", e)),
         }
     }
+    const INSTRUCTIONS: &'static str = "Zulvox AI-first 3D + 2D game engine MCP server. Start with project.create or project.open, \
+edit scenes with scene.patch / entity.*, validate with critic.check, and test headlessly with play.start / play.step / play.query / critic.selftest. \
+Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai for schema details.";
+
+    pub fn server_info_json(&self) -> Value {
+        json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {
+                "tools": {},
+                "resources": {},
+            },
+            "serverInfo": {
+                "name": "zulvox-mcp",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "instructions": Self::INSTRUCTIONS,
+        })
+    }
+
+    pub async fn handle_list_tools(&self) -> Value {
+        let st = self.state.lock().await;
+        let result = ListToolsResult::with_all_items(build_tool_list(&st.enabled_toolsets));
+        serde_json::to_value(result).expect("ListToolsResult serializes")
+    }
+
+    pub async fn handle_call_tool(&self, name: &str, args: Value) -> Value {
+        let resp = match self.dispatch_tool(name, args).await {
+            Ok(resp) => resp,
+            Err(err) => Self::err_json("unknown_tool", err.message.to_string()),
+        };
+        match resp {
+            CallToolResponse::Complete(result) => {
+                serde_json::to_value(result).expect("CallToolResult serializes")
+            }
+            CallToolResponse::InputRequired(result) => {
+                serde_json::to_value(result).expect("InputRequiredResult serializes")
+            }
+            CallToolResponse::Task(result) => {
+                serde_json::to_value(result).expect("CreateTaskResult serializes")
+            }
+            _ => serde_json::to_value(CallToolResult::error(vec![ContentBlock::text(
+                json!({
+                    "error": {
+                        "code": "unsupported_response",
+                        "message": "unsupported tool response variant"
+                    }
+                })
+                .to_string(),
+            )]))
+            .expect("CallToolResult serializes"),
+        }
+    }
+
+    fn build_resources() -> Vec<Resource> {
+        let r1 = Resource::new("zulvox://docs/for-ai", "Zulvox for AI")
+            .with_description(
+                "Auto-generated single-file reference for all components, assets, and rules.",
+            )
+            .with_mime_type("text/markdown");
+        let r2 = Resource::new("zulvox://project/manifest", "Active Project Manifest")
+            .with_description("Currently open project's zulvox.project.json.")
+            .with_mime_type("application/json");
+        let r3 = Resource::new("zulvox://scene/active", "Active Scene JSON")
+            .with_description("Canonical JSON of the currently active scene.")
+            .with_mime_type("application/json");
+        let r4 = Resource::new("zulvox://docs/api.d.ts", "Zulvox @zulvox/api Declarations")
+            .with_description("Canonical TypeScript declarations for QuickJS gameplay scripts.")
+            .with_mime_type("text/typescript");
+        let r5 = Resource::new("zulvox://docs/ui.d.ts", "Zulvox @zulvox/ui Declarations")
+            .with_description(
+                "Canonical TypeScript declarations for @zulvox/ui TSX HUD/menu components.",
+            )
+            .with_mime_type("text/typescript");
+        let r6 = Resource::new(
+            "zulvox://docs/shader-wgsl",
+            "Zulvox Custom WGSL Shader Docs",
+        )
+        .with_description(
+            "Canonical contract, SurfaceInput struct, sandbox restrictions, and templates for custom WGSL surface shaders.",
+        )
+        .with_mime_type("text/markdown");
+        vec![r1, r2, r3, r4, r5, r6]
+    }
+
+    pub async fn handle_list_resources(&self) -> Value {
+        let result = ListResourcesResult::with_all_items(Self::build_resources());
+        serde_json::to_value(result).expect("ListResourcesResult serializes")
+    }
+
+    async fn read_resource_inner(&self, uri: &str) -> Result<ReadResourceResult, (i32, String)> {
+        match uri {
+            "zulvox://docs/api.d.ts" => {
+                let text = render_api_dts().to_string();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("text/typescript"),
+                ]))
+            }
+            "zulvox://docs/ui.d.ts" => {
+                let text = render_ui_dts().to_string();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("text/typescript"),
+                ]))
+            }
+            "zulvox://docs/shader-wgsl" => {
+                let text = render_shader_wgsl_docs();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("text/markdown"),
+                ]))
+            }
+            "zulvox://docs/for-ai" => {
+                let text = render_for_ai_markdown();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("text/markdown"),
+                ]))
+            }
+            "zulvox://project/manifest" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Err((-32602, "no project open".to_string()));
+                };
+                let text = serde_json::to_string_pretty(ws.manifest()).unwrap_or_default();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("application/json"),
+                ]))
+            }
+            "zulvox://scene/active" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Err((-32602, "no project open".to_string()));
+                };
+                let doc = ws.read_scene(None).map_err(|e| (-32603, e.to_string()))?;
+                let text = doc.to_canonical_json().unwrap_or_default();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, uri).with_mime_type("application/json"),
+                ]))
+            }
+            _ => Err((-32602, format!("unknown resource URI: {uri}"))),
+        }
+    }
+
+    pub async fn handle_read_resource(&self, uri: &str) -> Result<Value, (i32, String)> {
+        let result = self.read_resource_inner(uri).await?;
+        Ok(serde_json::to_value(result).expect("ReadResourceResult serializes"))
+    }
 }
 
 impl ServerHandler for ZulvoxMcpServer {
@@ -3069,11 +3363,7 @@ impl ServerHandler for ZulvoxMcpServer {
             .enable_tools()
             .enable_resources()
             .build();
-        ServerConfig::new(caps).with_instructions(
-            "Zulvox AI-first 3D + 2D game engine MCP server. Start with project.create or project.open, \
-edit scenes with scene.patch / entity.*, validate with critic.check, and test headlessly with play.start / play.step / play.query / critic.selftest. \
-Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai for schema details.",
-        )
+        ServerConfig::new(caps).with_instructions(Self::INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -3104,33 +3394,7 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let r1 = Resource::new("zulvox://docs/for-ai", "Zulvox for AI")
-            .with_description(
-                "Auto-generated single-file reference for all components, assets, and rules.",
-            )
-            .with_mime_type("text/markdown");
-        let r2 = Resource::new("zulvox://project/manifest", "Active Project Manifest")
-            .with_description("Currently open project's zulvox.project.json.")
-            .with_mime_type("application/json");
-        let r3 = Resource::new("zulvox://scene/active", "Active Scene JSON")
-            .with_description("Canonical JSON of the currently active scene.")
-            .with_mime_type("application/json");
-        let r4 = Resource::new("zulvox://docs/api.d.ts", "Zulvox @zulvox/api Declarations")
-            .with_description("Canonical TypeScript declarations for QuickJS gameplay scripts.")
-            .with_mime_type("text/typescript");
-        let r5 = Resource::new("zulvox://docs/ui.d.ts", "Zulvox @zulvox/ui Declarations")
-            .with_description(
-                "Canonical TypeScript declarations for @zulvox/ui TSX HUD/menu components.",
-            )
-            .with_mime_type("text/typescript");
-        let r6 = Resource::new("zulvox://docs/shader-wgsl", "Zulvox Custom WGSL Shader Docs")
-            .with_description(
-                "Canonical contract, SurfaceInput struct, sandbox restrictions, and templates for custom WGSL surface shaders.",
-            )
-            .with_mime_type("text/markdown");
-        Ok(ListResourcesResult::with_all_items(vec![
-            r1, r2, r3, r4, r5, r6,
-        ]))
+        Ok(ListResourcesResult::with_all_items(Self::build_resources()))
     }
 
     async fn read_resource(
@@ -3138,64 +3402,15 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        match request.uri.as_str() {
-            "zulvox://docs/api.d.ts" => {
-                let text = render_api_dts().to_string();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("text/typescript"),
-                ])
-                .into())
-            }
-            "zulvox://docs/ui.d.ts" => {
-                let text = render_ui_dts().to_string();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("text/typescript"),
-                ])
-                .into())
-            }
-            "zulvox://docs/shader-wgsl" => {
-                let text = render_shader_wgsl_docs();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("text/markdown"),
-                ])
-                .into())
-            }
-            "zulvox://docs/for-ai" => {
-                let text = render_for_ai_markdown();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("text/markdown"),
-                ])
-                .into())
-            }
-            "zulvox://project/manifest" => {
-                let st = self.state.lock().await;
-                let Some(ref ws) = st.workspace else {
-                    return Err(McpError::invalid_params("no project open", None));
-                };
-                let text = serde_json::to_string_pretty(ws.manifest()).unwrap_or_default();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("application/json"),
-                ])
-                .into())
-            }
-            "zulvox://scene/active" => {
-                let st = self.state.lock().await;
-                let Some(ref ws) = st.workspace else {
-                    return Err(McpError::invalid_params("no project open", None));
-                };
-                let doc = ws
-                    .read_scene(None)
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                let text = doc.to_canonical_json().unwrap_or_default();
-                Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(text, request.uri).with_mime_type("application/json"),
-                ])
-                .into())
-            }
-            _ => Err(McpError::invalid_params(
-                format!("unknown resource URI: {}", request.uri),
-                None,
-            )),
-        }
+        self.read_resource_inner(request.uri.as_str())
+            .await
+            .map(Into::into)
+            .map_err(|(code, msg)| {
+                if code == -32603 {
+                    McpError::internal_error(msg, None)
+                } else {
+                    McpError::invalid_params(msg, None)
+                }
+            })
     }
 }

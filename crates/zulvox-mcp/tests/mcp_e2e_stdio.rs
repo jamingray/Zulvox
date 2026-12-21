@@ -1400,3 +1400,179 @@ fn mcp_stdio_e2e_m8_export() {
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn mcp_stdio_e2e_m9_asset_gen() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m9-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m9-game");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m9", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    // 1. Default core tool count must remain EXACTLY 32.
+    let default_tools = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        default_tools["result"]["tools"].as_array().unwrap().len(),
+        32,
+        "expected 32 lean core default tools"
+    );
+
+    // 2. Enabling all 18 toolsets yields EXACTLY 84 tools.
+    let en = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export", "asset_gen"
+            ]
+        }),
+    );
+    assert_eq!(en["ok"], true);
+    let all_tools = mcp.call("tools/list", json!({}));
+    let all_list = all_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        all_list.len(),
+        84,
+        "expected 84 total tools across 18 toolsets"
+    );
+    for expected in [
+        "assets.hooks_status",
+        "assets.hooks_configure",
+        "assets.generate",
+    ] {
+        assert!(
+            all_list.iter().any(|t| t["name"] == expected),
+            "missing M9 tool '{expected}' in tools/list"
+        );
+    }
+
+    // 3. Create project and inspect default disabled hook status.
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter", "name": "M9 E2E" }),
+    );
+    let status = mcp.call_tool("assets.hooks_status", json!({}));
+    assert_eq!(status["ok"], true, "assets.hooks_status failed: {status}");
+    assert_eq!(status["config"]["enabled"], false);
+    assert_eq!(status["config"]["allowExternalCommands"], false);
+    assert_eq!(status["defaultProvider"], "procgen-local");
+
+    // 4. Built-in procgen-local generation succeeds without external commands enabled.
+    let gen_mesh = mcp.call_tool(
+        "assets.generate",
+        json!({
+            "kind": "mesh",
+            "prompt": "ancient crystal pillar",
+            "outPath": "assets/gen_crystal.glb",
+            "seed": 42
+        }),
+    );
+    assert_eq!(
+        gen_mesh["ok"], true,
+        "assets.generate mesh failed: {gen_mesh}"
+    );
+    assert_eq!(gen_mesh["provider"], "procgen-local");
+    let glb_bytes = std::fs::read(proj.join("assets/gen_crystal.glb")).expect("gen_crystal.glb");
+    assert!(glb_bytes.starts_with(b"glTF"), "expected glTF header");
+
+    let gen_shader = mcp.call_tool(
+        "assets.generate",
+        json!({
+            "kind": "shader",
+            "prompt": "glowing hologram scan",
+            "outPath": "assets/gen_holo.shader.wgsl",
+            "seed": 7
+        }),
+    );
+    assert_eq!(
+        gen_shader["ok"], true,
+        "assets.generate shader failed: {gen_shader}"
+    );
+    let shader_src =
+        std::fs::read_to_string(proj.join("assets/gen_holo.shader.wgsl")).expect("shader exists");
+    assert!(shader_src.contains("shade_surface"));
+
+    // 5. External provider invocation fails cleanly with asset-gen-disabled by default.
+    let disabled_resp = mcp.call(
+        "tools/call",
+        json!({
+            "name": "assets.generate",
+            "arguments": {
+                "kind": "texture",
+                "prompt": "runic stone",
+                "outPath": "assets/ext.png",
+                "provider": "my-ext"
+            }
+        }),
+    );
+    assert_eq!(disabled_resp["result"]["isError"], true);
+    let err_text = disabled_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let err_json: Value = serde_json::from_str(err_text).expect("error json");
+    assert_eq!(
+        err_json["error"]["code"], "asset-gen-disabled",
+        "expected asset-gen-disabled, got {err_json}"
+    );
+
+    // 6. Configure hooks and verify persistence via assets.hooks_status.
+    let configured = mcp.call_tool(
+        "assets.hooks_configure",
+        json!({
+            "enabled": true,
+            "allowExternalCommands": false,
+            "providers": [
+                {
+                    "id": "my-ext",
+                    "kinds": ["texture"],
+                    "command": "node",
+                    "args": ["-e", "process.exit(0)"],
+                    "timeoutS": 10,
+                    "enabled": true
+                }
+            ]
+        }),
+    );
+    assert_eq!(configured["ok"], true, "configure failed: {configured}");
+    assert_eq!(configured["config"]["enabled"], true);
+    assert_eq!(configured["config"]["allowExternalCommands"], false);
+
+    let status2 = mcp.call_tool("assets.hooks_status", json!({}));
+    assert_eq!(status2["configExists"], true);
+    assert_eq!(status2["config"]["enabled"], true);
+    assert_eq!(status2["config"]["providers"].as_array().unwrap().len(), 1);
+
+    // External command is still blocked while allowExternalCommands == false.
+    let still_disabled = mcp.call(
+        "tools/call",
+        json!({
+            "name": "assets.generate",
+            "arguments": {
+                "kind": "texture",
+                "prompt": "runic stone",
+                "outPath": "assets/ext.png",
+                "provider": "my-ext"
+            }
+        }),
+    );
+    assert_eq!(still_disabled["result"]["isError"], true);
+    let err_text2 = still_disabled["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let err_json2: Value = serde_json::from_str(err_text2).expect("error json");
+    assert_eq!(err_json2["error"]["code"], "asset-gen-disabled");
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

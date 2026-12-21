@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.8.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v1.0.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -112,6 +112,15 @@ Projects export to deterministic standalone bundles targeting `windows`, `linux`
 - **CLI commands:** `zulvox export` (preflight + bundle), `zulvox export-verify` (verify `.zpak` integrity and optional smoke/self-test), and `zulvox export-matrix` (multi-target build matrix).
 - **Standalone player:** `zulvox-player` boots an exported `.zpak` directly with zero editor/MCP/workspace dependencies (`--no-default-features` omits window/GPU crates for headless verification).
 - **MCP `export` toolset:** Enable via `tools.enable(["export"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.
+
+## v1.0.0 Release & Ecosystem
+
+Zulvox `v1.0.0` freezes the `schemaVersion: 1` contract, Query API `v1.0.0`, and MCP protocol `2025-03-26`.
+
+- **Contract freeze:** Verify canonical schemas, built-in assets, component kinds, and rule codes with `zulvox contract-freeze` (e.g. `--check docs/contract/v1.0.0-freeze.json`).
+- **Streamable HTTP MCP:** Run `zulvox-mcp serve --http` for remote/multi-client Streamable HTTP transport alongside standard stdio MCP.
+- **Client installer:** Run `zulvox-mcp install` to configure MCP clients automatically.
+- **Asset generation hooks:** Opt-in `.zulvox/asset-gen.json` hooks default to disabled (`enabled: false`, `allowExternalCommands: false`). The safe built-in `procgen-local` provider remains available deterministically without invoking external commands; invoking disabled external hooks emits `asset-gen-disabled`.
 
 ## Scene Components
 
@@ -413,7 +422,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (46)
+### Error (47)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -461,6 +470,7 @@ Example:
 - `prefab-cycle`: A prefab definition recursively references itself directly or indirectly. Fix: Break the circular prefab reference so instantiation forms a finite tree.
 - `export-preflight-failed`: Project failed static validation, UI check, or TypeScript build gate during standalone export preflight. Fix: Run `zulvox validate`, `zulvox ui-check`, and `zulvox build --require-tsc` to resolve all reported errors before exporting.
 - `export-pak-corrupted`: Embedded or sidecar `.zpak` archive failed SHA-256 integrity verification. Fix: Re-export the standalone build with `zulvox export` so the `.zpak` payload and footer checksum match.
+- `asset-gen-disabled`: External asset-generation hook invoked while hooks or external commands are disabled in `.zulvox/asset-gen.json`. Fix: Enable `enabled` and `allowExternalCommands` in `.zulvox/asset-gen.json` for trusted providers, or use the safe built-in `procgen-local` fallback.
 
 ### Warning (8)
 

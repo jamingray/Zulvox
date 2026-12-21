@@ -11,7 +11,8 @@ use tokio::sync::Mutex;
 use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
 use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    PresentMode, ProjectManifest, ProjectTemplate, SaveSlotDocument, SceneSpace,
+    AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, PresentMode, ProjectManifest,
+    ProjectTemplate, SaveSlotDocument, SceneSpace, build_contract_freeze_snapshot,
     default_input_map_2d, default_input_map_3d, generate_template, list_shader_templates,
     parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
@@ -159,6 +160,65 @@ enum Commands {
     ExportVerify(Box<ExportVerifyArgs>),
     /// Run standalone export and verification across the M1-M7 benchmark matrix.
     ExportMatrix(Box<ExportMatrixArgs>),
+    /// Emit or verify the deterministic v1.0.0 canonical contract freeze snapshot.
+    ContractFreeze(Box<ContractFreezeArgs>),
+    /// Inspect configured asset-generation hooks and invoke local or opt-in external generators.
+    Assets {
+        #[command(subcommand)]
+        action: AssetsCommands,
+    },
+}
+
+#[derive(clap::Args)]
+struct ContractFreezeArgs {
+    /// Optional output path for writing canonical pretty JSON + trailing newline.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional existing freeze JSON file to compare against the current contract.
+    #[arg(long)]
+    check: Option<PathBuf>,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum AssetsCommands {
+    /// Show the project's `.zulvox/asset-gen.json` hook configuration (disabled by default).
+    Hooks {
+        project: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate an asset via built-in `procgen-local` or an opted-in external provider.
+    Generate(Box<AssetsGenerateArgs>),
+}
+
+#[derive(clap::Args)]
+struct AssetsGenerateArgs {
+    /// Project directory containing `zulvox.project.json`.
+    project: PathBuf,
+    /// Asset kind (`mesh`, `texture`, `audio`, or `shader`).
+    #[arg(long)]
+    kind: String,
+    /// Prompt describing the desired asset.
+    #[arg(long)]
+    prompt: String,
+    /// Project-relative output path (cannot escape project or write inside `.zulvox/` or `.git/`).
+    #[arg(long)]
+    out: String,
+    /// Optional provider ID (defaults to built-in `procgen-local`).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Optional style/preset/template hint.
+    #[arg(long)]
+    style: Option<String>,
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -796,6 +856,13 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
         Commands::Export(args) => cmd_export(*args).map(DispatchOutcome::Exit),
         Commands::ExportVerify(args) => cmd_export_verify(*args).map(DispatchOutcome::Exit),
         Commands::ExportMatrix(args) => cmd_export_matrix(*args).map(DispatchOutcome::Exit),
+        Commands::ContractFreeze(args) => cmd_contract_freeze(*args).map(DispatchOutcome::Exit),
+        Commands::Assets { action } => match action {
+            AssetsCommands::Hooks { project, json } => {
+                cmd_assets_hooks(&project, json).map(DispatchOutcome::Exit)
+            }
+            AssetsCommands::Generate(args) => cmd_assets_generate(*args).map(DispatchOutcome::Exit),
+        },
     }
 }
 
@@ -2524,5 +2591,327 @@ fn cmd_export_matrix(args: ExportMatrixArgs) -> Result<ExitCode, String> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))
+    }
+}
+
+fn resolve_project_dir(path: &Path) -> PathBuf {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "zulvox.project.json")
+    {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn parse_asset_gen_kind(raw: &str) -> Result<AssetGenKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mesh" => Ok(AssetGenKind::Mesh),
+        "texture" => Ok(AssetGenKind::Texture),
+        "audio" => Ok(AssetGenKind::Audio),
+        "shader" => Ok(AssetGenKind::Shader),
+        other => Err(format!(
+            "unknown asset kind '{other}'; expected one of: mesh, texture, audio, shader"
+        )),
+    }
+}
+
+fn contract_freeze_diffs(
+    expected: &ContractFreezeSnapshot,
+    actual: &ContractFreezeSnapshot,
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if expected.contract_version != actual.contract_version {
+        diffs.push(format!(
+            "contractVersion: expected '{}', found '{}'",
+            expected.contract_version, actual.contract_version
+        ));
+    }
+    if expected.schema_version != actual.schema_version {
+        diffs.push(format!(
+            "schemaVersion: expected {}, found {}",
+            expected.schema_version, actual.schema_version
+        ));
+    }
+    if expected.query_api_version != actual.query_api_version {
+        diffs.push(format!(
+            "queryApiVersion: expected '{}', found '{}'",
+            expected.query_api_version, actual.query_api_version
+        ));
+    }
+    if expected.mcp_protocol_version != actual.mcp_protocol_version {
+        diffs.push(format!(
+            "mcpProtocolVersion: expected '{}', found '{}'",
+            expected.mcp_protocol_version, actual.mcp_protocol_version
+        ));
+    }
+    if expected.builtin_assets != actual.builtin_assets {
+        diffs.push(format!(
+            "builtinAssets: expected {} entries, found {} entries",
+            expected.builtin_assets.len(),
+            actual.builtin_assets.len()
+        ));
+    }
+    if expected.component_kinds != actual.component_kinds {
+        diffs.push(format!(
+            "componentKinds: expected {} entries, found {} entries",
+            expected.component_kinds.len(),
+            actual.component_kinds.len()
+        ));
+    }
+    if expected.rule_codes != actual.rule_codes {
+        diffs.push(format!(
+            "ruleCodes: expected {} entries, found {} entries",
+            expected.rule_codes.len(),
+            actual.rule_codes.len()
+        ));
+    }
+    if expected.schemas != actual.schemas {
+        let mut changed = Vec::new();
+        for (name, exp_val) in &expected.schemas {
+            match actual.schemas.get(name) {
+                Some(act_val) if act_val == exp_val => {}
+                Some(_) => changed.push(format!("{name} (modified)")),
+                None => changed.push(format!("{name} (missing)")),
+            }
+        }
+        for name in actual.schemas.keys() {
+            if !expected.schemas.contains_key(name) {
+                changed.push(format!("{name} (extra)"));
+            }
+        }
+        diffs.push(format!("schemas: {}", changed.join(", ")));
+    }
+    if expected.contract_sha256 != actual.contract_sha256 {
+        diffs.push(format!(
+            "contractSha256: expected '{}', found '{}'",
+            expected.contract_sha256, actual.contract_sha256
+        ));
+    }
+    diffs
+}
+
+fn cmd_contract_freeze(args: ContractFreezeArgs) -> Result<ExitCode, String> {
+    let snapshot = build_contract_freeze_snapshot();
+    let canonical_json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| format!("failed to serialize contract freeze snapshot: {e}"))?;
+    let expected_text = format!("{canonical_json}\n");
+
+    if let Some(ref out_path) = args.out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create output directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        fs::write(out_path, expected_text.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write contract freeze snapshot {}: {e}",
+                out_path.display()
+            )
+        })?;
+    }
+
+    if let Some(ref check_path) = args.check {
+        let raw = fs::read_to_string(check_path).map_err(|e| {
+            format!(
+                "failed to read contract freeze file {}: {e}",
+                check_path.display()
+            )
+        })?;
+        let existing: ContractFreezeSnapshot = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid contract freeze JSON at {}: {e}",
+                check_path.display()
+            )
+        })?;
+        // Round-trip `expected_text` once so `contract_freeze_diffs` does not report a spurious
+        // 1-ULP float diff when `serde_json` parses `f32 as f64` schema defaults without
+        // `float_roundtrip`. Exact canonical equality is checked against `expected_text`.
+        let expected_roundtrip: ContractFreezeSnapshot = serde_json::from_str(&expected_text)
+            .map_err(|e| format!("failed to round-trip expected contract freeze JSON: {e}"))?;
+        let normalized_raw = raw.replace("\r\n", "\n");
+        let matches =
+            normalized_raw == expected_text && existing.contract_sha256 == snapshot.contract_sha256;
+        let diffs = if matches {
+            Vec::new()
+        } else {
+            let mut d = contract_freeze_diffs(&expected_roundtrip, &existing);
+            if d.is_empty() {
+                d.push("canonical JSON content differs from current contract".to_string());
+            }
+            d
+        };
+
+        if args.json {
+            let out = serde_json::json!({
+                "ok": matches,
+                "path": check_path.to_string_lossy(),
+                "contractSha256": snapshot.contract_sha256,
+                "fileSha256": existing.contract_sha256,
+                "diffs": diffs,
+            });
+            let text = serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("failed to serialize contract freeze check: {e}"))?;
+            println!("{text}");
+        } else if matches {
+            println!(
+                "CONTRACT FREEZE OK: {} (version={}, schema={}, sha256={})",
+                check_path.display(),
+                snapshot.contract_version,
+                snapshot.schema_version,
+                snapshot.contract_sha256
+            );
+        } else {
+            println!(
+                "CONTRACT FREEZE MISMATCH: {} (expected sha256={}, found sha256={})",
+                check_path.display(),
+                snapshot.contract_sha256,
+                existing.contract_sha256
+            );
+            for diff in &diffs {
+                println!("  - {diff}");
+            }
+        }
+        return if matches {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::from(1))
+        };
+    }
+
+    if args.json {
+        println!("{canonical_json}");
+    } else if let Some(ref out_path) = args.out {
+        println!(
+            "CONTRACT FREEZE WROTE: {} (version={}, schema={}, assets={}, components={}, rules={}, schemas={}, sha256={})",
+            out_path.display(),
+            snapshot.contract_version,
+            snapshot.schema_version,
+            snapshot.builtin_assets.len(),
+            snapshot.component_kinds.len(),
+            snapshot.rule_codes.len(),
+            snapshot.schemas.len(),
+            snapshot.contract_sha256
+        );
+    } else {
+        println!(
+            "CONTRACT FREEZE: version={} schema={} query={} mcp={} assets={} components={} rules={} schemas={} sha256={}",
+            snapshot.contract_version,
+            snapshot.schema_version,
+            snapshot.query_api_version,
+            snapshot.mcp_protocol_version,
+            snapshot.builtin_assets.len(),
+            snapshot.component_kinds.len(),
+            snapshot.rule_codes.len(),
+            snapshot.schemas.len(),
+            snapshot.contract_sha256
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_assets_hooks(project: &Path, json: bool) -> Result<ExitCode, String> {
+    let project_dir = resolve_project_dir(project);
+    let ws = Workspace::open(&project_dir)
+        .map_err(|e| format!("failed to open project {}: {e}", project_dir.display()))?;
+    let cfg = ws
+        .read_asset_gen_config()
+        .map_err(|e| format!("failed to read asset-gen config: {e}"))?;
+    if json {
+        let text = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("failed to serialize asset-gen config: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "ASSET HOOKS: project={} schema={} enabled={} allowExternalCommands={} providers={}",
+            project_dir.display(),
+            cfg.schema_version,
+            cfg.enabled,
+            cfg.allow_external_commands,
+            cfg.providers.len()
+        );
+        for p in &cfg.providers {
+            let kinds: Vec<&str> = p
+                .kinds
+                .iter()
+                .map(|k| match k {
+                    AssetGenKind::Mesh => "mesh",
+                    AssetGenKind::Texture => "texture",
+                    AssetGenKind::Audio => "audio",
+                    AssetGenKind::Shader => "shader",
+                })
+                .collect();
+            println!(
+                "  - {} (enabled={}, kinds=[{}], timeoutS={}, cmd={})",
+                p.id,
+                p.enabled,
+                kinds.join(","),
+                p.timeout_s,
+                p.command
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_assets_generate(args: AssetsGenerateArgs) -> Result<ExitCode, String> {
+    let project_dir = resolve_project_dir(&args.project);
+    let kind = parse_asset_gen_kind(&args.kind)?;
+    let mut ws = Workspace::open(&project_dir)
+        .map_err(|e| format!("failed to open project {}: {e}", project_dir.display()))?;
+    let req = AssetGenRequest {
+        kind,
+        prompt: args.prompt,
+        out_path: args.out,
+        seed: args.seed,
+        style: args.style,
+        params: BTreeMap::new(),
+    };
+    match ws.run_asset_gen_hook(&req, args.provider.as_deref(), "cli") {
+        Ok(res) => {
+            if args.json {
+                let text = serde_json::to_string_pretty(&res)
+                    .map_err(|e| format!("failed to serialize asset-gen result: {e}"))?;
+                println!("{text}");
+            } else {
+                println!(
+                    "ASSET GEN OK: provider={} kind={} out={} bytes={} sha256={} — {}",
+                    res.provider,
+                    args.kind.to_ascii_lowercase(),
+                    res.out_path,
+                    res.bytes,
+                    res.sha256.as_deref().unwrap_or(""),
+                    res.notes
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if args.json {
+                let val = serde_json::json!({
+                    "ok": false,
+                    "provider": args.provider.as_deref().unwrap_or(zulvox_contract::DEFAULT_PROCGEN_PROVIDER_ID),
+                    "kind": args.kind.to_ascii_lowercase(),
+                    "outPath": req.out_path,
+                    "error": err.to_string(),
+                });
+                let text = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("failed to serialize asset-gen error: {e}"))?;
+                println!("{text}");
+            } else {
+                eprintln!("ASSET GEN FAIL: {err}");
+            }
+            Ok(ExitCode::from(1))
+        }
     }
 }

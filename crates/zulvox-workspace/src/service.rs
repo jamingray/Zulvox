@@ -330,6 +330,15 @@ fn workspace_error_response(err: WorkspaceError) -> Response {
         WorkspaceError::UnknownTemplate(msg) => {
             json_error(StatusCode::BAD_REQUEST, "unknown_template", msg)
         }
+        WorkspaceError::AssetGenDisabled(msg) => {
+            json_error(StatusCode::FORBIDDEN, "asset_gen_disabled", msg)
+        }
+        WorkspaceError::AssetGenProviderMissing(msg) => {
+            json_error(StatusCode::NOT_FOUND, "asset_gen_provider_missing", msg)
+        }
+        WorkspaceError::AssetGenFailed(msg) => {
+            json_error(StatusCode::BAD_GATEWAY, "asset_gen_failed", msg)
+        }
         WorkspaceError::Patch(e) => {
             json_error(StatusCode::BAD_REQUEST, "patch_error", e.to_string())
         }

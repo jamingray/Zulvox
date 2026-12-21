@@ -6069,6 +6069,8 @@ dependencies = [
 name = "zulvox-mcp"
 version = "1.0.0"
 dependencies = [
+ "axum",
+ "clap",
  "reqwest",
  "rmcp",
  "serde",
@@ -6336,8 +6338,10 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zulvox-audio",
  "zulvox-contract",
  "zulvox-critic",
+ "zulvox-procgen",
 ]
 
 [[package]]

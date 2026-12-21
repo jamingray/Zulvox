@@ -8,6 +8,8 @@ description = "Revisioned project store, atomic edits, JSONL activity journal, r
 [dependencies]
 zulvox-contract.workspace = true
 zulvox-critic.workspace = true
+zulvox-procgen.workspace = true
+zulvox-audio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

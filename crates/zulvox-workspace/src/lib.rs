@@ -4,6 +4,7 @@
 //! append-only JSONL activity journal, one-click `revert` (as a new revision),
 //! and persistent cross-session agent `notes`.
 
+pub mod asset_gen;
 pub mod client;
 pub mod persistence;
 pub mod prefab;
@@ -78,6 +79,12 @@ pub enum WorkspaceError {
     InvalidLocale(String),
     #[error("unknown template: {0}")]
     UnknownTemplate(String),
+    #[error("asset generation disabled: {0}")]
+    AssetGenDisabled(String),
+    #[error("asset generation provider missing: {0}")]
+    AssetGenProviderMissing(String),
+    #[error("asset generation failed: {0}")]
+    AssetGenFailed(String),
     #[error("scene patch failed validation")]
     ValidationRefused(ValidationReport),
     #[error("refusing to bind non-loopback address {0}; workspace service is loopback-only")]

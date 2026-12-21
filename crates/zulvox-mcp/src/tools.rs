@@ -21,6 +21,7 @@ pub const TOOLSET_SHADER: &str = "shader";
 pub const TOOLSET_PREFAB: &str = "prefab";
 pub const TOOLSET_PERSISTENCE: &str = "persistence";
 pub const TOOLSET_EXPORT: &str = "export";
+pub const TOOLSET_ASSET_GEN: &str = "asset_gen";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -56,6 +57,9 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "save.list" | "save.read" | "save.write" | "settings.read" | "settings.write"
         | "strings.audit" | "strings.set" => Some(TOOLSET_PERSISTENCE),
         "export.targets" | "export.build" | "export.verify" => Some(TOOLSET_EXPORT),
+        "assets.hooks_status" | "assets.hooks_configure" | "assets.generate" => {
+            Some(TOOLSET_ASSET_GEN)
+        }
         _ => None,
     }
 }
@@ -382,7 +386,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, `asset_gen`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -408,7 +412,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                                 "shader",
                                 "prefab",
                                 "persistence",
-                                "export"
+                                "export",
+                                "asset_gen"
                             ]
                         }
                     }
@@ -1058,6 +1063,63 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                 "required": ["path"],
                 "properties": {
                     "path": { "type": "string", "description": "Path to exported executable, `.zpak`, or Web bundle directory." }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_ASSET_GEN) {
+        tools.push(tool(
+            "assets.hooks_status",
+            "Return the active project's `.zulvox/asset-gen.json` configuration (or disabled default) and built-in `procgen-local` provider metadata.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "assets.hooks_configure",
+            "Configure opt-in asset generation hooks in `.zulvox/asset-gen.json` (disabled by default for safety).",
+            json!({
+                "type": "object",
+                "required": ["enabled", "allowExternalCommands"],
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "allowExternalCommands": { "type": "boolean" },
+                    "providers": {
+                        "type": "array",
+                        "description": "Optional list of external AssetGenProviderConfig entries; omits to preserve existing providers.",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "kinds", "command"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "kinds": {
+                                    "type": "array",
+                                    "items": { "type": "string", "enum": ["mesh", "texture", "audio", "shader"] }
+                                },
+                                "command": { "type": "string" },
+                                "args": { "type": "array", "items": { "type": "string" } },
+                                "timeoutS": { "type": "integer", "minimum": 1, "maximum": 300, "default": 60 },
+                                "enabled": { "type": "boolean", "default": false },
+                                "description": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "assets.generate",
+            "Generate a mesh, texture, audio, or shader asset via deterministic `procgen-local` (default) or an explicitly enabled external hook provider.",
+            json!({
+                "type": "object",
+                "required": ["kind", "prompt", "outPath"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["mesh", "texture", "audio", "shader"] },
+                    "prompt": { "type": "string" },
+                    "outPath": { "type": "string", "description": "Project-relative output path (no '..' or '.zulvox/')." },
+                    "provider": { "type": "string", "description": "Optional provider ID; defaults to 'procgen-local'." },
+                    "style": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 },
+                    "params": { "type": "object" }
                 }
             }),
         ));
