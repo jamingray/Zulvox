@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.beacon": "Reach the Coastal Sanctuary Beacon",
+    "hud.title": "HD Coastal Sanctuary 3D",
+    "hud.objective": "Deferred 64-Light, Virtual Geo, RT GI, Clouds & Ocean",
+    "hud.controls": "WASD Move | Space Jump"
+  }
+}

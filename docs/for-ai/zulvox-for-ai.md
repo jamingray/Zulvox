@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v1.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v1.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -148,6 +148,17 @@ Zulvox `v1.3.0` extends `schemaVersion: 1` additively (100% backwards-compatible
 - **`environment.postFx.dof` (`DofConfig`):** Optional bokeh Depth of Field pass: `enabled` (default `true`), `focusDistance` (`> 0.0`, default `10.0`), `focusRange` (`> 0.0`, default `4.0`), `maxBlur` (`0.0..=16.0`, default `4.5`), `bokehSamples` (`8..=32`, default `16`). Invalid values emit `postfx-config-invalid`.
 - **`environment.postFx.motionBlur` (`MotionBlurConfig`):** Optional velocity-based Motion Blur pass: `enabled` (default `true`), `intensity` (`0.0..=2.0`, default `0.5`), `samples` (`4..=16`, default `8`), `maxVelocity` (`> 0.0 && <= 0.25`, default `0.06`). Invalid values emit `postfx-config-invalid`.
 - **Custom WGSL shader wrapper v1.3.0:** `FrameUniforms` remains 768 bytes and `DrawUniform` remains 272 bytes; `ShadowUniforms` extends to 832 bytes by appending `ibl_params: vec4<f32>` at bytes `816..832` (`x = ibl_intensity`, `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`). `@group(3)` extends to 7 bindings (`t_shadow_array`, `s_shadow`, `shadow_u`, `t_ibl_irradiance`, `t_ibl_prefilter`, `t_brdf_lut`, `s_ibl`) with `rotate_ibl_dir` and `fresnel_schlick_roughness` split-sum sampling when `shadow_u.ibl_params.x > 0.0`.
+
+## v1.4.0 HD Renderer Tier (Deferred, Virtual Geometry, RT-GI, Clouds & Ocean)
+
+Zulvox `v1.4.0` extends `schemaVersion: 1` additively (100% backwards-compatible with `v1.0.0`–`v1.3.0` scenes) while keeping `FrameUniforms` (768 B), `DrawUniform` (272 B), `ShadowUniforms` (832 B), and `@group(0)`..`@group(3)` unchanged:
+
+- **Render profile (`manifest.render.profile`):** Supports `"standard"` (default forward renderer) and `"hd"` (HD renderer tier enabling deferred G-buffer, virtual geometry, ray-traced/voxel GI, volumetric clouds, and ocean passes).
+- **`environment.deferred` (`DeferredConfig`):** Optional deferred G-buffer lighting configuration: `enabled` (default `true`), `maxLights` (`8..=64`, default `64`). Invalid values emit `hd-render-config-invalid`.
+- **`environment.virtualGeometry` (`VirtualGeometryConfig`):** Optional clustered virtual geometry LOD/culling configuration: `enabled` (default `true`), `clusterSize` (`16..=256`, default `64`), `lodBias` (`-4.0..=4.0`, default `0.0`), `errorThresholdPx` (`0.25..=16.0`, default `1.5`), `frustumCull` (default `true`). Invalid values emit `hd-render-config-invalid`.
+- **`environment.gi` (`RtGiConfig`):** Optional ray-traced/voxel global illumination configuration: `enabled` (default `true`), `intensity` (`0.0..=4.0`, default `1.0`), `maxDistance` (`1.0..=64.0`, default `20.0`), `raysPerPixel` (`1..=16`, default `4`), `bounces` (`1..=4`, default `2`), `voxelResolution` (power-of-two `16..=64`, default `32`). Invalid values emit `hd-render-config-invalid`.
+- **`environment.clouds` (`VolumetricCloudsConfig`):** Optional raymarched volumetric clouds configuration: `enabled` (default `true`), `coverage` (`0.0..=1.0`, default `0.52`), `density` (`0.0..=4.0`, default `0.85`), `altitude` (`10.0..=2000.0`, default `120.0`), `thickness` (`5.0..=1000.0`, default `65.0`), `windSpeed` (`-100.0..=100.0`, default `4.0`), `windDir` (finite non-zero `[x, z]`, default `[1.0, 0.35]`), `steps` (`8..=64`, default `32`), `sunScattering` (`0.0..=2.0`, default `0.75`). Invalid values emit `hd-render-config-invalid`.
+- **`environment.ocean` (`OceanConfig`):** Optional Gerstner/FFT ocean surface configuration: `enabled` (default `true`), `waterLevel` (finite, default `0.0`), `extent` (`10.0..=2000.0`, default `240.0`), `waveAmplitude` (`0.0..=8.0`, default `0.42`), `waveFrequency` (`0.02..=4.0`, default `0.22`), `choppiness` (`0.0..=1.5`, default `0.65`), `windSpeed` (`0.0..=20.0`, default `1.2`), `deepColor` (valid hex, default `"#062844"`), `shallowColor` (valid hex, default `"#188996"`), `foamStrength` (`0.0..=2.0`, default `0.75`), `absorption` (`0.01..=4.0`, default `0.38`). Invalid values emit `hd-render-config-invalid`.
 
 ## Scene Components
 
@@ -459,7 +470,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (51)
+### Error (52)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -512,6 +523,7 @@ Example:
 - `postfx-config-invalid`: An `environment.postFx` configuration (or nested `bloom` settings) contains non-finite or out-of-range values. Fix: Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.
 - `pbr-material-invalid`: A `mesh` component specifies invalid PBR scalar or color fields (`metallic`, `roughness`, `normalScale`, `emissive`, or `emissiveStrength`). Fix: Use finite `metallic` and `roughness` in `0.0..=1.0`, finite `normalScale >= 0.0`, a valid hex `emissive` color, and finite `emissiveStrength >= 0.0`.
 - `ibl-config-invalid`: An `environment.ibl` configuration contains non-finite or out-of-range values, or uses `preset: "equirect"` without a non-empty `environmentMap`. Fix: Use finite `intensity >= 0.0`, finite `rotationDeg`, a power-of-two `resolution` in `32..=512`, and provide a non-empty `environmentMap` asset key when `preset` is `"equirect"`.
+- `hd-render-config-invalid`: An HD renderer configuration under `environment` (`deferred`, `virtualGeometry`, `gi`, `clouds`, or `ocean`) contains non-finite, malformed, or out-of-range values. Fix: Use valid bounds: `deferred.maxLights` in `8..=64`; `virtualGeometry.clusterSize` in `16..=256`, `lodBias` in `-4.0..=4.0`, `errorThresholdPx` in `0.25..=16.0`; `gi.intensity` in `0.0..=4.0`, `maxDistance` in `1.0..=64.0`, `raysPerPixel` in `1..=16`, `bounces` in `1..=4`, power-of-two `voxelResolution` in `16..=64`; `clouds.coverage` in `0.0..=1.0`, `density` in `0.0..=4.0`, `altitude` in `10.0..=2000.0`, `thickness` in `5.0..=1000.0`, `windSpeed` in `-100.0..=100.0`, finite non-zero `windDir`, `steps` in `8..=64`, `sunScattering` in `0.0..=2.0`; finite `ocean.waterLevel`, `extent` in `10.0..=2000.0`, `waveAmplitude` in `0.0..=8.0`, `waveFrequency` in `0.02..=4.0`, `choppiness` in `0.0..=1.5`, `windSpeed` in `0.0..=20.0`, valid hex `deepColor`/`shallowColor`, `foamStrength` in `0.0..=2.0`, `absorption` in `0.01..=4.0`.
 
 ### Warning (8)
 

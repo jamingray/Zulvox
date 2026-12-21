@@ -824,11 +824,12 @@ pub struct PostFxTargets {
     height: u32,
     bloom_w: u32,
     bloom_h: u32,
-    _hdr_color: wgpu::Texture,
+    pub generation: u64,
+    pub hdr_color: wgpu::Texture,
     pub hdr_color_view: wgpu::TextureView,
     _g_normal_rough: wgpu::Texture,
     pub g_normal_rough_view: wgpu::TextureView,
-    _hdr_depth: wgpu::Texture,
+    pub hdr_depth: wgpu::Texture,
     pub hdr_depth_view: wgpu::TextureView,
     _ssao_raw: wgpu::Texture,
     ssao_raw_view: wgpu::TextureView,
@@ -876,6 +877,7 @@ impl PostFxTargets {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
+        generation: u64,
     ) -> Self {
         let width = width.max(1);
         let height = height.max(1);
@@ -904,12 +906,13 @@ impl PostFxTargets {
 
         let hdr_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let copyable_hdr_usage = hdr_usage | wgpu::TextureUsages::COPY_SRC;
         let hdr_color = make_tex(
             "zulvox-hdr-color",
             width,
             height,
             HDR_COLOR_FORMAT,
-            hdr_usage,
+            copyable_hdr_usage,
         );
         let g_normal_rough = make_tex(
             "zulvox-g-normal-rough",
@@ -923,7 +926,7 @@ impl PostFxTargets {
             width,
             height,
             HDR_DEPTH_FORMAT,
-            hdr_usage,
+            copyable_hdr_usage,
         );
         let ssao_raw = make_tex(
             "zulvox-ssao-raw",
@@ -1118,11 +1121,12 @@ impl PostFxTargets {
             height,
             bloom_w,
             bloom_h,
-            _hdr_color: hdr_color,
+            generation,
+            hdr_color,
             hdr_color_view,
             _g_normal_rough: g_normal_rough,
             g_normal_rough_view,
-            _hdr_depth: hdr_depth,
+            hdr_depth,
             hdr_depth_view,
             _ssao_raw: ssao_raw,
             ssao_raw_view,
@@ -1185,6 +1189,7 @@ pub struct PostFxPass {
     composite_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     cinematic_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     targets: Option<PostFxTargets>,
+    next_gen: u64,
 }
 
 impl PostFxPass {
@@ -1455,6 +1460,7 @@ impl PostFxPass {
             composite_pipelines: HashMap::new(),
             cinematic_pipelines: HashMap::new(),
             targets: None,
+            next_gen: 1,
         }
     }
 
@@ -1466,6 +1472,8 @@ impl PostFxPass {
             .as_ref()
             .is_some_and(|t| t.width == w && t.height == h);
         if !matches {
+            let gen_id = self.next_gen;
+            self.next_gen += 1;
             self.targets = Some(PostFxTargets::new(
                 device,
                 &self.single_bgl,
@@ -1478,6 +1486,7 @@ impl PostFxPass {
                 &self.sampler,
                 w,
                 h,
+                gen_id,
             ));
         }
     }

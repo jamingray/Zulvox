@@ -11,8 +11,9 @@ use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
-    AssetKind, BUILTIN_ASSETS, Component, IblConfig, LightKind, PostFxConfig, SceneSpace,
-    ShadowConfig, compose_custom_pbr_wgsl, pack_shader_params,
+    AssetKind, BUILTIN_ASSETS, Component, IblConfig, LightKind, OceanConfig, PostFxConfig,
+    RtGiConfig, SceneSpace, ShadowConfig, VirtualGeometryConfig, VolumetricCloudsConfig,
+    compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -23,12 +24,16 @@ use zulvox_sim::World;
 use crate::camera::{
     ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera,
 };
+use crate::clouds::VolumetricCloudsPass;
+use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
+use crate::ocean::OceanPass;
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
+use crate::rtgi::{RtGiPass, VoxelMeshInput};
 use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
 use crate::shadow::{
     SHADOW_LAYER_COUNT, SHADOW_LAYER_CSM_START, SHADOW_LAYER_POINT_START, SHADOW_LAYER_SPOT_START,
@@ -36,6 +41,10 @@ use crate::shadow::{
     compute_point_face_view_projs, compute_spot_view_proj,
 };
 use crate::ui_pass::UiPass;
+use crate::virtual_geo::{
+    ClusterRange, VirtualGeoStats, VirtualMesh, build_virtual_mesh, extract_frustum_planes,
+    select_visible_clusters,
+};
 
 const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -59,11 +68,11 @@ pub enum RenderError {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct GpuLight {
-    pos_kind: [f32; 4],
-    dir_range: [f32; 4],
-    color_intensity: [f32; 4],
-    spot_pad: [f32; 4],
+pub(crate) struct GpuLight {
+    pub pos_kind: [f32; 4],
+    pub dir_range: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub spot_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -100,6 +109,8 @@ const _: () = assert!(std::mem::size_of::<DrawUniform>() == 272);
 
 struct FrameSetup {
     uniforms: FrameUniforms,
+    all_lights: Vec<GpuLight>,
+    shadow_light_idx: u32,
     shadow_uniforms: ShadowUniforms,
     shadow_slices: [ShadowPassSlice; SHADOW_LAYER_COUNT as usize],
     shadow_active_layers: [bool; SHADOW_LAYER_COUNT as usize],
@@ -107,19 +118,38 @@ struct FrameSetup {
     shadow_cfg: ShadowConfig,
     postfx_active: bool,
     postfx_cfg: PostFxConfig,
+    deferred_active: bool,
+    vg_cfg: Option<VirtualGeometryConfig>,
+    gi_cfg: Option<RtGiConfig>,
+    clouds_cfg: Option<VolumetricCloudsConfig>,
+    ocean_cfg: Option<OceanConfig>,
     ibl_cfg: Option<IblConfig>,
     draw_skybox: bool,
     sky_color: [f32; 3],
     sun_dir_to_sun: Vec3,
+    sun_color_intensity: [f32; 4],
+    time_s: f32,
     fog_color_density: [f32; 4],
     view_proj: Mat4,
     camera_pos: [f32; 3],
+    camera_fwd: Vec3,
+    fov_rad: f32,
+}
+
+struct VirtualMeshGpu {
+    mesh: VirtualMesh,
+    ib: wgpu::Buffer,
 }
 
 struct GpuMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     index_count: u32,
+    cpu_positions: Vec<[f32; 3]>,
+    cpu_normals: Vec<[f32; 3]>,
+    cpu_colors: Vec<[f32; 4]>,
+    cpu_indices: Vec<u32>,
+    virtual_mesh: Option<VirtualMeshGpu>,
     base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
@@ -138,6 +168,7 @@ struct GpuSkinnedMesh {
     ib: wgpu::Buffer,
     vertex_count: usize,
     index_count: u32,
+    indices: Vec<u32>,
     scratch_verts: Vec<Vertex3D>,
 }
 
@@ -197,6 +228,7 @@ struct DrawItem {
     material_key: MaterialKey,
     custom_shader_key: Option<String>,
     is_alpha_2d: bool,
+    is_unlit_2d: bool,
     cast_shadow: bool,
     sort_key: (i32, i32, String),
 }
@@ -248,7 +280,12 @@ pub struct WgpuRenderer {
     group3_cache: Option<((u64, u64), wgpu::BindGroup)>,
     prev_view_proj: Option<Mat4>,
     postfx: PostFxPass,
+    deferred: DeferredPass,
+    rtgi: RtGiPass,
+    clouds: VolumetricCloudsPass,
+    ocean: OceanPass,
     ui_pass: UiPass,
+    pub last_virtual_geo_stats: VirtualGeoStats,
     pub hovered_ui: Option<String>,
     pub pressed_ui: Option<String>,
 }
@@ -352,6 +389,17 @@ impl WgpuRenderer {
         let ibl = IblResources::new(&device, &queue);
         let skybox = SkyboxPass::new(&device);
         let postfx = PostFxPass::new(&device);
+        let deferred = DeferredPass::new(
+            &device,
+            &frame_bgl,
+            &draws_bgl,
+            &tex_bgl,
+            &shadow_resources.shadow_bgl,
+            vertex_layout(),
+        );
+        let rtgi = RtGiPass::new(&device, &queue);
+        let clouds = VolumetricCloudsPass::new(&device);
+        let ocean = OceanPass::new(&device, &shadow_resources.shadow_bgl);
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pbr-layout"),
@@ -495,7 +543,12 @@ impl WgpuRenderer {
             group3_cache: None,
             prev_view_proj: None,
             postfx,
+            deferred,
+            rtgi,
+            clouds,
+            ocean,
             ui_pass,
+            last_virtual_geo_stats: VirtualGeoStats::default(),
             hovered_ui: None,
             pressed_ui: None,
         };
@@ -978,6 +1031,11 @@ impl WgpuRenderer {
             vb,
             ib,
             index_count: cpu.indices.len() as u32,
+            cpu_positions: cpu.vertices.iter().map(|v| v.pos).collect(),
+            cpu_normals: cpu.vertices.iter().map(|v| v.normal).collect(),
+            cpu_colors: cpu.vertices.iter().map(|v| v.color).collect(),
+            cpu_indices: cpu.indices.clone(),
+            virtual_mesh: None,
             base_color: cpu.base_color,
             metallic: cpu.metallic,
             roughness: cpu.roughness,
@@ -1092,6 +1150,7 @@ impl WgpuRenderer {
                     ib,
                     vertex_count: verts.len(),
                     index_count: asset.indices.len() as u32,
+                    indices: asset.indices.clone(),
                     scratch_verts: verts,
                 },
             );
@@ -1185,6 +1244,38 @@ impl WgpuRenderer {
         let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
         let shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
         let postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
+        let deferred_cfg = if is_3d {
+            env.and_then(|e| e.deferred.as_ref()).filter(|c| c.enabled)
+        } else {
+            None
+        };
+        let deferred_active = deferred_cfg.is_some();
+        let max_lights_limit = deferred_cfg
+            .map(|c| c.max_lights.clamp(1, MAX_DEFERRED_LIGHTS as u32) as usize)
+            .unwrap_or(MAX_LIGHTS);
+        let vg_cfg = if is_3d {
+            env.and_then(|e| e.virtual_geometry.clone())
+                .filter(|c| c.enabled)
+        } else {
+            None
+        };
+        let gi_cfg = if is_3d {
+            env.and_then(|e| e.gi.clone()).filter(|c| c.enabled)
+        } else {
+            None
+        };
+        let clouds_cfg = if is_3d {
+            env.and_then(|e| e.clouds.clone()).filter(|c| c.enabled)
+        } else {
+            None
+        };
+        let ocean_cfg = if is_3d {
+            env.and_then(|e| e.ocean.clone()).filter(|c| c.enabled)
+        } else {
+            None
+        };
+        let hd_any_active =
+            deferred_active || gi_cfg.is_some() || clouds_cfg.is_some() || ocean_cfg.is_some();
         let shadows_allowed = is_3d
             && env
                 .and_then(|e| e.shadows.as_ref())
@@ -1194,20 +1285,22 @@ impl WgpuRenderer {
             env.and_then(|e| e.post_fx.as_ref())
                 .map(|p| p.enabled)
                 .unwrap_or(true)
+                || hd_any_active
         } else {
             env.and_then(|e| e.post_fx.as_ref())
                 .is_some_and(|p| p.enabled)
         };
 
         let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
-        let mut first_dir_light: Option<Vec3> = None;
+        let mut first_dir_light: Option<(Vec3, [f32; 4])> = None;
+        let mut all_lights: Vec<GpuLight> = Vec::with_capacity(max_lights_limit.min(16));
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         let mut light_count = 0usize;
         let mut dir_shadow: Option<(usize, Vec3)> = None;
         let mut spot_candidates: Vec<(usize, Vec3, Vec3, f32, f32, f32)> = Vec::new();
         let mut point_candidate: Option<(usize, Vec3, f32, f32)> = None;
         for ent in world.entities.values() {
-            if !ent.alive || light_count >= MAX_LIGHTS {
+            if !ent.alive || light_count >= max_lights_limit {
                 continue;
             }
             if let Some(Component::Light(l)) = ent.components.get("light") {
@@ -1247,7 +1340,7 @@ impl WgpuRenderer {
                     LightKind::Point => Vec3::NEG_Y,
                 };
                 if l.kind == LightKind::Directional && first_dir_light.is_none() {
-                    first_dir_light = Some(dir);
+                    first_dir_light = Some((dir, [col[0], col[1], col[2], l.intensity]));
                 }
                 let pos = Vec3::from_array(ent.transform.position);
                 let range = l.range.unwrap_or(25.0).max(1.0);
@@ -1278,17 +1371,21 @@ impl WgpuRenderer {
                         _ => {}
                     }
                 }
-                lights[light_count] = GpuLight {
+                let gpu_l = GpuLight {
                     pos_kind: [pos.x, pos.y, pos.z, kind_f],
                     dir_range: [dir.x, dir.y, dir.z, range],
                     color_intensity: [col[0], col[1], col[2], l.intensity],
                     spot_pad: [outer_rad.cos(), 0.0, 0.0, 0.0],
                 };
+                if light_count < MAX_LIGHTS {
+                    lights[light_count] = gpu_l;
+                }
+                all_lights.push(gpu_l);
                 light_count += 1;
             }
         }
         if light_count == 0 {
-            lights[0] = GpuLight {
+            let sun = GpuLight {
                 pos_kind: [0.0, 10.0, 0.0, 0.0],
                 dir_range: [
                     default_sun_dir.x,
@@ -1299,8 +1396,11 @@ impl WgpuRenderer {
                 color_intensity: [1.0, 0.96, 0.9, 2.0],
                 spot_pad: [0.0; 4],
             };
+            lights[0] = sun;
+            all_lights.push(sun);
             light_count = 1;
         }
+        let fwd_light_count = light_count.min(MAX_LIGHTS) as u32;
 
         let res = shadow_cfg.resolution.clamp(128, 2048);
         let bias = shadow_cfg.bias.max(0.0);
@@ -1315,9 +1415,12 @@ impl WgpuRenderer {
             .unwrap_or([0.04, 0.06, 0.11, 1.0]);
         let sky_color = [sky_rgba[0], sky_rgba[1], sky_rgba[2]];
         let sun_dir_to_sun = first_dir_light
-            .map(|d| -d)
+            .map(|(d, _)| -d)
             .unwrap_or(Vec3::new(0.45, 0.72, 0.52))
             .normalize_or(Vec3::new(0.45, 0.72, 0.52).normalize());
+        let sun_color_intensity = first_dir_light
+            .map(|(_, c)| c)
+            .unwrap_or([1.0, 0.96, 0.9, 2.0]);
         let ibl_cfg = if is_3d {
             env.and_then(|e| e.ibl.clone())
         } else {
@@ -1395,15 +1498,16 @@ impl WgpuRenderer {
         }
 
         let _ = dir_enabled;
+        let time_s = world.clock.sim_time as f32;
         let uniforms = FrameUniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             camera_pos: [cam.basis.eye[0], cam.basis.eye[1], cam.basis.eye[2], 1.0],
             camera_fwd: [cam.forward.x, cam.forward.y, cam.forward.z, 0.0],
             ambient: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], ambient_i],
             fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
-            light_count_pad: [light_count as u32, 0, 0, 0],
+            light_count_pad: [fwd_light_count, 0, 0, 0],
             time_params: [
-                world.clock.sim_time as f32,
+                time_s,
                 world.clock.fixed_dt as f32,
                 world.clock.tick as f32,
                 0.0,
@@ -1420,6 +1524,8 @@ impl WgpuRenderer {
         };
         FrameSetup {
             uniforms,
+            all_lights,
+            shadow_light_idx: shadow_light_idx as u32,
             shadow_uniforms,
             shadow_slices,
             shadow_active_layers,
@@ -1427,13 +1533,22 @@ impl WgpuRenderer {
             shadow_cfg,
             postfx_active,
             postfx_cfg,
+            deferred_active,
+            vg_cfg,
+            gi_cfg,
+            clouds_cfg,
+            ocean_cfg,
             ibl_cfg,
             draw_skybox,
             sky_color,
             sun_dir_to_sun,
+            sun_color_intensity,
+            time_s,
             fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
             view_proj: cam.view_proj,
             camera_pos: cam.basis.eye,
+            camera_fwd: cam.forward,
+            fov_rad: cam.basis.fov_deg.to_radians(),
         }
     }
 
@@ -1664,6 +1779,7 @@ impl WgpuRenderer {
                             material_key,
                             custom_shader_key,
                             is_alpha_2d: false,
+                            is_unlit_2d: false,
                             cast_shadow: mesh.cast_shadow,
                             sort_key: (0, 0, eid.clone()),
                         });
@@ -1743,6 +1859,7 @@ impl WgpuRenderer {
                                 material_key,
                                 custom_shader_key,
                                 is_alpha_2d: false,
+                                is_unlit_2d: false,
                                 cast_shadow: mesh.cast_shadow,
                                 sort_key: (0, 0, eid.clone()),
                             });
@@ -1821,6 +1938,7 @@ impl WgpuRenderer {
                         material_key: MaterialKey::albedo_only("__white".to_string(), false),
                         custom_shader_key: None,
                         is_alpha_2d: false,
+                        is_unlit_2d: false,
                         cast_shadow: false,
                         sort_key: (-5, 0, eid.clone()),
                     });
@@ -1875,6 +1993,7 @@ impl WgpuRenderer {
                         material_key: MaterialKey::albedo_only(tex_key, true),
                         custom_shader_key: None,
                         is_alpha_2d: false,
+                        is_unlit_2d: true,
                         cast_shadow: false,
                         sort_key: (-10, 0, eid.clone()),
                     });
@@ -1932,6 +2051,7 @@ impl WgpuRenderer {
                     material_key: MaterialKey::albedo_only(tex_key, true),
                     custom_shader_key: None,
                     is_alpha_2d: true,
+                    is_unlit_2d: true,
                     cast_shadow: false,
                     sort_key: (sp.sort_layer, sp.order, eid.clone()),
                 });
@@ -1954,6 +2074,7 @@ impl WgpuRenderer {
                 material_key: MaterialKey::albedo_only("__white".to_string(), false),
                 custom_shader_key: None,
                 is_alpha_2d: true,
+                is_unlit_2d: true,
                 cast_shadow: false,
                 sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
             });
@@ -1988,6 +2109,509 @@ impl WgpuRenderer {
         }
     }
 
+    fn ensure_virtual_meshes(&mut self, items: &[DrawItem], cluster_size: u32) {
+        let clamped = cluster_size.clamp(16, 256);
+        for item in items {
+            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+                continue;
+            }
+            let DrawBuffer::Static(ref mesh_key) = item.buffer else {
+                continue;
+            };
+            let needs_build = self.meshes.get(mesh_key).is_some_and(|gm| {
+                gm.virtual_mesh
+                    .as_ref()
+                    .is_none_or(|vm| vm.mesh.cluster_size != clamped)
+            });
+            if !needs_build {
+                continue;
+            }
+            let cpu = {
+                let gm = &self.meshes[mesh_key];
+                let verts: Vec<Vertex3D> = (0..gm.cpu_positions.len())
+                    .map(|i| Vertex3D {
+                        pos: gm.cpu_positions[i],
+                        normal: gm.cpu_normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                        uv: [0.0, 0.0],
+                        color: gm.cpu_colors.get(i).copied().unwrap_or([1.0; 4]),
+                    })
+                    .collect();
+                CpuMesh::simple(verts, gm.cpu_indices.clone(), gm.base_color, 0.0, 0.5)
+            };
+            let vmesh = build_virtual_mesh(&cpu, clamped);
+            if vmesh.packed_indices.is_empty() {
+                continue;
+            }
+            let ib = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("zulvox-vg-packed-ib"),
+                    contents: bytemuck::cast_slice(&vmesh.packed_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+            if let Some(gm) = self.meshes.get_mut(mesh_key) {
+                gm.virtual_mesh = Some(VirtualMeshGpu { mesh: vmesh, ib });
+            }
+        }
+    }
+
+    fn build_cluster_selections(
+        &mut self,
+        items: &[DrawItem],
+        setup: &FrameSetup,
+        viewport_h: u32,
+    ) -> Option<Vec<Option<Vec<ClusterRange>>>> {
+        let Some(ref vg_cfg) = setup.vg_cfg else {
+            self.last_virtual_geo_stats = VirtualGeoStats::default();
+            return None;
+        };
+        self.ensure_virtual_meshes(items, vg_cfg.cluster_size);
+        let planes = extract_frustum_planes(setup.view_proj);
+        let cam_pos = Vec3::from_array(setup.camera_pos);
+        let vh = viewport_h.max(1) as f32;
+        let mut total_stats = VirtualGeoStats::default();
+        let mut selections = Vec::with_capacity(items.len());
+
+        for item in items {
+            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+                selections.push(None);
+                continue;
+            }
+            let DrawBuffer::Static(ref mesh_key) = item.buffer else {
+                selections.push(None);
+                continue;
+            };
+            let Some(vg) = self
+                .meshes
+                .get(mesh_key)
+                .and_then(|gm| gm.virtual_mesh.as_ref())
+            else {
+                selections.push(None);
+                continue;
+            };
+            let model = Mat4::from_cols_array_2d(&item.uniform.model);
+            let (ranges, stats) = select_visible_clusters(
+                &vg.mesh,
+                model,
+                &planes,
+                cam_pos,
+                vh,
+                setup.fov_rad,
+                vg_cfg,
+            );
+            total_stats.accumulate(&stats);
+            selections.push(Some(ranges));
+        }
+        self.last_virtual_geo_stats = total_stats;
+        Some(selections)
+    }
+
+    fn prepare_hd_resources(
+        &mut self,
+        setup: &FrameSetup,
+        items: &[DrawItem],
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(ref gi_cfg) = setup.gi_cfg {
+            struct SkinnedVoxelScratch {
+                eid: String,
+                positions: Vec<[f32; 3]>,
+                normals: Vec<[f32; 3]>,
+                colors: Vec<[f32; 4]>,
+                model: Mat4,
+                normal_mat: Mat4,
+                base_color: [f32; 4],
+                emissive: [f32; 3],
+                metallic: f32,
+            }
+            let mut skinned_tmp: Vec<SkinnedVoxelScratch> = Vec::new();
+            for item in items {
+                if item.is_alpha_2d || item.is_unlit_2d {
+                    continue;
+                }
+                if let DrawBuffer::Skinned(eid) = &item.buffer
+                    && let Some(sk) = self.skinned_meshes.get(eid)
+                {
+                    skinned_tmp.push(SkinnedVoxelScratch {
+                        eid: eid.clone(),
+                        positions: sk.scratch_verts.iter().map(|v| v.pos).collect(),
+                        normals: sk.scratch_verts.iter().map(|v| v.normal).collect(),
+                        colors: sk.scratch_verts.iter().map(|v| v.color).collect(),
+                        model: Mat4::from_cols_array_2d(&item.uniform.model),
+                        normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
+                        base_color: item.uniform.base_color,
+                        emissive: [
+                            item.uniform.emissive_factor[0],
+                            item.uniform.emissive_factor[1],
+                            item.uniform.emissive_factor[2],
+                        ],
+                        metallic: item.uniform.pbr_flags[0],
+                    });
+                }
+            }
+            let mut voxel_inputs: Vec<VoxelMeshInput<'_>> = Vec::new();
+            for item in items {
+                if item.is_alpha_2d || item.is_unlit_2d {
+                    continue;
+                }
+                if let DrawBuffer::Static(mesh_key) = &item.buffer
+                    && let Some(gm) = self.meshes.get(mesh_key)
+                {
+                    voxel_inputs.push(VoxelMeshInput {
+                        positions: &gm.cpu_positions,
+                        normals: &gm.cpu_normals,
+                        colors: &gm.cpu_colors,
+                        indices: &gm.cpu_indices,
+                        model: Mat4::from_cols_array_2d(&item.uniform.model),
+                        normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
+                        base_color: item.uniform.base_color,
+                        emissive: [
+                            item.uniform.emissive_factor[0],
+                            item.uniform.emissive_factor[1],
+                            item.uniform.emissive_factor[2],
+                        ],
+                        metallic: item.uniform.pbr_flags[0],
+                    });
+                }
+            }
+            for sv in &skinned_tmp {
+                if let Some(sk) = self.skinned_meshes.get(&sv.eid) {
+                    voxel_inputs.push(VoxelMeshInput {
+                        positions: &sv.positions,
+                        normals: &sv.normals,
+                        colors: &sv.colors,
+                        indices: &sk.indices,
+                        model: sv.model,
+                        normal_mat: sv.normal_mat,
+                        base_color: sv.base_color,
+                        emissive: sv.emissive,
+                        metallic: sv.metallic,
+                    });
+                }
+            }
+            self.rtgi.update_voxel_field(
+                &self.device,
+                &self.queue,
+                gi_cfg,
+                &voxel_inputs,
+                &setup.all_lights,
+            );
+            let pfx_t = self.postfx.targets();
+            self.rtgi.ensure_targets(
+                &self.device,
+                width,
+                height,
+                &pfx_t.g_normal_rough_view,
+                &pfx_t.hdr_depth_view,
+                pfx_t.generation,
+            );
+        }
+
+        if let Some(ref clouds_cfg) = setup.clouds_cfg {
+            self.clouds.upload_uniforms(
+                &self.queue,
+                clouds_cfg,
+                setup.view_proj,
+                setup.camera_pos,
+                setup.sun_dir_to_sun,
+                setup.time_s,
+                setup.fog_color_density,
+                setup.shadow_uniforms.ibl_params[0],
+            );
+        }
+
+        if let Some(ref ocean_cfg) = setup.ocean_cfg {
+            self.ocean.ensure_grid(&self.device, ocean_cfg.extent);
+            self.ocean.ensure_copies(&self.device, width, height);
+            self.ocean.upload_uniforms(
+                &self.queue,
+                ocean_cfg,
+                setup.view_proj,
+                setup.camera_pos,
+                setup.camera_fwd,
+                setup.sun_dir_to_sun,
+                setup.sun_color_intensity,
+                setup.time_s,
+                setup.fog_color_density,
+                width,
+                height,
+            );
+        }
+
+        if setup.deferred_active {
+            self.deferred.ensure_targets(&self.device, width, height);
+            self.deferred.upload(
+                &self.queue,
+                setup.view_proj,
+                setup.camera_pos,
+                setup.camera_fwd,
+                setup.uniforms.ambient,
+                setup.fog_color_density,
+                &setup.all_lights,
+                setup.shadow_light_idx,
+                width,
+                height,
+                setup.gi_cfg.is_some(),
+                setup.gi_cfg.as_ref().map_or(0.0, |c| c.intensity),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gbuffer_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        g_normal_rough_view: &wgpu::TextureView,
+        hdr_depth_view: &wgpu::TextureView,
+        items: &[DrawItem],
+        cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+    ) {
+        let gbuf = self.deferred.targets();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("zulvox-gbuffer-pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &gbuf.albedo_metal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: g_normal_rough_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: -1.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &gbuf.emissive_ao_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: hdr_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.deferred.gbuffer_pipeline);
+        pass.set_bind_group(0, &self.frame_bg, &[]);
+        pass.set_bind_group(1, &self.draws_bg, &[]);
+        for (idx, item) in items.iter().enumerate() {
+            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+                continue;
+            }
+            let mat_bg = &self.material_bgs[&item.material_key];
+            pass.set_bind_group(2, mat_bg, &[]);
+            match &item.buffer {
+                DrawBuffer::Static(mesh_key) => {
+                    let gpu_m = &self.meshes[mesh_key];
+                    pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
+                    if let Some(ranges) = cluster_selections
+                        .and_then(|s| s.get(idx))
+                        .and_then(Option::as_ref)
+                        && let Some(vg) = gpu_m.virtual_mesh.as_ref()
+                    {
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        pass.set_index_buffer(vg.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        for r in ranges {
+                            pass.draw_indexed(
+                                r.first_index..(r.first_index + r.index_count),
+                                0,
+                                idx as u32..(idx as u32 + 1),
+                            );
+                        }
+                    } else {
+                        pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+                    }
+                }
+                DrawBuffer::Skinned(eid) => {
+                    let gpu_sk = &self.skinned_meshes[eid];
+                    pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
+                    pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
+                }
+                DrawBuffer::Vfx => continue,
+            }
+        }
+        let _ = G_ALBEDO_METAL_FORMAT;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forward_subset_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        color_view: &wgpu::TextureView,
+        normal_rough_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        load_color: wgpu::LoadOp<wgpu::Color>,
+        load_nr: wgpu::LoadOp<wgpu::Color>,
+        load_depth: wgpu::LoadOp<f32>,
+        draw_skybox: bool,
+        draw_clouds: bool,
+        items: &[DrawItem],
+        filter: impl Fn(&DrawItem) -> bool,
+        cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+    ) {
+        let format = HDR_COLOR_FORMAT;
+        let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
+        let group3_bg = &self
+            .group3_cache
+            .as_ref()
+            .expect("prepare_ibl_and_group3 must run before encode_forward_subset_pass")
+            .1;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_color,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: normal_rough_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: load_nr,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: load_depth,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.frame_bg, &[]);
+        pass.set_bind_group(1, &self.draws_bg, &[]);
+        pass.set_bind_group(3, group3_bg, &[]);
+        #[derive(PartialEq, Eq)]
+        enum ActivePipe<'a> {
+            Opaque,
+            Sprite,
+            Custom(&'a str),
+        }
+        let mut active_pipe: Option<ActivePipe<'_>> = None;
+        for (idx, item) in items.iter().enumerate() {
+            if !filter(item) {
+                continue;
+            }
+            let desired = if item.is_alpha_2d {
+                ActivePipe::Sprite
+            } else if let Some(ref sk) = item.custom_shader_key
+                && self
+                    .custom_pipelines
+                    .get(&(sk.clone(), format))
+                    .is_some_and(Option::is_some)
+            {
+                ActivePipe::Custom(sk.as_str())
+            } else {
+                ActivePipe::Opaque
+            };
+            if active_pipe.as_ref() != Some(&desired) {
+                match desired {
+                    ActivePipe::Opaque => pass.set_pipeline(opaque_pipe),
+                    ActivePipe::Sprite => pass.set_pipeline(sprite_pipe),
+                    ActivePipe::Custom(sk) => {
+                        let pipe = self
+                            .custom_pipelines
+                            .get(&(sk.to_string(), format))
+                            .and_then(Option::as_ref)
+                            .expect("checked custom pipeline presence");
+                        pass.set_pipeline(pipe);
+                    }
+                }
+                active_pipe = Some(desired);
+            }
+            let mat_bg = &self.material_bgs[&item.material_key];
+            pass.set_bind_group(2, mat_bg, &[]);
+            match &item.buffer {
+                DrawBuffer::Static(mesh_key) => {
+                    let gpu_m = &self.meshes[mesh_key];
+                    pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
+                    if let Some(ranges) = cluster_selections
+                        .and_then(|s| s.get(idx))
+                        .and_then(Option::as_ref)
+                        && let Some(vg) = gpu_m.virtual_mesh.as_ref()
+                    {
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        pass.set_index_buffer(vg.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        for r in ranges {
+                            pass.draw_indexed(
+                                r.first_index..(r.first_index + r.index_count),
+                                0,
+                                idx as u32..(idx as u32 + 1),
+                            );
+                        }
+                    } else {
+                        pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+                    }
+                }
+                DrawBuffer::Skinned(eid) => {
+                    let gpu_sk = &self.skinned_meshes[eid];
+                    pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
+                    pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
+                }
+                DrawBuffer::Vfx => {
+                    let Some(gm) = self.vfx_mesh.as_ref() else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, gm.vb.slice(..));
+                    pass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gm.index_count, 0, idx as u32..(idx as u32 + 1));
+                }
+            }
+        }
+        if draw_skybox {
+            self.skybox.draw(&mut pass, format);
+        }
+        if draw_clouds {
+            self.clouds.draw(&mut pass);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_color_pass(
         &self,
@@ -1999,6 +2623,7 @@ impl WgpuRenderer {
         clear: wgpu::Color,
         draw_skybox: bool,
         items: &[DrawItem],
+        cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
     ) {
         let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
         let group3_bg = &self
@@ -2110,31 +2735,291 @@ impl WgpuRenderer {
                 }
                 active_pipe = Some(desired);
             }
-            let (vb, ib, index_count) = match &item.buffer {
+            let mat_bg = &self.material_bgs[&item.material_key];
+            pass.set_bind_group(2, mat_bg, &[]);
+            match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
                     let gpu_m = &self.meshes[mesh_key];
-                    (&gpu_m.vb, &gpu_m.ib, gpu_m.index_count)
+                    pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
+                    if let Some(ranges) = cluster_selections
+                        .and_then(|s| s.get(idx))
+                        .and_then(Option::as_ref)
+                        && let Some(vg) = gpu_m.virtual_mesh.as_ref()
+                    {
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        pass.set_index_buffer(vg.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        for r in ranges {
+                            pass.draw_indexed(
+                                r.first_index..(r.first_index + r.index_count),
+                                0,
+                                idx as u32..(idx as u32 + 1),
+                            );
+                        }
+                    } else {
+                        pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+                    }
                 }
                 DrawBuffer::Skinned(eid) => {
                     let gpu_sk = &self.skinned_meshes[eid];
-                    (&gpu_sk.vb, &gpu_sk.ib, gpu_sk.index_count)
+                    pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
+                    pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
                 }
                 DrawBuffer::Vfx => {
                     let Some(gm) = self.vfx_mesh.as_ref() else {
                         continue;
                     };
-                    (&gm.vb, &gm.ib, gm.index_count)
+                    pass.set_vertex_buffer(0, gm.vb.slice(..));
+                    pass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gm.index_count, 0, idx as u32..(idx as u32 + 1));
                 }
             };
-            let mat_bg = &self.material_bgs[&item.material_key];
-            pass.set_bind_group(2, mat_bg, &[]);
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
         }
         if !skybox_drawn {
             self.skybox.draw(&mut pass, format);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame_color_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &World,
+        setup: &FrameSetup,
+        items: &[DrawItem],
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        prev_view_proj: Mat4,
+    ) {
+        let cluster_selections = self.build_cluster_selections(items, setup, height);
+        let hd_any_active = setup.deferred_active
+            || setup.gi_cfg.is_some()
+            || setup.clouds_cfg.is_some()
+            || setup.ocean_cfg.is_some();
+        let clear = Self::clear_color(world);
+
+        if !setup.postfx_active {
+            self.encode_color_pass(
+                encoder,
+                color_view,
+                None,
+                depth_view,
+                format,
+                clear,
+                setup.draw_skybox,
+                items,
+                cluster_selections.as_deref(),
+            );
+            return;
+        }
+
+        self.postfx.ensure_targets(&self.device, width, height);
+        if !hd_any_active {
+            // 100% unchanged v1.3.0 forward HDR path.
+            let targets = self.postfx.targets();
+            self.encode_color_pass(
+                encoder,
+                &targets.hdr_color_view,
+                Some(&targets.g_normal_rough_view),
+                &targets.hdr_depth_view,
+                HDR_COLOR_FORMAT,
+                clear,
+                setup.draw_skybox,
+                items,
+                cluster_selections.as_deref(),
+            );
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                &setup.postfx_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+            return;
+        }
+
+        self.prepare_hd_resources(setup, items, width, height);
+        let has_alpha_2d = items.iter().any(|i| i.is_alpha_2d);
+
+        if setup.deferred_active {
+            {
+                let pfx_t = self.postfx.targets();
+                self.encode_gbuffer_pass(
+                    encoder,
+                    &pfx_t.g_normal_rough_view,
+                    &pfx_t.hdr_depth_view,
+                    items,
+                    cluster_selections.as_deref(),
+                );
+            }
+            if let Some(ref gi_cfg) = setup.gi_cfg {
+                self.rtgi.encode_raymarch_and_blur(
+                    &self.queue,
+                    encoder,
+                    gi_cfg,
+                    setup.view_proj,
+                    setup.camera_pos,
+                    width,
+                    height,
+                );
+            }
+            {
+                let pfx_t = self.postfx.targets();
+                let group3_bg = &self
+                    .group3_cache
+                    .as_ref()
+                    .expect("prepare_ibl_and_group3 must run before encode_frame_color_passes")
+                    .1;
+                let (gi_view, gi_gen) = self.rtgi.active_gi_view(setup.gi_cfg.is_some());
+                self.deferred.encode_light_pass(
+                    &self.device,
+                    encoder,
+                    &pfx_t.hdr_color_view,
+                    clear,
+                    pfx_t.generation,
+                    &pfx_t.g_normal_rough_view,
+                    &pfx_t.hdr_depth_view,
+                    gi_view,
+                    gi_gen,
+                    group3_bg,
+                );
+            }
+            let has_fwd_opaque = items
+                .iter()
+                .any(|i| !i.is_alpha_2d && (i.is_unlit_2d || i.custom_shader_key.is_some()));
+            if has_fwd_opaque || setup.draw_skybox || setup.clouds_cfg.is_some() {
+                let pfx_t = self.postfx.targets();
+                self.encode_forward_subset_pass(
+                    encoder,
+                    "zulvox-deferred-hybrid-fwd",
+                    &pfx_t.hdr_color_view,
+                    &pfx_t.g_normal_rough_view,
+                    &pfx_t.hdr_depth_view,
+                    wgpu::LoadOp::Load,
+                    wgpu::LoadOp::Load,
+                    wgpu::LoadOp::Load,
+                    setup.draw_skybox,
+                    setup.clouds_cfg.is_some(),
+                    items,
+                    |i| !i.is_alpha_2d && (i.is_unlit_2d || i.custom_shader_key.is_some()),
+                    None,
+                );
+            }
+        } else {
+            {
+                let pfx_t = self.postfx.targets();
+                self.encode_forward_subset_pass(
+                    encoder,
+                    "zulvox-hd-forward-opaque",
+                    &pfx_t.hdr_color_view,
+                    &pfx_t.g_normal_rough_view,
+                    &pfx_t.hdr_depth_view,
+                    wgpu::LoadOp::Clear(clear),
+                    wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: -1.0,
+                        a: 0.0,
+                    }),
+                    wgpu::LoadOp::Clear(1.0),
+                    setup.draw_skybox,
+                    false,
+                    items,
+                    |i| !i.is_alpha_2d,
+                    cluster_selections.as_deref(),
+                );
+            }
+            if let Some(ref gi_cfg) = setup.gi_cfg {
+                self.rtgi.encode_raymarch_and_blur(
+                    &self.queue,
+                    encoder,
+                    gi_cfg,
+                    setup.view_proj,
+                    setup.camera_pos,
+                    width,
+                    height,
+                );
+                let pfx_t = self.postfx.targets();
+                self.rtgi.encode_gi_apply(encoder, &pfx_t.hdr_color_view);
+            }
+            if setup.clouds_cfg.is_some() {
+                let pfx_t = self.postfx.targets();
+                self.encode_forward_subset_pass(
+                    encoder,
+                    "zulvox-hd-clouds-pass",
+                    &pfx_t.hdr_color_view,
+                    &pfx_t.g_normal_rough_view,
+                    &pfx_t.hdr_depth_view,
+                    wgpu::LoadOp::Load,
+                    wgpu::LoadOp::Load,
+                    wgpu::LoadOp::Load,
+                    false,
+                    true,
+                    items,
+                    |_| false,
+                    None,
+                );
+            }
+        }
+
+        if setup.ocean_cfg.is_some() {
+            let pfx_t = self.postfx.targets();
+            let group3_bg = &self
+                .group3_cache
+                .as_ref()
+                .expect("prepare_ibl_and_group3 must run before encode_frame_color_passes")
+                .1;
+            self.ocean
+                .copy_scene_and_depth(encoder, &pfx_t.hdr_color, &pfx_t.hdr_depth);
+            self.ocean.encode_pass(
+                encoder,
+                &pfx_t.hdr_color_view,
+                &pfx_t.g_normal_rough_view,
+                &pfx_t.hdr_depth_view,
+                group3_bg,
+            );
+        }
+
+        if has_alpha_2d {
+            let pfx_t = self.postfx.targets();
+            self.encode_forward_subset_pass(
+                encoder,
+                "zulvox-hd-alpha-pass",
+                &pfx_t.hdr_color_view,
+                &pfx_t.g_normal_rough_view,
+                &pfx_t.hdr_depth_view,
+                wgpu::LoadOp::Load,
+                wgpu::LoadOp::Load,
+                wgpu::LoadOp::Load,
+                false,
+                false,
+                items,
+                |i| i.is_alpha_2d,
+                None,
+            );
+        }
+
+        self.postfx.encode(
+            &self.device,
+            &self.queue,
+            encoder,
+            color_view,
+            format,
+            &setup.postfx_cfg,
+            setup.view_proj,
+            prev_view_proj,
+            setup.camera_pos,
+        );
     }
 
     fn encode_id_depth_pass(
@@ -2324,42 +3209,18 @@ impl WgpuRenderer {
             self.resolve_prev_view_proj(world, width, height, override_cam, setup.view_proj);
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
-        if setup.postfx_active {
-            self.postfx.ensure_targets(&self.device, width, height);
-            let targets = self.postfx.targets();
-            self.encode_color_pass(
-                &mut encoder,
-                &targets.hdr_color_view,
-                Some(&targets.g_normal_rough_view),
-                &targets.hdr_depth_view,
-                HDR_COLOR_FORMAT,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-            self.postfx.encode(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                color_view,
-                format,
-                &setup.postfx_cfg,
-                setup.view_proj,
-                prev_view_proj,
-                setup.camera_pos,
-            );
-        } else {
-            self.encode_color_pass(
-                &mut encoder,
-                color_view,
-                None,
-                depth_view,
-                format,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-        }
+        self.encode_frame_color_passes(
+            &mut encoder,
+            world,
+            &setup,
+            &items,
+            color_view,
+            depth_view,
+            format,
+            width,
+            height,
+            prev_view_proj,
+        );
         self.ui_pass.encode(
             &self.device,
             &self.queue,
@@ -2530,42 +3391,18 @@ impl WgpuRenderer {
             self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
-        if setup.postfx_active {
-            self.postfx.ensure_targets(&self.device, w, h);
-            let targets = self.postfx.targets();
-            self.encode_color_pass(
-                &mut encoder,
-                &targets.hdr_color_view,
-                Some(&targets.g_normal_rough_view),
-                &targets.hdr_depth_view,
-                HDR_COLOR_FORMAT,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-            self.postfx.encode(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &color_view,
-                OFFSCREEN_COLOR_FORMAT,
-                &setup.postfx_cfg,
-                setup.view_proj,
-                prev_view_proj,
-                setup.camera_pos,
-            );
-        } else {
-            self.encode_color_pass(
-                &mut encoder,
-                &color_view,
-                None,
-                &depth_view,
-                OFFSCREEN_COLOR_FORMAT,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-        }
+        self.encode_frame_color_passes(
+            &mut encoder,
+            world,
+            &setup,
+            &items,
+            &color_view,
+            &depth_view,
+            OFFSCREEN_COLOR_FORMAT,
+            w,
+            h,
+            prev_view_proj,
+        );
         self.ui_pass.encode(
             &self.device,
             &self.queue,
@@ -2670,42 +3507,18 @@ impl WgpuRenderer {
             self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
         self.encode_shadow_for_items(&mut enc_c, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
-        if setup.postfx_active {
-            self.postfx.ensure_targets(&self.device, w, h);
-            let targets = self.postfx.targets();
-            self.encode_color_pass(
-                &mut enc_c,
-                &targets.hdr_color_view,
-                Some(&targets.g_normal_rough_view),
-                &targets.hdr_depth_view,
-                HDR_COLOR_FORMAT,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-            self.postfx.encode(
-                &self.device,
-                &self.queue,
-                &mut enc_c,
-                &color_view,
-                OFFSCREEN_COLOR_FORMAT,
-                &setup.postfx_cfg,
-                setup.view_proj,
-                prev_view_proj,
-                setup.camera_pos,
-            );
-        } else {
-            self.encode_color_pass(
-                &mut enc_c,
-                &color_view,
-                None,
-                &depth_view,
-                OFFSCREEN_COLOR_FORMAT,
-                Self::clear_color(world),
-                setup.draw_skybox,
-                &items,
-            );
-        }
+        self.encode_frame_color_passes(
+            &mut enc_c,
+            world,
+            &setup,
+            &items,
+            &color_view,
+            &depth_view,
+            OFFSCREEN_COLOR_FORMAT,
+            w,
+            h,
+            prev_view_proj,
+        );
         let buf_c = self.schedule_copy(&mut enc_c, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(enc_c, &buf_c, w, h, 4)?;
 
