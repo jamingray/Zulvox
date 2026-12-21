@@ -1166,6 +1166,14 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **Asset generation hooks:** Opt-in `.zulvox/asset-gen.json` hooks default to disabled (`enabled: false`, `allowExternalCommands: false`). The safe built-in `procgen-local` provider remains available deterministically without invoking external commands; invoking disabled external hooks emits `asset-gen-disabled`.\n\n",
     );
 
+    out.push_str("## v1.1.0 Real-Time Directional Shadows & HDR Post-FX\n\n");
+    out.push_str(
+        "Zulvox `v1.1.0` keeps `schemaVersion: 1` backwards-compatible while adding optional scene-level shadow mapping and HDR post-processing under `meta.environment`:\n\n\
+- **`environment.shadows` (`ShadowConfig`):** Optional directional shadow map settings: `enabled` (default `true`), `resolution` (power-of-two `256..=4096`, default `2048`), `orthoExtent` (default `28.0`), `bias` (default `0.0018`), `normalBias` (default `0.035`), `softness` (default `1.25`), `strength` (`0.0..=1.0`, default `0.85`). Invalid values emit `shadow-config-invalid`.\n\
+- **`environment.postFx` (`PostFxConfig`):** Optional linear HDR post-FX pipeline: `enabled` (default `true`), `exposure` (`> 0`, default `1.05`), `bloom` (`BloomConfig`: `enabled`, `threshold` default `1.0`, `knee` default `0.5`, `intensity` default `0.38`, `radius` default `1.5`), `vignette` (`0.0..=1.0`, default `0.18`), `saturation` (`0.0..=3.0`, default `1.04`), `contrast` (`0.2..=3.0`, default `1.0`), `chromaticAberration` (`0.0..=0.05`, default `0.0`). When `enabled` is `true` and `bloom` is omitted, the renderer applies `BloomConfig::default()`. Invalid values emit `postfx-config-invalid`.\n\
+- **Custom WGSL shaders:** `FrameUniforms` extends to 768 bytes with `light_view_proj`, `shadow_params`, and `shadow_extra`, plus `@group(3)` depth/comparison-sampler bindings and uniform-control-flow 3x3 PCF `sample_shadow_pcf`. Fragment output returns linear HDR when `shadow_extra.z > 0.5` or ACES-tonemapped sRGB-ready RGB otherwise.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

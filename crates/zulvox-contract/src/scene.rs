@@ -64,6 +64,159 @@ pub struct FogConfig {
     pub density: f32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_shadow_resolution() -> u32 {
+    2048
+}
+
+fn default_shadow_ortho_extent() -> f32 {
+    28.0
+}
+
+fn default_shadow_bias() -> f32 {
+    0.0018
+}
+
+fn default_shadow_normal_bias() -> f32 {
+    0.035
+}
+
+fn default_shadow_softness() -> f32 {
+    1.25
+}
+
+fn default_shadow_strength() -> f32 {
+    0.85
+}
+
+fn default_bloom_threshold() -> f32 {
+    1.0
+}
+
+fn default_bloom_knee() -> f32 {
+    0.5
+}
+
+fn default_bloom_intensity() -> f32 {
+    0.38
+}
+
+fn default_bloom_radius() -> f32 {
+    1.5
+}
+
+fn default_postfx_exposure() -> f32 {
+    1.05
+}
+
+fn default_postfx_vignette() -> f32 {
+    0.18
+}
+
+fn default_postfx_saturation() -> f32 {
+    1.04
+}
+
+fn default_postfx_contrast() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShadowConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_shadow_resolution")]
+    pub resolution: u32,
+    #[serde(default = "default_shadow_ortho_extent")]
+    pub ortho_extent: f32,
+    #[serde(default = "default_shadow_bias")]
+    pub bias: f32,
+    #[serde(default = "default_shadow_normal_bias")]
+    pub normal_bias: f32,
+    #[serde(default = "default_shadow_softness")]
+    pub softness: f32,
+    #[serde(default = "default_shadow_strength")]
+    pub strength: f32,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resolution: default_shadow_resolution(),
+            ortho_extent: default_shadow_ortho_extent(),
+            bias: default_shadow_bias(),
+            normal_bias: default_shadow_normal_bias(),
+            softness: default_shadow_softness(),
+            strength: default_shadow_strength(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BloomConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_bloom_threshold")]
+    pub threshold: f32,
+    #[serde(default = "default_bloom_knee")]
+    pub knee: f32,
+    #[serde(default = "default_bloom_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_bloom_radius")]
+    pub radius: f32,
+}
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: default_bloom_threshold(),
+            knee: default_bloom_knee(),
+            intensity: default_bloom_intensity(),
+            radius: default_bloom_radius(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PostFxConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_postfx_exposure")]
+    pub exposure: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<BloomConfig>,
+    #[serde(default = "default_postfx_vignette")]
+    pub vignette: f32,
+    #[serde(default = "default_postfx_saturation")]
+    pub saturation: f32,
+    #[serde(default = "default_postfx_contrast")]
+    pub contrast: f32,
+    #[serde(default)]
+    pub chromatic_aberration: f32,
+}
+
+impl Default for PostFxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exposure: default_postfx_exposure(),
+            bloom: None,
+            vignette: default_postfx_vignette(),
+            saturation: default_postfx_saturation(),
+            contrast: default_postfx_contrast(),
+            chromatic_aberration: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentConfig {
@@ -75,6 +228,10 @@ pub struct EnvironmentConfig {
     pub ambient_intensity: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<FogConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadows: Option<ShadowConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_fx: Option<PostFxConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -685,3 +685,113 @@ fn m5_vfx_rules_positive_and_negative() {
         3
     );
 }
+
+#[test]
+fn v11_shadow_and_postfx_rules_positive_and_negative() {
+    use zulvox_contract::{BloomConfig, PostFxConfig, ShadowConfig};
+
+    let mut ok_scene = base_3d();
+    let env = ok_scene.meta.environment.as_mut().unwrap();
+    env.shadows = Some(ShadowConfig::default());
+    env.post_fx = Some(PostFxConfig {
+        bloom: Some(BloomConfig::default()),
+        ..PostFxConfig::default()
+    });
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(
+        rep_ok.ok,
+        "valid shadow/postFx failed: {:?}",
+        rep_ok.findings
+    );
+    assert!(!rep_ok.has_code("shadow-config-invalid"));
+    assert!(!rep_ok.has_code("postfx-config-invalid"));
+
+    // Boundary valid values.
+    let mut boundary_scene = base_3d();
+    let env = boundary_scene.meta.environment.as_mut().unwrap();
+    env.shadows = Some(ShadowConfig {
+        enabled: false,
+        resolution: 256,
+        ortho_extent: 0.1,
+        bias: 0.0,
+        normal_bias: 0.0,
+        softness: 0.0,
+        strength: 0.0,
+    });
+    env.post_fx = Some(PostFxConfig {
+        enabled: true,
+        exposure: 0.01,
+        bloom: Some(BloomConfig {
+            enabled: false,
+            threshold: 0.0,
+            knee: 0.0,
+            intensity: 0.0,
+            radius: 0.0,
+        }),
+        vignette: 1.0,
+        saturation: 3.0,
+        contrast: 0.2,
+        chromatic_aberration: 0.05,
+    });
+    assert!(validate_scene(&boundary_scene, None, None).ok);
+
+    // Invalid shadow settings: non-power-of-two res, orthoExtent <= 0, negative bias/normalBias/softness, strength > 1.
+    let mut bad_shadow = base_3d();
+    bad_shadow.meta.environment.as_mut().unwrap().shadows = Some(ShadowConfig {
+        enabled: true,
+        resolution: 1500,
+        ortho_extent: 0.0,
+        bias: -0.001,
+        normal_bias: f32::NAN,
+        softness: -0.5,
+        strength: 1.5,
+    });
+    let rep_sh = validate_scene(&bad_shadow, None, None);
+    assert!(!rep_sh.ok);
+    assert_eq!(
+        rep_sh
+            .findings
+            .iter()
+            .filter(|f| f.code == "shadow-config-invalid")
+            .count(),
+        6
+    );
+
+    // Out-of-range power-of-two shadow resolutions.
+    for res in [128u32, 8192u32] {
+        let mut s = base_3d();
+        s.meta.environment.as_mut().unwrap().shadows = Some(ShadowConfig {
+            resolution: res,
+            ..ShadowConfig::default()
+        });
+        assert!(validate_scene(&s, None, None).has_code("shadow-config-invalid"));
+    }
+
+    // Invalid postFx settings: exposure == 0, bad bloom params, vignette/saturation/contrast/chromaticAberration.
+    let mut bad_postfx = base_3d();
+    bad_postfx.meta.environment.as_mut().unwrap().post_fx = Some(PostFxConfig {
+        enabled: true,
+        exposure: 0.0,
+        bloom: Some(BloomConfig {
+            enabled: true,
+            threshold: -0.1,
+            knee: f32::INFINITY,
+            intensity: -0.5,
+            radius: -1.0,
+        }),
+        vignette: 1.2,
+        saturation: -0.1,
+        contrast: 0.1,
+        chromatic_aberration: 0.06,
+    });
+    let rep_pf = validate_scene(&bad_postfx, None, None);
+    assert!(!rep_pf.ok);
+    assert_eq!(
+        rep_pf
+            .findings
+            .iter()
+            .filter(|f| f.code == "postfx-config-invalid")
+            .count(),
+        9
+    );
+}

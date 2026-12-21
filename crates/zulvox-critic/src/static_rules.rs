@@ -156,6 +156,164 @@ pub fn validate_scene(
         }
     }
 
+    // 3.5. Environment shadow & post-FX config checks (v1.1.0)
+    if let Some(ref env) = doc.meta.environment {
+        if let Some(ref shadows) = env.shadows {
+            if !(256..=4096).contains(&shadows.resolution) || !shadows.resolution.is_power_of_two()
+            {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow resolution {} must be a power of two in 256..=4096",
+                        shadows.resolution
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/resolution".to_string()),
+                );
+            }
+            if !shadows.ortho_extent.is_finite() || shadows.ortho_extent <= 0.0 {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow orthoExtent {} must be finite and > 0",
+                        shadows.ortho_extent
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/orthoExtent".to_string()),
+                );
+            }
+            if !shadows.bias.is_finite() || shadows.bias < 0.0 {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!("shadow bias {} must be finite and >= 0", shadows.bias),
+                    None,
+                    Some("/meta/environment/shadows/bias".to_string()),
+                );
+            }
+            if !shadows.normal_bias.is_finite() || shadows.normal_bias < 0.0 {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow normalBias {} must be finite and >= 0",
+                        shadows.normal_bias
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/normalBias".to_string()),
+                );
+            }
+            if !shadows.softness.is_finite() || shadows.softness < 0.0 {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow softness {} must be finite and >= 0",
+                        shadows.softness
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/softness".to_string()),
+                );
+            }
+            if !shadows.strength.is_finite() || !(0.0..=1.0).contains(&shadows.strength) {
+                push_finding(
+                    &mut findings,
+                    "shadow-config-invalid",
+                    format!(
+                        "shadow strength {} must be finite and in 0.0..=1.0",
+                        shadows.strength
+                    ),
+                    None,
+                    Some("/meta/environment/shadows/strength".to_string()),
+                );
+            }
+        }
+        if let Some(ref post_fx) = env.post_fx {
+            if !post_fx.exposure.is_finite() || post_fx.exposure <= 0.0 {
+                push_finding(
+                    &mut findings,
+                    "postfx-config-invalid",
+                    format!(
+                        "postFx exposure {} must be finite and > 0",
+                        post_fx.exposure
+                    ),
+                    None,
+                    Some("/meta/environment/postFx/exposure".to_string()),
+                );
+            }
+            if let Some(ref bloom) = post_fx.bloom {
+                for (field, value) in [
+                    ("threshold", bloom.threshold),
+                    ("knee", bloom.knee),
+                    ("intensity", bloom.intensity),
+                    ("radius", bloom.radius),
+                ] {
+                    if !value.is_finite() || value < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "postfx-config-invalid",
+                            format!("postFx bloom.{field} {value} must be finite and >= 0"),
+                            None,
+                            Some(format!("/meta/environment/postFx/bloom/{field}")),
+                        );
+                    }
+                }
+            }
+            if !post_fx.vignette.is_finite() || !(0.0..=1.0).contains(&post_fx.vignette) {
+                push_finding(
+                    &mut findings,
+                    "postfx-config-invalid",
+                    format!(
+                        "postFx vignette {} must be finite and in 0.0..=1.0",
+                        post_fx.vignette
+                    ),
+                    None,
+                    Some("/meta/environment/postFx/vignette".to_string()),
+                );
+            }
+            if !post_fx.saturation.is_finite() || !(0.0..=3.0).contains(&post_fx.saturation) {
+                push_finding(
+                    &mut findings,
+                    "postfx-config-invalid",
+                    format!(
+                        "postFx saturation {} must be finite and in 0.0..=3.0",
+                        post_fx.saturation
+                    ),
+                    None,
+                    Some("/meta/environment/postFx/saturation".to_string()),
+                );
+            }
+            if !post_fx.contrast.is_finite() || !(0.2..=3.0).contains(&post_fx.contrast) {
+                push_finding(
+                    &mut findings,
+                    "postfx-config-invalid",
+                    format!(
+                        "postFx contrast {} must be finite and in 0.2..=3.0",
+                        post_fx.contrast
+                    ),
+                    None,
+                    Some("/meta/environment/postFx/contrast".to_string()),
+                );
+            }
+            if !post_fx.chromatic_aberration.is_finite()
+                || !(0.0..=0.05).contains(&post_fx.chromatic_aberration)
+            {
+                push_finding(
+                    &mut findings,
+                    "postfx-config-invalid",
+                    format!(
+                        "postFx chromaticAberration {} must be finite and in 0.0..=0.05",
+                        post_fx.chromatic_aberration
+                    ),
+                    None,
+                    Some("/meta/environment/postFx/chromaticAberration".to_string()),
+                );
+            }
+        }
+    }
+
     // 4. Asset declaration checks
     let mut validated_shaders = BTreeSet::new();
     for (key, decl) in &doc.assets {

@@ -313,6 +313,14 @@ fn m7_shader_packing_composition_and_templates() {
         assert!(composed.contains("time_params: vec4<f32>"));
         assert!(composed.contains("custom_params: array<vec4<f32>, 4>"));
         assert!(composed.contains("aces_tonemap"));
+        assert!(composed.contains("light_view_proj: mat4x4<f32>"));
+        assert!(composed.contains("shadow_params: vec4<f32>"));
+        assert!(composed.contains("shadow_extra: vec4<f32>"));
+        assert!(composed.contains("@group(3) @binding(0)"));
+        assert!(composed.contains("var t_shadow: texture_depth_2d;"));
+        assert!(composed.contains("var s_shadow: sampler_comparison;"));
+        assert!(composed.contains("fn sample_shadow_pcf("));
+        assert!(composed.contains("frame.shadow_extra.z > 0.5"));
     }
 
     let docs = render_shader_wgsl_docs();
@@ -521,7 +529,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.0.0");
+    assert_eq!(snap_a.contract_version, "1.1.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -574,4 +582,114 @@ fn m9_asset_gen_hooks_defaults_and_rule() {
     let rule = find_rule("asset-gen-disabled").expect("asset-gen-disabled rule exists");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.0.0");
+}
+
+#[test]
+fn v11_shadow_and_postfx_config_defaults_roundtrip_and_backwards_compat() {
+    use zulvox_contract::{BloomConfig, PostFxConfig, ShadowConfig};
+
+    // Legacy v1.0.0 scene omitting shadows and postFx parses cleanly and omits them when serialized.
+    let legacy = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Legacy Env",
+            "space": "3d",
+            "environment": { "skyColor": "#101820" }
+        },
+        "entities": []
+    }"##;
+    let doc = parse_scene_json(legacy).expect("legacy scene parses");
+    let env = doc.meta.environment.as_ref().expect("env present");
+    assert_eq!(env.shadows, None);
+    assert_eq!(env.post_fx, None);
+    let encoded_legacy = doc.to_canonical_json().expect("serialize legacy");
+    assert!(!encoded_legacy.contains("\"shadows\""));
+    assert!(!encoded_legacy.contains("\"postFx\""));
+
+    // Defaults match contract specification.
+    let shadows = ShadowConfig::default();
+    assert!(shadows.enabled);
+    assert_eq!(shadows.resolution, 2048);
+    assert_eq!(shadows.ortho_extent, 28.0);
+    assert_eq!(shadows.bias, 0.0018);
+    assert_eq!(shadows.normal_bias, 0.035);
+    assert_eq!(shadows.softness, 1.25);
+    assert_eq!(shadows.strength, 0.85);
+
+    let bloom = BloomConfig::default();
+    assert!(bloom.enabled);
+    assert_eq!(bloom.threshold, 1.0);
+    assert_eq!(bloom.knee, 0.5);
+    assert_eq!(bloom.intensity, 0.38);
+    assert_eq!(bloom.radius, 1.5);
+
+    let post_fx = PostFxConfig::default();
+    assert!(post_fx.enabled);
+    assert_eq!(post_fx.exposure, 1.05);
+    assert_eq!(post_fx.bloom, None);
+    assert_eq!(post_fx.vignette, 0.18);
+    assert_eq!(post_fx.saturation, 1.04);
+    assert_eq!(post_fx.contrast, 1.0);
+    assert_eq!(post_fx.chromatic_aberration, 0.0);
+
+    // Partial JSON objects fill defaults cleanly and reject unknown fields.
+    let partial = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Partial V11",
+            "space": "3d",
+            "environment": {
+                "shadows": { "resolution": 1024 },
+                "postFx": { "bloom": { "intensity": 0.5 } }
+            }
+        },
+        "entities": []
+    }"#;
+    let parsed = parse_scene_json(partial).expect("partial v1.1 scene parses");
+    let env = parsed.meta.environment.as_ref().unwrap();
+    let sh = env.shadows.as_ref().unwrap();
+    assert!(sh.enabled);
+    assert_eq!(sh.resolution, 1024);
+    assert_eq!(sh.ortho_extent, 28.0);
+    let pf = env.post_fx.as_ref().unwrap();
+    assert!(pf.enabled);
+    assert_eq!(pf.exposure, 1.05);
+    let bl = pf.bloom.as_ref().unwrap();
+    assert!(bl.enabled);
+    assert_eq!(bl.intensity, 0.5);
+    assert_eq!(bl.threshold, 1.0);
+
+    let rt = parse_scene_json(&parsed.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, parsed);
+
+    let unknown_shadow_field = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad", "space": "3d", "environment": { "shadows": { "extra": 1 } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(unknown_shadow_field).is_err());
+
+    let unknown_postfx_field = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad", "space": "3d", "environment": { "postFx": { "bloom": { "bad": true } } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(unknown_postfx_field).is_err());
+}
+
+#[test]
+fn v11_shadow_and_postfx_rules_registered() {
+    use zulvox_contract::{RuleSeverity, find_rule};
+
+    for code in ["shadow-config-invalid", "postfx-config-invalid"] {
+        let meta = find_rule(code).expect(code);
+        assert_eq!(meta.severity, RuleSeverity::Error);
+        assert_eq!(meta.since, "1.1.0");
+    }
+
+    let docs = render_for_ai_markdown();
+    assert!(docs.contains("environment.shadows"));
+    assert!(docs.contains("environment.postFx"));
+    assert!(docs.contains("shadow-config-invalid"));
+    assert!(docs.contains("postfx-config-invalid"));
 }

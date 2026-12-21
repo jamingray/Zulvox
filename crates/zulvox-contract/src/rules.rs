@@ -406,6 +406,20 @@ static RULES: &[RuleMeta] = &[
         remediation: "Enable `enabled` and `allowExternalCommands` in `.zulvox/asset-gen.json` for trusted providers, or use the safe built-in `procgen-local` fallback.",
         since: "1.0.0",
     },
+    RuleMeta {
+        code: "shadow-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `environment.shadows` configuration has an invalid `resolution`, `orthoExtent`, `bias`, `normalBias`, `softness`, or `strength`.",
+        remediation: "Use a power-of-two `resolution` in `256..=4096`, finite `orthoExtent > 0`, non-negative finite `bias`/`normalBias`/`softness`, and `strength` in `0.0..=1.0`.",
+        since: "1.1.0",
+    },
+    RuleMeta {
+        code: "postfx-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `environment.postFx` configuration (or nested `bloom` settings) contains non-finite or out-of-range values.",
+        remediation: "Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.",
+        since: "1.1.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

@@ -24,7 +24,8 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 }"#;
 
 /// Wraps a user WGSL snippet defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`
-/// inside the canonical Zulvox PBR frame/draw bindings, vertex stage, fog, and ACES tonemap.
+/// inside the canonical Zulvox PBR frame/draw bindings, directional shadow PCF (`@group(3)`),
+/// vertex stage, fog, and linear HDR / ACES tonemap output.
 ///
 /// Exact 16-byte-aligned uniform/storage layout:
 /// - `GpuLight` (64 bytes, align 16):
@@ -32,7 +33,7 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 ///   - `16..32`: `dir_range: vec4<f32>`
 ///   - `32..48`: `color_intensity: vec4<f32>`
 ///   - `48..64`: `spot_pad: vec4<f32>`
-/// - `FrameUniforms` (672 bytes, align 16):
+/// - `FrameUniforms` (768 bytes, align 16):
 ///   - `0..64`:    `view_proj: mat4x4<f32>`
 ///   - `64..80`:   `camera_pos: vec4<f32>`
 ///   - `80..96`:   `camera_fwd: vec4<f32>`
@@ -41,12 +42,15 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 ///   - `128..144`: `light_count_pad: vec4<u32>`
 ///   - `144..160`: `time_params: vec4<f32>` (`x = time_s`, `y = dt_s`, `z = tick`, `w = reserved`)
 ///   - `160..672`: `lights: array<GpuLight, 8>` (8 * 64 = 512 bytes)
+///   - `672..736`: `light_view_proj: mat4x4<f32>`
+///   - `736..752`: `shadow_params: vec4<f32>` (`x = enabled (0/1)`, `y = bias`, `z = normal_bias`, `w = texel_step * softness`)
+///   - `752..768`: `shadow_extra: vec4<f32>` (`x = strength`, `y = shadow_light_index`, `z = hdr_output (0/1)`, `w = reserved`)
 /// - `DrawUniform` (240 bytes, align 16):
 ///   - `0..64`:    `model: mat4x4<f32>`
 ///   - `64..128`:  `normal_mat: mat4x4<f32>`
 ///   - `128..144`: `base_color: vec4<f32>`
 ///   - `144..160`: `pbr_flags: vec4<f32>` (`x = metallic`, `y = roughness`, `z = unlit_2d`, `w = use_texture`)
-///   - `160..176`: `entity_id_pad: vec4<u32>`
+///   - `160..176`: `entity_id_pad: vec4<u32>` (`x = entity_id`, `y = receive_shadow (0/1)`, `z/w = reserved`)
 ///   - `176..240`: `custom_params: array<vec4<f32>, 4>` (4 * 16 = 64 bytes)
 pub fn compose_custom_pbr_wgsl(user_wgsl: &str) -> String {
     format!(
@@ -67,6 +71,9 @@ struct FrameUniforms {{
     light_count_pad: vec4<u32>,
     time_params: vec4<f32>,
     lights: array<GpuLight, 8>,
+    light_view_proj: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    shadow_extra: vec4<f32>,
 }}
 
 struct DrawUniform {{
@@ -88,6 +95,11 @@ var<storage, read> draws: array<DrawUniform>;
 var t_albedo: texture_2d<f32>;
 @group(2) @binding(1)
 var s_albedo: sampler;
+
+@group(3) @binding(0)
+var t_shadow: texture_depth_2d;
+@group(3) @binding(1)
+var s_shadow: sampler_comparison;
 
 struct VertexIn {{
     @location(0) pos: vec3<f32>,
@@ -131,6 +143,36 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {{
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }}
 
+fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>, l_dir: vec3<f32>) -> f32 {{
+    let enabled = frame.shadow_params.x > 0.5;
+    let bias = frame.shadow_params.y;
+    let normal_bias = frame.shadow_params.z;
+    let step = frame.shadow_params.w;
+    let ndotl = max(dot(world_normal, l_dir), 0.0);
+    let biased_pos = world_pos + world_normal * (normal_bias * (1.0 - 0.5 * ndotl));
+    let light_clip = frame.light_view_proj * vec4<f32>(biased_pos, 1.0);
+    let inv_w = select(1.0, 1.0 / light_clip.w, abs(light_clip.w) > 1e-6);
+    let ndc = light_clip.xyz * inv_w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth_bias = bias + bias * 1.5 * (1.0 - ndotl);
+    let safe_z = clamp(ndc.z - depth_bias, 0.0, 1.0);
+    let in_bounds = enabled
+        && light_clip.w > 0.0
+        && uv.x >= 0.0 && uv.x <= 1.0
+        && uv.y >= 0.0 && uv.y <= 1.0
+        && ndc.z >= 0.0 && ndc.z <= 1.0;
+
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {{
+        for (var ox = -1; ox <= 1; ox = ox + 1) {{
+            let offset = vec2<f32>(f32(ox), f32(oy)) * step;
+            let tap_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+            sum = sum + textureSampleCompare(t_shadow, s_shadow, tap_uv, safe_z);
+        }}
+    }}
+    return select(1.0, sum / 9.0, in_bounds);
+}}
+
 // --- Begin user surface shader ---
 {user_wgsl}
 // --- End user surface shader ---
@@ -158,6 +200,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
     let shaded = shade_surface(surf);
     var color = shaded.rgb;
 
+    // Invoke sample_shadow_pcf unconditionally so textureSampleCompare stays in uniform control flow.
+    let light_count = frame.light_count_pad.x;
+    let safe_idx = min(
+        min(u32(max(frame.shadow_extra.y, 0.0)), select(0u, light_count - 1u, light_count > 0u)),
+        7u,
+    );
+    let raw_l = -frame.lights[safe_idx].dir_range.xyz;
+    let l_len = length(raw_l);
+    let l_dir = select(vec3<f32>(0.0, 1.0, 0.0), raw_l / max(l_len, 1e-6), l_len > 1e-5);
+    let shadow = sample_shadow_pcf(surf.world_pos, surf.world_normal, l_dir);
+    let apply_shadow = d.entity_id_pad.y != 0u && frame.shadow_params.x > 0.5 && light_count > 0u;
+    let shadow_factor = select(1.0, mix(1.0 - frame.shadow_extra.x * 0.45, 1.0, shadow), apply_shadow);
+    color = color * shadow_factor;
+
     let fog_density = frame.fog_color_density.w;
     if (fog_density > 0.0) {{
         let dist = length(frame.camera_pos.xyz - in.world_pos);
@@ -165,6 +221,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
         color = mix(color, frame.fog_color_density.rgb, clamp(fog_factor, 0.0, 1.0));
     }}
 
+    if (frame.shadow_extra.z > 0.5) {{
+        return vec4<f32>(color, clamp(shaded.a, 0.0, 1.0));
+    }}
     return vec4<f32>(aces_tonemap(color), clamp(shaded.a, 0.0, 1.0));
 }}
 "#
@@ -355,7 +414,9 @@ pub fn render_shader_wgsl_docs() -> String {
     out.push_str(
         "Attach a custom surface shader to any 3D mesh via `mesh.shader` (project-relative `.wgsl` path) \
 and optional `mesh.shaderParams` (`Record<string, [number, number, number, number]>`). \
-Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms`, `DrawUniform`, fog, and ACES tonemapping.\n\n",
+Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms` (768 bytes, including directional shadow matrices and parameters), \
+`DrawUniform` (240 bytes, with `entity_id_pad.y` = `receive_shadow`), `@group(3)` directional shadow depth/comparison bindings (`sample_shadow_pcf`), fog, \
+and either linear HDR output (when `frame.shadow_extra.z > 0.5` for `environment.postFx`) or ACES tonemapping.\n\n",
     );
     out.push_str("## Entry Point Contract\n\n");
     out.push_str("Define:\n\n```wgsl\nfn shade_surface(in: SurfaceInput) -> vec4<f32>\n```\n\n");
