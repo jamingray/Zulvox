@@ -469,3 +469,155 @@ async fn m5_nav_terrain_vfx_and_anim_routes() {
     server.trigger_shutdown();
     server.wait().await;
 }
+
+#[tokio::test]
+async fn profile_routes_summary_why_trace_and_diff() {
+    let scene = generate_template(ProjectTemplate::ThreeDStarter, "ProfileApi").scene;
+    let world = Arc::new(Mutex::new(World::from_scene(scene, None, 13)));
+    let mut cfg = QueryServerConfig::test_worker("ses_profile_api".to_string(), 0);
+    cfg.print_ready_line = false;
+    let server = start_query_server(world, cfg).await.expect("start server");
+    let hs = server.handshake.clone();
+    let client = reqwest::Client::new();
+
+    // Route index advertises all four M7 profiler routes.
+    let index: serde_json::Value = client
+        .get(format!("{}/", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoints: Vec<&str> = index["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "GET /profile/summary",
+        "GET /profile/why",
+        "GET /profile/trace",
+        "POST /profile/diff",
+    ] {
+        assert!(
+            endpoints.contains(&expected),
+            "missing {expected} in route index: {endpoints:?}"
+        );
+    }
+
+    // Step simulation so profiler records samples.
+    let r_step = client
+        .post(format!("{}/step", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "ticks": 12 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_step.status().is_success());
+
+    // GET /profile/summary returns 12 samples.
+    let summary: serde_json::Value = client
+        .get(format!("{}/profile/summary", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary["sampleCount"], 12);
+    assert_eq!(summary["firstTick"], 1);
+    assert_eq!(summary["lastTick"], 12);
+    assert_eq!(summary["subsystems"].as_array().unwrap().len(), 7);
+
+    // GET /profile/why with default and overridden budget_ms, plus invalid budget -> 400.
+    let why: serde_json::Value = client
+        .get(format!("{}/profile/why?budget_ms=16.6667", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(why["sampleCount"], 12);
+    assert!(why["summary"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let why_bad = client
+        .get(format!("{}/profile/why?budget_ms=-1.0", hs.http_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(why_bad.status().as_u16(), 400);
+
+    // GET /profile/trace returns valid Chrome Trace JSON.
+    let trace: serde_json::Value = client
+        .get(format!("{}/profile/trace", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trace_events = trace["traceEvents"].as_array().unwrap();
+    assert_eq!(
+        trace_events.iter().filter(|e| e["ph"] == "X").count(),
+        12 * 7
+    );
+
+    // POST /profile/diff without nonce -> 428.
+    let diff_428 = client
+        .post(format!("{}/profile/diff", hs.http_url))
+        .json(&json!({ "before": summary }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_428.status().as_u16(), 428);
+
+    // POST /profile/diff with omitted `after` compares baseline against current world summary.
+    let diff_same: serde_json::Value = client
+        .post(format!("{}/profile/diff", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "before": summary }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_same["verdict"], "unchanged");
+
+    // POST /profile/diff with explicit slower `after` detects regression.
+    let mut slower = summary.clone();
+    slower["meanTotalMs"] = json!(summary["meanTotalMs"].as_f64().unwrap() + 10.0);
+    slower["p95TotalMs"] = json!(summary["p95TotalMs"].as_f64().unwrap() + 15.0);
+    slower["p99TotalMs"] = json!(summary["p99TotalMs"].as_f64().unwrap() + 20.0);
+    let diff_reg: serde_json::Value = client
+        .post(format!("{}/profile/diff", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "before": summary, "after": slower, "thresholdPct": 5.0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_reg["verdict"], "regressed");
+
+    // Invalid thresholdPct -> 400.
+    let diff_bad = client
+        .post(format!("{}/profile/diff", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "before": summary, "thresholdPct": -2.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_bad.status().as_u16(), 400);
+
+    server.trigger_shutdown();
+    server.wait().await;
+}

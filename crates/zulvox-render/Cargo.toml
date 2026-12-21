@@ -7,6 +7,7 @@ description = "Unified wgpu 3D PBR + 2D Sprite/Tilemap renderer, offscreen PNG c
 
 [dependencies]
 zulvox-contract.workspace = true
+zulvox-critic.workspace = true
 zulvox-sim.workspace = true
 zulvox-query.workspace = true
 zulvox-ui.workspace = true

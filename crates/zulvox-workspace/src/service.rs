@@ -306,10 +306,26 @@ fn workspace_error_response(err: WorkspaceError) -> Response {
         WorkspaceError::ManifestMissing(msg) => {
             json_error(StatusCode::NOT_FOUND, "manifest_missing", msg)
         }
+        WorkspaceError::PrefabMissing(msg) => {
+            json_error(StatusCode::NOT_FOUND, "prefab_missing", msg)
+        }
+        WorkspaceError::SaveMissing(msg) => json_error(StatusCode::NOT_FOUND, "save_missing", msg),
         WorkspaceError::EntityExists(msg) => json_error(StatusCode::CONFLICT, "entity_exists", msg),
         WorkspaceError::CannotRevert(msg) => json_error(StatusCode::CONFLICT, "cannot_revert", msg),
+        WorkspaceError::ChecksumMismatch(msg) => {
+            json_error(StatusCode::CONFLICT, "checksum_mismatch", msg)
+        }
         WorkspaceError::InvalidPath(msg) => {
             json_error(StatusCode::BAD_REQUEST, "invalid_path", msg)
+        }
+        WorkspaceError::InvalidPrefab(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_prefab", msg)
+        }
+        WorkspaceError::InvalidSlot(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_slot", msg)
+        }
+        WorkspaceError::InvalidLocale(msg) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_locale", msg)
         }
         WorkspaceError::UnknownTemplate(msg) => {
             json_error(StatusCode::BAD_REQUEST, "unknown_template", msg)

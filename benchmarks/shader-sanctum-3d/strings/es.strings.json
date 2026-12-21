@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "es",
+  "entries": {
+    "goal.altar": "Comulga con el Altar de Cristal",
+    "hud.title": "Santuario de Shaders 3D",
+    "hud.objective": "Acercate al altar de cristal brillante",
+    "hud.hint": "WASD Mover | Espacio Saltar"
+  }
+}

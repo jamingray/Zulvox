@@ -16,6 +16,10 @@ pub const TOOLSET_NAV: &str = "nav";
 pub const TOOLSET_TERRAIN: &str = "terrain";
 pub const TOOLSET_VFX: &str = "vfx";
 pub const TOOLSET_WORKSPACE: &str = "workspace";
+pub const TOOLSET_PROFILE: &str = "profile";
+pub const TOOLSET_SHADER: &str = "shader";
+pub const TOOLSET_PREFAB: &str = "prefab";
+pub const TOOLSET_PERSISTENCE: &str = "persistence";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -43,6 +47,13 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "terrain.sample" | "terrain.add_op" => Some(TOOLSET_TERRAIN),
         "vfx.presets" | "vfx.burst" => Some(TOOLSET_VFX),
         "workspace.presence" | "workspace.revision" => Some(TOOLSET_WORKSPACE),
+        "profile.summary" | "profile.why" | "profile.diff" | "profile.trace" => {
+            Some(TOOLSET_PROFILE)
+        }
+        "shader.check" | "shader.templates" => Some(TOOLSET_SHADER),
+        "prefab.list" | "prefab.create" | "prefab.instantiate" => Some(TOOLSET_PREFAB),
+        "save.list" | "save.read" | "save.write" | "settings.read" | "settings.write"
+        | "strings.audit" | "strings.set" => Some(TOOLSET_PERSISTENCE),
         _ => None,
     }
 }
@@ -369,12 +380,35 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
                 "properties": {
-                    "toolsets": { "type": "array", "items": { "type": "string" } }
+                    "toolsets": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "replay",
+                                "scripts",
+                                "view",
+                                "ui",
+                                "audio",
+                                "procgen",
+                                "critic",
+                                "anim",
+                                "nav",
+                                "terrain",
+                                "vfx",
+                                "workspace",
+                                "profile",
+                                "shader",
+                                "prefab",
+                                "persistence"
+                            ]
+                        }
+                    }
                 }
             }),
         ),
@@ -804,6 +838,187 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "revisionId": { "type": "string", "description": "Optional revision ID; defaults to the latest head revision." }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_PROFILE) {
+        tools.push(tool(
+            "profile.summary",
+            "Return aggregate tick timing, percentiles, and per-subsystem statistics from the running worker's flight recorder.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ));
+        tools.push(tool(
+            "profile.why",
+            "Diagnose dominant subsystems causing tick spikes or budget overruns on the running worker.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "budgetMs": { "type": "number", "description": "Optional tick budget override in milliseconds." },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "profile.diff",
+            "Compare a baseline ProfileSummary against `after` (or the running worker's live profile summary) to detect regressions.",
+            json!({
+                "type": "object",
+                "required": ["before"],
+                "properties": {
+                    "before": { "type": "object", "description": "Baseline ProfileSummary JSON." },
+                    "after": { "type": "object", "description": "Optional current ProfileSummary JSON; defaults to the active worker's summary." },
+                    "thresholdPct": { "type": "number", "default": 5.0 },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "profile.trace",
+            "Export Chrome Trace Event JSON (Perfetto UI compatible) from the running worker's flight recorder.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_SHADER) {
+        tools.push(tool(
+            "shader.check",
+            "Validate a custom sandboxed WGSL surface shader offline via Naga (pass either project-relative `path` or inline `source`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Project-relative .shader.wgsl path." },
+                    "source": { "type": "string", "description": "Inline WGSL surface shader snippet (alternative to path)." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "shader.templates",
+            "List all built-in custom WGSL surface shader templates, parameter hints, and source snippets.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_PREFAB) {
+        tools.push(tool(
+            "prefab.list",
+            "List all reusable `prefabs/**/*.prefab.json` files inside the open project.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "prefab.create",
+            "Extract selected scene entities and their assets into a reusable `.prefab.json` file as a revertible revision.",
+            json!({
+                "type": "object",
+                "required": ["id", "name", "path", "entityIds"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "path": { "type": "string", "description": "Project-relative output path (e.g. prefabs/pillar.prefab.json)." },
+                    "entityIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "scene": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "prefab.instantiate",
+            "Instantiate a prefab into a scene at a world position via an atomic validated patch revision.",
+            json!({
+                "type": "object",
+                "required": ["prefab", "id", "position"],
+                "properties": {
+                    "prefab": { "type": "string", "description": "Project-relative .prefab.json path." },
+                    "id": { "type": "string", "description": "Stable entity ID prefix for the new instance." },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "overrides": { "type": "object" },
+                    "scene": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_PERSISTENCE) {
+        tools.push(tool(
+            "save.list",
+            "List all persistent save slots under `.zulvox/saves/*.save.json`.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "save.read",
+            "Read a save slot by name and verify its SHA-256 tamper checksum.",
+            json!({
+                "type": "object",
+                "required": ["slot"],
+                "properties": { "slot": { "type": "string" } }
+            }),
+        ));
+        tools.push(tool(
+            "save.write",
+            "Write a persistent save slot atomically with a computed SHA-256 tamper checksum.",
+            json!({
+                "type": "object",
+                "required": ["slot"],
+                "properties": {
+                    "slot": { "type": "string" },
+                    "scene": { "type": "string", "description": "Scene path; defaults to the active scene." },
+                    "tick": { "type": "integer", "default": 0 },
+                    "seed": { "type": "integer", "default": 0 },
+                    "goalsReached": { "type": "array", "items": { "type": "string" } },
+                    "playerPosition": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "data": { "type": "object" },
+                    "stateDigest": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "settings.read",
+            "Read persistent user settings from `.zulvox/settings.json` (returning defaults if absent).",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "settings.write",
+            "Merge and persist user settings to `.zulvox/settings.json` atomically.",
+            json!({
+                "type": "object",
+                "required": ["settings"],
+                "properties": {
+                    "settings": { "type": "object", "description": "Full or partial SettingsDocument JSON fields." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "strings.audit",
+            "Audit localized string catalogs under `strings/<locale>.strings.json` against the base locale and scene `meta.strings`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "baseLocale": { "type": "string", "default": "en" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "strings.set",
+            "Insert or update a localized string entry in `strings/<locale>.strings.json` as a revertible revision.",
+            json!({
+                "type": "object",
+                "required": ["locale", "key", "value"],
+                "properties": {
+                    "locale": { "type": "string" },
+                    "key": { "type": "string" },
+                    "value": { "type": "string" },
+                    "summary": { "type": "string" }
                 }
             }),
         ));

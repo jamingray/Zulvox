@@ -13,6 +13,7 @@ struct FrameUniforms {
     ambient: vec4<f32>,
     fog_color_density: vec4<f32>,
     light_count_pad: vec4<u32>,
+    time_params: vec4<f32>,
     lights: array<GpuLight, 8>,
 }
 
@@ -22,6 +23,7 @@ struct DrawUniform {
     base_color: vec4<f32>,
     pbr_flags: vec4<f32>,
     entity_id_pad: vec4<u32>,
+    custom_params: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0)
@@ -176,6 +178,7 @@ struct FrameUniforms {
     ambient: vec4<f32>,
     fog_color_density: vec4<f32>,
     light_count_pad: vec4<u32>,
+    time_params: vec4<f32>,
 }
 
 struct DrawUniform {
@@ -184,6 +187,7 @@ struct DrawUniform {
     base_color: vec4<f32>,
     pbr_flags: vec4<f32>,
     entity_id_pad: vec4<u32>,
+    custom_params: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0)

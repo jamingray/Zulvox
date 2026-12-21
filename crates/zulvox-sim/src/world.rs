@@ -12,6 +12,9 @@ use zulvox_nav::{
     NavAgentState, NavGrid, NavObstacle, NavPathResult, compute_agent_steering, find_path,
 };
 use zulvox_physics::{ContactEventKind, PhysicsSnapshot, PhysicsWorld, RaycastHit};
+use zulvox_profiler::{
+    DEFAULT_RING_CAPACITY, FlightRecorder, ProfileSummary, ProfileWhyReport, TickSample,
+};
 use zulvox_terrain::HeightfieldGrid;
 use zulvox_vfx::{VfxSummary, VfxSystem};
 
@@ -314,6 +317,8 @@ pub struct World {
     /// Pending audio cues awaiting mixer consumption (intentionally excluded from `StateDigest`).
     pub pending_audio_cues: Vec<AudioCue>,
     next_audio_seq: u64,
+    /// Non-digested tick flight recorder (intentionally excluded from `WorldSnapshot` and `StateDigest`).
+    pub profiler: FlightRecorder,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -402,6 +407,9 @@ impl World {
             ..InputState::default()
         };
 
+        let mut profiler = FlightRecorder::new(DEFAULT_RING_CAPACITY);
+        profiler.set_budget_ms(1000.0 / tick_rate as f64);
+
         Self {
             scene,
             clock: SimClock {
@@ -438,6 +446,7 @@ impl World {
             script_errors: VecDeque::with_capacity(MAX_SCRIPT_ERRORS),
             pending_audio_cues: Vec::new(),
             next_audio_seq: 1,
+            profiler,
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -1081,6 +1090,26 @@ impl World {
         Some((ent.anim_clip.clone()?, ent.anim_time, ent.anim_playing))
     }
 
+    /// Returns aggregate timing and count statistics from the non-digested flight recorder.
+    pub fn profile_summary(&self) -> ProfileSummary {
+        self.profiler.summary()
+    }
+
+    /// Diagnoses dominant subsystems contributing to tick budget usage or spikes.
+    pub fn profile_why(&self, budget_ms: Option<f64>) -> ProfileWhyReport {
+        self.profiler.why(budget_ms)
+    }
+
+    /// Exports recorded tick timings in Chrome Trace Event format for Perfetto UI.
+    pub fn profile_trace(&self) -> serde_json::Value {
+        self.profiler.export_trace_json()
+    }
+
+    /// Clears recorded profiler samples without affecting simulation state or digests.
+    pub fn reset_profiler(&mut self) {
+        self.profiler.clear();
+    }
+
     pub fn raycast(
         &self,
         from: [f32; 3],
@@ -1093,6 +1122,8 @@ impl World {
 
     /// Advances the simulation by exactly one deterministic fixed tick.
     pub fn step_tick(&mut self) {
+        let tick_start = std::time::Instant::now();
+
         // 1. Preserve previous transforms for unlocked-FPS render interpolation (M3+).
         for ent in self.entities.values_mut() {
             ent.prev_transform = ent.transform;
@@ -1105,6 +1136,7 @@ impl World {
         let dt = self.clock.fixed_dt as f32;
 
         // 3. Drive built-in character controllers from InputState (works before M2 scripting).
+        let t_physics = std::time::Instant::now();
         let controller_ids: Vec<(String, zulvox_contract::ControllerComponent)> = self
             .entities
             .iter()
@@ -1204,8 +1236,10 @@ impl World {
                 ent.grounded = pose.grounded;
             }
         }
+        let physics_us = t_physics.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 5b. Step deterministic NavAgent entities (only runs when at least one NavAgent is alive).
+        let t_nav = std::time::Instant::now();
         let nav_agents: Vec<(String, zulvox_contract::NavAgentComponent)> = self
             .entities
             .iter()
@@ -1386,8 +1420,10 @@ impl World {
                 }
             }
         }
+        let nav_us = t_nav.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 5c. Step deterministic Animator clip selection and playback time.
+        let t_anim = std::time::Instant::now();
         let space = self.scene.meta.space;
         for ent in self.entities.values_mut() {
             if !ent.alive {
@@ -1435,8 +1471,10 @@ impl World {
                 });
             }
         }
+        let anim_us = t_anim.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 5d. Sync alive VFX emitter poses and step particles (skipped when no emitters exist).
+        let t_vfx = std::time::Instant::now();
         if !self.vfx.emitters().is_empty() {
             for (id, ent) in &self.entities {
                 if ent.alive && ent.components.contains_key("vfx") {
@@ -1445,8 +1483,10 @@ impl World {
             }
             self.vfx.step(dt);
         }
+        let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 6. Emit contact, trigger, and goal events deterministically.
+        let t_events = std::time::Instant::now();
         let events_before = self.latest_event_seq();
         let mut entered_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
         let mut exited_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1483,6 +1523,7 @@ impl World {
 
         // Diff active sensor pairs so kinematic controllers entering/exiting sensors always emit transitions.
         let active = self.physics.active_contacts();
+        let contact_count = active.len().min(u32::MAX as usize) as u32;
         let mut current_sensors: BTreeSet<(String, String)> = BTreeSet::new();
         for ac in active {
             if ac.is_sensor {
@@ -1550,13 +1591,16 @@ impl World {
                 );
             }
         }
+        let events_us = t_events.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 7b. Run deterministic gameplay scripts (M2 QuickJS engine) via take-and-restore.
+        let t_scripts = std::time::Instant::now();
         let tick_events = self.events_since(events_before, None, MAX_EVENT_HISTORY);
         if let Some(mut engine) = self.script_engine.take() {
             engine.step_scripts(self, dt, &tick_events);
             self.script_engine = Some(engine);
         }
+        let scripts_us = t_scripts.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 8. Clear per-tick input edge flags and tick timed holds.
         self.input.end_tick();
@@ -1569,6 +1613,35 @@ impl World {
                 digest: self.digest(),
             });
         }
+
+        let mut entity_count = 0u32;
+        let mut script_count = 0u32;
+        for ent in self.entities.values() {
+            if ent.alive {
+                entity_count = entity_count.saturating_add(1);
+                if ent.components.contains_key("script") {
+                    script_count = script_count.saturating_add(1);
+                }
+            }
+        }
+        let particle_count = self.vfx.total_particles().min(u32::MAX as usize) as u32;
+        let total_us = tick_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.profiler.record(TickSample {
+            tick: self.clock.tick,
+            total_us,
+            physics_us,
+            nav_us,
+            anim_us,
+            vfx_us,
+            events_us,
+            scripts_us,
+            render_us: 0,
+            entity_count,
+            contact_count,
+            particle_count,
+            script_count,
+            draw_count: 0,
+        });
     }
 
     fn check_trigger_and_goal(&mut self, trigger_entity_id: &str, other_id: &str) {

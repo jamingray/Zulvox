@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.6.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.7.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -89,6 +89,22 @@ The Shared Workspace Service daemon coordinates multiple clients (CLI, MCP agent
 
 `zulvox-editor` is a native `winit` + `wgpu` + `egui` desktop shell sharing `WgpuRenderer` directly with the engine viewport. It lets humans orbit and inspect the live scene with camera overrides, edit entities/components via the Shared Workspace Service, review critic diagnostics, and supervise AI-driven changes in real time.
 
+## Custom WGSL Surface Shaders (`shader` / `shaderParams`)
+
+3D meshes accept optional `shader` (`.wgsl` path defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`) and `shaderParams` (up to 4 `vec4<f32>` slots mapped via `p0`..`p3` then sorted keys). User shaders are sandboxed and validated offline with `naga` (`wgsl-in`). See `zulvox://docs/shader-wgsl` and built-in templates `crystal_pulse`, `hologram_scan`, `lava_flow`, and `toon_rim`.
+
+## Prefabs (`*.prefab.json`)
+
+Reusable entity subtrees are stored as `PrefabDocument` JSON (`schemaVersion`, `id`, `name`, `description`, `assets`, `entities`). Instantiation prefixes child IDs (`<prefix>__<localId>`), rotates/scales child offsets around the root pivot, remaps `parent`/`camera.target`/`navAgent.target`, records `entity.prefab` provenance, and applies component/shorthand overrides.
+
+## Persistence, Settings & Localization
+
+`SaveSlotDocument` stores deterministic save state (`slot`, `scene`, `tick`, `seed`, `goalsReached`, `playerPosition`, `data`, `stateDigest`) protected by a canonical SHA-256 `checksum`. `SettingsDocument` persists audio, `presentMode`, `fpsCap`, window size, and `locale`. `StringsCatalog` resolves UI text with fallback `active locale -> en -> scene.meta.strings -> key`, audited via `StringsAuditReport`.
+
+## Flight Recorder Profiler (`zulvox-profiler`)
+
+`zulvox-profiler` is a zero-GPU ring-buffer tick profiler (`DEFAULT_RING_CAPACITY = 600`) capturing per-tick `TickSample` timings, computing `ProfileSummary`, diagnosing root causes via `ProfileWhyReport`, and comparing baseline vs. current runs via `diff_profiles`.
+
 ## Scene Components
 
 Fields marked `*` are required. Unknown keys are refused.
@@ -123,6 +139,8 @@ Example:
 - `color`: `string` (default `null`) — Hex tint color (e.g. #ff8844).
 - `castShadow`: `boolean` (default `true`) — Casts directional shadows.
 - `receiveShadow`: `boolean` (default `true`) — Receives shadows.
+- `shader`: `string` (default `null`) — Optional project-relative custom WGSL surface shader path.
+- `shaderParams`: `Record<string, [number, number, number, number]>` (default `{}`) — Optional custom vec4 shader parameters packed into p0..p3.
 
 Example:
 ```json
@@ -387,7 +405,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (40)
+### Error (44)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -429,8 +447,12 @@ Example:
 - `nav-agent-invalid`: A `navAgent` component has invalid speed, radius, stopDistance, aggroRange, waypoints, or dangling target. Fix: Use non-negative finite `speed`/`stopDistance`, positive `radius`, finite waypoints, and point `target` to an existing entity ID.
 - `animator-invalid`: An `animator` component has an empty clip name, invalid playback speed, or negative blend duration. Fix: Set a non-empty `clip` name, finite positive `speed`, and finite non-negative `blendS`.
 - `vfx-invalid`: A `vfx` emitter has invalid rate, lifetime, speed, size, spreadDeg, maxParticles, or color values. Fix: Use non-negative `rate`, positive ordered ranges (`min <= max`), `maxParticles > 0`, `0 <= spreadDeg <= 180`, and valid hex colors.
+- `shader-invalid`: A custom WGSL surface shader failed to load or validate against `naga` (`wgsl-in`) and `SurfaceInput`. Fix: Fix WGSL syntax/type errors and ensure `fn shade_surface(in: SurfaceInput) -> vec4<f32>` is defined (see `zulvox://docs/shader-wgsl`).
+- `shader-sandbox-violation`: A custom WGSL surface shader uses a forbidden directive, binding, storage/atomic qualifier, or raw unbounded loop. Fix: Remove `@compute`/`@vertex`/`@fragment`, `@group`/`@binding`, `var<storage|uniform|workgroup>`, `texture_storage_`, `atomic<`, and raw `loop {` blocks.
+- `prefab-missing`: An entity or prefab declaration references a `*.prefab.json` file that does not exist inside the project. Fix: Create the missing prefab file at the declared relative path or update the reference.
+- `prefab-cycle`: A prefab definition recursively references itself directly or indirectly. Fix: Break the circular prefab reference so instantiation forms a finite tree.
 
-### Warning (7)
+### Warning (8)
 
 - `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
 - `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
@@ -439,4 +461,5 @@ Example:
 - `ui-low-contrast`: A UI node's foreground `color` has insufficient contrast against its effective `background`. Fix: Adjust `color` or `background` hex values to meet WCAG contrast readability guidelines.
 - `ui-zero-size`: A visible UI node resolved to zero width or zero height during layout. Fix: Provide explicit `width`/`height`, `flexGrow`, content, or non-zero parent bounds.
 - `feel-jump-unreachable`: A platform or step gap appears unreachable given the player controller's jump impulse, gravity, and speed. Fix: Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.
+- `strings-missing-locale-key`: A localization catalog is missing one or more keys present in the base locale. Fix: Add the missing translated entries to the locale's `strings.<locale>.json` catalog so UI falls back cleanly without missing text.
 

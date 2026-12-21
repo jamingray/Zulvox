@@ -1,0 +1,1773 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Shader Sanctum 3D",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -14.0,
+        -4.0,
+        -14.0
+      ],
+      "max": [
+        14.0,
+        14.0,
+        14.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#0b101d",
+      "ambientColor": "#64748b",
+      "ambientIntensity": 0.62,
+      "fog": {
+        "color": "#0b101d",
+        "density": 0.018
+      }
+    },
+    "strings": {
+      "goal.altar": "Commune with the Crystal Altar",
+      "hud.hint": "WASD Move | Space Jump",
+      "hud.objective": "Approach the glowing crystal altar",
+      "hud.title": "Shader Sanctum 3D"
+    }
+  },
+  "assets": {
+    "crystal_mesh": {
+      "kind": "mesh",
+      "path": "assets/crystal.glb"
+    },
+    "crystal_shader": {
+      "kind": "shader",
+      "path": "assets/shaders/crystal_pulse.shader.wgsl"
+    },
+    "pedestal_mesh": {
+      "kind": "mesh",
+      "path": "assets/pedestal.glb"
+    },
+    "rune_shader": {
+      "kind": "shader",
+      "path": "assets/shaders/rune_floor.shader.wgsl"
+    },
+    "sfx_goal": {
+      "kind": "audio",
+      "path": "assets/sfx/goal.wav"
+    }
+  },
+  "entities": [
+    {
+      "id": "moon_key",
+      "name": "Sanctum Moonlight",
+      "tags": [],
+      "transform": {
+        "position": [
+          6.0,
+          14.0,
+          8.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": true,
+          "color": "#cbd5e1",
+          "intensity": 1.850000023841858,
+          "kind": "directional"
+        }
+      }
+    },
+    {
+      "id": "crystal_beacon",
+      "name": "Crystal Altar Light",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          2.8,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#38bdf8",
+          "intensity": 6.0,
+          "kind": "point",
+          "range": 14.0
+        }
+      }
+    },
+    {
+      "id": "sanctum_fill",
+      "name": "Sanctum Violet Fill",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          4.6,
+          4.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#a78bfa",
+          "intensity": 2.4000000953674316,
+          "kind": "point",
+          "range": 16.0
+        }
+      }
+    },
+    {
+      "id": "main_camera",
+      "name": "Sanctum Camera",
+      "tags": [],
+      "transform": {
+        "position": [
+          2.8,
+          4.6,
+          10.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "distance": 9.199999809265137,
+          "far": 120.0,
+          "fov": 56.0,
+          "kind": "follow",
+          "near": 0.10000000149011612,
+          "primary": true,
+          "projection": "perspective",
+          "target": "player"
+        }
+      }
+    },
+    {
+      "id": "sanctum_floor",
+      "name": "Rune Floor",
+      "tags": [
+        "ground"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            18.0,
+            0.5,
+            16.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": false,
+          "color": "#111827",
+          "receiveShadow": true,
+          "shader": "rune_shader",
+          "shaderParams": {
+            "p0": [
+              1.0,
+              0.7400000095367432,
+              0.23999999463558197,
+              1.0
+            ],
+            "p1": [
+              0.20000000298023224,
+              0.8399999737739563,
+              0.9800000190734863,
+              1.0
+            ]
+          }
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.8500000238418579,
+          "gravityScale": 1.0,
+          "kind": "static",
+          "restitution": 0.0
+        }
+      }
+    },
+    {
+      "id": "back_wall",
+      "name": "North Sanctum Wall",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.75,
+          -7.6
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            18.0,
+            5.5,
+            0.800000011920929
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#283548",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
+      }
+    },
+    {
+      "id": "back_arch_left",
+      "name": "North Arch Buttress West",
+      "tags": [
+        "wall",
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -3.0,
+          3.0,
+          -7.05
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.2000000476837158,
+            6.0,
+            0.8999999761581421
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
+      }
+    },
+    {
+      "id": "back_arch_right",
+      "name": "North Arch Buttress East",
+      "tags": [
+        "wall",
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          3.0,
+          3.0,
+          -7.05
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.2000000476837158,
+            6.0,
+            0.8999999761581421
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
+      }
+    },
+    {
+      "id": "back_arch_lintel",
+      "name": "North Arch Lintel",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          5.4,
+          -7.05
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          7.4,
+          0.9,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#3b475a",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "west_wall",
+      "name": "West Sanctum Wall",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          -8.6,
+          2.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            0.800000011920929,
+            5.0,
+            16.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#283548",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
+      }
+    },
+    {
+      "id": "east_wall",
+      "name": "East Sanctum Wall",
+      "tags": [
+        "wall"
+      ],
+      "transform": {
+        "position": [
+          8.6,
+          2.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            0.800000011920929,
+            5.0,
+            16.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#283548",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
+      }
+    },
+    {
+      "id": "altar_dais",
+      "name": "Altar Dais Step",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.14,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          3.8,
+          0.28,
+          3.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#273449",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "altar_pedestal",
+      "name": "Altar Pedestal",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.28,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.25,
+          1.05,
+          1.25
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "pedestal_mesh",
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "altar_crystal",
+      "name": "Crystal Altar Core",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.47,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.35,
+          1.55,
+          1.35
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 3.0,
+          "isTrigger": true,
+          "radius": 2.200000047683716,
+          "shape": "cylinder"
+        },
+        "goal": {
+          "id": "altar",
+          "labelKey": "goal.altar",
+          "order": 1
+        },
+        "mesh": {
+          "asset": "crystal_mesh",
+          "castShadow": false,
+          "color": "#38bdf8",
+          "receiveShadow": false,
+          "shader": "crystal_shader",
+          "shaderParams": {
+            "p0": [
+              0.1599999964237213,
+              0.8799999952316284,
+              0.9800000190734863,
+              1.0
+            ],
+            "p1": [
+              0.6800000071525574,
+              0.3400000035762787,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        "trigger": {
+          "event": "goal-reached",
+          "once": true
+        }
+      }
+    },
+    {
+      "id": "vfx_altar_magic",
+      "name": "Altar Arcane Mist",
+      "tags": [
+        "vfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.0,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "vfx": {
+          "burst": 12,
+          "colorEnd": "#f9731600",
+          "colorStart": "#fde047",
+          "gravity": -2.0,
+          "lifetimeS": [
+            0.5,
+            1.2000000476837158
+          ],
+          "loop": true,
+          "maxParticles": 96,
+          "playing": true,
+          "preset": "magic",
+          "rate": 16.0,
+          "seed": 77,
+          "size": [
+            0.18000000715255737,
+            0.03999999910593033
+          ],
+          "speed": [
+            0.800000011920929,
+            2.200000047683716
+          ],
+          "spreadDeg": 35.0
+        }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Sanctum Seeker",
+      "tags": [
+        "player"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.0,
+          5.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "friction": 0.0,
+          "height": 1.7999999523162842,
+          "isTrigger": false,
+          "radius": 0.4000000059604645,
+          "shape": "capsule"
+        },
+        "controller": {
+          "jump": 7.199999809265137,
+          "kind": "character3d",
+          "slopeLimitDeg": 45.0,
+          "speed": 6.199999809265137,
+          "stepHeight": 0.4000000059604645
+        },
+        "mesh": {
+          "asset": "builtin:capsule",
+          "castShadow": true,
+          "color": "#38bdf8",
+          "receiveShadow": true
+        },
+        "spawn": {
+          "for": "player"
+        }
+      }
+    },
+    {
+      "id": "audio_goal",
+      "name": "Altar Resonance Chime",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          2.0,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "audio": {
+          "asset": "sfx_goal",
+          "autoplay": false,
+          "loop": false,
+          "spatial": false,
+          "volume": 0.8500000238418579
+        }
+      }
+    },
+    {
+      "id": "brazier_fl",
+      "name": "Stone Pillar",
+      "tags": [
+        "pillar",
+        "prop"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          1.1,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 2.200000047683716,
+          "isTrigger": false,
+          "radius": 0.4399999976158142,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.800000011920929,
+          "gravityScale": 1.0,
+          "kind": "static",
+          "restitution": 0.0
+        }
+      }
+    },
+    {
+      "id": "brazier_fl__bowl",
+      "name": "Brazier Bowl",
+      "parent": "brazier_fl",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.24,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.2,
+          0.24,
+          1.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#475569",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "brazier_fl__ember",
+      "name": "Brazier Ember",
+      "parent": "brazier_fl",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.42,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.46,
+          0.3,
+          0.46
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "castShadow": false,
+          "color": "#fb923c",
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "brazier_fl__fire",
+      "name": "Brazier Flame VFX",
+      "parent": "brazier_fl",
+      "tags": [
+        "vfx"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.48,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "vfx": {
+          "burst": 10,
+          "colorEnd": "#f9731600",
+          "colorStart": "#fde047",
+          "gravity": -2.0,
+          "lifetimeS": [
+            0.5,
+            1.2000000476837158
+          ],
+          "loop": true,
+          "maxParticles": 96,
+          "playing": true,
+          "preset": "fire",
+          "rate": 20.0,
+          "seed": 71,
+          "size": [
+            0.18000000715255737,
+            0.03999999910593033
+          ],
+          "speed": [
+            0.800000011920929,
+            2.200000047683716
+          ],
+          "spreadDeg": 35.0
+        }
+      }
+    },
+    {
+      "id": "brazier_fl__light",
+      "name": "Brazier Light",
+      "parent": "brazier_fl",
+      "tags": [
+        "light"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.95,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#fb923c",
+          "intensity": 4.199999809265137,
+          "kind": "point",
+          "range": 10.5
+        }
+      }
+    },
+    {
+      "id": "brazier_fr",
+      "name": "Stone Pillar",
+      "tags": [
+        "pillar",
+        "prop"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          1.1,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 2.200000047683716,
+          "isTrigger": false,
+          "radius": 0.4399999976158142,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.800000011920929,
+          "gravityScale": 1.0,
+          "kind": "static",
+          "restitution": 0.0
+        }
+      }
+    },
+    {
+      "id": "brazier_fr__bowl",
+      "name": "Brazier Bowl",
+      "parent": "brazier_fr",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.24,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.2,
+          0.24,
+          1.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#475569",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "brazier_fr__ember",
+      "name": "Brazier Ember",
+      "parent": "brazier_fr",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.42,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.46,
+          0.3,
+          0.46
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "castShadow": false,
+          "color": "#fb923c",
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "brazier_fr__fire",
+      "name": "Brazier Flame VFX",
+      "parent": "brazier_fr",
+      "tags": [
+        "vfx"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.48,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "vfx": {
+          "burst": 10,
+          "colorEnd": "#f9731600",
+          "colorStart": "#fde047",
+          "gravity": -2.0,
+          "lifetimeS": [
+            0.5,
+            1.2000000476837158
+          ],
+          "loop": true,
+          "maxParticles": 96,
+          "playing": true,
+          "preset": "fire",
+          "rate": 20.0,
+          "seed": 71,
+          "size": [
+            0.18000000715255737,
+            0.03999999910593033
+          ],
+          "speed": [
+            0.800000011920929,
+            2.200000047683716
+          ],
+          "spreadDeg": 35.0
+        }
+      }
+    },
+    {
+      "id": "brazier_fr__light",
+      "name": "Brazier Light",
+      "parent": "brazier_fr",
+      "tags": [
+        "light"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.95,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#fb923c",
+          "intensity": 4.199999809265137,
+          "kind": "point",
+          "range": 10.5
+        }
+      }
+    },
+    {
+      "id": "brazier_bl",
+      "name": "Stone Pillar",
+      "tags": [
+        "pillar",
+        "prop"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          1.1,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 2.200000047683716,
+          "isTrigger": false,
+          "radius": 0.4399999976158142,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.800000011920929,
+          "gravityScale": 1.0,
+          "kind": "static",
+          "restitution": 0.0
+        }
+      }
+    },
+    {
+      "id": "brazier_bl__bowl",
+      "name": "Brazier Bowl",
+      "parent": "brazier_bl",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.24,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.2,
+          0.24,
+          1.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#475569",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "brazier_bl__ember",
+      "name": "Brazier Ember",
+      "parent": "brazier_bl",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.42,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.46,
+          0.3,
+          0.46
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "castShadow": false,
+          "color": "#fb923c",
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "brazier_bl__fire",
+      "name": "Brazier Flame VFX",
+      "parent": "brazier_bl",
+      "tags": [
+        "vfx"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.48,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "vfx": {
+          "burst": 10,
+          "colorEnd": "#f9731600",
+          "colorStart": "#fde047",
+          "gravity": -2.0,
+          "lifetimeS": [
+            0.5,
+            1.2000000476837158
+          ],
+          "loop": true,
+          "maxParticles": 96,
+          "playing": true,
+          "preset": "fire",
+          "rate": 20.0,
+          "seed": 71,
+          "size": [
+            0.18000000715255737,
+            0.03999999910593033
+          ],
+          "speed": [
+            0.800000011920929,
+            2.200000047683716
+          ],
+          "spreadDeg": 35.0
+        }
+      }
+    },
+    {
+      "id": "brazier_bl__light",
+      "name": "Brazier Light",
+      "parent": "brazier_bl",
+      "tags": [
+        "light"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          -3.8,
+          2.95,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#fb923c",
+          "intensity": 4.199999809265137,
+          "kind": "point",
+          "range": 10.5
+        }
+      }
+    },
+    {
+      "id": "brazier_br",
+      "name": "Stone Pillar",
+      "tags": [
+        "pillar",
+        "prop"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          1.1,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 2.200000047683716,
+          "isTrigger": false,
+          "radius": 0.4399999976158142,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.800000011920929,
+          "gravityScale": 1.0,
+          "kind": "static",
+          "restitution": 0.0
+        }
+      }
+    },
+    {
+      "id": "brazier_br__bowl",
+      "name": "Brazier Bowl",
+      "parent": "brazier_br",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.24,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.2,
+          0.24,
+          1.2
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#475569",
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "brazier_br__ember",
+      "name": "Brazier Ember",
+      "parent": "brazier_br",
+      "tags": [
+        "brazier",
+        "decor"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.42,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.46,
+          0.3,
+          0.46
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "castShadow": false,
+          "color": "#fb923c",
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "brazier_br__fire",
+      "name": "Brazier Flame VFX",
+      "parent": "brazier_br",
+      "tags": [
+        "vfx"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.48,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "vfx": {
+          "burst": 10,
+          "colorEnd": "#f9731600",
+          "colorStart": "#fde047",
+          "gravity": -2.0,
+          "lifetimeS": [
+            0.5,
+            1.2000000476837158
+          ],
+          "loop": true,
+          "maxParticles": 96,
+          "playing": true,
+          "preset": "fire",
+          "rate": 20.0,
+          "seed": 71,
+          "size": [
+            0.18000000715255737,
+            0.03999999910593033
+          ],
+          "speed": [
+            0.800000011920929,
+            2.200000047683716
+          ],
+          "spreadDeg": 35.0
+        }
+      }
+    },
+    {
+      "id": "brazier_br__light",
+      "name": "Brazier Light",
+      "parent": "brazier_br",
+      "tags": [
+        "light"
+      ],
+      "prefab": "prefabs/brazier_pillar.prefab.json",
+      "transform": {
+        "position": [
+          3.8,
+          2.95,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#fb923c",
+          "intensity": 4.199999809265137,
+          "kind": "point",
+          "range": 10.5
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "sanctum_hud",
+    "name": "Shader Sanctum 3D HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "panel_top_left",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "top": 18.0,
+            "left": 18.0,
+            "width": 360.0,
+            "padding": [
+              12.0,
+              16.0,
+              12.0,
+              16.0
+            ],
+            "gap": 6.0,
+            "background": "#090f1ed9",
+            "borderColor": "#38bdf866",
+            "borderWidth": 1.0,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "lbl_title",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.title",
+              "style": {
+                "color": "#f8fafc",
+                "fontSize": 18.0
+              },
+              "children": []
+            },
+            {
+              "id": "lbl_objective",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.objective",
+              "style": {
+                "color": "#7dd3fc",
+                "fontSize": 14.0
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "panel_bottom_left",
+          "kind": "badge",
+          "visible": true,
+          "textKey": "hud.hint",
+          "style": {
+            "position": "absolute",
+            "bottom": 18.0,
+            "left": 18.0,
+            "padding": [
+              8.0,
+              14.0,
+              8.0,
+              14.0
+            ],
+            "background": "#090f1ed9",
+            "borderColor": "#a78bfa66",
+            "color": "#e2e8f0",
+            "borderWidth": 1.0,
+            "borderRadius": 8.0,
+            "fontSize": 13.0
+          },
+          "children": []
+        }
+      ]
+    }
+  }
+}

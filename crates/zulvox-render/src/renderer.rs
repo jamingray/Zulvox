@@ -10,7 +10,9 @@ use glam::{Mat4, Vec3};
 use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
-use zulvox_contract::{BUILTIN_ASSETS, Component, LightKind};
+use zulvox_contract::{
+    AssetKind, BUILTIN_ASSETS, Component, LightKind, compose_custom_pbr_wgsl, pack_shader_params,
+};
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
     RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
@@ -65,6 +67,7 @@ struct FrameUniforms {
     ambient: [f32; 4],
     fog_color_density: [f32; 4],
     light_count_pad: [u32; 4],
+    time_params: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -76,7 +79,11 @@ struct DrawUniform {
     base_color: [f32; 4],
     pbr_flags: [f32; 4], // x=metallic, y=roughness, z=unlit_2d, w=use_texture
     entity_id_pad: [u32; 4],
+    custom_params: [[f32; 4]; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 672);
+const _: () = assert!(std::mem::size_of::<DrawUniform>() == 240);
 
 struct GpuMesh {
     vb: wgpu::Buffer,
@@ -127,6 +134,7 @@ struct DrawItem {
     uniform: DrawUniform,
     buffer: DrawBuffer,
     texture_key: String,
+    custom_shader_key: Option<String>,
     is_alpha_2d: bool,
     sort_key: (i32, i32, String),
 }
@@ -158,6 +166,7 @@ pub struct WgpuRenderer {
     pbr_layout: wgpu::PipelineLayout,
     id_depth_pipeline: wgpu::RenderPipeline,
     color_pipelines: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    custom_pipelines: HashMap<(String, wgpu::TextureFormat), Option<wgpu::RenderPipeline>>,
     frame_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     draws_buf: wgpu::Buffer,
@@ -375,6 +384,7 @@ impl WgpuRenderer {
             pbr_layout,
             id_depth_pipeline,
             color_pipelines: HashMap::new(),
+            custom_pipelines: HashMap::new(),
             frame_buf,
             frame_bg,
             draws_buf,
@@ -460,6 +470,140 @@ impl WgpuRenderer {
         let opaque = make("zulvox-pbr-opaque", false, true);
         let sprite = make("zulvox-sprite-alpha", true, false);
         self.color_pipelines.insert(format, (opaque, sprite));
+    }
+
+    fn is_safe_relative_path(path: &str) -> bool {
+        if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+            return false;
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        path.split(['/', '\\']).all(|seg| seg != "..")
+    }
+
+    fn ensure_custom_pipelines(
+        &mut self,
+        world: &World,
+        items: &[DrawItem],
+        format: wgpu::TextureFormat,
+    ) {
+        for item in items {
+            let Some(ref shader_key) = item.custom_shader_key else {
+                continue;
+            };
+            let cache_key = (shader_key.clone(), format);
+            if self.custom_pipelines.contains_key(&cache_key) {
+                continue;
+            }
+            let built = self.compile_custom_pipeline(world, shader_key, format);
+            self.custom_pipelines.insert(cache_key, built);
+        }
+    }
+
+    fn compile_custom_pipeline(
+        &self,
+        world: &World,
+        shader_key: &str,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::RenderPipeline> {
+        let decl = world.scene.assets.get(shader_key)?;
+        if decl.kind != AssetKind::Shader {
+            tracing::warn!(
+                shader_key,
+                kind = ?decl.kind,
+                "custom shader asset does not have kind 'shader'; falling back to standard PBR"
+            );
+            return None;
+        }
+        if !Self::is_safe_relative_path(&decl.path) {
+            tracing::warn!(
+                shader_key,
+                path = %decl.path,
+                "custom shader path is not project-relative; falling back to standard PBR"
+            );
+            return None;
+        }
+        let root = self.project_root.as_ref()?;
+        let full = root.join(&decl.path);
+        let source = match std::fs::read_to_string(&full) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    shader_key,
+                    path = %decl.path,
+                    %err,
+                    "failed to read custom shader file; falling back to standard PBR"
+                );
+                return None;
+            }
+        };
+        let report = zulvox_critic::validate_wgsl_source(&source, Some(&decl.path));
+        if !report.ok {
+            tracing::warn!(
+                shader_key,
+                path = %decl.path,
+                findings = ?report.findings,
+                "custom shader failed validation; falling back to standard PBR"
+            );
+            return None;
+        }
+        let composed = compose_custom_pbr_wgsl(&source);
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(shader_key),
+                source: wgpu::ShaderSource::Wgsl(composed.into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(shader_key),
+                layout: Some(&self.pbr_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(vertex_layout())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            tracing::warn!(
+                shader_key,
+                path = %decl.path,
+                %err,
+                "GPU validation rejected custom shader pipeline; falling back to standard PBR"
+            );
+            return None;
+        }
+        Some(pipeline)
     }
 
     fn ensure_draws_capacity(&mut self, needed: usize) {
@@ -855,6 +999,12 @@ impl WgpuRenderer {
             ambient: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], ambient_i],
             fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
             light_count_pad: [light_count as u32, 0, 0, 0],
+            time_params: [
+                world.clock.sim_time as f32,
+                world.clock.fixed_dt as f32,
+                world.clock.tick as f32,
+                0.0,
+            ],
             lights,
         }
     }
@@ -903,6 +1053,12 @@ impl WgpuRenderer {
                 let vis_scale = collider_visual_scale(&mesh.asset, col_comp, scale);
                 let model = Mat4::from_scale_rotation_translation(vis_scale, rot, pos);
                 let normal_mat = model.inverse().transpose();
+                let custom_shader_key = mesh.shader.clone();
+                let custom_params = if custom_shader_key.is_some() {
+                    pack_shader_params(&mesh.shader_params)
+                } else {
+                    [[0.0; 4]; 4]
+                };
                 match asset_ref {
                     MeshAssetRef::Static(mesh_key) => {
                         let gpu_m = &self.meshes[&mesh_key];
@@ -928,9 +1084,11 @@ impl WgpuRenderer {
                                 base_color,
                                 pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
                                 entity_id_pad: [pid, 0, 0, 0],
+                                custom_params,
                             },
                             buffer: DrawBuffer::Static(mesh_key),
                             texture_key: tex_key,
+                            custom_shader_key,
                             is_alpha_2d: false,
                             sort_key: (0, 0, eid.clone()),
                         });
@@ -952,9 +1110,11 @@ impl WgpuRenderer {
                                     base_color,
                                     pbr_flags: [metallic, roughness, 0.0, 0.0],
                                     entity_id_pad: [pid, 0, 0, 0],
+                                    custom_params,
                                 },
                                 buffer: DrawBuffer::Skinned(eid.clone()),
                                 texture_key: "__white".to_string(),
+                                custom_shader_key,
                                 is_alpha_2d: false,
                                 sort_key: (0, 0, eid.clone()),
                             });
@@ -1026,9 +1186,11 @@ impl WgpuRenderer {
                             base_color: [1.0, 1.0, 1.0, 1.0],
                             pbr_flags: [0.05, 0.85, 0.0, 0.0],
                             entity_id_pad: [pid, 0, 0, 0],
+                            custom_params: [[0.0; 4]; 4],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
                         texture_key: "__white".to_string(),
+                        custom_shader_key: None,
                         is_alpha_2d: false,
                         sort_key: (-5, 0, eid.clone()),
                     });
@@ -1075,9 +1237,11 @@ impl WgpuRenderer {
                             base_color: [1.0, 1.0, 1.0, 1.0],
                             pbr_flags: [0.0, 1.0, 1.0, use_tex],
                             entity_id_pad: [pid, 0, 0, 0],
+                            custom_params: [[0.0; 4]; 4],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
                         texture_key: tex_key,
+                        custom_shader_key: None,
                         is_alpha_2d: false,
                         sort_key: (-10, 0, eid.clone()),
                     });
@@ -1127,9 +1291,11 @@ impl WgpuRenderer {
                         base_color,
                         pbr_flags: [0.0, 1.0, 1.0, use_tex],
                         entity_id_pad: [pid, 0, 0, 0],
+                        custom_params: [[0.0; 4]; 4],
                     },
                     buffer: DrawBuffer::Static(mesh_key),
                     texture_key: tex_key,
+                    custom_shader_key: None,
                     is_alpha_2d: true,
                     sort_key: (sp.sort_layer, sp.order, eid.clone()),
                 });
@@ -1144,9 +1310,11 @@ impl WgpuRenderer {
                     base_color: [1.0, 1.0, 1.0, 1.0],
                     pbr_flags: [0.0, 1.0, 1.0, 0.0],
                     entity_id_pad: [0, 0, 0, 0],
+                    custom_params: [[0.0; 4]; 4],
                 },
                 buffer: DrawBuffer::Vfx,
                 texture_key: "__white".to_string(),
+                custom_shader_key: None,
                 is_alpha_2d: true,
                 sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
             });
@@ -1213,12 +1381,41 @@ impl WgpuRenderer {
         });
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
-        let mut on_sprites = false;
+        #[derive(PartialEq, Eq)]
+        enum ActivePipe<'a> {
+            Opaque,
+            Sprite,
+            Custom(&'a str),
+        }
+        let mut active_pipe = ActivePipe::Opaque;
         pass.set_pipeline(opaque_pipe);
         for (idx, item) in items.iter().enumerate() {
-            if item.is_alpha_2d && !on_sprites {
-                pass.set_pipeline(sprite_pipe);
-                on_sprites = true;
+            let desired = if item.is_alpha_2d {
+                ActivePipe::Sprite
+            } else if let Some(ref sk) = item.custom_shader_key
+                && self
+                    .custom_pipelines
+                    .get(&(sk.clone(), format))
+                    .is_some_and(Option::is_some)
+            {
+                ActivePipe::Custom(sk.as_str())
+            } else {
+                ActivePipe::Opaque
+            };
+            if desired != active_pipe {
+                match desired {
+                    ActivePipe::Opaque => pass.set_pipeline(opaque_pipe),
+                    ActivePipe::Sprite => pass.set_pipeline(sprite_pipe),
+                    ActivePipe::Custom(sk) => {
+                        let pipe = self
+                            .custom_pipelines
+                            .get(&(sk.to_string(), format))
+                            .and_then(Option::as_ref)
+                            .expect("checked custom pipeline presence");
+                        pass.set_pipeline(pipe);
+                    }
+                }
+                active_pipe = desired;
             }
             let (vb, ib, index_count) = match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
@@ -1359,6 +1556,7 @@ impl WgpuRenderer {
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
         let (items, _) = self.prepare_draws(world, alpha, &cam);
+        self.ensure_custom_pipelines(world, &items, format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1507,6 +1705,7 @@ impl WgpuRenderer {
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
         let (items, _) = self.prepare_draws(world, alpha, &cam);
+        self.ensure_custom_pipelines(world, &items, OFFSCREEN_COLOR_FORMAT);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1590,6 +1789,7 @@ impl WgpuRenderer {
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
         let (items, id_to_entity) = self.prepare_draws(world, alpha, &cam);
+        self.ensure_custom_pipelines(world, &items, OFFSCREEN_COLOR_FORMAT);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();

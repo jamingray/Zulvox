@@ -12,6 +12,7 @@ zulvox-physics.workspace = true
 zulvox-terrain.workspace = true
 zulvox-nav.workspace = true
 zulvox-vfx.workspace = true
+zulvox-profiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

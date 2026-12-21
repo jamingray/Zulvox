@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.altar": "Commune with the Crystal Altar",
+    "hud.title": "Shader Sanctum 3D",
+    "hud.objective": "Approach the glowing crystal altar",
+    "hud.hint": "WASD Move | Space Jump"
+  }
+}

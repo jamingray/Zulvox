@@ -9,6 +9,7 @@ description = "Loopback HTTP + WebSocket Query API v1 with session/nonce guards 
 zulvox-contract.workspace = true
 zulvox-sim.workspace = true
 zulvox-ui.workspace = true
+zulvox-profiler.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

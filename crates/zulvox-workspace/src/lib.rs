@@ -5,6 +5,8 @@
 //! and persistent cross-session agent `notes`.
 
 pub mod client;
+pub mod persistence;
+pub mod prefab;
 pub mod service;
 
 use std::collections::BTreeMap;
@@ -27,6 +29,7 @@ pub use client::{
     ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
     PresenceLeaveResponse, PresenceResponse, RevertResponse, SceneResponse, WorkspaceServiceClient,
 };
+pub use prefab::{PrefabInstantiateOutcome, PrefabWriteOutcome};
 pub use service::{
     PRESENCE_TTL_S, PresenceEntry, PresenceHeartbeatRequest, PresenceKind, PresenceLeaveRequest,
     SERVICE_DISCOVERY_FILE, ServiceDiscovery, WorkspaceEvent, WorkspaceServiceHandle,
@@ -61,6 +64,18 @@ pub enum WorkspaceError {
     CannotRevert(String),
     #[error("invalid path (must stay inside project): {0}")]
     InvalidPath(String),
+    #[error("prefab not found: {0}")]
+    PrefabMissing(String),
+    #[error("invalid prefab: {0}")]
+    InvalidPrefab(String),
+    #[error("save slot not found: {0}")]
+    SaveMissing(String),
+    #[error("invalid save slot name: {0}")]
+    InvalidSlot(String),
+    #[error("save checksum mismatch for slot '{0}'")]
+    ChecksumMismatch(String),
+    #[error("invalid locale identifier: {0}")]
+    InvalidLocale(String),
     #[error("unknown template: {0}")]
     UnknownTemplate(String),
     #[error("scene patch failed validation")]

@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use zulvox_contract::{
-    Component, MAX_TICK_RATE, MIN_TICK_RATE, ProjectManifest, RigidBodyKind, RuleSeverity,
-    SceneDocument, SceneSpace, find_rule, is_builtin_asset,
+    AssetKind, Component, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
+    RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, StringsCatalog, find_rule,
+    is_builtin_asset, parse_prefab_json,
 };
 
+use crate::shader_critic::validate_wgsl_source;
 use crate::{Finding, ValidationReport};
 
 fn push_finding(
@@ -155,6 +157,7 @@ pub fn validate_scene(
     }
 
     // 4. Asset declaration checks
+    let mut validated_shaders = BTreeSet::new();
     for (key, decl) in &doc.assets {
         if decl.path.starts_with("builtin:") {
             if !is_builtin_asset(&decl.path) {
@@ -187,6 +190,23 @@ pub fn validate_scene(
                     None,
                     Some(format!("/assets/{key}/path")),
                 );
+            } else if decl.kind == AssetKind::Shader {
+                validated_shaders.insert(key.clone());
+                match std::fs::read_to_string(&full) {
+                    Ok(source) => {
+                        let rep = validate_wgsl_source(&source, Some(&decl.path));
+                        findings.extend(rep.findings);
+                    }
+                    Err(err) => {
+                        push_finding(
+                            &mut findings,
+                            "shader-invalid",
+                            format!("failed to read shader '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        );
+                    }
+                }
             }
         }
     }
@@ -258,10 +278,34 @@ pub fn validate_scene(
     let mut light_count = 0usize;
     let mut mesh_count = 0usize;
     let mut ordered_goals: Vec<u32> = Vec::new();
+    let mut checked_prefabs = BTreeSet::new();
 
     for (idx, ent) in doc.entities.iter().enumerate() {
         let eid = ent.id.as_str();
         let t = &ent.transform;
+
+        if let Some(ref rel_path) = ent.prefab {
+            if !is_safe_relative_path(rel_path) {
+                push_finding(
+                    &mut findings,
+                    "asset-path-not-relative",
+                    format!("entity '{eid}' prefab path '{rel_path}' must be project-relative"),
+                    Some(eid),
+                    Some(format!("/entities/{idx}/prefab")),
+                );
+            } else if let Some(root) = project_root {
+                let mut visiting = Vec::new();
+                validate_prefab_file(
+                    rel_path,
+                    root,
+                    Some(eid),
+                    &format!("/entities/{idx}/prefab"),
+                    &mut visiting,
+                    &mut checked_prefabs,
+                    &mut findings,
+                );
+            }
+        }
 
         // Transform finiteness
         let all_finite = t.position.iter().all(|v| v.is_finite())
@@ -409,6 +453,64 @@ pub fn validate_scene(
                             eid,
                             &format!("/entities/{idx}/components/mesh/material"),
                         );
+                    }
+                    if let Some(ref shader_key) = mesh.shader {
+                        let field_path = format!("/entities/{idx}/components/mesh/shader");
+                        match doc.assets.get(shader_key) {
+                            None => {
+                                push_finding(
+                                    &mut findings,
+                                    "dangling-asset",
+                                    format!(
+                                        "shader key '{shader_key}' is not declared in scene.assets"
+                                    ),
+                                    Some(eid),
+                                    Some(field_path),
+                                );
+                            }
+                            Some(decl) if decl.kind != AssetKind::Shader => {
+                                push_finding(
+                                    &mut findings,
+                                    "shader-invalid",
+                                    format!(
+                                        "asset '{shader_key}' has kind '{:?}', expected 'Shader'",
+                                        decl.kind
+                                    ),
+                                    Some(eid),
+                                    Some(field_path),
+                                );
+                            }
+                            Some(decl) => {
+                                if !validated_shaders.contains(shader_key)
+                                    && let Some(root) = project_root
+                                    && is_safe_relative_path(&decl.path)
+                                {
+                                    let full = root.join(&decl.path);
+                                    if full.is_file() {
+                                        validated_shaders.insert(shader_key.clone());
+                                        match std::fs::read_to_string(&full) {
+                                            Ok(source) => {
+                                                let rep =
+                                                    validate_wgsl_source(&source, Some(&decl.path));
+                                                findings.extend(rep.findings);
+                                            }
+                                            Err(err) => {
+                                                push_finding(
+                                                    &mut findings,
+                                                    "shader-invalid",
+                                                    format!(
+                                                        "failed to read shader '{}': {err}",
+                                                        decl.path
+                                                    ),
+                                                    Some(eid),
+                                                    Some(field_path),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Component::Sprite(sprite) => {
@@ -1172,5 +1274,288 @@ pub fn validate_scene(
         );
     }
 
+    if let Some(root) = project_root {
+        check_localized_strings(&mut findings, doc, root);
+    }
+
     ValidationReport::from_findings(findings)
+}
+
+fn prefab_stem_from_path(rel_path: &str) -> &str {
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    base.strip_suffix(".prefab.json")
+        .or_else(|| base.strip_suffix(".json"))
+        .unwrap_or(base)
+}
+
+/// Validates a parsed [`PrefabDocument`] for schema version, duplicate IDs,
+/// dangling parents, and direct/indirect cycles (`prefab-cycle`).
+pub fn validate_prefab(prefab: &PrefabDocument) -> ValidationReport {
+    let mut findings = Vec::new();
+    if prefab.schema_version != zulvox_contract::SCHEMA_VERSION {
+        push_finding(
+            &mut findings,
+            "schema-shape",
+            format!(
+                "unsupported prefab schemaVersion {} (expected {})",
+                prefab.schema_version,
+                zulvox_contract::SCHEMA_VERSION
+            ),
+            None,
+            Some("/schemaVersion".to_string()),
+        );
+    }
+
+    let mut id_set = BTreeSet::new();
+    let mut parent_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for (idx, ent) in prefab.entities.iter().enumerate() {
+        if ent.id.trim().is_empty() {
+            push_finding(
+                &mut findings,
+                "empty-entity-id",
+                format!("prefab entity at index {idx} has an empty id"),
+                None,
+                Some(format!("/entities/{idx}/id")),
+            );
+            continue;
+        }
+        if !id_set.insert(ent.id.as_str()) {
+            push_finding(
+                &mut findings,
+                "duplicate-entity-id",
+                format!("duplicate prefab entity id '{}'", ent.id),
+                Some(&ent.id),
+                Some(format!("/entities/{idx}/id")),
+            );
+        }
+        if let Some(ref p) = ent.parent {
+            parent_map.insert(ent.id.as_str(), p.as_str());
+        }
+        if let Some(ref child_prefab) = ent.prefab
+            && !prefab.id.is_empty()
+            && prefab_stem_from_path(child_prefab) == prefab.id
+        {
+            push_finding(
+                &mut findings,
+                "prefab-cycle",
+                format!(
+                    "prefab '{}' entity '{}' references itself ('{child_prefab}')",
+                    prefab.id, ent.id
+                ),
+                Some(&ent.id),
+                Some(format!("/entities/{idx}/prefab")),
+            );
+        }
+    }
+
+    for (idx, ent) in prefab.entities.iter().enumerate() {
+        if let Some(ref p) = ent.parent
+            && !id_set.contains(p.as_str())
+        {
+            push_finding(
+                &mut findings,
+                "dangling-parent",
+                format!("prefab entity '{}' references missing parent '{p}'", ent.id),
+                Some(&ent.id),
+                Some(format!("/entities/{idx}/parent")),
+            );
+        }
+    }
+
+    for ent in &prefab.entities {
+        let mut visited = BTreeSet::new();
+        let mut cur = ent.id.as_str();
+        visited.insert(cur);
+        while let Some(&next) = parent_map.get(cur) {
+            if !visited.insert(next) {
+                push_finding(
+                    &mut findings,
+                    "prefab-cycle",
+                    format!(
+                        "parent chain for prefab entity '{}' cycles at '{next}'",
+                        ent.id
+                    ),
+                    Some(&ent.id),
+                    None,
+                );
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    ValidationReport::from_findings(findings)
+}
+
+fn validate_prefab_file(
+    rel_path: &str,
+    project_root: &Path,
+    outer_entity_id: Option<&str>,
+    field_path: &str,
+    visiting: &mut Vec<String>,
+    checked: &mut BTreeSet<String>,
+    out: &mut Vec<Finding>,
+) {
+    let norm = rel_path.replace('\\', "/");
+    if visiting.contains(&norm) {
+        push_finding(
+            out,
+            "prefab-cycle",
+            format!("prefab '{rel_path}' participates in a recursive reference cycle"),
+            outer_entity_id,
+            Some(field_path.to_string()),
+        );
+        return;
+    }
+    if checked.contains(&norm) {
+        return;
+    }
+    let full = project_root.join(rel_path);
+    if !full.is_file() {
+        push_finding(
+            out,
+            "prefab-missing",
+            format!("prefab file '{rel_path}' not found in project"),
+            outer_entity_id,
+            Some(field_path.to_string()),
+        );
+        return;
+    }
+    let raw = match std::fs::read_to_string(&full) {
+        Ok(s) => s,
+        Err(err) => {
+            push_finding(
+                out,
+                "prefab-missing",
+                format!("failed to read prefab '{rel_path}': {err}"),
+                outer_entity_id,
+                Some(field_path.to_string()),
+            );
+            return;
+        }
+    };
+    let prefab = match parse_prefab_json(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            push_finding(
+                out,
+                "schema-shape",
+                format!("invalid prefab JSON '{rel_path}': {err}"),
+                outer_entity_id,
+                Some(field_path.to_string()),
+            );
+            checked.insert(norm);
+            return;
+        }
+    };
+
+    let rep = validate_prefab(&prefab);
+    for mut f in rep.findings {
+        if f.entity_id.is_none() {
+            f.entity_id = outer_entity_id.map(ToOwned::to_owned);
+        }
+        if f.path.is_none() {
+            f.path = Some(field_path.to_string());
+        }
+        out.push(f);
+    }
+
+    visiting.push(norm.clone());
+    for (idx, ent) in prefab.entities.iter().enumerate() {
+        if let Some(ref nested) = ent.prefab {
+            if !is_safe_relative_path(nested) {
+                push_finding(
+                    out,
+                    "asset-path-not-relative",
+                    format!(
+                        "prefab '{}' entity '{}' references unsafe prefab path '{nested}'",
+                        prefab.id, ent.id
+                    ),
+                    outer_entity_id.or(Some(ent.id.as_str())),
+                    Some(format!("{rel_path}#/entities/{idx}/prefab")),
+                );
+            } else {
+                validate_prefab_file(
+                    nested,
+                    project_root,
+                    outer_entity_id.or(Some(ent.id.as_str())),
+                    &format!("{rel_path}#/entities/{idx}/prefab"),
+                    visiting,
+                    checked,
+                    out,
+                );
+            }
+        }
+    }
+    visiting.pop();
+    checked.insert(norm);
+}
+
+fn check_localized_strings(out: &mut Vec<Finding>, doc: &SceneDocument, project_root: &Path) {
+    let strings_dir = project_root.join("strings");
+    if !strings_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&strings_dir) else {
+        return;
+    };
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".strings.json") {
+            files.push((name.to_string(), path));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut catalogs: Vec<(String, StringsCatalog)> = Vec::new();
+    for (name, path) in files {
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StringsCatalog>(&raw).ok())
+        {
+            Some(cat) => catalogs.push((name, cat)),
+            None => push_finding(
+                out,
+                "schema-shape",
+                format!("strings catalog 'strings/{name}' failed to parse as StringsCatalog"),
+                None,
+                Some(format!("/strings/{name}")),
+            ),
+        }
+    }
+    if catalogs.is_empty() {
+        return;
+    }
+
+    let mut required_keys: BTreeSet<&str> = doc.meta.strings.keys().map(String::as_str).collect();
+    for (_, cat) in &catalogs {
+        if cat.locale.eq_ignore_ascii_case("en") {
+            for k in cat.entries.keys() {
+                required_keys.insert(k.as_str());
+            }
+        }
+    }
+    for (name, cat) in &catalogs {
+        for key in &required_keys {
+            if !cat.entries.contains_key(*key) {
+                push_finding(
+                    out,
+                    "strings-missing-locale-key",
+                    format!(
+                        "locale '{}' (strings/{name}) is missing key '{key}'",
+                        cat.locale
+                    ),
+                    None,
+                    Some(format!("/strings/{name}/{key}")),
+                );
+            }
+        }
+    }
 }

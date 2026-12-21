@@ -78,6 +78,8 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 color: None,
                 cast_shadow: true,
                 receive_shadow: true,
+                shader: None,
+                shader_params: BTreeMap::new(),
             },
         )));
     assert!(validate_scene(&s, None, None).has_code("dangling-asset"));
@@ -91,6 +93,8 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 color: None,
                 cast_shadow: true,
                 receive_shadow: true,
+                shader: None,
+                shader_params: BTreeMap::new(),
             },
         )));
     assert!(validate_scene(&s2, None, None).has_code("asset-builtin-unknown"));

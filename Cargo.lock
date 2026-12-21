@@ -6011,6 +6011,7 @@ dependencies = [
 name = "zulvox-critic"
 version = "0.7.0"
 dependencies = [
+ "naga",
  "schemars",
  "serde",
  "serde_json",
@@ -6146,6 +6147,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zulvox-contract",
+ "zulvox-profiler",
  "zulvox-sim",
  "zulvox-ui",
 ]
@@ -6170,6 +6172,7 @@ dependencies = [
  "zulvox-anim",
  "zulvox-audio",
  "zulvox-contract",
+ "zulvox-critic",
  "zulvox-query",
  "zulvox-script",
  "zulvox-sim",
@@ -6196,6 +6199,7 @@ dependencies = [
  "zulvox-nav",
  "zulvox-playtest",
  "zulvox-procgen",
+ "zulvox-profiler",
  "zulvox-query",
  "zulvox-render",
  "zulvox-script",
@@ -6239,6 +6243,7 @@ dependencies = [
  "zulvox-critic",
  "zulvox-nav",
  "zulvox-physics",
+ "zulvox-profiler",
  "zulvox-terrain",
  "zulvox-vfx",
 ]

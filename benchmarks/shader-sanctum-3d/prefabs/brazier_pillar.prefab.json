@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "brazier_pillar",
+  "name": "Sanctum Brazier Pillar",
+  "description": "Reusable dark-stone colonnade pillar topped with a carved brazier bowl, glowing ember core, fire particle emitter, and warm point light.",
+  "assets": {},
+  "entities": [
+    {
+      "id": "pillar",
+      "name": "Stone Pillar",
+      "tags": ["pillar", "prop"],
+      "transform": { "position": [0.0, 1.1, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#334155", "castShadow": true, "receiveShadow": true },
+        "rigidbody": { "kind": "static", "friction": 0.8, "restitution": 0.0 },
+        "collider": { "shape": "cylinder", "radius": 0.44, "height": 2.2, "isTrigger": false }
+      }
+    },
+    {
+      "id": "bowl",
+      "name": "Brazier Bowl",
+      "parent": "pillar",
+      "tags": ["brazier", "decor"],
+      "transform": { "position": [0.0, 2.24, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.2, 0.24, 1.2] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#475569", "castShadow": true, "receiveShadow": true }
+      }
+    },
+    {
+      "id": "ember",
+      "name": "Brazier Ember",
+      "parent": "pillar",
+      "tags": ["brazier", "decor"],
+      "transform": { "position": [0.0, 2.42, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [0.46, 0.30, 0.46] },
+      "components": {
+        "mesh": { "asset": "builtin:sphere", "color": "#fb923c", "castShadow": false, "receiveShadow": false }
+      }
+    },
+    {
+      "id": "fire",
+      "name": "Brazier Flame VFX",
+      "parent": "pillar",
+      "tags": ["vfx"],
+      "transform": { "position": [0.0, 2.48, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "vfx": { "preset": "fire", "rate": 20.0, "burst": 10, "maxParticles": 96, "seed": 71 }
+      }
+    },
+    {
+      "id": "light",
+      "name": "Brazier Light",
+      "parent": "pillar",
+      "tags": ["light"],
+      "transform": { "position": [0.0, 2.95, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "light": { "kind": "point", "color": "#fb923c", "intensity": 4.2, "range": 10.5 }
+      }
+    }
+  ]
+}

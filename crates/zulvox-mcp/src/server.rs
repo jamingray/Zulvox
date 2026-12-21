@@ -16,16 +16,20 @@ use tokio::sync::Mutex;
 use zulvox_anim::load_skinned_gltf;
 use zulvox_audio::{SAMPLE_RATE, SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    EntityDoc, SceneSpace, TerrainOp, UiDocument, component_meta, find_rule, parse_scene_json,
-    render_for_ai_markdown, search_explain,
+    EntityDoc, SCHEMA_VERSION, SaveSlotDocument, SceneSpace, SettingsDocument, TerrainOp,
+    UiDocument, component_meta, find_rule, list_shader_templates, parse_scene_json,
+    render_for_ai_markdown, render_shader_wgsl_docs, search_explain, shader_template_source,
 };
-use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
+use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui, validate_wgsl_source};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_mesh, generate_room, generate_texture,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck_project};
-use zulvox_sim::{ReplayFile, World, verify_replay_world};
+use zulvox_sim::{
+    DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, ReplayFile, World, diff_profiles,
+    verify_replay_world,
+};
 use zulvox_ui::{DEFAULT_VIEWPORTS, compile_tsx_ui, parse_hex_rgba, render_ui_dts};
 use zulvox_vfx::list_presets as list_vfx_presets;
 use zulvox_workspace::{
@@ -33,9 +37,10 @@ use zulvox_workspace::{
 };
 
 use crate::tools::{
-    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_NAV, TOOLSET_PROCGEN, TOOLSET_REPLAY,
-    TOOLSET_SCRIPTS, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE,
-    build_tool_list, toolset_for_tool,
+    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB,
+    TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER,
+    TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list,
+    toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1388,6 +1393,10 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_TERRAIN
                                 | TOOLSET_VFX
                                 | TOOLSET_WORKSPACE
+                                | TOOLSET_PROFILE
+                                | TOOLSET_SHADER
+                                | TOOLSET_PREFAB
+                                | TOOLSET_PERSISTENCE
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -2371,6 +2380,491 @@ impl ZulvoxMcpServer {
                     Err(e) => Ok(Self::err_json("revision_failed", e.to_string())),
                 }
             }
+            "profile.summary" => {
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    "/profile/summary",
+                    None,
+                )
+                .await
+            }
+            "profile.why" => {
+                let path = match args.get("budgetMs").and_then(|v| v.as_f64()) {
+                    Some(b) if b.is_finite() && b > 0.0 => {
+                        format!("/profile/why?budget_ms={b}")
+                    }
+                    Some(_) => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            "'budgetMs' must be a finite number > 0",
+                        ));
+                    }
+                    None => "/profile/why".to_string(),
+                };
+                self.proxy_worker(Self::arg_opt_str(&args, "sessionId"), "GET", &path, None)
+                    .await
+            }
+            "profile.diff" => {
+                let before_val = match args.get("before") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'before' object")),
+                };
+                let threshold = args
+                    .get("thresholdPct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(DEFAULT_REGRESSION_THRESHOLD_PCT);
+                if !threshold.is_finite() || threshold < 0.0 {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "'thresholdPct' must be a finite number >= 0",
+                    ));
+                }
+                let after_opt = args.get("after").cloned();
+                let sid_opt = Self::arg_opt_str(&args, "sessionId");
+                let has_worker = {
+                    let st = self.state.lock().await;
+                    let sid = sid_opt.or(st.active_worker.as_deref());
+                    sid.is_some_and(|id| st.workers.contains_key(id))
+                };
+                if let Some(after_val) = after_opt
+                    && !has_worker
+                {
+                    let before: ProfileSummary = match serde_json::from_value(before_val) {
+                        Ok(b) => b,
+                        Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                    };
+                    let after: ProfileSummary = match serde_json::from_value(after_val) {
+                        Ok(a) => a,
+                        Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                    };
+                    let report = diff_profiles(&before, &after, threshold);
+                    return Ok(Self::ok_json(
+                        serde_json::to_value(report).expect("profile diff serializes"),
+                    ));
+                }
+                let mut body = json!({
+                    "before": before_val,
+                    "thresholdPct": threshold,
+                });
+                if let Some(after_val) = args.get("after") {
+                    body["after"] = after_val.clone();
+                }
+                self.proxy_worker(sid_opt, "POST", "/profile/diff", Some(body))
+                    .await
+            }
+            "profile.trace" => {
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    "/profile/trace",
+                    None,
+                )
+                .await
+            }
+            "shader.check" => {
+                let (source, path_hint) = if let Some(src) = Self::arg_opt_str(&args, "source") {
+                    (
+                        src.to_string(),
+                        Self::arg_opt_str(&args, "path").map(ToOwned::to_owned),
+                    )
+                } else if let Some(rel) = Self::arg_opt_str(&args, "path") {
+                    let full = {
+                        let st = self.state.lock().await;
+                        let Some(ref ws) = st.workspace else {
+                            return Ok(Self::err_json(
+                                "no_project",
+                                "Call project.open or project.create first.",
+                            ));
+                        };
+                        match Self::resolve_project_rel_path(ws.root(), rel) {
+                            Ok(p) => p,
+                            Err(e) => return Ok(Self::err_json("invalid_path", e)),
+                        }
+                    };
+                    match fs::read_to_string(&full) {
+                        Ok(src) => (src, Some(rel.to_string())),
+                        Err(e) => {
+                            return Ok(Self::err_json("shader_read_failed", e.to_string()));
+                        }
+                    }
+                } else {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "provide either 'source' or 'path'",
+                    ));
+                };
+                let report = validate_wgsl_source(&source, path_hint.as_deref());
+                Ok(Self::ok_json(
+                    serde_json::to_value(report).expect("shader report serializes"),
+                ))
+            }
+            "shader.templates" => {
+                let templates: Vec<Value> = list_shader_templates()
+                    .into_iter()
+                    .map(|tpl| {
+                        json!({
+                            "name": tpl.name,
+                            "summary": tpl.summary,
+                            "params": tpl.params,
+                            "source": shader_template_source(tpl.name).unwrap_or(""),
+                        })
+                    })
+                    .collect();
+                Ok(Self::ok_json(json!({ "templates": templates })))
+            }
+            "prefab.list" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.list_prefabs() {
+                    Ok(prefabs) => Ok(Self::ok_json(json!({ "prefabs": prefabs }))),
+                    Err(e) => Ok(Self::err_json("prefab_list_failed", e.to_string())),
+                }
+            }
+            "prefab.create" => {
+                let id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let name = match Self::arg_str(&args, "name") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let entity_ids: Vec<String> = match args.get("entityIds").and_then(|v| v.as_array())
+                {
+                    Some(arr) => {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            match item.as_str() {
+                                Some(s) => out.push(s.to_string()),
+                                None => {
+                                    return Ok(Self::err_json(
+                                        "invalid_args",
+                                        "entityIds entries must be strings",
+                                    ));
+                                }
+                            }
+                        }
+                        out
+                    }
+                    None => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            "missing required array argument 'entityIds'",
+                        ));
+                    }
+                };
+                let scene = Self::arg_opt_str(&args, "scene");
+                let summary_owned = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Created prefab '{id}' at {path}"));
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.create_prefab_from_entities(
+                    id,
+                    name,
+                    path,
+                    &entity_ids,
+                    scene,
+                    &actor,
+                    &summary_owned,
+                ) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("prefab write outcome serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("prefab_create_failed", e.to_string())),
+                }
+            }
+            "prefab.instantiate" => {
+                let prefab = match Self::arg_str(&args, "prefab") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let position = match Self::arg_vec3(&args, "position") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let rotation: Option<[f32; 4]> = match args.get("rotation") {
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(r) => Some(r),
+                        Err(e) => return Ok(Self::err_json("invalid_args", e.to_string())),
+                    },
+                    None => None,
+                };
+                let scale: Option<[f32; 3]> = match args.get("scale") {
+                    Some(_) => match Self::arg_vec3(&args, "scale") {
+                        Ok(s) => Some(s),
+                        Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                    },
+                    None => None,
+                };
+                let overrides: Option<BTreeMap<String, Value>> = match args.get("overrides") {
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(m) => Some(m),
+                        Err(e) => return Ok(Self::err_json("invalid_args", e.to_string())),
+                    },
+                    None => None,
+                };
+                let scene = Self::arg_opt_str(&args, "scene");
+                let summary_owned = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Instantiated prefab '{prefab}' as '{id}'"));
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.instantiate_prefab_into_scene(
+                    prefab,
+                    id,
+                    position,
+                    rotation,
+                    scale,
+                    overrides.as_ref(),
+                    scene,
+                    &actor,
+                    &summary_owned,
+                ) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("prefab instantiate outcome serializes"),
+                    )),
+                    Err(WorkspaceError::ValidationRefused(rep)) => Ok(Self::err_json(
+                        "validation_refused",
+                        serde_json::to_string(&rep).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(Self::err_json("prefab_instantiate_failed", e.to_string())),
+                }
+            }
+            "save.list" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.list_saves() {
+                    Ok(saves) => Ok(Self::ok_json(json!({ "saves": saves }))),
+                    Err(e) => Ok(Self::err_json("save_list_failed", e.to_string())),
+                }
+            }
+            "save.read" => {
+                let slot = match Self::arg_str(&args, "slot") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_save(slot) {
+                    Ok((doc, checksum_valid)) => Ok(Self::ok_json(json!({
+                        "save": doc,
+                        "checksumValid": checksum_valid,
+                    }))),
+                    Err(e) => Ok(Self::err_json("save_read_failed", e.to_string())),
+                }
+            }
+            "save.write" => {
+                let slot = match Self::arg_str(&args, "slot") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let scene = Self::arg_opt_str(&args, "scene")
+                    .unwrap_or(ws.active_scene_path())
+                    .to_string();
+                let tick = args.get("tick").and_then(|v| v.as_u64()).unwrap_or(0);
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let goals_reached: Vec<String> = match args.get("goalsReached") {
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Self::err_json("invalid_args", e.to_string())),
+                    },
+                    None => Vec::new(),
+                };
+                let player_position: Option<[f32; 3]> = match args.get("playerPosition") {
+                    Some(_) => match Self::arg_vec3(&args, "playerPosition") {
+                        Ok(p) => Some(p),
+                        Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                    },
+                    None => None,
+                };
+                let data: BTreeMap<String, Value> = match args.get("data") {
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(d) => d,
+                        Err(e) => return Ok(Self::err_json("invalid_args", e.to_string())),
+                    },
+                    None => BTreeMap::new(),
+                };
+                let state_digest = Self::arg_opt_str(&args, "stateDigest").map(ToOwned::to_owned);
+                let doc = SaveSlotDocument {
+                    schema_version: SCHEMA_VERSION,
+                    slot,
+                    scene,
+                    tick,
+                    seed,
+                    timestamp_unix_s: 0,
+                    goals_reached,
+                    player_position,
+                    data,
+                    state_digest,
+                    checksum: String::new(),
+                };
+                match ws.write_save(&doc) {
+                    Ok((path, saved)) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "path": path.to_string_lossy(),
+                        "save": saved,
+                        "checksumValid": true,
+                    }))),
+                    Err(e) => Ok(Self::err_json("save_write_failed", e.to_string())),
+                }
+            }
+            "settings.read" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_settings() {
+                    Ok(settings) => Ok(Self::ok_json(
+                        serde_json::to_value(settings).expect("settings serialize"),
+                    )),
+                    Err(e) => Ok(Self::err_json("settings_read_failed", e.to_string())),
+                }
+            }
+            "settings.write" => {
+                let patch_val = match args.get("settings") {
+                    Some(v) => v.clone(),
+                    None => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            "missing required object argument 'settings'",
+                        ));
+                    }
+                };
+                let Some(patch_obj) = patch_val.as_object() else {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "'settings' must be a JSON object",
+                    ));
+                };
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let current = match ws.read_settings() {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("settings_read_failed", e.to_string())),
+                };
+                let mut merged = serde_json::to_value(current).expect("settings serialize");
+                if let Some(base) = merged.as_object_mut() {
+                    for (k, v) in patch_obj {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+                let updated: SettingsDocument = match serde_json::from_value(merged) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                };
+                match ws.write_settings(&updated) {
+                    Ok((path, saved)) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "path": path.to_string_lossy(),
+                        "settings": saved,
+                    }))),
+                    Err(e) => Ok(Self::err_json("settings_write_failed", e.to_string())),
+                }
+            }
+            "strings.audit" => {
+                let scene = Self::arg_opt_str(&args, "scene");
+                let base_locale = Self::arg_opt_str(&args, "baseLocale");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.audit_strings(scene, base_locale) {
+                    Ok(report) => Ok(Self::ok_json(
+                        serde_json::to_value(report).expect("strings audit report serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("strings_audit_failed", e.to_string())),
+                }
+            }
+            "strings.set" => {
+                let locale = match Self::arg_str(&args, "locale") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let key = match Self::arg_str(&args, "key") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let value = match Self::arg_str(&args, "value") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let summary_owned = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Set string '{key}' for locale '{locale}'"));
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.set_string(locale, key, value, &actor, &summary_owned) {
+                    Ok(revision_id) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "revisionId": revision_id,
+                        "locale": locale,
+                        "key": key,
+                        "value": value,
+                    }))),
+                    Err(e) => Ok(Self::err_json("strings_set_failed", e.to_string())),
+                }
+            }
             _ => Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),
                 None,
@@ -2470,8 +2964,13 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
                 "Canonical TypeScript declarations for @zulvox/ui TSX HUD/menu components.",
             )
             .with_mime_type("text/typescript");
+        let r6 = Resource::new("zulvox://docs/shader-wgsl", "Zulvox Custom WGSL Shader Docs")
+            .with_description(
+                "Canonical contract, SurfaceInput struct, sandbox restrictions, and templates for custom WGSL surface shaders.",
+            )
+            .with_mime_type("text/markdown");
         Ok(ListResourcesResult::with_all_items(vec![
-            r1, r2, r3, r4, r5,
+            r1, r2, r3, r4, r5, r6,
         ]))
     }
 
@@ -2492,6 +2991,13 @@ Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai fo
                 let text = render_ui_dts().to_string();
                 Ok(ReadResourceResult::new(vec![
                     ResourceContents::text(text, request.uri).with_mime_type("text/typescript"),
+                ])
+                .into())
+            }
+            "zulvox://docs/shader-wgsl" => {
+                let text = render_shader_wgsl_docs();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, request.uri).with_mime_type("text/markdown"),
                 ])
                 .into())
             }

@@ -987,3 +987,279 @@ fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
+    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_zulvox-mcp"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zulvox_exe = bin_dir.join(if cfg!(windows) {
+        "zulvox.exe"
+    } else {
+        "zulvox"
+    });
+    assert!(
+        zulvox_exe.is_file(),
+        "expected zulvox binary at {} (build workspace first)",
+        zulvox_exe.display()
+    );
+
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m7-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m7-game");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m7", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    // 1. Default core tool count must remain EXACTLY 32.
+    let default_tools = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        default_tools["result"]["tools"].as_array().unwrap().len(),
+        32,
+        "expected 32 lean core default tools"
+    );
+
+    // 2. Enabling all 16 toolsets yields EXACTLY 78 tools.
+    let en = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence"
+            ]
+        }),
+    );
+    assert_eq!(en["ok"], true);
+    let all_tools = mcp.call("tools/list", json!({}));
+    let all_list = all_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        all_list.len(),
+        78,
+        "expected 78 total tools across 16 toolsets"
+    );
+    for expected in [
+        "profile.summary",
+        "profile.why",
+        "profile.diff",
+        "profile.trace",
+        "shader.check",
+        "shader.templates",
+        "prefab.list",
+        "prefab.create",
+        "prefab.instantiate",
+        "save.list",
+        "save.read",
+        "save.write",
+        "settings.read",
+        "settings.write",
+        "strings.audit",
+        "strings.set",
+    ] {
+        assert!(
+            all_list.iter().any(|t| t["name"] == expected),
+            "missing M7 tool '{expected}' in tools/list"
+        );
+    }
+
+    // 3. Verify zulvox://docs/shader-wgsl resource.
+    let resources = mcp.call("resources/list", json!({}));
+    assert!(
+        resources["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == "zulvox://docs/shader-wgsl"),
+        "missing zulvox://docs/shader-wgsl resource"
+    );
+    let res_wgsl = mcp.call(
+        "resources/read",
+        json!({ "uri": "zulvox://docs/shader-wgsl" }),
+    );
+    let wgsl_doc = res_wgsl["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(
+        wgsl_doc.contains("shade_surface") && wgsl_doc.contains("SurfaceInput"),
+        "unexpected shader-wgsl docs: {wgsl_doc}"
+    );
+
+    // 4. Open a fresh 3d-starter project.
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter", "name": "M7 E2E" }),
+    );
+
+    // 5. shader.templates + shader.check (valid + sandbox violation)
+    let templates = mcp.call_tool("shader.templates", json!({}));
+    let tpl_arr = templates["templates"].as_array().unwrap();
+    assert_eq!(tpl_arr.len(), 4, "expected 4 shader templates: {templates}");
+    let sample_src = tpl_arr[0]["source"].as_str().unwrap();
+    let check_ok = mcp.call_tool("shader.check", json!({ "source": sample_src }));
+    assert_eq!(check_ok["ok"], true, "valid template rejected: {check_ok}");
+    assert_eq!(check_ok["hasShadeSurface"], true);
+    let check_bad = mcp.call_tool(
+        "shader.check",
+        json!({
+            "source": "@compute fn bad() -> vec4<f32> { return vec4<f32>(0.0); }"
+        }),
+    );
+    assert_eq!(check_bad["ok"], false, "expected bad shader rejected");
+    assert!(
+        check_bad["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "shader-sandbox-violation"),
+        "expected shader-sandbox-violation: {check_bad}"
+    );
+
+    // 6. prefab.list / prefab.create / prefab.instantiate
+    let prefabs_empty = mcp.call_tool("prefab.list", json!({}));
+    assert!(prefabs_empty["prefabs"].as_array().unwrap().is_empty());
+    mcp.call_tool(
+        "entity.add",
+        json!({
+            "entity": {
+                "id": "src_pillar",
+                "name": "Source Pillar",
+                "transform": { "position": [2.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": { "mesh": { "asset": "builtin:cylinder", "color": "#475569" } }
+            }
+        }),
+    );
+    let created = mcp.call_tool(
+        "prefab.create",
+        json!({
+            "id": "pillar",
+            "name": "Stone Pillar",
+            "path": "prefabs/pillar.prefab.json",
+            "entityIds": ["src_pillar"]
+        }),
+    );
+    assert_eq!(created["path"], "prefabs/pillar.prefab.json");
+    let prefabs_after = mcp.call_tool("prefab.list", json!({}));
+    assert!(
+        prefabs_after["prefabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "prefabs/pillar.prefab.json"),
+        "expected created prefab in list: {prefabs_after}"
+    );
+    let inst = mcp.call_tool(
+        "prefab.instantiate",
+        json!({
+            "prefab": "prefabs/pillar.prefab.json",
+            "id": "pillar_west",
+            "position": [-4.0, 1.0, -2.0]
+        }),
+    );
+    assert_eq!(inst["validation"]["ok"], true, "instantiate failed: {inst}");
+    assert_eq!(inst["entityIds"][0], "pillar_west");
+
+    // 7. save.write / save.read / save.list
+    let wrote_save = mcp.call_tool(
+        "save.write",
+        json!({
+            "slot": "slot1",
+            "tick": 120,
+            "seed": 7,
+            "goalsReached": ["finish"],
+            "playerPosition": [0.0, 1.0, -5.0],
+            "data": { "score": 42 }
+        }),
+    );
+    assert_eq!(wrote_save["ok"], true);
+    assert_eq!(wrote_save["checksumValid"], true);
+    let read_save = mcp.call_tool("save.read", json!({ "slot": "slot1" }));
+    assert_eq!(read_save["checksumValid"], true);
+    assert_eq!(read_save["save"]["tick"], 120);
+    assert_eq!(read_save["save"]["data"]["score"], 42);
+    let saves = mcp.call_tool("save.list", json!({}));
+    assert_eq!(saves["saves"].as_array().unwrap().len(), 1);
+
+    // 8. settings.write / settings.read
+    let wrote_settings = mcp.call_tool(
+        "settings.write",
+        json!({
+            "settings": { "audioMaster": 0.65, "locale": "es", "width": 1920, "height": 1080 }
+        }),
+    );
+    assert_eq!(wrote_settings["ok"], true);
+    let read_settings = mcp.call_tool("settings.read", json!({}));
+    assert!((read_settings["audioMaster"].as_f64().unwrap() - 0.65).abs() < 0.001);
+    assert_eq!(read_settings["locale"], "es");
+    assert_eq!(read_settings["width"], 1920);
+
+    // 9. strings.set / strings.audit
+    mcp.call_tool(
+        "strings.set",
+        json!({ "locale": "en", "key": "hud.greeting", "value": "Welcome" }),
+    );
+    let audit_missing = mcp.call_tool("strings.audit", json!({}));
+    assert_eq!(
+        audit_missing["ok"], false,
+        "expected missing goal.finish from 3d-starter: {audit_missing}"
+    );
+    assert!(
+        audit_missing["missingByLocale"]["en"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "goal.finish"),
+        "expected goal.finish missing in en: {audit_missing}"
+    );
+    mcp.call_tool(
+        "strings.set",
+        json!({ "locale": "en", "key": "goal.finish", "value": "Finish" }),
+    );
+    mcp.call_tool(
+        "strings.set",
+        json!({ "locale": "es", "key": "hud.greeting", "value": "Bienvenido" }),
+    );
+    mcp.call_tool(
+        "strings.set",
+        json!({ "locale": "es", "key": "goal.finish", "value": "Meta" }),
+    );
+    let audit_es = mcp.call_tool("strings.audit", json!({}));
+    assert_eq!(
+        audit_es["ok"], true,
+        "expected complete es catalog: {audit_es}"
+    );
+    assert!(audit_es["locales"].as_array().unwrap().len() >= 2);
+
+    // 10. profile.summary / profile.why / profile.diff / profile.trace via ephemeral worker
+    mcp.call_tool("play.start", json!({ "seed": 7 }));
+    mcp.call_tool("play.step", json!({ "ticks": 30 }));
+    let prof_sum = mcp.call_tool("profile.summary", json!({}));
+    assert_eq!(prof_sum["sampleCount"], 30, "profile.summary: {prof_sum}");
+    let prof_why = mcp.call_tool("profile.why", json!({ "budgetMs": 16.67 }));
+    assert_eq!(prof_why["sampleCount"], 30, "profile.why: {prof_why}");
+    assert!(prof_why["summary"].as_str().is_some());
+    let prof_diff = mcp.call_tool(
+        "profile.diff",
+        json!({ "before": prof_sum, "thresholdPct": 5.0 }),
+    );
+    assert_eq!(
+        prof_diff["verdict"], "unchanged",
+        "profile.diff: {prof_diff}"
+    );
+    let prof_trace = mcp.call_tool("profile.trace", json!({}));
+    assert!(
+        !prof_trace["traceEvents"].as_array().unwrap().is_empty(),
+        "expected traceEvents in profile.trace: {prof_trace}"
+    );
+    mcp.call_tool("play.stop", json!({}));
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

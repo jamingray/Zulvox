@@ -23,3 +23,8 @@ pub use world::{
     AudioCue, EntityState, InputCommand, InputState, SimClock, SimError, SimEvent, World,
     WorldSnapshot, WorldSummary,
 };
+pub use zulvox_profiler::{
+    DEFAULT_BUDGET_MS, DEFAULT_REGRESSION_THRESHOLD_PCT, DEFAULT_RING_CAPACITY, FlightRecorder,
+    MetricDiff, ProfileDiffReport, ProfileSummary, ProfileWhyReport, SubsystemDiff, SubsystemStat,
+    TickSample, WhyCause, diff_profiles,
+};

@@ -13,16 +13,17 @@ use tokio::sync::Mutex;
 use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
 use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    PresentMode, ProjectManifest, ProjectTemplate, SceneSpace, default_input_map_2d,
-    default_input_map_3d, generate_template, parse_manifest_json, parse_scene_json,
-    render_for_ai_markdown,
+    PresentMode, ProjectManifest, ProjectTemplate, SaveSlotDocument, SceneSpace,
+    default_input_map_2d, default_input_map_3d, generate_template, list_shader_templates,
+    parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
-use zulvox_critic::{validate_scene_json, validate_scene_ui};
+use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_room, list_mesh_kinds, list_texture_kinds,
     write_mesh_glb, write_texture_png,
 };
+use zulvox_profiler::{ProfileSummary, diff_profiles};
 use zulvox_query::{
     QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
 };
@@ -30,7 +31,7 @@ use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
 use zulvox_ui::{DEFAULT_VIEWPORTS, audit_ui_layout, compile_tsx_ui, parse_hex_rgba};
-use zulvox_workspace::start_workspace_service;
+use zulvox_workspace::{Workspace, start_workspace_service};
 
 #[derive(Parser)]
 #[command(
@@ -125,6 +126,137 @@ enum Commands {
     },
     /// Launch the native `zulvox-editor` GUI on a project directory.
     Edit(Box<EditArgs>),
+    /// Profile deterministic simulation ticks and optionally diagnose spikes or export a Chrome Trace.
+    Profile(Box<ProfileArgs>),
+    /// Compare two saved `ProfileSummary` JSON files for performance regressions or improvements.
+    ProfileDiff(Box<ProfileDiffArgs>),
+    /// Validate custom sandboxed WGSL surface shaders and list built-in templates.
+    Shader {
+        #[command(subcommand)]
+        action: ShaderCommands,
+    },
+    /// List and instantiate reusable project prefabs (`prefabs/**/*.prefab.json`).
+    Prefab {
+        #[command(subcommand)]
+        action: PrefabCommands,
+    },
+    /// Audit localized string catalogs (`strings/<locale>.strings.json`).
+    Strings {
+        #[command(subcommand)]
+        action: StringsCommands,
+    },
+    /// Inspect persistent save slot files and verify their SHA-256 tamper checksums.
+    Save {
+        #[command(subcommand)]
+        action: SaveCommands,
+    },
+}
+
+#[derive(clap::Args)]
+struct ProfileArgs {
+    /// Project directory, `zulvox.project.json`, or `*.scene.json` path.
+    path: PathBuf,
+    /// Number of fixed deterministic ticks to simulate.
+    #[arg(long, default_value_t = 120)]
+    frames: u64,
+    /// Deterministic world seed.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Optional target tick budget in milliseconds (defaults to 1000 / tickRate).
+    #[arg(long)]
+    budget_ms: Option<f64>,
+    /// Print root-cause `ProfileWhyReport` instead of `ProfileSummary`.
+    #[arg(long)]
+    why: bool,
+    /// Optional output path for `ProfileSummary` JSON.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional output path for Chrome Trace Event JSON (Perfetto UI compatible).
+    #[arg(long)]
+    trace: Option<PathBuf>,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ProfileDiffArgs {
+    /// Baseline `ProfileSummary` JSON file.
+    before: PathBuf,
+    /// Current `ProfileSummary` JSON file.
+    after: PathBuf,
+    /// Percentage delta threshold for classifying regressions or improvements.
+    #[arg(long, default_value_t = 15.0)]
+    threshold_pct: f64,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum ShaderCommands {
+    /// Validate a sandboxed WGSL surface shader snippet offline via Naga.
+    Check {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the built-in custom WGSL surface shader templates.
+    Templates {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrefabCommands {
+    /// List all `prefabs/**/*.prefab.json` files inside a project.
+    List {
+        project: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Instantiate a prefab into a scene as an atomic validated revision.
+    Instantiate(Box<PrefabInstantiateArgs>),
+}
+
+#[derive(clap::Args)]
+struct PrefabInstantiateArgs {
+    project: PathBuf,
+    prefab: String,
+    /// Stable entity ID prefix for the instantiated prefab root and children.
+    #[arg(long)]
+    id: String,
+    /// World spawn position `X,Y,Z`.
+    #[arg(long, allow_hyphen_values = true)]
+    pos: String,
+    /// Optional scene path relative to the project (defaults to active scene).
+    #[arg(long)]
+    scene: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum StringsCommands {
+    /// Audit all locale catalogs against the base locale and scene `meta.strings`.
+    Check {
+        project: PathBuf,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SaveCommands {
+    /// Inspect a `.save.json` file and verify its SHA-256 tamper checksum.
+    Inspect {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -558,6 +690,36 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             UiCommands::Compile(args) => cmd_ui_compile(*args).map(DispatchOutcome::Exit),
         },
         Commands::Edit(args) => cmd_edit(*args).map(DispatchOutcome::Exit),
+        Commands::Profile(args) => cmd_profile(*args).map(DispatchOutcome::Exit),
+        Commands::ProfileDiff(args) => cmd_profile_diff(*args).map(DispatchOutcome::Exit),
+        Commands::Shader { action } => match action {
+            ShaderCommands::Check { file, json } => {
+                cmd_shader_check(&file, json).map(DispatchOutcome::Exit)
+            }
+            ShaderCommands::Templates { json } => {
+                cmd_shader_templates(json).map(DispatchOutcome::Exit)
+            }
+        },
+        Commands::Prefab { action } => match action {
+            PrefabCommands::List { project, json } => {
+                cmd_prefab_list(&project, json).map(DispatchOutcome::Exit)
+            }
+            PrefabCommands::Instantiate(args) => {
+                cmd_prefab_instantiate(*args).map(DispatchOutcome::Exit)
+            }
+        },
+        Commands::Strings { action } => match action {
+            StringsCommands::Check {
+                project,
+                scene,
+                json,
+            } => cmd_strings_check(&project, scene.as_deref(), json).map(DispatchOutcome::Exit),
+        },
+        Commands::Save { action } => match action {
+            SaveCommands::Inspect { file, json } => {
+                cmd_save_inspect(&file, json).map(DispatchOutcome::Exit)
+            }
+        },
     }
 }
 
@@ -1622,5 +1784,375 @@ fn cmd_edit(args: EditArgs) -> Result<ExitCode, String> {
     match status.code() {
         Some(code) => Ok(ExitCode::from(code.clamp(0, 255) as u8)),
         None => Ok(ExitCode::FAILURE),
+    }
+}
+
+fn write_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn cmd_profile(args: ProfileArgs) -> Result<ExitCode, String> {
+    if let Some(budget_ms) = args.budget_ms
+        && (!budget_ms.is_finite() || budget_ms <= 0.0)
+    {
+        return Err(format!(
+            "invalid --budget-ms '{budget_ms}'; expected a finite value > 0"
+        ));
+    }
+
+    let (resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
+
+    let mut world = World::from_scene(scene, manifest.as_ref(), args.seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
+    if let Some(budget_ms) = args.budget_ms {
+        world.profiler.set_budget_ms(budget_ms);
+    }
+
+    world.step_n(args.frames);
+
+    let summary = world.profile_summary();
+    if let Some(ref out_path) = args.out {
+        write_parent_dir(out_path)?;
+        let text = serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("failed to serialize profile summary: {e}"))?;
+        fs::write(out_path, format!("{text}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+    if let Some(ref trace_path) = args.trace {
+        write_parent_dir(trace_path)?;
+        let trace = world.profile_trace();
+        let text = serde_json::to_string_pretty(&trace)
+            .map_err(|e| format!("failed to serialize profile trace: {e}"))?;
+        fs::write(trace_path, format!("{text}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", trace_path.display()))?;
+    }
+
+    if args.why {
+        let report = world.profile_why(args.budget_ms);
+        if args.json {
+            let text = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize profile why report: {e}"))?;
+            println!("{text}");
+        } else {
+            let status = if report.ok { "OK" } else { "OVER BUDGET" };
+            println!(
+                "PROFILE WHY {status}: {} ({})",
+                scene_path.display(),
+                report.summary
+            );
+            for cause in &report.causes {
+                println!(
+                    "  [{}] {} avg={:.3}ms max={:.3}ms share={:.1}% — {}",
+                    cause.severity,
+                    cause.subsystem,
+                    cause.avg_ms,
+                    cause.max_ms,
+                    cause.share_pct,
+                    cause.recommendation
+                );
+            }
+        }
+    } else if args.json {
+        let text = serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("failed to serialize profile summary: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "PROFILE: {} (samples: {}, budget: {:.2}ms, mean: {:.3}ms, p95: {:.3}ms, p99: {:.3}ms, max: {:.3}ms, overBudget: {})",
+            scene_path.display(),
+            summary.sample_count,
+            summary.target_budget_ms,
+            summary.mean_total_ms,
+            summary.p95_total_ms,
+            summary.p99_total_ms,
+            summary.max_total_ms,
+            summary.over_budget_ticks
+        );
+        for sub in &summary.subsystems {
+            println!(
+                "  {:<8} avg={:.3}ms p95={:.3}ms max={:.3}ms share={:.1}%",
+                sub.name, sub.avg_ms, sub.p95_ms, sub.max_ms, sub.share_pct
+            );
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile_diff(args: ProfileDiffArgs) -> Result<ExitCode, String> {
+    if !args.threshold_pct.is_finite() || args.threshold_pct < 0.0 {
+        return Err(format!(
+            "invalid --threshold-pct '{}'; expected a finite value >= 0",
+            args.threshold_pct
+        ));
+    }
+    let before_raw = fs::read_to_string(&args.before)
+        .map_err(|e| format!("failed to read {}: {e}", args.before.display()))?;
+    let after_raw = fs::read_to_string(&args.after)
+        .map_err(|e| format!("failed to read {}: {e}", args.after.display()))?;
+    let before: ProfileSummary = serde_json::from_str(&before_raw)
+        .map_err(|e| format!("invalid ProfileSummary {}: {e}", args.before.display()))?;
+    let after: ProfileSummary = serde_json::from_str(&after_raw)
+        .map_err(|e| format!("invalid ProfileSummary {}: {e}", args.after.display()))?;
+
+    let report = diff_profiles(&before, &after, args.threshold_pct);
+    if args.json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize profile diff: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "PROFILE DIFF [{}] (threshold: {:.1}%)",
+            report.verdict.to_uppercase(),
+            report.regression_threshold_pct
+        );
+        println!(
+            "  mean: {:.3}ms -> {:.3}ms ({:+.3}ms, {:+.1}%, {})",
+            report.mean_total.before_ms,
+            report.mean_total.after_ms,
+            report.mean_total.delta_ms,
+            report.mean_total.pct_change,
+            report.mean_total.status
+        );
+        println!(
+            "  p95:  {:.3}ms -> {:.3}ms ({:+.3}ms, {:+.1}%, {})",
+            report.p95_total.before_ms,
+            report.p95_total.after_ms,
+            report.p95_total.delta_ms,
+            report.p95_total.pct_change,
+            report.p95_total.status
+        );
+        println!(
+            "  p99:  {:.3}ms -> {:.3}ms ({:+.3}ms, {:+.1}%, {})",
+            report.p99_total.before_ms,
+            report.p99_total.after_ms,
+            report.p99_total.delta_ms,
+            report.p99_total.pct_change,
+            report.p99_total.status
+        );
+        for sub in &report.subsystems {
+            println!(
+                "  {:<8} {:.3}ms -> {:.3}ms ({:+.3}ms, {:+.1}%, {})",
+                sub.name,
+                sub.before_avg_ms,
+                sub.after_avg_ms,
+                sub.delta_ms,
+                sub.pct_change,
+                sub.status
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_shader_check(file: &Path, json: bool) -> Result<ExitCode, String> {
+    let source = fs::read_to_string(file)
+        .map_err(|e| format!("failed to read shader {}: {e}", file.display()))?;
+    let label = file.to_string_lossy();
+    let report = validate_wgsl_source(&source, Some(&label));
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize shader report: {e}"))?;
+        println!("{text}");
+    } else if report.ok {
+        println!(
+            "SHADER OK: {} (expressions: {}, shade_surface: {}, 0 errors, {} warnings)",
+            file.display(),
+            report.expression_count,
+            report.has_shade_surface,
+            report.warnings
+        );
+        for f in &report.findings {
+            println!("  [{:?}] {}", f.severity, f.message);
+        }
+    } else {
+        println!(
+            "SHADER FAIL: {} ({} errors, {} warnings)",
+            file.display(),
+            report.errors,
+            report.warnings
+        );
+        for f in &report.findings {
+            println!(
+                "  [{:?}] {} — Fix: {}",
+                f.severity, f.message, f.remediation
+            );
+        }
+    }
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_shader_templates(json: bool) -> Result<ExitCode, String> {
+    let templates = list_shader_templates();
+    if json {
+        let text = serde_json::to_string_pretty(&templates)
+            .map_err(|e| format!("failed to serialize shader templates: {e}"))?;
+        println!("{text}");
+    } else {
+        for tpl in &templates {
+            println!("{} — {} [{}]", tpl.name, tpl.summary, tpl.params.join(", "));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_prefab_list(project: &Path, json: bool) -> Result<ExitCode, String> {
+    let ws = Workspace::open(project)
+        .map_err(|e| format!("failed to open project {}: {e}", project.display()))?;
+    let prefabs = ws
+        .list_prefabs()
+        .map_err(|e| format!("failed to list prefabs: {e}"))?;
+    if json {
+        let text = serde_json::to_string_pretty(&serde_json::json!({ "prefabs": prefabs }))
+            .map_err(|e| format!("failed to serialize prefab list: {e}"))?;
+        println!("{text}");
+    } else if prefabs.is_empty() {
+        println!("No prefabs found in {}", project.display());
+    } else {
+        for p in &prefabs {
+            println!("{p}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_prefab_instantiate(args: PrefabInstantiateArgs) -> Result<ExitCode, String> {
+    let pos = parse_vec3_arg("--pos", &args.pos)?;
+    let mut ws = Workspace::open(&args.project)
+        .map_err(|e| format!("failed to open project {}: {e}", args.project.display()))?;
+    let summary = format!("Instantiated prefab '{}' as '{}'", args.prefab, args.id);
+    let outcome = ws
+        .instantiate_prefab_into_scene(
+            &args.prefab,
+            &args.id,
+            pos,
+            None,
+            None,
+            None,
+            args.scene.as_deref(),
+            "cli",
+            &summary,
+        )
+        .map_err(|e| format!("failed to instantiate prefab: {e}"))?;
+    if args.json {
+        let text = serde_json::to_string_pretty(&outcome)
+            .map_err(|e| format!("failed to serialize prefab outcome: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "PREFAB INSTANTIATED: {} -> {} ({} entities, revision: {})",
+            outcome.prefab_path,
+            outcome.scene_path,
+            outcome.entity_ids.len(),
+            outcome.revision_id
+        );
+        for eid in &outcome.entity_ids {
+            println!("  + {eid}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_strings_check(project: &Path, scene: Option<&str>, json: bool) -> Result<ExitCode, String> {
+    let ws = Workspace::open(project)
+        .map_err(|e| format!("failed to open project {}: {e}", project.display()))?;
+    let report = ws
+        .audit_strings(scene, None)
+        .map_err(|e| format!("failed to audit strings: {e}"))?;
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize strings report: {e}"))?;
+        println!("{text}");
+    } else if report.ok {
+        println!(
+            "STRINGS OK: {} (base: {}, locales: [{}], keys: {})",
+            project.display(),
+            report.base_locale,
+            report.locales.join(", "),
+            report.total_keys
+        );
+    } else {
+        println!(
+            "STRINGS FAIL: {} (base: {}, locales: [{}], keys: {})",
+            project.display(),
+            report.base_locale,
+            report.locales.join(", "),
+            report.total_keys
+        );
+        for (loc, keys) in &report.missing_by_locale {
+            println!("  [missing/{loc}] {}", keys.join(", "));
+        }
+    }
+    if !json {
+        for (loc, keys) in &report.extra_by_locale {
+            println!("  [extra/{loc}] {}", keys.join(", "));
+        }
+    }
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_save_inspect(file: &Path, json: bool) -> Result<ExitCode, String> {
+    let raw = fs::read_to_string(file)
+        .map_err(|e| format!("failed to read save file {}: {e}", file.display()))?;
+    let doc: SaveSlotDocument = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid save file {}: {e}", file.display()))?;
+    let valid = doc.verify_checksum();
+    if json {
+        let val = serde_json::json!({
+            "slot": doc.slot,
+            "scene": doc.scene,
+            "tick": doc.tick,
+            "seed": doc.seed,
+            "timestampUnixS": doc.timestamp_unix_s,
+            "goalsReached": doc.goals_reached,
+            "playerPosition": doc.player_position,
+            "stateDigest": doc.state_digest,
+            "checksum": doc.checksum,
+            "checksumValid": valid,
+        });
+        let text = serde_json::to_string_pretty(&val)
+            .map_err(|e| format!("failed to serialize save inspect output: {e}"))?;
+        println!("{text}");
+    } else {
+        let status = if valid { "OK" } else { "CHECKSUM INVALID" };
+        println!(
+            "SAVE {status}: slot={} scene={} tick={} seed={} goals=[{}] checksumValid={valid}",
+            doc.slot,
+            doc.scene,
+            doc.tick,
+            doc.seed,
+            doc.goals_reached.join(", ")
+        );
+    }
+    if valid {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
     }
 }

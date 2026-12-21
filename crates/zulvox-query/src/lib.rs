@@ -23,6 +23,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, watch};
 use zulvox_contract::{Component, QUERY_API_VERSION, SceneDocument, UiNodeKind};
+use zulvox_profiler::{DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, diff_profiles};
 use zulvox_sim::{InputCommand, World, WorldSnapshot};
 
 pub use render_api::{
@@ -296,6 +297,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/terrain/height", get(get_terrain_height))
         .route("/vfx", get(get_vfx))
         .route("/anim/{id}", get(get_anim))
+        .route("/profile/summary", get(get_profile_summary))
+        .route("/profile/why", get(get_profile_why))
+        .route("/profile/trace", get(get_profile_trace))
+        .route("/profile/diff", post(post_profile_diff))
         .route("/schema", get(get_schema_list))
         .route("/schema/{name}", get(get_schema_by_name))
         .route("/shutdown", post(post_shutdown))
@@ -427,6 +432,10 @@ async fn get_index() -> Json<Value> {
             "GET /terrain/height",
             "GET /vfx",
             "GET /anim/{id}",
+            "GET /profile/summary",
+            "GET /profile/why",
+            "GET /profile/trace",
+            "POST /profile/diff",
             "GET /schema",
             "GET /schema/{name}",
             "POST /shutdown",
@@ -1238,6 +1247,77 @@ async fn get_anim(State(state): State<AppState>, Path(id): Path<String>) -> Resp
             format!("animator state for entity '{id}' not found"),
         ),
     }
+}
+
+async fn get_profile_summary(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.profile_summary()).expect("profile summary serializes"))
+}
+
+#[derive(Deserialize)]
+struct ProfileWhyQuery {
+    budget_ms: Option<f64>,
+}
+
+async fn get_profile_why(
+    State(state): State<AppState>,
+    Query(q): Query<ProfileWhyQuery>,
+) -> Response {
+    if let Some(b) = q.budget_ms
+        && (!b.is_finite() || b <= 0.0)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "'budget_ms' must be finite and > 0",
+        );
+    }
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.profile_why(q.budget_ms)).expect("profile why serializes"))
+        .into_response()
+}
+
+async fn get_profile_trace(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(w.profile_trace())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileDiffRequest {
+    before: ProfileSummary,
+    #[serde(default)]
+    after: Option<ProfileSummary>,
+    #[serde(default)]
+    threshold_pct: Option<f64>,
+}
+
+async fn post_profile_diff(
+    State(state): State<AppState>,
+    Json(req): Json<ProfileDiffRequest>,
+) -> Response {
+    let threshold = req
+        .threshold_pct
+        .unwrap_or(DEFAULT_REGRESSION_THRESHOLD_PCT);
+    if !threshold.is_finite() || threshold < 0.0 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "'thresholdPct' must be finite and >= 0",
+        );
+    }
+    let after = match req.after {
+        Some(a) => a,
+        None => {
+            let w = state.world.lock().await;
+            w.profile_summary()
+        }
+    };
+    Json(
+        serde_json::to_value(diff_profiles(&req.before, &after, threshold))
+            .expect("profile diff serializes"),
+    )
+    .into_response()
 }
 
 async fn get_schema_list() -> Json<Value> {

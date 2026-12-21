@@ -2,6 +2,7 @@
 //!
 //! Dynamic playtesting (`critic.play`) and UI Critic (`critic.check_ui`) land in M4.
 
+pub mod shader_critic;
 pub mod static_rules;
 pub mod ui_critic;
 
@@ -11,7 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{ProjectManifest, RuleSeverity};
 
-pub use static_rules::validate_scene;
+pub use shader_critic::{ShaderCheckReport, validate_wgsl_source};
+pub use static_rules::{validate_prefab, validate_scene};
 pub use ui_critic::{validate_scene_ui, validate_ui};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -89,3 +89,56 @@ fn replay_verification_passes_and_catches_tampering() {
     assert!(!bad.ok);
     assert!(bad.diverged_subsystem.is_some());
 }
+
+#[test]
+fn profiler_records_step_samples_without_affecting_digest_or_snapshot() {
+    let scene = load_bench("benchmarks/physics-drop-3d/scenes/main.scene.json");
+    let mut w1 = World::from_scene(scene.clone(), None, 42);
+    let mut w2 = World::from_scene(scene, None, 42);
+
+    assert!((w1.profiler.budget_ms() - (1000.0 / w1.clock.tick_rate as f64)).abs() < 1e-6);
+    assert!(w1.profiler.is_empty());
+
+    for t in 1..=20u64 {
+        w1.step_tick();
+        w2.step_tick();
+        if t % 5 == 0 {
+            w2.reset_profiler();
+        }
+    }
+
+    // Profiler recorded all 20 ticks on w1 and was cleared on w2; digests remain bit-exact.
+    assert_eq!(w1.profiler.len(), 20);
+    assert!(w2.profiler.is_empty());
+    assert_eq!(w1.digest(), w2.digest());
+
+    let summary = w1.profile_summary();
+    assert_eq!(summary.sample_count, 20);
+    assert_eq!(summary.first_tick, Some(1));
+    assert_eq!(summary.last_tick, Some(20));
+    assert!(summary.avg_entities > 0.0);
+    assert_eq!(summary.subsystems.len(), 7);
+
+    let why = w1.profile_why(None);
+    assert_eq!(why.sample_count, 20);
+    assert!(!why.summary.is_empty());
+
+    let trace = w1.profile_trace();
+    let events = trace["traceEvents"].as_array().expect("traceEvents array");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["ph"] == "X" && e["name"] == "physics")
+    );
+
+    // Profiler must not appear in serialized WorldSnapshot JSON.
+    let snap = w1.snapshot().expect("snapshot succeeds");
+    let snap_val = serde_json::to_value(&snap).expect("serialize snapshot");
+    assert!(snap_val.get("profiler").is_none());
+
+    // Resetting profiler leaves simulation digest identical.
+    let before_reset = w1.digest();
+    w1.reset_profiler();
+    assert!(w1.profiler.is_empty());
+    assert_eq!(w1.digest(), before_reset);
+}
