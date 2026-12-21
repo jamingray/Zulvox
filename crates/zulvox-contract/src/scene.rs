@@ -172,6 +172,137 @@ fn default_postfx_contrast() -> f32 {
     1.0
 }
 
+fn default_ibl_intensity() -> f32 {
+    1.0
+}
+
+fn default_ibl_resolution() -> u32 {
+    128
+}
+
+fn default_dof_focus_distance() -> f32 {
+    10.0
+}
+
+fn default_dof_focus_range() -> f32 {
+    4.0
+}
+
+fn default_dof_max_blur() -> f32 {
+    4.5
+}
+
+fn default_dof_bokeh_samples() -> u32 {
+    16
+}
+
+fn default_motion_blur_intensity() -> f32 {
+    0.5
+}
+
+fn default_motion_blur_samples() -> u32 {
+    8
+}
+
+fn default_motion_blur_max_velocity() -> f32 {
+    0.06
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IblPreset {
+    #[default]
+    ProceduralSky,
+    Studio,
+    Sunset,
+    Night,
+    Equirect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IblConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset: IblPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_map: Option<String>,
+    #[serde(default = "default_ibl_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_true")]
+    pub skybox: bool,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default = "default_ibl_resolution")]
+    pub resolution: u32,
+}
+
+impl Default for IblConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: IblPreset::ProceduralSky,
+            environment_map: None,
+            intensity: default_ibl_intensity(),
+            skybox: true,
+            rotation_deg: 0.0,
+            resolution: default_ibl_resolution(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DofConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dof_focus_distance")]
+    pub focus_distance: f32,
+    #[serde(default = "default_dof_focus_range")]
+    pub focus_range: f32,
+    #[serde(default = "default_dof_max_blur")]
+    pub max_blur: f32,
+    #[serde(default = "default_dof_bokeh_samples")]
+    pub bokeh_samples: u32,
+}
+
+impl Default for DofConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            focus_distance: default_dof_focus_distance(),
+            focus_range: default_dof_focus_range(),
+            max_blur: default_dof_max_blur(),
+            bokeh_samples: default_dof_bokeh_samples(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MotionBlurConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_motion_blur_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_motion_blur_samples")]
+    pub samples: u32,
+    #[serde(default = "default_motion_blur_max_velocity")]
+    pub max_velocity: f32,
+}
+
+impl Default for MotionBlurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: default_motion_blur_intensity(),
+            samples: default_motion_blur_samples(),
+            max_velocity: default_motion_blur_max_velocity(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShadowConfig {
@@ -319,6 +450,10 @@ pub struct PostFxConfig {
     pub ssao: Option<SsaoConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssr: Option<SsrConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<DofConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_blur: Option<MotionBlurConfig>,
 }
 
 impl Default for PostFxConfig {
@@ -333,6 +468,8 @@ impl Default for PostFxConfig {
             chromatic_aberration: 0.0,
             ssao: None,
             ssr: None,
+            dof: None,
+            motion_blur: None,
         }
     }
 }
@@ -352,6 +489,8 @@ pub struct EnvironmentConfig {
     pub shadows: Option<ShadowConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_fx: Option<PostFxConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ibl: Option<IblConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

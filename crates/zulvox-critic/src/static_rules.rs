@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use zulvox_contract::{
-    AssetKind, Component, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
+    AssetKind, Component, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
     RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, StringsCatalog, find_rule,
     is_builtin_asset, parse_prefab_json,
 };
@@ -61,7 +61,7 @@ fn check_asset_ref(
     out: &mut Vec<Finding>,
     doc: &SceneDocument,
     key: &str,
-    entity_id: &str,
+    entity_id: Option<&str>,
     field_path: &str,
 ) {
     if key.starts_with("builtin:") {
@@ -70,7 +70,7 @@ fn check_asset_ref(
                 out,
                 "asset-builtin-unknown",
                 format!("unknown built-in asset '{key}'"),
-                Some(entity_id),
+                entity_id,
                 Some(field_path.to_string()),
             );
         }
@@ -79,7 +79,7 @@ fn check_asset_ref(
             out,
             "dangling-asset",
             format!("asset key '{key}' is not declared in scene.assets"),
-            Some(entity_id),
+            entity_id,
             Some(field_path.to_string()),
         );
     }
@@ -445,6 +445,149 @@ pub fn validate_scene(
                     );
                 }
             }
+            if let Some(ref dof) = post_fx.dof {
+                if !dof.focus_distance.is_finite() || dof.focus_distance <= 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx dof.focusDistance {} must be finite and > 0",
+                            dof.focus_distance
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/dof/focusDistance".to_string()),
+                    );
+                }
+                if !dof.focus_range.is_finite() || dof.focus_range <= 0.0 {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx dof.focusRange {} must be finite and > 0",
+                            dof.focus_range
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/dof/focusRange".to_string()),
+                    );
+                }
+                if !dof.max_blur.is_finite() || !(0.0..=16.0).contains(&dof.max_blur) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx dof.maxBlur {} must be finite and in 0.0..=16.0",
+                            dof.max_blur
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/dof/maxBlur".to_string()),
+                    );
+                }
+                if !(8..=32).contains(&dof.bokeh_samples) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx dof.bokehSamples {} must be in 8..=32",
+                            dof.bokeh_samples
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/dof/bokehSamples".to_string()),
+                    );
+                }
+            }
+            if let Some(ref mb) = post_fx.motion_blur {
+                if !mb.intensity.is_finite() || !(0.0..=2.0).contains(&mb.intensity) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx motionBlur.intensity {} must be finite and in 0.0..=2.0",
+                            mb.intensity
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/motionBlur/intensity".to_string()),
+                    );
+                }
+                if !(4..=16).contains(&mb.samples) {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!("postFx motionBlur.samples {} must be in 4..=16", mb.samples),
+                        None,
+                        Some("/meta/environment/postFx/motionBlur/samples".to_string()),
+                    );
+                }
+                if !mb.max_velocity.is_finite() || mb.max_velocity <= 0.0 || mb.max_velocity > 0.25
+                {
+                    push_finding(
+                        &mut findings,
+                        "postfx-config-invalid",
+                        format!(
+                            "postFx motionBlur.maxVelocity {} must be finite and in (0.0, 0.25]",
+                            mb.max_velocity
+                        ),
+                        None,
+                        Some("/meta/environment/postFx/motionBlur/maxVelocity".to_string()),
+                    );
+                }
+            }
+        }
+        if let Some(ref ibl) = env.ibl {
+            if !ibl.intensity.is_finite() || ibl.intensity < 0.0 {
+                push_finding(
+                    &mut findings,
+                    "ibl-config-invalid",
+                    format!("ibl intensity {} must be finite and >= 0", ibl.intensity),
+                    None,
+                    Some("/meta/environment/ibl/intensity".to_string()),
+                );
+            }
+            if !ibl.rotation_deg.is_finite() {
+                push_finding(
+                    &mut findings,
+                    "ibl-config-invalid",
+                    format!("ibl rotationDeg {} must be finite", ibl.rotation_deg),
+                    None,
+                    Some("/meta/environment/ibl/rotationDeg".to_string()),
+                );
+            }
+            if !(32..=512).contains(&ibl.resolution) || !ibl.resolution.is_power_of_two() {
+                push_finding(
+                    &mut findings,
+                    "ibl-config-invalid",
+                    format!(
+                        "ibl resolution {} must be a power of two in 32..=512",
+                        ibl.resolution
+                    ),
+                    None,
+                    Some("/meta/environment/ibl/resolution".to_string()),
+                );
+            }
+            if ibl.preset == IblPreset::Equirect
+                && ibl
+                    .environment_map
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+            {
+                push_finding(
+                    &mut findings,
+                    "ibl-config-invalid",
+                    "ibl preset 'equirect' requires a non-empty environmentMap asset reference",
+                    None,
+                    Some("/meta/environment/ibl/environmentMap".to_string()),
+                );
+            }
+            if let Some(ref p) = ibl.environment_map
+                && !p.trim().is_empty()
+            {
+                check_asset_ref(
+                    &mut findings,
+                    doc,
+                    p,
+                    None,
+                    "/meta/environment/ibl/environmentMap",
+                );
+            }
         }
     }
 
@@ -734,7 +877,7 @@ pub fn validate_scene(
                         &mut findings,
                         doc,
                         &mesh.asset,
-                        eid,
+                        Some(eid),
                         &format!("/entities/{idx}/components/mesh/asset"),
                     );
                     if let Some(ref mat) = mesh.material {
@@ -742,7 +885,7 @@ pub fn validate_scene(
                             &mut findings,
                             doc,
                             mat,
-                            eid,
+                            Some(eid),
                             &format!("/entities/{idx}/components/mesh/material"),
                         );
                     }
@@ -758,7 +901,7 @@ pub fn validate_scene(
                                 &mut findings,
                                 doc,
                                 key,
-                                eid,
+                                Some(eid),
                                 &format!("/entities/{idx}/components/mesh/{field}"),
                             );
                         }
@@ -885,7 +1028,7 @@ pub fn validate_scene(
                             &mut findings,
                             doc,
                             asset,
-                            eid,
+                            Some(eid),
                             &format!("/entities/{idx}/components/sprite/asset"),
                         );
                     }
@@ -895,7 +1038,7 @@ pub fn validate_scene(
                         &mut findings,
                         doc,
                         &tm.tileset,
-                        eid,
+                        Some(eid),
                         &format!("/entities/{idx}/components/tilemap/tileset"),
                     );
                 }
@@ -1123,7 +1266,7 @@ pub fn validate_scene(
                         &mut findings,
                         doc,
                         &au.asset,
-                        eid,
+                        Some(eid),
                         &format!("/entities/{idx}/components/audio/asset"),
                     );
                 }

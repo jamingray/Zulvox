@@ -1254,6 +1254,15 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **Custom WGSL shader wrapper v1.2.0:** `FrameUniforms` stays 768 bytes, `DrawUniform` extends to 272 bytes (`emissive_factor`, `map_flags`), `@group(2)` binds 7 PBR texture/sampler slots, `@group(3)` binds `texture_depth_2d_array` + `sampler_comparison` + `ShadowUniforms` (816 bytes), using `textureSampleCompareLevel` with `sample_csm_shadow` / `sample_shadow_layer_pcf`, `oct_encode`, and dual entry points `fs_main` and `fs_main_hdr`.\n\n",
     );
 
+    out.push_str("## v1.3.0 IBL Environment Cubemaps, Depth of Field & Motion Blur\n\n");
+    out.push_str(
+        "Zulvox `v1.3.0` extends `schemaVersion: 1` additively (100% backwards-compatible with `v1.0.0`/`v1.1.0`/`v1.2.0` scenes):\n\n\
+- **`environment.ibl` (`IblConfig`):** Optional image-based lighting and skybox configuration: `enabled` (default `true`), `preset` (`IblPreset`: `procedural_sky|studio|sunset|night|equirect`, default `procedural_sky`), `environmentMap` (optional texture asset key declared in `scene.assets`, required non-empty when `preset` is `equirect`, checked via `dangling-asset`), `intensity` (`>= 0.0`, default `1.0`), `skybox` (default `true`), `rotationDeg` (finite, default `0.0`), `resolution` (power-of-two `32..=512`, default `128`). Invalid values emit `ibl-config-invalid`.\n\
+- **`environment.postFx.dof` (`DofConfig`):** Optional bokeh Depth of Field pass: `enabled` (default `true`), `focusDistance` (`> 0.0`, default `10.0`), `focusRange` (`> 0.0`, default `4.0`), `maxBlur` (`0.0..=16.0`, default `4.5`), `bokehSamples` (`8..=32`, default `16`). Invalid values emit `postfx-config-invalid`.\n\
+- **`environment.postFx.motionBlur` (`MotionBlurConfig`):** Optional velocity-based Motion Blur pass: `enabled` (default `true`), `intensity` (`0.0..=2.0`, default `0.5`), `samples` (`4..=16`, default `8`), `maxVelocity` (`> 0.0 && <= 0.25`, default `0.06`). Invalid values emit `postfx-config-invalid`.\n\
+- **Custom WGSL shader wrapper v1.3.0:** `FrameUniforms` remains 768 bytes and `DrawUniform` remains 272 bytes; `ShadowUniforms` extends to 832 bytes by appending `ibl_params: vec4<f32>` at bytes `816..832` (`x = ibl_intensity`, `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`). `@group(3)` extends to 7 bindings (`t_shadow_array`, `s_shadow`, `shadow_u`, `t_ibl_irradiance`, `t_ibl_prefilter`, `t_brdf_lut`, `s_ibl`) with `rotate_ibl_dir` and `fresnel_schlick_roughness` split-sum sampling when `shadow_u.ibl_params.x > 0.0`.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

@@ -325,6 +325,17 @@ fn m7_shader_packing_composition_and_templates() {
         assert!(composed.contains("var s_shadow: sampler_comparison;"));
         assert!(composed.contains("@group(3) @binding(2)"));
         assert!(composed.contains("var<uniform> shadow_u: ShadowUniforms;"));
+        assert!(composed.contains("ibl_params: vec4<f32>"));
+        assert!(composed.contains("@group(3) @binding(3)"));
+        assert!(composed.contains("var t_ibl_irradiance: texture_cube<f32>;"));
+        assert!(composed.contains("@group(3) @binding(4)"));
+        assert!(composed.contains("var t_ibl_prefilter: texture_cube<f32>;"));
+        assert!(composed.contains("@group(3) @binding(5)"));
+        assert!(composed.contains("var t_brdf_lut: texture_2d<f32>;"));
+        assert!(composed.contains("@group(3) @binding(6)"));
+        assert!(composed.contains("var s_ibl: sampler;"));
+        assert!(composed.contains("fn rotate_ibl_dir("));
+        assert!(composed.contains("fn fresnel_schlick_roughness("));
         assert!(composed.contains("textureSampleCompareLevel("));
         assert!(composed.contains("fn sample_shadow_layer_pcf("));
         assert!(composed.contains("fn sample_csm_shadow("));
@@ -337,6 +348,9 @@ fn m7_shader_packing_composition_and_templates() {
     let docs = render_shader_wgsl_docs();
     assert!(docs.contains("SurfaceInput"));
     assert!(docs.contains("crystal_pulse"));
+    assert!(docs.contains("832 bytes"));
+    assert!(docs.contains("ibl_params"));
+    assert!(docs.contains("t_ibl_irradiance"));
 }
 
 #[test]
@@ -540,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.2.0");
+    assert_eq!(snap_a.contract_version, "1.3.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -848,7 +862,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 58);
+    assert_eq!(all_rules().len(), 59);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -856,4 +870,155 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     assert!(docs.contains("albedoMap"));
     assert!(docs.contains("environment.postFx.ssao"));
     assert!(docs.contains("environment.postFx.ssr"));
+}
+
+#[test]
+fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
+    use zulvox_contract::{
+        DofConfig, IblConfig, IblPreset, MotionBlurConfig, PostFxConfig, RuleSeverity, all_rules,
+        find_rule,
+    };
+
+    // Legacy v1.2.0 scene omitting ibl, dof, and motionBlur parses cleanly and omits None fields.
+    let v12_scene = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Legacy V12",
+            "space": "3d",
+            "environment": {
+                "shadows": { "cascades": 3 },
+                "postFx": {
+                    "exposure": 1.1,
+                    "ssao": { "samples": 16 },
+                    "ssr": { "maxSteps": 32 }
+                }
+            }
+        },
+        "entities": []
+    }"##;
+    let doc = parse_scene_json(v12_scene).expect("v1.2 scene parses under v1.3");
+    let env = doc.meta.environment.as_ref().unwrap();
+    assert_eq!(env.ibl, None);
+    let pf = env.post_fx.as_ref().unwrap();
+    assert_eq!(pf.dof, None);
+    assert_eq!(pf.motion_blur, None);
+    let encoded_v12 = doc.to_canonical_json().unwrap();
+    assert!(!encoded_v12.contains("\"ibl\""));
+    assert!(!encoded_v12.contains("\"dof\""));
+    assert!(!encoded_v12.contains("\"motionBlur\""));
+
+    // Defaults match v1.3.0 specification.
+    let ibl = IblConfig::default();
+    assert!(ibl.enabled);
+    assert_eq!(ibl.preset, IblPreset::ProceduralSky);
+    assert_eq!(ibl.environment_map, None);
+    assert_eq!(ibl.intensity, 1.0);
+    assert!(ibl.skybox);
+    assert_eq!(ibl.rotation_deg, 0.0);
+    assert_eq!(ibl.resolution, 128);
+
+    let dof = DofConfig::default();
+    assert!(dof.enabled);
+    assert_eq!(dof.focus_distance, 10.0);
+    assert_eq!(dof.focus_range, 4.0);
+    assert_eq!(dof.max_blur, 4.5);
+    assert_eq!(dof.bokeh_samples, 16);
+
+    let mb = MotionBlurConfig::default();
+    assert!(mb.enabled);
+    assert_eq!(mb.intensity, 0.5);
+    assert_eq!(mb.samples, 8);
+    assert_eq!(mb.max_velocity, 0.06);
+
+    let post_fx = PostFxConfig::default();
+    assert_eq!(post_fx.dof, None);
+    assert_eq!(post_fx.motion_blur, None);
+
+    // Partial JSON fills defaults and full roundtrip preserves all presets/fields.
+    let modern_v13 = r#"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "Modern V13",
+            "space": "3d",
+            "environment": {
+                "ibl": {
+                    "preset": "sunset",
+                    "rotationDeg": 45.0,
+                    "resolution": 256
+                },
+                "postFx": {
+                    "dof": { "focusDistance": 14.0 },
+                    "motionBlur": { "samples": 12 }
+                }
+            }
+        },
+        "entities": []
+    }"#;
+    let parsed = parse_scene_json(modern_v13).expect("v1.3 scene parses");
+    let env = parsed.meta.environment.as_ref().unwrap();
+    let parsed_ibl = env.ibl.as_ref().unwrap();
+    assert!(parsed_ibl.enabled);
+    assert_eq!(parsed_ibl.preset, IblPreset::Sunset);
+    assert_eq!(parsed_ibl.environment_map, None);
+    assert_eq!(parsed_ibl.intensity, 1.0);
+    assert!(parsed_ibl.skybox);
+    assert_eq!(parsed_ibl.rotation_deg, 45.0);
+    assert_eq!(parsed_ibl.resolution, 256);
+    let parsed_dof = env.post_fx.as_ref().unwrap().dof.as_ref().unwrap();
+    assert!(parsed_dof.enabled);
+    assert_eq!(parsed_dof.focus_distance, 14.0);
+    assert_eq!(parsed_dof.focus_range, 4.0);
+    assert_eq!(parsed_dof.max_blur, 4.5);
+    assert_eq!(parsed_dof.bokeh_samples, 16);
+    let parsed_mb = env.post_fx.as_ref().unwrap().motion_blur.as_ref().unwrap();
+    assert!(parsed_mb.enabled);
+    assert_eq!(parsed_mb.intensity, 0.5);
+    assert_eq!(parsed_mb.samples, 12);
+    assert_eq!(parsed_mb.max_velocity, 0.06);
+
+    let rt = parse_scene_json(&parsed.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, parsed);
+
+    for (preset, expected) in [
+        (IblPreset::ProceduralSky, "\"procedural_sky\""),
+        (IblPreset::Studio, "\"studio\""),
+        (IblPreset::Sunset, "\"sunset\""),
+        (IblPreset::Night, "\"night\""),
+        (IblPreset::Equirect, "\"equirect\""),
+    ] {
+        assert_eq!(serde_json::to_string(&preset).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<IblPreset>(expected).unwrap(), preset);
+    }
+
+    // Unknown fields are rejected.
+    let bad_ibl = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad", "space": "3d", "environment": { "ibl": { "extra": true } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(bad_ibl).is_err());
+    let bad_dof = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad", "space": "3d", "environment": { "postFx": { "dof": { "bad": 1 } } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(bad_dof).is_err());
+    let bad_mb = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Bad", "space": "3d", "environment": { "postFx": { "motionBlur": { "bad": 1 } } } },
+        "entities": []
+    }"#;
+    assert!(parse_scene_json(bad_mb).is_err());
+
+    let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
+    assert_eq!(rule.severity, RuleSeverity::Error);
+    assert_eq!(rule.since, "1.3.0");
+    assert_eq!(all_rules().len(), 59);
+
+    let docs = render_for_ai_markdown();
+    assert!(docs.contains("v1.3.0"));
+    assert!(docs.contains("ibl-config-invalid"));
+    assert!(docs.contains("environment.ibl"));
+    assert!(docs.contains("environment.postFx.dof"));
+    assert!(docs.contains("environment.postFx.motionBlur"));
 }

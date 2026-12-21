@@ -757,6 +757,8 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         chromatic_aberration: 0.05,
         ssao: None,
         ssr: None,
+        dof: None,
+        motion_blur: None,
     });
     assert!(validate_scene(&boundary_scene, None, None).ok);
 
@@ -813,6 +815,8 @@ fn v11_shadow_and_postfx_rules_positive_and_negative() {
         chromatic_aberration: 0.06,
         ssao: None,
         ssr: None,
+        dof: None,
+        motion_blur: None,
     });
     let rep_pf = validate_scene(&bad_postfx, None, None);
     assert!(!rep_pf.ok);
@@ -980,5 +984,179 @@ fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
             .filter(|f| f.code == "pbr-material-invalid")
             .count(),
         5
+    );
+}
+
+#[test]
+fn v13_ibl_dof_and_motion_blur_rules_positive_and_negative() {
+    use zulvox_contract::{DofConfig, IblConfig, IblPreset, MotionBlurConfig, PostFxConfig};
+
+    // Valid defaults & equirect with declared texture asset.
+    let mut ok_scene = base_3d();
+    ok_scene.assets.insert(
+        "env_hdri".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/env.png".to_string(),
+        },
+    );
+    let env = ok_scene.meta.environment.as_mut().unwrap();
+    env.ibl = Some(IblConfig {
+        enabled: true,
+        preset: IblPreset::Equirect,
+        environment_map: Some("env_hdri".to_string()),
+        intensity: 1.5,
+        skybox: true,
+        rotation_deg: -30.0,
+        resolution: 256,
+    });
+    env.post_fx = Some(PostFxConfig {
+        dof: Some(DofConfig::default()),
+        motion_blur: Some(MotionBlurConfig::default()),
+        ..PostFxConfig::default()
+    });
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid v1.3 scene failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("ibl-config-invalid"));
+    assert!(!rep_ok.has_code("postfx-config-invalid"));
+    assert!(!rep_ok.has_code("dangling-asset"));
+
+    // Valid boundary values.
+    let mut boundary = base_3d();
+    let env = boundary.meta.environment.as_mut().unwrap();
+    env.ibl = Some(IblConfig {
+        enabled: false,
+        preset: IblPreset::Night,
+        environment_map: None,
+        intensity: 0.0,
+        skybox: false,
+        rotation_deg: 360.0,
+        resolution: 32,
+    });
+    env.post_fx = Some(PostFxConfig {
+        dof: Some(DofConfig {
+            enabled: true,
+            focus_distance: 0.01,
+            focus_range: 0.01,
+            max_blur: 16.0,
+            bokeh_samples: 8,
+        }),
+        motion_blur: Some(MotionBlurConfig {
+            enabled: true,
+            intensity: 2.0,
+            samples: 16,
+            max_velocity: 0.25,
+        }),
+        ..PostFxConfig::default()
+    });
+    assert!(validate_scene(&boundary, None, None).ok);
+
+    // Invalid IBL fields: negative intensity, non-finite rotationDeg, non-pow2 resolution, equirect without map (4 findings).
+    let mut bad_ibl = base_3d();
+    bad_ibl.meta.environment.as_mut().unwrap().ibl = Some(IblConfig {
+        enabled: true,
+        preset: IblPreset::Equirect,
+        environment_map: None,
+        intensity: -0.2,
+        skybox: true,
+        rotation_deg: f32::NAN,
+        resolution: 100,
+    });
+    let rep_ibl = validate_scene(&bad_ibl, None, None);
+    assert!(!rep_ibl.ok);
+    assert_eq!(
+        rep_ibl
+            .findings
+            .iter()
+            .filter(|f| f.code == "ibl-config-invalid")
+            .count(),
+        4
+    );
+
+    // Out-of-range power-of-two resolutions & blank equirect map.
+    for res in [16u32, 1024u32] {
+        let mut s = base_3d();
+        s.meta.environment.as_mut().unwrap().ibl = Some(IblConfig {
+            resolution: res,
+            ..IblConfig::default()
+        });
+        assert!(validate_scene(&s, None, None).has_code("ibl-config-invalid"));
+    }
+    let mut blank_equirect = base_3d();
+    blank_equirect.meta.environment.as_mut().unwrap().ibl = Some(IblConfig {
+        preset: IblPreset::Equirect,
+        environment_map: Some("   ".to_string()),
+        ..IblConfig::default()
+    });
+    let rep_blank = validate_scene(&blank_equirect, None, None);
+    assert!(rep_blank.has_code("ibl-config-invalid"));
+    assert!(!rep_blank.has_code("dangling-asset"));
+
+    // Undeclared environmentMap emits dangling-asset.
+    let mut dangling_ibl = base_3d();
+    dangling_ibl.meta.environment.as_mut().unwrap().ibl = Some(IblConfig {
+        preset: IblPreset::Equirect,
+        environment_map: Some("missing_env_map".to_string()),
+        ..IblConfig::default()
+    });
+    let rep_dangling = validate_scene(&dangling_ibl, None, None);
+    assert!(!rep_dangling.ok);
+    assert!(!rep_dangling.has_code("ibl-config-invalid"));
+    assert!(rep_dangling.has_code("dangling-asset"));
+
+    // Invalid DoF (4 findings) + Motion Blur (3 findings) = 7 postfx-config-invalid findings.
+    let mut bad_postfx = base_3d();
+    bad_postfx.meta.environment.as_mut().unwrap().post_fx = Some(PostFxConfig {
+        dof: Some(DofConfig {
+            enabled: true,
+            focus_distance: 0.0,
+            focus_range: -1.0,
+            max_blur: 16.5,
+            bokeh_samples: 4,
+        }),
+        motion_blur: Some(MotionBlurConfig {
+            enabled: true,
+            intensity: 2.5,
+            samples: 2,
+            max_velocity: 0.3,
+        }),
+        ..PostFxConfig::default()
+    });
+    let rep_fx = validate_scene(&bad_postfx, None, None);
+    assert!(!rep_fx.ok);
+    assert_eq!(
+        rep_fx
+            .findings
+            .iter()
+            .filter(|f| f.code == "postfx-config-invalid")
+            .count(),
+        7
+    );
+
+    // Zero/NaN boundary failures for DoF and Motion Blur.
+    let mut zero_postfx = base_3d();
+    zero_postfx.meta.environment.as_mut().unwrap().post_fx = Some(PostFxConfig {
+        dof: Some(DofConfig {
+            enabled: true,
+            focus_distance: f32::INFINITY,
+            focus_range: f32::NAN,
+            max_blur: -0.1,
+            bokeh_samples: 33,
+        }),
+        motion_blur: Some(MotionBlurConfig {
+            enabled: true,
+            intensity: -0.1,
+            samples: 17,
+            max_velocity: 0.0,
+        }),
+        ..PostFxConfig::default()
+    });
+    assert_eq!(
+        validate_scene(&zero_postfx, None, None)
+            .findings
+            .iter()
+            .filter(|f| f.code == "postfx-config-invalid")
+            .count(),
+        7
     );
 }

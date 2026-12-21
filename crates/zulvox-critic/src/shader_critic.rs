@@ -28,6 +28,8 @@ const WRAPPER_FUNCTIONS: &[&str] = &[
     "perturb_normal",
     "sample_shadow_layer_pcf",
     "sample_csm_shadow",
+    "rotate_ibl_dir",
+    "fresnel_schlick_roughness",
     "shade_custom_internal",
 ];
 

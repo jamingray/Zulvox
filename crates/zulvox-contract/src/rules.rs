@@ -427,6 +427,13 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use finite `metallic` and `roughness` in `0.0..=1.0`, finite `normalScale >= 0.0`, a valid hex `emissive` color, and finite `emissiveStrength >= 0.0`.",
         since: "1.2.0",
     },
+    RuleMeta {
+        code: "ibl-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `environment.ibl` configuration contains non-finite or out-of-range values, or uses `preset: \"equirect\"` without a non-empty `environmentMap`.",
+        remediation: "Use finite `intensity >= 0.0`, finite `rotationDeg`, a power-of-two `resolution` in `32..=512`, and provide a non-empty `environmentMap` asset key when `preset` is `\"equirect\"`.",
+        since: "1.3.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

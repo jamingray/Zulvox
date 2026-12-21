@@ -24,9 +24,9 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 }"#;
 
 /// Wraps a user WGSL snippet defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`
-/// inside the canonical Zulvox v1.2.0 PBR frame/draw/material bindings, unified CSM + spot + point
-/// shadow array (`@group(3)` with `textureSampleCompareLevel`), vertex stage, fog, emissive,
-/// linear HDR MRT output (`fs_main_hdr`), and single-target output (`fs_main`).
+/// inside the canonical Zulvox v1.3.0 PBR frame/draw/material bindings, unified CSM + spot + point
+/// shadow array and IBL cubemap bindings (`@group(3)` with 7 bindings and `textureSampleCompareLevel`),
+/// vertex stage, fog, emissive, linear HDR MRT output (`fs_main_hdr`), and single-target output (`fs_main`).
 ///
 /// Exact 16-byte-aligned uniform/storage layout:
 /// - `GpuLight` (64 bytes, align 16):
@@ -55,7 +55,7 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 ///   - `176..240`: `custom_params: array<vec4<f32>, 4>` (4 * 16 = 64 bytes)
 ///   - `240..256`: `emissive_factor: vec4<f32>` (`rgb = linear emissive * strength`, `w = normal_scale`)
 ///   - `256..272`: `map_flags: vec4<f32>` (`x = use_normal_map`, `y = use_mr_map`, `z = use_emissive_map`, `w = use_ao_map`)
-/// - `ShadowUniforms` (816 bytes, align 16):
+/// - `ShadowUniforms` (832 bytes, align 16):
 ///   - `0..192`:   `csm_view_proj: array<mat4x4<f32>, 3>` (3 * 64 = 192 bytes)
 ///   - `192..208`: `csm_splits: vec4<f32>` (`xyz = cascade split view distances`, `w = max_distance`)
 ///   - `208..336`: `spot_view_proj: array<mat4x4<f32>, 2>` (2 * 64 = 128 bytes)
@@ -65,6 +65,7 @@ pub const SURFACE_INPUT_WGSL: &str = r#"struct SurfaceInput {
 ///   - `768..784`: `point_pos_range: vec4<f32>`
 ///   - `784..800`: `dir_meta: vec4<f32>` (`x = cascade_count (1..=3)`)
 ///   - `800..816`: `dir_extra: vec4<f32>`
+///   - `816..832`: `ibl_params: vec4<f32>` (`x = ibl_intensity` (`0.0` when disabled), `y = max_prefilter_lod`, `z = cos(rotation_rad)`, `w = sin(rotation_rad)`)
 /// - `oct_encode(n)` returns signed octahedral coordinates in `[-1.0, 1.0]^2` for `HdrFragmentOut.normal_rough.xy`.
 pub fn compose_custom_pbr_wgsl(user_wgsl: &str) -> String {
     format!(
@@ -111,6 +112,7 @@ struct ShadowUniforms {{
     point_pos_range: vec4<f32>,
     dir_meta: vec4<f32>,
     dir_extra: vec4<f32>,
+    ibl_params: vec4<f32>,
 }}
 
 @group(0) @binding(0)
@@ -140,6 +142,14 @@ var t_shadow_array: texture_depth_2d_array;
 var s_shadow: sampler_comparison;
 @group(3) @binding(2)
 var<uniform> shadow_u: ShadowUniforms;
+@group(3) @binding(3)
+var t_ibl_irradiance: texture_cube<f32>;
+@group(3) @binding(4)
+var t_ibl_prefilter: texture_cube<f32>;
+@group(3) @binding(5)
+var t_brdf_lut: texture_2d<f32>;
+@group(3) @binding(6)
+var s_ibl: sampler;
 
 struct VertexIn {{
     @location(0) pos: vec3<f32>,
@@ -301,6 +311,17 @@ fn sample_csm_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, l_dir: vec3<
     );
 }}
 
+fn rotate_ibl_dir(d: vec3<f32>) -> vec3<f32> {{
+    let c = shadow_u.ibl_params.z;
+    let s = shadow_u.ibl_params.w;
+    return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {{
+    let max_gloss = vec3<f32>(1.0 - roughness);
+    return f0 + (max(max_gloss, f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}}
+
 // --- Begin user surface shader ---
 {user_wgsl}
 // --- End user surface shader ---
@@ -362,6 +383,27 @@ fn shade_custom_internal(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
     let apply_shadow = d.entity_id_pad.y != 0u && frame.shadow_params.x > 0.5 && light_count > 0u;
     let shadow_factor = select(1.0, mix(1.0 - frame.shadow_extra.x * 0.45, 1.0, shadow), apply_shadow);
     color = color * shadow_factor;
+
+    if (shadow_u.ibl_params.x > 0.0) {{
+        let v = surf.view_dir;
+        let ndotv = max(dot(world_normal, v), 0.0);
+        let r = reflect(-v, world_normal);
+        let albedo_lin = max(surf.base_color.rgb * surf.albedo_tex.rgb, vec3<f32>(0.0));
+        let f0 = mix(vec3<f32>(0.04), clamp(albedo_lin, vec3<f32>(0.0), vec3<f32>(1.0)), metallic);
+        let f = fresnel_schlick_roughness(ndotv, f0, roughness);
+        let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+        let irr = textureSampleLevel(t_ibl_irradiance, s_ibl, rotate_ibl_dir(world_normal), 0.0).rgb;
+        let prefiltered = textureSampleLevel(
+            t_ibl_prefilter,
+            s_ibl,
+            rotate_ibl_dir(r),
+            roughness * shadow_u.ibl_params.y,
+        ).rgb;
+        let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(ndotv, roughness), 0.0).rg;
+        let ibl_spec = prefiltered * (f * brdf.x + vec3<f32>(brdf.y));
+        let ibl_diff = irr * albedo_lin * kd;
+        color = color + (ibl_diff * 0.25 + ibl_spec * 0.5) * shadow_u.ibl_params.x * ao;
+    }}
 
     let em_tex = mix(vec3<f32>(1.0), em_sample.rgb, use_em);
     color = color + d.emissive_factor.rgb * em_tex;
@@ -583,7 +625,7 @@ and optional `mesh.shaderParams` (`Record<string, [number, number, number, numbe
 Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms` (768 bytes, including directional shadow parameters), \
 `DrawUniform` (272 bytes, with `entity_id_pad.y` = `receive_shadow`, `emissive_factor`, and `map_flags`), \
 `@group(2)` PBR material bindings (7 slots: `t_albedo`, `s_albedo`, `t_normal`, `t_mr`, `t_emissive`, `t_ao`, `s_pbr`), \
-`@group(3)` unified CSM + spot + point shadow bindings (`t_shadow_array: texture_depth_2d_array`, `s_shadow: sampler_comparison`, `shadow_u: ShadowUniforms` at 816 bytes using `textureSampleCompareLevel` in `sample_csm_shadow` / `sample_shadow_layer_pcf`), \
+`@group(3)` unified CSM + spot + point shadow and IBL bindings (7 slots: `t_shadow_array: texture_depth_2d_array`, `s_shadow: sampler_comparison`, `shadow_u: ShadowUniforms` at 832 bytes with `ibl_params` at bytes `816..832`, `t_ibl_irradiance: texture_cube<f32>`, `t_ibl_prefilter: texture_cube<f32>`, `t_brdf_lut: texture_2d<f32>`, `s_ibl: sampler`; using `textureSampleCompareLevel` in `sample_csm_shadow` / `sample_shadow_layer_pcf` and `textureSampleLevel` when `shadow_u.ibl_params.x > 0.0`), \
 fog, `oct_encode`, and dual entry points `fs_main` (single target, ACES tonemap when `shadow_extra.z <= 0.5`) and `fs_main_hdr` (`HdrFragmentOut` MRT with linear HDR color and octahedral normal + roughness + metallic).\n\n",
     );
     out.push_str("## Entry Point Contract\n\n");
