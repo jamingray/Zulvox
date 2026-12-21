@@ -11,6 +11,10 @@ pub const TOOLSET_UI: &str = "ui";
 pub const TOOLSET_AUDIO: &str = "audio";
 pub const TOOLSET_PROCGEN: &str = "procgen";
 pub const TOOLSET_CRITIC: &str = "critic";
+pub const TOOLSET_ANIM: &str = "anim";
+pub const TOOLSET_NAV: &str = "nav";
+pub const TOOLSET_TERRAIN: &str = "terrain";
+pub const TOOLSET_VFX: &str = "vfx";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -33,6 +37,10 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "audio.synth" | "audio.presets" | "audio.status" => Some(TOOLSET_AUDIO),
         "procgen.mesh" | "procgen.texture" | "procgen.room" => Some(TOOLSET_PROCGEN),
         "critic.play" | "critic.check_ui" => Some(TOOLSET_CRITIC),
+        "anim.clips" | "critic.feel" => Some(TOOLSET_ANIM),
+        "nav.path" | "nav.summary" => Some(TOOLSET_NAV),
+        "terrain.sample" | "terrain.add_op" => Some(TOOLSET_TERRAIN),
+        "vfx.presets" | "vfx.burst" => Some(TOOLSET_VFX),
         _ => None,
     }
 }
@@ -359,7 +367,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -648,6 +656,116 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_ANIM) {
+        tools.push(tool(
+            "anim.clips",
+            "Inspect skeleton joints and animation clips inside a project-relative skinned `.glb` or `.gltf` asset.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Project-relative .glb or .gltf asset path." }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "critic.feel",
+            "Run deterministic character-feel probes (jump height, airtime, accel, stopping, turn reversal) on the active scene revision.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_NAV) {
+        tools.push(tool(
+            "nav.path",
+            "Compute a deterministic A* navigation path between two world positions on the active scene revision.",
+            json!({
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                    "from": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "to": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "radius": { "type": "number", "default": 0.45 },
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "nav.summary",
+            "Inspect navigation agent counts and walkability grid dimensions/ratio for the active scene revision.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "radius": { "type": "number", "default": 0.45 },
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_TERRAIN) {
+        tools.push(tool(
+            "terrain.sample",
+            "Sample 3D terrain height, surface normal, and slope angle at world (x, z) on the active scene revision.",
+            json!({
+                "type": "object",
+                "required": ["x", "z"],
+                "properties": {
+                    "x": { "type": "number" },
+                    "z": { "type": "number" },
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "terrain.add_op",
+            "Append a validated TerrainOp JSON object to a terrain entity's ops list as a revertible workspace revision.",
+            json!({
+                "type": "object",
+                "required": ["id", "op"],
+                "properties": {
+                    "id": { "type": "string", "description": "Entity ID carrying a terrain component." },
+                    "op": { "type": "object", "description": "TerrainOp JSON object (fbm, raise-lower, flatten, smooth, path-carve, terrace, clamp)." },
+                    "scene": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_VFX) {
+        tools.push(tool(
+            "vfx.presets",
+            "List all built-in deterministic particle VFX presets.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "vfx.burst",
+            "Dispatch a `vfx-burst` event on the active worker if supported, or return the canonical burst event payload.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "count": { "type": "integer", "default": 24, "minimum": 1, "maximum": 4096 },
+                    "seed": { "type": "integer" },
+                    "target": { "type": "string" },
+                    "id": { "type": "string" },
+                    "sessionId": { "type": "string" }
                 }
             }),
         ));

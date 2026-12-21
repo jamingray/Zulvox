@@ -292,6 +292,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ui/layout", get(get_ui_layout))
         .route("/ui/click", post(post_ui_click))
         .route("/audio", get(get_audio))
+        .route("/nav/path", get(get_nav_path))
+        .route("/terrain/height", get(get_terrain_height))
+        .route("/vfx", get(get_vfx))
+        .route("/anim/{id}", get(get_anim))
         .route("/schema", get(get_schema_list))
         .route("/schema/{name}", get(get_schema_by_name))
         .route("/shutdown", post(post_shutdown))
@@ -419,6 +423,10 @@ async fn get_index() -> Json<Value> {
             "GET /ui/layout",
             "POST /ui/click",
             "GET /audio",
+            "GET /nav/path",
+            "GET /terrain/height",
+            "GET /vfx",
+            "GET /anim/{id}",
             "GET /schema",
             "GET /schema/{name}",
             "POST /shutdown",
@@ -465,6 +473,15 @@ async fn get_frame(State(state): State<AppState>) -> Json<u64> {
 fn parse_vec3_param(s: &str) -> Option<[f32; 3]> {
     let mut parts = s.split(',').map(|p| p.trim().parse::<f32>().ok());
     Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+fn parse_finite_vec3_param(s: &str) -> Option<[f32; 3]> {
+    let mut parts = s.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let v = [parts.next()??, parts.next()??, parts.next()??];
+    if parts.next().is_some() || !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some(v)
 }
 
 #[derive(Deserialize)]
@@ -1133,6 +1150,94 @@ async fn get_audio(State(state): State<AppState>) -> Json<Value> {
         "pendingCues": w.pending_audio_cues,
         "cueCount": w.pending_audio_cues.len(),
     }))
+}
+
+#[derive(Deserialize)]
+struct NavPathQuery {
+    from: Option<String>,
+    to: Option<String>,
+    radius: Option<f32>,
+}
+
+async fn get_nav_path(State(state): State<AppState>, Query(q): Query<NavPathQuery>) -> Response {
+    let Some(from) = q.from.as_deref().and_then(parse_finite_vec3_param) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "invalid or missing 'from' query parameter; expected 'x,y,z' finite coordinates",
+        );
+    };
+    let Some(to) = q.to.as_deref().and_then(parse_finite_vec3_param) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "invalid or missing 'to' query parameter; expected 'x,y,z' finite coordinates",
+        );
+    };
+    let radius = q.radius.unwrap_or(0.45);
+    if !radius.is_finite() || radius < 0.0 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "'radius' must be finite and >= 0",
+        );
+    }
+    let mut w = state.world.lock().await;
+    let res = w.find_nav_path(from, to, radius);
+    Json(serde_json::to_value(res).expect("nav path result serializes")).into_response()
+}
+
+#[derive(Deserialize)]
+struct TerrainHeightQuery {
+    x: Option<f32>,
+    z: Option<f32>,
+}
+
+async fn get_terrain_height(
+    State(state): State<AppState>,
+    Query(q): Query<TerrainHeightQuery>,
+) -> Response {
+    let x = q.x.unwrap_or(0.0);
+    let z = q.z.unwrap_or(0.0);
+    if !x.is_finite() || !z.is_finite() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "'x' and 'z' must be finite numbers",
+        );
+    }
+    let w = state.world.lock().await;
+    let height = w.sample_terrain_height(x, z);
+    Json(json!({
+        "x": x,
+        "z": z,
+        "height": height,
+        "found": height.is_some(),
+    }))
+    .into_response()
+}
+
+async fn get_vfx(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.vfx_summary()).expect("vfx summary serializes"))
+}
+
+async fn get_anim(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let w = state.world.lock().await;
+    match w.anim_info(&id) {
+        Some((clip, time, playing)) => Json(json!({
+            "id": id,
+            "clip": clip,
+            "time": time,
+            "playing": playing,
+        }))
+        .into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("animator state for entity '{id}' not found"),
+        ),
+    }
 }
 
 async fn get_schema_list() -> Json<Value> {

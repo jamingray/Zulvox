@@ -8,9 +8,12 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{Component, ControllerKind, RigidBodyKind, RuleSeverity};
+use zulvox_contract::{ColliderShape, Component, ControllerKind, RigidBodyKind, RuleSeverity};
 use zulvox_critic::Finding;
 use zulvox_sim::{InputCommand, StateDigest, World};
+
+pub mod feel;
+pub use feel::{FeelReport, measure_character_feel};
 
 const DEFAULT_MAX_TICKS: u64 = 900;
 const DEFAULT_MAX_STUCK_TICKS: u64 = 45;
@@ -83,6 +86,9 @@ struct NavState {
     stall_ticks: u64,
     unstuck_phase: UnstuckPhase,
     unstuck_ticks: u64,
+    waypoints: Vec<[f32; 3]>,
+    repath_cooldown: u64,
+    wp_best_dist: f32,
 }
 
 impl NavState {
@@ -93,6 +99,9 @@ impl NavState {
             stall_ticks: 0,
             unstuck_phase: UnstuckPhase::None,
             unstuck_ticks: 0,
+            waypoints: Vec::new(),
+            repath_cooldown: 0,
+            wp_best_dist: f32::INFINITY,
         }
     }
 
@@ -102,6 +111,9 @@ impl NavState {
         self.stall_ticks = 0;
         self.unstuck_phase = UnstuckPhase::None;
         self.unstuck_ticks = 0;
+        self.waypoints.clear();
+        self.repath_cooldown = 0;
+        self.wp_best_dist = f32::INFINITY;
     }
 
     fn sync_target(&mut self, key: &str, dist: f32) {
@@ -111,6 +123,9 @@ impl NavState {
             self.stall_ticks = 0;
             self.unstuck_phase = UnstuckPhase::None;
             self.unstuck_ticks = 0;
+            self.waypoints.clear();
+            self.repath_cooldown = 0;
+            self.wp_best_dist = f32::INFINITY;
         }
     }
 }
@@ -133,15 +148,74 @@ fn make_finding(
 }
 
 fn find_player(world: &World) -> Option<(String, ControllerKind)> {
-    world.entities.iter().find_map(|(id, ent)| {
-        if !ent.alive {
-            return None;
+    world
+        .entities
+        .iter()
+        .find_map(|(id, ent)| {
+            if !ent.alive || ent.components.contains_key("navAgent") {
+                return None;
+            }
+            let is_spawn = matches!(
+                ent.components.get("spawn"),
+                Some(Component::Spawn(sp)) if sp.for_kind == "player"
+            );
+            if !is_spawn {
+                return None;
+            }
+            match ent.components.get("controller") {
+                Some(Component::Controller(ctrl)) => Some((id.clone(), ctrl.kind)),
+                _ => None,
+            }
+        })
+        .or_else(|| {
+            world.entities.iter().find_map(|(id, ent)| {
+                if !ent.alive || ent.components.contains_key("navAgent") {
+                    return None;
+                }
+                match ent.components.get("controller") {
+                    Some(Component::Controller(ctrl)) => Some((id.clone(), ctrl.kind)),
+                    _ => None,
+                }
+            })
+        })
+}
+
+fn player_nav_radius(world: &World, player_id: &str) -> f32 {
+    let Some(ent) = world.entities.get(player_id) else {
+        return 0.4;
+    };
+    let Some(Component::Collider(col)) = ent.components.get("collider") else {
+        return 0.4;
+    };
+    let sx = ent.transform.scale[0].abs().max(0.001);
+    let sy = ent.transform.scale[1].abs().max(0.001);
+    let sz = ent.transform.scale[2].abs().max(0.001);
+    let raw = match col.shape {
+        ColliderShape::Circle2d => col.radius.unwrap_or(0.4) * sx.max(sy),
+        ColliderShape::Sphere | ColliderShape::Capsule | ColliderShape::Cylinder => {
+            col.radius.unwrap_or(0.4) * sx.max(sz)
         }
-        match ent.components.get("controller") {
-            Some(Component::Controller(ctrl)) => Some((id.clone(), ctrl.kind)),
-            _ => None,
+        ColliderShape::Rect2d => {
+            let s = col.size.unwrap_or([0.8, 0.8, 0.8]);
+            0.5 * (s[0] * sx).min(s[1] * sy)
         }
-    })
+        ColliderShape::Box => {
+            let s = col.size.unwrap_or([0.8, 0.8, 0.8]);
+            0.5 * (s[0] * sx).min(s[2] * sz)
+        }
+        _ => 0.4,
+    };
+    raw.clamp(0.15, 0.5)
+}
+
+fn horiz_dist_for_nav(from: [f32; 3], to: [f32; 3], kind: ControllerKind) -> f32 {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    match kind {
+        ControllerKind::Character3d => dx.hypot(dz),
+        ControllerKind::Topdown2d | ControllerKind::Character2d => dx.hypot(dy),
+    }
 }
 
 fn collect_goals(world: &World) -> Vec<GoalTarget> {
@@ -573,8 +647,8 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
         }
 
         // If heading straight for the goal and a blocking collider stands in the way, detour.
+        let mut line_blocked = false;
         if active_detour.is_none()
-            && cfg.allow_detours
             && nav.unstuck_phase == UnstuckPhase::None
             && let Some(goal_ent) = world.entities.get(&active_goal.entity_id)
             && let Some(blocker_id) = ray_hits_blocker(
@@ -584,15 +658,20 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
                 &active_goal.entity_id,
                 goal_ent.transform.position,
             )
-            && let Some(pickup_id) =
-                find_nearest_pickup(world, player_pos, ctrl_kind, &visited_pickups)
         {
-            trace.push(format!(
-                "tick {}: blocker '{blocker_id}' on path to goal '{}', detouring to '{pickup_id}'",
-                world.clock.tick, active_goal.goal_id
-            ));
-            active_detour = Some(pickup_id);
-            nav.reset();
+            line_blocked = true;
+            if cfg.allow_detours
+                && let Some(pickup_id) =
+                    find_nearest_pickup(world, player_pos, ctrl_kind, &visited_pickups)
+            {
+                trace.push(format!(
+                    "tick {}: blocker '{blocker_id}' on path to goal '{}', detouring to '{pickup_id}'",
+                    world.clock.tick, active_goal.goal_id
+                ));
+                active_detour = Some(pickup_id);
+                nav.reset();
+                line_blocked = false;
+            }
         }
 
         let (target_key, target_pos) = if let Some(ref pid) = active_detour {
@@ -624,6 +703,58 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
         let dist = distance_for_kind(player_pos, target_pos, ctrl_kind);
         nav.sync_target(&target_key, dist);
 
+        // Use A* navigation around walls/cliffs for topdown2d and 3d when blocked or stalled.
+        let use_astar = matches!(
+            ctrl_kind,
+            ControllerKind::Topdown2d | ControllerKind::Character3d
+        ) && nav.unstuck_phase == UnstuckPhase::None;
+        if use_astar {
+            while let Some(&wp) = nav.waypoints.first() {
+                if horiz_dist_for_nav(player_pos, wp, ctrl_kind) <= 0.6 {
+                    nav.waypoints.remove(0);
+                    nav.wp_best_dist = f32::INFINITY;
+                } else {
+                    break;
+                }
+            }
+            let pickup_blocked = active_detour.is_some()
+                && ray_hits_blocker(
+                    world,
+                    &player_id,
+                    player_pos,
+                    active_detour.as_deref().unwrap_or(""),
+                    target_pos,
+                )
+                .is_some();
+            nav.repath_cooldown = nav.repath_cooldown.saturating_sub(1);
+            let need_path = (line_blocked || pickup_blocked || nav.stall_ticks >= 15)
+                && nav.waypoints.is_empty();
+            if need_path && nav.repath_cooldown == 0 {
+                let rad = player_nav_radius(world, &player_id);
+                let path = world.find_nav_path(player_pos, target_pos, rad);
+                nav.repath_cooldown = 20;
+                if path.found && !path.waypoints.is_empty() {
+                    nav.waypoints = path.waypoints;
+                    nav.wp_best_dist = nav
+                        .waypoints
+                        .first()
+                        .map(|&wp| horiz_dist_for_nav(player_pos, wp, ctrl_kind))
+                        .unwrap_or(f32::INFINITY);
+                    nav.stall_ticks = 0;
+                    trace.push(format!(
+                        "tick {}: A* planned {} waypoint(s) to '{target_key}'",
+                        world.clock.tick,
+                        nav.waypoints.len()
+                    ));
+                }
+            }
+        }
+        let steer_target = if use_astar {
+            nav.waypoints.first().copied().unwrap_or(target_pos)
+        } else {
+            target_pos
+        };
+
         // Handle stalls: detour if a pickup remains, else run bounded unstuck maneuvers.
         if nav.unstuck_phase == UnstuckPhase::None && nav.stall_ticks >= cfg.max_stuck_ticks {
             if active_detour.is_none()
@@ -651,6 +782,7 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
             }
             nav.unstuck_phase = UnstuckPhase::StrafePositive;
             nav.unstuck_ticks = STRAFE_DURATION_TICKS;
+            nav.waypoints.clear();
             trace.push(format!(
                 "tick {}: stalled seeking goal '{}', trying strafe+ maneuver",
                 world.clock.tick, active_goal.goal_id
@@ -661,7 +793,7 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
             ctrl_kind,
             player_pos,
             prev_player_pos,
-            target_pos,
+            steer_target,
             nav.stall_ticks,
             nav.unstuck_phase,
         );
@@ -740,7 +872,18 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
 
             let new_dist = distance_for_kind(new_pos, target_pos, ctrl_kind);
             if nav.unstuck_phase == UnstuckPhase::None {
-                if new_dist + PROGRESS_EPS < nav.best_dist {
+                if use_astar && let Some(&wp) = nav.waypoints.first() {
+                    let wp_dist = horiz_dist_for_nav(new_pos, wp, ctrl_kind);
+                    if wp_dist + PROGRESS_EPS < nav.wp_best_dist {
+                        nav.wp_best_dist = wp_dist;
+                        nav.stall_ticks = 0;
+                    } else {
+                        nav.stall_ticks += 1;
+                    }
+                    if new_dist + PROGRESS_EPS < nav.best_dist {
+                        nav.best_dist = new_dist;
+                    }
+                } else if new_dist + PROGRESS_EPS < nav.best_dist {
                     nav.best_dist = new_dist;
                     nav.stall_ticks = 0;
                 } else {

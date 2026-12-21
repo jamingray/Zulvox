@@ -718,3 +718,341 @@ fn ui_overlay_renders_distinct_pixels_and_reacts_to_binding_updates() {
         "updating goalsReached binding must change rendered UI pixels"
     );
 }
+
+#[test]
+fn terrain_heightfield_renders_and_picks_in_inspect() {
+    let scene_json = serde_json::json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "TerrainRenderTest",
+            "space": "3d",
+            "bounds": { "min": [-20.0, -5.0, -20.0], "max": [20.0, 20.0, 20.0] },
+            "environment": { "skyColor": "#1e3a5f", "ambientColor": "#dbeafe", "ambientIntensity": 0.55 }
+        },
+        "entities": [
+            {
+                "id": "sun",
+                "name": "Sun",
+                "transform": { "position": [6.0, 12.0, 8.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "light": { "kind": "directional", "color": "#fffbeb", "intensity": 3.0 }
+                }
+            },
+            {
+                "id": "cam",
+                "name": "Cam",
+                "transform": { "position": [0.0, 7.0, 14.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "camera": {
+                        "kind": "fixed",
+                        "projection": "perspective",
+                        "fov": 50.0,
+                        "primary": true,
+                        "near": 0.1,
+                        "far": 120.0
+                    }
+                }
+            },
+            {
+                "id": "terrain",
+                "name": "Highland",
+                "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "terrain": {
+                        "width": 33,
+                        "depth": 33,
+                        "size": [20.0, 20.0],
+                        "heightScale": 1.0,
+                        "seed": 11,
+                        "ops": [
+                            { "op": "fbm", "octaves": 4, "frequency": 0.14, "amplitude": 1.4, "lacunarity": 2.0, "gain": 0.5 },
+                            { "op": "raise-lower", "x": 0.0, "z": 0.0, "radius": 5.0, "delta": 2.8, "falloff": 1.0 }
+                        ],
+                        "lowColor": "#4d7c4f",
+                        "midColor": "#64748b",
+                        "highColor": "#cbd5e1"
+                    }
+                }
+            }
+        ]
+    });
+    let scene = parse_scene_json(&scene_json.to_string()).expect("parse terrain scene");
+    let world = World::from_scene(scene, None, 11);
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("init offscreen renderer");
+    let cam = CameraOverride {
+        eye: [0.0, 7.0, 14.0],
+        target: [0.0, 1.0, 0.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+
+    let png = renderer
+        .render_png(
+            &world,
+            &RenderFrameRequest {
+                width: Some(320),
+                height: Some(180),
+                camera: Some(cam.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("render terrain png");
+    assert!(png.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let report = renderer
+        .inspect(
+            &world,
+            &InspectRequest {
+                width: Some(320),
+                height: Some(180),
+                camera: Some(cam),
+                focus: vec!["terrain".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("inspect terrain");
+    assert!(!report.tone.is_flat_black, "{report:?}");
+    assert!(!report.tone.is_flat_color, "{report:?}");
+    let t_vis = report
+        .top_visible
+        .iter()
+        .find(|v| v.id == "terrain")
+        .expect("terrain visible in /inspect ID buffer");
+    assert!(
+        t_vis.pixel_count > 1000,
+        "expected substantial terrain coverage: {t_vis:?}"
+    );
+}
+
+#[test]
+fn skinned_character_animates_across_walk_frames() {
+    let tmp =
+        std::env::temp_dir().join(format!("zulvox-skinned-{}", uuid::Uuid::new_v4().simple()));
+    let assets_dir = tmp.join("assets");
+    fs::create_dir_all(&assets_dir).expect("create assets dir");
+    let hero_spec = zulvox_anim::RiggedCharacterSpec::preset("hero", 42);
+    zulvox_anim::write_rigged_character_glb(&hero_spec, &assets_dir.join("hero.glb"))
+        .expect("write rigged hero glb");
+
+    let scene_json = serde_json::json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "SkinnedHeroTest",
+            "space": "3d",
+            "bounds": { "min": [-20.0, -5.0, -20.0], "max": [20.0, 20.0, 20.0] },
+            "environment": { "skyColor": "#0f172a", "ambientColor": "#cbd5e1", "ambientIntensity": 0.6 }
+        },
+        "assets": {
+            "hero_rig": { "kind": "mesh", "path": "assets/hero.glb" }
+        },
+        "entities": [
+            {
+                "id": "sun",
+                "name": "Sun",
+                "transform": { "position": [4.0, 8.0, 6.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "light": { "kind": "directional", "color": "#ffffff", "intensity": 3.0 }
+                }
+            },
+            {
+                "id": "cam",
+                "name": "Cam",
+                "transform": { "position": [2.2, 1.3, 2.8], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "camera": {
+                        "kind": "fixed",
+                        "projection": "perspective",
+                        "fov": 45.0,
+                        "primary": true,
+                        "near": 0.1,
+                        "far": 100.0
+                    }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "mesh": { "asset": "hero_rig" },
+                    "animator": { "clip": "walk", "speed": 1.0, "loop": true, "playing": true, "autoLocomotion": false }
+                }
+            }
+        ]
+    });
+    let scene = parse_scene_json(&scene_json.to_string()).expect("parse skinned hero scene");
+    let mut world = World::from_scene(scene, None, 42);
+    let mut renderer =
+        WgpuRenderer::new_offscreen(Some(tmp.clone())).expect("init offscreen renderer");
+
+    let cam = CameraOverride {
+        eye: [2.2, 1.3, 2.8],
+        target: [0.0, 0.9, 0.0],
+        fov_deg: Some(45.0),
+        ortho_size: None,
+    };
+    let req = RenderFrameRequest {
+        width: Some(320),
+        height: Some(180),
+        camera: Some(cam.clone()),
+        ..Default::default()
+    };
+
+    // Frame at anim_time = 0.0
+    world.entities.get_mut("hero").unwrap().anim_time = 0.0;
+    let png_t0 = renderer.render_png(&world, &req).expect("render t=0.0");
+
+    // Frame at anim_time = 0.2 (quarter walk cycle, peak limb swing)
+    world.entities.get_mut("hero").unwrap().anim_time = 0.2;
+    let png_t1 = renderer.render_png(&world, &req).expect("render t=0.2");
+
+    assert_ne!(
+        png_t0.png_bytes, png_t1.png_bytes,
+        "skinned hero PNG must change visibly as limbs swing"
+    );
+
+    let img0 = image::load_from_memory(&png_t0.png_bytes)
+        .expect("decode t=0.0")
+        .to_rgba8();
+    let img1 = image::load_from_memory(&png_t1.png_bytes)
+        .expect("decode t=0.2")
+        .to_rgba8();
+    let diff_pixels = img0
+        .pixels()
+        .zip(img1.pixels())
+        .filter(|(a, b)| {
+            (a[0] as i32 - b[0] as i32).abs()
+                + (a[1] as i32 - b[1] as i32).abs()
+                + (a[2] as i32 - b[2] as i32).abs()
+                > 12
+        })
+        .count();
+    assert!(
+        diff_pixels > 50,
+        "expected significant pixel change from walk limb swing, got {diff_pixels}"
+    );
+
+    let report = renderer
+        .inspect(
+            &world,
+            &InspectRequest {
+                width: Some(320),
+                height: Some(180),
+                camera: Some(cam),
+                focus: vec!["hero".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("inspect skinned hero");
+    let hero_vis = report
+        .top_visible
+        .iter()
+        .find(|v| v.id == "hero")
+        .expect("hero visible in /inspect ID buffer");
+    assert!(
+        hero_vis.pixel_count > 100,
+        "expected substantial hero coverage: {hero_vis:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn vfx_particles_render_visibly_over_scene() {
+    let scene_json = serde_json::json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "VfxRenderTest",
+            "space": "3d",
+            "bounds": { "min": [-20.0, -5.0, -20.0], "max": [20.0, 20.0, 20.0] },
+            "environment": { "skyColor": "#0b1120", "ambientColor": "#94a3b8", "ambientIntensity": 0.4 }
+        },
+        "entities": [
+            {
+                "id": "sun",
+                "name": "Sun",
+                "transform": { "position": [0.0, 10.0, 5.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "light": { "kind": "directional", "color": "#ffffff", "intensity": 2.5 }
+                }
+            },
+            {
+                "id": "cam",
+                "name": "Cam",
+                "transform": { "position": [0.0, 1.5, 5.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "camera": {
+                        "kind": "fixed",
+                        "projection": "perspective",
+                        "fov": 50.0,
+                        "primary": true,
+                        "near": 0.1,
+                        "far": 100.0
+                    }
+                }
+            },
+            {
+                "id": "backdrop",
+                "name": "Backdrop",
+                "transform": { "position": [0.0, 1.0, -2.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [6.0, 4.0, 0.5] },
+                "components": {
+                    "mesh": { "asset": "builtin:box", "color": "#1e293b" }
+                }
+            }
+        ]
+    });
+    let scene = parse_scene_json(&scene_json.to_string()).expect("parse vfx scene");
+    let mut world = World::from_scene(scene, None, 9);
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("init offscreen renderer");
+
+    let cam = CameraOverride {
+        eye: [0.0, 1.5, 5.5],
+        target: [0.0, 1.2, 0.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    let req = RenderFrameRequest {
+        width: Some(320),
+        height: Some(180),
+        camera: Some(cam.clone()),
+        ..Default::default()
+    };
+    let png_without = renderer
+        .render_png(&world, &req)
+        .expect("render without vfx");
+
+    world
+        .vfx
+        .trigger_burst("magic_burst", [0.0, 1.0, 0.0], None, Some("magic"), 48, 77);
+    world
+        .vfx
+        .trigger_burst("spark_burst", [0.0, 1.0, 0.0], None, Some("sparks"), 48, 78);
+    world.step_n(8);
+    assert!(world.vfx.total_particles() > 0);
+
+    let png_with = renderer.render_png(&world, &req).expect("render with vfx");
+    assert_ne!(
+        png_without.png_bytes, png_with.png_bytes,
+        "VFX billboard particles must render visibly over the scene"
+    );
+
+    // Ensure particles do not pollute /inspect entity picking IDs.
+    let report = renderer
+        .inspect(
+            &world,
+            &InspectRequest {
+                width: Some(320),
+                height: Some(180),
+                camera: Some(cam),
+                focus: vec!["backdrop".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("inspect with vfx");
+    assert!(
+        report.top_visible.iter().all(|v| v.id == "backdrop"),
+        "particles must not pollute /inspect ID buffer: {report:?}"
+    );
+
+    let _ = resolve_camera(&world, 320, 180, 1.0, None);
+}

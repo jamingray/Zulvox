@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
+use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
 use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
     PresentMode, ProjectManifest, ProjectTemplate, SceneSpace, default_input_map_2d,
@@ -17,7 +18,7 @@ use zulvox_contract::{
     render_for_ai_markdown,
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui};
-use zulvox_playtest::{PlaytestConfig, run_playtest};
+use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_room, list_mesh_kinds, list_texture_kinds,
     write_mesh_glb, write_texture_png,
@@ -94,13 +95,39 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Probe deterministic character-feel metrics (jump height, airtime, accel, stopping, reversal).
+    Feel {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute a deterministic A* navigation path on the scene's nav grid.
+    NavPath(Box<NavPathArgs>),
     /// Synthesize a deterministic procedural WAV sound effect and print its SynthReport JSON.
     Synth(Box<SynthArgs>),
-    /// Generate deterministic procedural meshes (.glb), textures (.png), or room layouts (.json).
+    /// Generate deterministic procedural meshes (.glb), rigged characters (.glb), textures (.png), or room layouts (.json).
     Procgen {
         #[command(subcommand)]
         action: ProcgenCommands,
     },
+}
+
+#[derive(clap::Args)]
+struct NavPathArgs {
+    path: PathBuf,
+    /// Start position `X,Y,Z`.
+    #[arg(long, allow_hyphen_values = true)]
+    from: String,
+    /// Goal position `X,Y,Z`.
+    #[arg(long, allow_hyphen_values = true)]
+    to: String,
+    /// Agent collision radius used when constructing the nav grid.
+    #[arg(long, default_value_t = 0.45)]
+    radius: f32,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -129,6 +156,18 @@ enum ProcgenCommands {
     Texture(Box<ProcgenTextureArgs>),
     /// Generate a deterministic 3D or 2D room entity layout JSON.
     Room(Box<ProcgenRoomArgs>),
+    /// Generate a deterministic rigged humanoid glTF 2.0 `.glb` with idle, walk, and jump clips.
+    RiggedCharacter(Box<ProcgenRiggedCharacterArgs>),
+}
+
+#[derive(clap::Args)]
+struct ProcgenRiggedCharacterArgs {
+    out: PathBuf,
+    /// Character style preset (`hero` or `guardian`).
+    #[arg(long, default_value = "hero")]
+    style: String,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
 }
 
 #[derive(clap::Args)]
@@ -424,11 +463,18 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             max_ticks,
             json,
         } => cmd_playtest(&path, seed, max_ticks, json).map(DispatchOutcome::Exit),
+        Commands::Feel { path, seed, json } => {
+            cmd_feel(&path, seed, json).map(DispatchOutcome::Exit)
+        }
+        Commands::NavPath(args) => cmd_nav_path(*args).map(DispatchOutcome::Exit),
         Commands::Synth(args) => cmd_synth(*args).map(DispatchOutcome::Exit),
         Commands::Procgen { action } => match action {
             ProcgenCommands::Mesh(args) => cmd_procgen_mesh(*args).map(DispatchOutcome::Exit),
             ProcgenCommands::Texture(args) => cmd_procgen_texture(*args).map(DispatchOutcome::Exit),
             ProcgenCommands::Room(args) => cmd_procgen_room(*args).map(DispatchOutcome::Exit),
+            ProcgenCommands::RiggedCharacter(args) => {
+                cmd_procgen_rigged_character(*args).map(DispatchOutcome::Exit)
+            }
         },
     }
 }
@@ -951,21 +997,28 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
     }
 }
 
-fn parse_scale_vec3(raw: &str) -> Result<[f32; 3], String> {
+fn parse_vec3_arg(flag: &str, raw: &str) -> Result<[f32; 3], String> {
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     if parts.len() != 3 {
-        return Err(format!("invalid --scale '{raw}'; expected X,Y,Z"));
+        return Err(format!("invalid {flag} '{raw}'; expected X,Y,Z"));
     }
     let x = parts[0]
         .parse::<f32>()
-        .map_err(|_| format!("invalid scale X '{}'", parts[0]))?;
+        .map_err(|_| format!("invalid {flag} X '{}'", parts[0]))?;
     let y = parts[1]
         .parse::<f32>()
-        .map_err(|_| format!("invalid scale Y '{}'", parts[1]))?;
+        .map_err(|_| format!("invalid {flag} Y '{}'", parts[1]))?;
     let z = parts[2]
         .parse::<f32>()
-        .map_err(|_| format!("invalid scale Z '{}'", parts[2]))?;
+        .map_err(|_| format!("invalid {flag} Z '{}'", parts[2]))?;
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(format!("invalid {flag} '{raw}'; values must be finite"));
+    }
     Ok([x, y, z])
+}
+
+fn parse_scale_vec3(raw: &str) -> Result<[f32; 3], String> {
+    parse_vec3_arg("--scale", raw)
 }
 
 fn cmd_ui_check(path: &Path, json: bool, width: u32, height: u32) -> Result<ExitCode, String> {
@@ -1076,6 +1129,90 @@ fn cmd_playtest(path: &Path, seed: u64, max_ticks: u64, json: bool) -> Result<Ex
     }
 
     if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_feel(path: &Path, seed: u64, json: bool) -> Result<ExitCode, String> {
+    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let has_scripts = scene
+        .entities
+        .iter()
+        .any(|e| e.components.contains_key("script"));
+    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
+
+    let report = measure_character_feel(&mut world);
+    if json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize feel report: {e}"))?;
+        println!("{out}");
+    } else if report.ok {
+        println!(
+            "FEEL OK: {} (space: {}, jump: {:.2}m / {:.2}s, maxSpeed: {:.2} m/s, t90: {:.2}s, stop: {:.2}m, reversal: {:.2}s, grounded: {}, findings: {})",
+            scene_path.display(),
+            report.space,
+            report.jump_height_m,
+            report.jump_airtime_s,
+            report.max_speed_mps,
+            report.time_to_90pct_speed_s,
+            report.stopping_distance_m,
+            report.turn_reversal_s,
+            report.grounded_at_start,
+            report.findings.len()
+        );
+        for f in &report.findings {
+            println!("  [{:?}] {}", f.severity, f.message);
+        }
+    } else {
+        println!(
+            "FEEL FAIL: {} (findings: {})",
+            scene_path.display(),
+            report.findings.len()
+        );
+        for f in &report.findings {
+            println!(
+                "  [{:?}] {} — Fix: {}",
+                f.severity, f.message, f.remediation
+            );
+        }
+    }
+
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_nav_path(args: NavPathArgs) -> Result<ExitCode, String> {
+    let from = parse_vec3_arg("--from", &args.from)?;
+    let to = parse_vec3_arg("--to", &args.to)?;
+    let (_resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let mut world = World::from_scene(scene, manifest.as_ref(), 0);
+    let result = world.find_nav_path(from, to, args.radius);
+    let _ = args.json;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).expect("nav path result serializes")
+    );
+    if result.found {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(1))
@@ -1220,6 +1357,37 @@ fn cmd_procgen_room(args: ProcgenRoomArgs) -> Result<ExitCode, String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).expect("room summary serializes")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_procgen_rigged_character(args: ProcgenRiggedCharacterArgs) -> Result<ExitCode, String> {
+    let style = args.style.to_ascii_lowercase();
+    if style != "hero" && style != "guardian" {
+        return Err(format!(
+            "unknown rigged character style '{}'; expected 'hero' or 'guardian'",
+            args.style
+        ));
+    }
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let spec = RiggedCharacterSpec::preset(&style, args.seed);
+    let bytes = write_rigged_character_glb(&spec, &args.out).map_err(|e| e.to_string())?;
+    let summary = serde_json::json!({
+        "ok": true,
+        "path": args.out.to_string_lossy(),
+        "style": spec.style,
+        "seed": spec.seed,
+        "height": spec.height,
+        "bytes": bytes.len(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("rigged character summary serializes")
     );
     Ok(ExitCode::SUCCESS)
 }

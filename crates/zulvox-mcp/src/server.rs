@@ -13,24 +13,27 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use zulvox_anim::load_skinned_gltf;
 use zulvox_audio::{SAMPLE_RATE, SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    EntityDoc, SceneSpace, UiDocument, component_meta, find_rule, parse_scene_json,
+    EntityDoc, SceneSpace, TerrainOp, UiDocument, component_meta, find_rule, parse_scene_json,
     render_for_ai_markdown, search_explain,
 };
 use zulvox_critic::{validate_scene, validate_scene_ui};
-use zulvox_playtest::{PlaytestConfig, run_playtest};
+use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_mesh, generate_room, generate_texture,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
 use zulvox_ui::{DEFAULT_VIEWPORTS, parse_hex_rgba};
+use zulvox_vfx::list_presets as list_vfx_presets;
 use zulvox_workspace::Workspace;
 
 use crate::tools::{
-    TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_PROCGEN, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_UI,
-    TOOLSET_VIEW, build_tool_list, toolset_for_tool,
+    TOOLSET_ANIM, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_NAV, TOOLSET_PROCGEN, TOOLSET_REPLAY,
+    TOOLSET_SCRIPTS, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, build_tool_list,
+    toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -86,6 +89,88 @@ impl ZulvoxMcpServer {
 
     fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         args.get(key).and_then(|v| v.as_str())
+    }
+
+    fn arg_vec3(args: &Value, key: &str) -> Result<[f32; 3], String> {
+        let arr = args
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("missing required [x,y,z] array argument '{key}'"))?;
+        if arr.len() != 3 {
+            return Err(format!("argument '{key}' must have exactly 3 numbers"));
+        }
+        let x = arr[0]
+            .as_f64()
+            .ok_or_else(|| format!("argument '{key}[0]' must be a number"))? as f32;
+        let y = arr[1]
+            .as_f64()
+            .ok_or_else(|| format!("argument '{key}[1]' must be a number"))? as f32;
+        let z = arr[2]
+            .as_f64()
+            .ok_or_else(|| format!("argument '{key}[2]' must be a number"))? as f32;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(format!("argument '{key}' values must be finite"));
+        }
+        Ok([x, y, z])
+    }
+
+    fn resolve_project_rel_path(
+        root: &std::path::Path,
+        rel: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        use std::path::Component as PathComp;
+        let p = std::path::Path::new(rel);
+        if p.is_absolute() {
+            return Err(format!("path '{rel}' must be project-relative"));
+        }
+        for c in p.components() {
+            if matches!(
+                c,
+                PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_)
+            ) {
+                return Err(format!(
+                    "path '{rel}' must stay inside the project workspace"
+                ));
+            }
+        }
+        Ok(root.join(p))
+    }
+
+    async fn load_world_from_revision(
+        &self,
+        scene_rel: Option<&str>,
+        seed: u64,
+        attach_scripts: bool,
+    ) -> Result<World, (&'static str, String)> {
+        let (snap_path, project_root, manifest) = {
+            let st = self.state.lock().await;
+            let Some(ref ws) = st.workspace else {
+                return Err((
+                    "no_project",
+                    "Call project.open or project.create first.".to_string(),
+                ));
+            };
+            match ws.snapshot_scene_path(scene_rel) {
+                Ok(p) => (p, ws.root().to_path_buf(), ws.manifest().clone()),
+                Err(e) => return Err(("scene_missing", e.to_string())),
+            }
+        };
+        let raw =
+            fs::read_to_string(&snap_path).map_err(|e| ("scene_read_failed", e.to_string()))?;
+        let scene = parse_scene_json(&raw).map_err(|e| ("scene_invalid", e.to_string()))?;
+        let has_scripts = scene
+            .entities
+            .iter()
+            .any(|e| e.components.contains_key("script"));
+        let mut world = World::from_scene(scene, Some(&manifest), seed);
+        if attach_scripts && has_scripts {
+            let eng = QuickJsScriptEngine::new(Some(project_root), ScriptConfig::default())
+                .map_err(|e| ("script_init_failed", e))?;
+            world
+                .attach_script_engine(Box::new(eng))
+                .map_err(|e| ("script_init_failed", e))?;
+        }
+        Ok(world)
     }
 
     fn srgb_to_linear(c: f32) -> f32 {
@@ -902,6 +987,10 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_AUDIO
                                 | TOOLSET_PROCGEN
                                 | TOOLSET_CRITIC
+                                | TOOLSET_ANIM
+                                | TOOLSET_NAV
+                                | TOOLSET_TERRAIN
+                                | TOOLSET_VFX
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -1375,6 +1464,316 @@ impl ZulvoxMcpServer {
                 Ok(Self::ok_json(
                     serde_json::to_value(report).expect("playtest report serializes"),
                 ))
+            }
+            "anim.clips" => {
+                let rel = match Self::arg_str(&args, "path") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let full_path = {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    match Self::resolve_project_rel_path(ws.root(), &rel) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(Self::err_json("invalid_path", e)),
+                    }
+                };
+                match load_skinned_gltf(&full_path) {
+                    Ok(asset) => {
+                        let clips: Vec<Value> = asset
+                            .clips
+                            .values()
+                            .map(|c| {
+                                json!({
+                                    "name": c.name,
+                                    "durationS": c.duration_s,
+                                    "channelCount": c.channels.len(),
+                                })
+                            })
+                            .collect();
+                        let joints: Vec<&str> =
+                            asset.joints.iter().map(|j| j.name.as_str()).collect();
+                        Ok(Self::ok_json(json!({
+                            "ok": true,
+                            "path": rel.replace('\\', "/"),
+                            "jointCount": asset.joints.len(),
+                            "joints": joints,
+                            "clipCount": clips.len(),
+                            "clips": clips,
+                        })))
+                    }
+                    Err(e) => Ok(Self::err_json("anim_load_failed", e.to_string())),
+                }
+            }
+            "critic.feel" => {
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut world = match self.load_world_from_revision(scene_rel, seed, true).await {
+                    Ok(w) => w,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
+                };
+                let report = measure_character_feel(&mut world);
+                Ok(Self::ok_json(
+                    serde_json::to_value(report).expect("feel report serializes"),
+                ))
+            }
+            "nav.path" => {
+                let from = match Self::arg_vec3(&args, "from") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let to = match Self::arg_vec3(&args, "to") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                    Ok(w) => w,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
+                };
+                let res = world.find_nav_path(from, to, radius);
+                Ok(Self::ok_json(
+                    serde_json::to_value(res).expect("nav path serializes"),
+                ))
+            }
+            "nav.summary" => {
+                let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                    Ok(w) => w,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
+                };
+                let agents: Vec<Value> = world
+                    .entities
+                    .iter()
+                    .filter_map(|(id, ent)| {
+                        if !ent.alive {
+                            return None;
+                        }
+                        match ent.components.get("navAgent") {
+                            Some(zulvox_contract::Component::NavAgent(nav)) => Some(json!({
+                                "id": id,
+                                "mode": nav.mode,
+                                "speed": nav.speed,
+                                "radius": nav.radius,
+                            })),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let grid = world.ensure_nav_grid(radius);
+                let total_cells = grid.walkable.len();
+                let walkable_cells = grid.walkable.iter().filter(|&&w| w).count();
+                let walkable_ratio = if total_cells > 0 {
+                    walkable_cells as f64 / total_cells as f64
+                } else {
+                    0.0
+                };
+                Ok(Self::ok_json(json!({
+                    "ok": true,
+                    "space": grid.space,
+                    "agentCount": agents.len(),
+                    "agents": agents,
+                    "cols": grid.cols,
+                    "rows": grid.rows,
+                    "cellSize": grid.cell_size,
+                    "origin": grid.origin,
+                    "totalCells": total_cells,
+                    "walkableCells": walkable_cells,
+                    "walkableRatio": walkable_ratio,
+                })))
+            }
+            "terrain.sample" => {
+                let x = match args.get("x").and_then(|v| v.as_f64()) {
+                    Some(v) if v.is_finite() => v as f32,
+                    _ => return Ok(Self::err_json("invalid_args", "missing finite number 'x'")),
+                };
+                let z = match args.get("z").and_then(|v| v.as_f64()) {
+                    Some(v) if v.is_finite() => v as f32,
+                    _ => return Ok(Self::err_json("invalid_args", "missing finite number 'z'")),
+                };
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                    Ok(w) => w,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
+                };
+                let mut best: Option<(String, f32, [f32; 3], f32)> = None;
+                if world.scene.meta.space == SceneSpace::ThreeD {
+                    for (id, grid) in &world.terrain_grids {
+                        let Some(ent) = world.entities.get(id) else {
+                            continue;
+                        };
+                        if !ent.alive {
+                            continue;
+                        }
+                        let sx = ent.transform.scale[0].abs().max(0.001);
+                        let sy = ent.transform.scale[1].abs().max(0.001);
+                        let sz = ent.transform.scale[2].abs().max(0.001);
+                        let lx = (x - ent.transform.position[0]) / sx;
+                        let lz = (z - ent.transform.position[2]) / sz;
+                        let half_x = grid.size[0] * 0.5;
+                        let half_z = grid.size[1] * 0.5;
+                        if lx >= -half_x - 1e-4
+                            && lx <= half_x + 1e-4
+                            && lz >= -half_z - 1e-4
+                            && lz <= half_z + 1e-4
+                        {
+                            let h = ent.transform.position[1] + grid.sample_height(lx, lz) * sy;
+                            if h.is_finite() && best.as_ref().is_none_or(|b| h > b.1) {
+                                let ln = grid.sample_normal(lx, lz);
+                                let nx = ln[0] / sx;
+                                let ny = ln[1] / sy;
+                                let nz = ln[2] / sz;
+                                let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                                let normal = [nx / nlen, ny / nlen, nz / nlen];
+                                let slope_deg = normal[1].clamp(-1.0, 1.0).acos().to_degrees();
+                                best = Some((id.clone(), h, normal, slope_deg));
+                            }
+                        }
+                    }
+                }
+                match best {
+                    Some((entity_id, height, normal, slope_deg)) => Ok(Self::ok_json(json!({
+                        "found": true,
+                        "entityId": entity_id,
+                        "x": x,
+                        "z": z,
+                        "height": height,
+                        "normal": normal,
+                        "slopeDeg": slope_deg,
+                    }))),
+                    None => Ok(Self::ok_json(json!({
+                        "found": false,
+                        "x": x,
+                        "z": z,
+                        "height": Value::Null,
+                        "normal": Value::Null,
+                        "slopeDeg": Value::Null,
+                    }))),
+                }
+            }
+            "terrain.add_op" => {
+                let entity_id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let op_val = match args.get("op") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'op' object")),
+                };
+                if let Err(e) = serde_json::from_value::<TerrainOp>(op_val.clone()) {
+                    return Ok(Self::err_json(
+                        "schema_shape",
+                        format!("invalid TerrainOp: {e}"),
+                    ));
+                }
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let summary = Self::arg_opt_str(&args, "summary")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("Added terrain op to '{entity_id}'"));
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let scene = match ws.read_scene(scene_rel) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
+                };
+                let Some((idx, ent)) = scene
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.id == entity_id)
+                else {
+                    return Ok(Self::err_json(
+                        "entity_not_found",
+                        format!("entity '{entity_id}' not found in scene"),
+                    ));
+                };
+                if !ent.components.contains_key("terrain") {
+                    return Ok(Self::err_json(
+                        "terrain_missing",
+                        format!("entity '{entity_id}' has no 'terrain' component"),
+                    ));
+                }
+                let patch = json!([{
+                    "op": "add",
+                    "path": format!("/entities/{idx}/components/terrain/ops/-"),
+                    "value": op_val,
+                }]);
+                match ws.apply_scene_patch(&actor, scene_rel, &patch, &summary, false) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("patch outcome serializes"),
+                    )),
+                    Err(zulvox_workspace::WorkspaceError::ValidationRefused(rep)) => {
+                        Ok(Self::err_json(
+                            "validation_refused",
+                            serde_json::to_string(&rep).unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(Self::err_json("terrain_add_op_failed", e.to_string())),
+                }
+            }
+            "vfx.presets" => Ok(Self::ok_json(json!({ "presets": list_vfx_presets() }))),
+            "vfx.burst" => {
+                let mut data = serde_json::Map::new();
+                for k in ["preset", "position", "count", "seed", "id"] {
+                    if let Some(v) = args.get(k) {
+                        data.insert(k.to_string(), v.clone());
+                    }
+                }
+                let target = Self::arg_opt_str(&args, "target").map(ToOwned::to_owned);
+                let mut payload = json!({
+                    "name": "vfx-burst",
+                    "data": Value::Object(data),
+                });
+                if let Some(ref t) = target {
+                    payload["target"] = Value::String(t.clone());
+                }
+                let req_sid = Self::arg_opt_str(&args, "sessionId").map(ToOwned::to_owned);
+                let has_worker = {
+                    let st = self.state.lock().await;
+                    req_sid
+                        .as_deref()
+                        .or(st.active_worker.as_deref())
+                        .is_some_and(|sid| st.workers.contains_key(sid))
+                };
+                if has_worker
+                    && let Ok(resp) = self
+                        .proxy_worker_raw(
+                            req_sid.as_deref(),
+                            "POST",
+                            "/events",
+                            Some(payload.clone()),
+                        )
+                        .await
+                {
+                    return Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "dispatched": true,
+                        "eventName": "vfx-burst",
+                        "response": resp,
+                    })));
+                }
+                Ok(Self::ok_json(json!({
+                    "ok": true,
+                    "dispatched": false,
+                    "eventName": "vfx-burst",
+                    "payload": payload,
+                })))
             }
             _ => Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),

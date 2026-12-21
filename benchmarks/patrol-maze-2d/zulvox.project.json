@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Patrol Maze 2D",
+  "kind": "2d",
+  "startupScene": "scenes/main.scene.json",
+  "engineVersion": "0.5.0",
+  "physics": {
+    "gravity": [0.0, 0.0, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.06, 0.09, 0.15, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Patrol Maze 2D — Zulvox M5",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": { "kind": "axis2", "keys": ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], "gamepad": "left-stick" },
+        "jump": { "kind": "button", "keys": ["Space"], "gamepad": "south" }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.patrol-maze-2d",
+    "displayName": "Patrol Maze 2D",
+    "executableName": "patrol-maze-2d"
+  }
+}

@@ -1,1 +1,38 @@
-//! Skeletal animation loading, evaluation, and locomotion blending for Zulvox (Milestone 5).
+//! Skeletal animation loading, evaluation, and procedural rigged humanoid generation (M5).
+
+pub mod loader;
+pub mod rigged_gen;
+pub mod skin;
+
+use thiserror::Error;
+
+pub use loader::{
+    AnimChannel, AnimationClip, ChannelPath, JointDef, SkinnedAsset, SkinnedVertex,
+    is_skinned_gltf, load_skinned_glb_bytes, load_skinned_gltf,
+};
+pub use rigged_gen::{
+    RiggedCharacterSpec, generate_rigged_character_glb, write_rigged_character_glb,
+};
+pub use skin::{
+    JointPose, SkinPose, blend_poses, evaluate_animator, evaluate_clip, rest_pose,
+    skin_mesh_vertices,
+};
+
+/// Errors returned while loading skinned glTF/GLB assets or generating rigged characters.
+#[derive(Debug, Error)]
+pub enum AnimError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("glTF parse error: {0}")]
+    Gltf(#[from] gltf::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("glTF asset contains no skin")]
+    NoSkin,
+    #[error("glTF asset contains no triangle mesh primitives")]
+    NoMesh,
+    #[error("invalid skinned asset: {0}")]
+    InvalidAsset(String),
+    #[error("invalid rigged character spec: {0}")]
+    InvalidSpec(String),
+}

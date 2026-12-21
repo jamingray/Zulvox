@@ -317,3 +317,367 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
     assert!(rep_low.ok);
     assert!(rep_low.has_code("tick-rate-low"));
 }
+
+#[test]
+fn m5_animator_rules_positive_and_negative() {
+    use zulvox_contract::AnimatorComponent;
+
+    let mut ok_scene = base_3d();
+    ok_scene
+        .entities
+        .push(
+            EntityDoc::new("hero_anim", "Hero").with_component(Component::Animator(
+                AnimatorComponent {
+                    clip: "idle".to_string(),
+                    playing: true,
+                    looped: true,
+                    speed: 1.0,
+                    blend_s: 0.15,
+                    auto_locomotion: true,
+                },
+            )),
+        );
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid animator failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("animator-invalid"));
+
+    let mut bad_clip = base_3d();
+    bad_clip.entities.push(
+        EntityDoc::new("a1", "A1").with_component(Component::Animator(AnimatorComponent {
+            clip: "   ".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.0,
+            blend_s: 0.0,
+            auto_locomotion: false,
+        })),
+    );
+    assert!(validate_scene(&bad_clip, None, None).has_code("animator-invalid"));
+
+    let mut bad_speed = base_3d();
+    bad_speed.entities.push(
+        EntityDoc::new("a2", "A2").with_component(Component::Animator(AnimatorComponent {
+            clip: "walk".to_string(),
+            playing: true,
+            looped: true,
+            speed: 0.0,
+            blend_s: 0.1,
+            auto_locomotion: true,
+        })),
+    );
+    assert!(validate_scene(&bad_speed, None, None).has_code("animator-invalid"));
+
+    let mut bad_blend = base_3d();
+    bad_blend.entities.push(
+        EntityDoc::new("a3", "A3").with_component(Component::Animator(AnimatorComponent {
+            clip: "walk".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.0,
+            blend_s: -0.05,
+            auto_locomotion: true,
+        })),
+    );
+    assert!(validate_scene(&bad_blend, None, None).has_code("animator-invalid"));
+
+    let mut bad_nan = base_3d();
+    bad_nan.entities.push(
+        EntityDoc::new("a4", "A4").with_component(Component::Animator(AnimatorComponent {
+            clip: "run".to_string(),
+            playing: true,
+            looped: true,
+            speed: f32::NAN,
+            blend_s: f32::INFINITY,
+            auto_locomotion: true,
+        })),
+    );
+    assert!(validate_scene(&bad_nan, None, None).has_code("animator-invalid"));
+}
+
+#[test]
+fn m5_nav_agent_rules_positive_and_negative() {
+    use zulvox_contract::{NavAgentComponent, NavAgentMode};
+
+    let mut ok_scene = base_3d();
+    ok_scene.entities.push(
+        EntityDoc::new("guard", "Guard").with_component(Component::NavAgent(NavAgentComponent {
+            mode: NavAgentMode::Patrol,
+            speed: 3.5,
+            radius: 0.45,
+            target: Some("player".to_string()),
+            waypoints: vec![[0.0, 0.0, 0.0], [4.0, 0.0, -4.0]],
+            aggro_range: Some(12.0),
+            stop_distance: 0.6,
+            loop_patrol: true,
+        })),
+    );
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid navAgent failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("nav-agent-invalid"));
+
+    let mut bad_patrol = base_3d();
+    bad_patrol.entities.push(
+        EntityDoc::new("n1", "N1").with_component(Component::NavAgent(NavAgentComponent {
+            mode: NavAgentMode::Patrol,
+            speed: 3.0,
+            radius: 0.45,
+            target: None,
+            waypoints: vec![],
+            aggro_range: None,
+            stop_distance: 0.5,
+            loop_patrol: true,
+        })),
+    );
+    assert!(validate_scene(&bad_patrol, None, None).has_code("nav-agent-invalid"));
+
+    let mut bad_target = base_3d();
+    bad_target.entities.push(
+        EntityDoc::new("n2", "N2").with_component(Component::NavAgent(NavAgentComponent {
+            mode: NavAgentMode::Chase,
+            speed: 3.0,
+            radius: 0.45,
+            target: Some("missing_target".to_string()),
+            waypoints: vec![],
+            aggro_range: Some(10.0),
+            stop_distance: 0.5,
+            loop_patrol: true,
+        })),
+    );
+    assert!(validate_scene(&bad_target, None, None).has_code("nav-agent-invalid"));
+
+    let mut bad_nums = base_3d();
+    bad_nums.entities.push(
+        EntityDoc::new("n3", "N3").with_component(Component::NavAgent(NavAgentComponent {
+            mode: NavAgentMode::Idle,
+            speed: -1.0,
+            radius: 0.0,
+            target: None,
+            waypoints: vec![[f32::NAN, 0.0, 0.0]],
+            aggro_range: Some(0.0),
+            stop_distance: -0.2,
+            loop_patrol: false,
+        })),
+    );
+    let rep_nums = validate_scene(&bad_nums, None, None);
+    assert!(rep_nums.has_code("nav-agent-invalid"));
+    assert!(
+        rep_nums
+            .findings
+            .iter()
+            .filter(|f| f.code == "nav-agent-invalid")
+            .count()
+            >= 5
+    );
+}
+
+#[test]
+fn m5_terrain_rules_positive_and_negative() {
+    use zulvox_contract::{TerrainComponent, TerrainOp};
+
+    let valid_terrain = TerrainComponent {
+        width: 33,
+        depth: 33,
+        size: [40.0, 40.0],
+        height_scale: 1.0,
+        seed: 7,
+        ops: vec![
+            TerrainOp::Fbm {
+                octaves: 4,
+                frequency: 0.08,
+                amplitude: 2.0,
+                lacunarity: 2.0,
+                gain: 0.5,
+            },
+            TerrainOp::RaiseLower {
+                x: 0.0,
+                z: 0.0,
+                radius: 6.0,
+                delta: 1.5,
+                falloff: 1.0,
+            },
+            TerrainOp::Flatten {
+                x: 5.0,
+                z: 5.0,
+                radius: 4.0,
+                target_height: 0.0,
+                blend: 0.8,
+            },
+            TerrainOp::Smooth {
+                iterations: 2,
+                x: 0.0,
+                z: 0.0,
+                radius: 10.0,
+            },
+            TerrainOp::PathCarve {
+                points: vec![[-10.0, 0.0], [10.0, 0.0]],
+                width: 3.0,
+                target_height: Some(0.2),
+                blend: 1.0,
+            },
+            TerrainOp::Terrace {
+                steps: 4,
+                blend: 0.3,
+            },
+            TerrainOp::Clamp {
+                min: -2.0,
+                max: 5.0,
+            },
+        ],
+        low_color: Some("#4d7c4f".to_string()),
+        mid_color: Some("#64748b".to_string()),
+        high_color: Some("#cbd5e1".to_string()),
+    };
+
+    let mut ok_scene = base_3d();
+    ok_scene.entities.push(
+        EntityDoc::new("ground_t", "Terrain")
+            .with_component(Component::Terrain(valid_terrain.clone())),
+    );
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid terrain failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("terrain-invalid"));
+
+    // Terrain in 2D scene must fail
+    let mut bad_2d = base_2d();
+    bad_2d.entities.push(
+        EntityDoc::new("t2d", "Terrain").with_component(Component::Terrain(valid_terrain.clone())),
+    );
+    assert!(validate_scene(&bad_2d, None, None).has_code("terrain-invalid"));
+
+    // Bad dimensions, size, heightScale, color
+    let mut bad_dims = base_3d();
+    let mut td = valid_terrain.clone();
+    td.width = 1;
+    td.size = [0.0, -5.0];
+    td.height_scale = f32::INFINITY;
+    td.low_color = Some("green".to_string());
+    bad_dims
+        .entities
+        .push(EntityDoc::new("t_dims", "Terrain").with_component(Component::Terrain(td)));
+    let rep_dims = validate_scene(&bad_dims, None, None);
+    assert!(rep_dims.has_code("terrain-invalid"));
+
+    // Bad ops: radius <= 0, width <= 0, octaves == 0, clamp min > max
+    let mut bad_ops = base_3d();
+    let mut to = valid_terrain;
+    to.ops = vec![
+        TerrainOp::Fbm {
+            octaves: 0,
+            frequency: 0.1,
+            amplitude: 1.0,
+            lacunarity: 2.0,
+            gain: 0.5,
+        },
+        TerrainOp::RaiseLower {
+            x: 0.0,
+            z: 0.0,
+            radius: 0.0,
+            delta: 1.0,
+            falloff: 1.0,
+        },
+        TerrainOp::PathCarve {
+            points: vec![[0.0, 0.0], [1.0, 1.0]],
+            width: -1.0,
+            target_height: None,
+            blend: 0.5,
+        },
+        TerrainOp::Clamp { min: 3.0, max: 1.0 },
+    ];
+    bad_ops
+        .entities
+        .push(EntityDoc::new("t_ops", "Terrain").with_component(Component::Terrain(to)));
+    let rep_ops = validate_scene(&bad_ops, None, None);
+    assert_eq!(
+        rep_ops
+            .findings
+            .iter()
+            .filter(|f| f.code == "terrain-invalid")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn m5_vfx_rules_positive_and_negative() {
+    use zulvox_contract::VfxEmitterComponent;
+
+    let valid_vfx = VfxEmitterComponent {
+        preset: Some("sparks".to_string()),
+        rate: 20.0,
+        burst: 10,
+        lifetime_s: [0.3, 0.8],
+        speed: [1.0, 3.0],
+        size: [0.2, 0.05],
+        gravity: -4.0,
+        spread_deg: 45.0,
+        color_start: "#fde047".to_string(),
+        color_end: "#f9731600".to_string(),
+        max_particles: 256,
+        looped: true,
+        playing: true,
+        seed: 42,
+    };
+
+    let mut ok_scene = base_3d();
+    ok_scene
+        .entities
+        .push(EntityDoc::new("fx", "FX").with_component(Component::Vfx(valid_vfx.clone())));
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(rep_ok.ok, "valid vfx failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("vfx-invalid"));
+
+    let mut bad_vfx = base_3d();
+    let mut bv = valid_vfx;
+    bv.rate = -1.0;
+    bv.lifetime_s = [1.0, 0.5];
+    bv.speed = [-0.5, 1.0];
+    bv.size = [0.2, -0.1];
+    bv.max_particles = 5000;
+    bv.spread_deg = 200.0;
+    bv.color_start = "yellow".to_string();
+    bv.color_end = "#zzzzzz".to_string();
+    bad_vfx
+        .entities
+        .push(EntityDoc::new("fx_bad", "FX").with_component(Component::Vfx(bv)));
+    let rep_bad = validate_scene(&bad_vfx, None, None);
+    assert!(rep_bad.has_code("vfx-invalid"));
+    assert_eq!(
+        rep_bad
+            .findings
+            .iter()
+            .filter(|f| f.code == "vfx-invalid")
+            .count(),
+        8
+    );
+
+    let mut zero_cap = base_3d();
+    let mut zv = VfxEmitterComponent {
+        preset: None,
+        rate: 0.0,
+        burst: 0,
+        lifetime_s: [0.0, 1.0],
+        speed: [2.0, 1.0],
+        size: [0.1, 0.1],
+        gravity: 0.0,
+        spread_deg: 0.0,
+        color_start: "#fff".to_string(),
+        color_end: "#000".to_string(),
+        max_particles: 0,
+        looped: false,
+        playing: false,
+        seed: 0,
+    };
+    zv.spread_deg = 180.0;
+    zero_cap
+        .entities
+        .push(EntityDoc::new("fx_zero", "FX").with_component(Component::Vfx(zv)));
+    let rep_zero = validate_scene(&zero_cap, None, None);
+    assert_eq!(
+        rep_zero
+            .findings
+            .iter()
+            .filter(|f| f.code == "vfx-invalid")
+            .count(),
+        3
+    );
+}

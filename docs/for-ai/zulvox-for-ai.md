@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.5.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -60,6 +60,22 @@ Audio playback stays strictly outside `StateDigest` hashing so sound hardware ne
 ## Automated Playtesting (`critic.play`)
 
 `zulvox-playtest` drives scripted/goal-seeking inputs against headless `zulvox-sim` worlds to catch gameplay defects early and emit `playtest-*` findings (`playtest-no-player`, `playtest-goal-unreachable`, `playtest-softlock-stuck`, `playtest-fell-out`, `playtest-script-error`).
+
+## Skeletal Animation (`animator` / `zulvox-anim`)
+
+Entities may carry an `animator` component (`clip`, `playing`, `loop`, `speed`, `blendS`, `autoLocomotion`). `zulvox-anim` loads glTF/GLB skins and animation clips, evaluates crossfaded skeletal poses, and auto-blends locomotion states.
+
+## Navigation & Steering (`navAgent` / `zulvox-nav`)
+
+Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` builds grid/terrain-aware navigation paths and computes deterministic steering velocities.
+
+## Procedural Terrain (`terrain` / `zulvox-terrain`)
+
+Heightfield worlds are authored declaratively with the `terrain` component (`width`, `depth`, `size`, `heightScale`, `seed`, ordered `ops`: `fbm`, `raise-lower`, `flatten`, `smooth`, `path-carve`, `terrace`, `clamp`, and optional elevation tint colors). `zulvox-terrain` synthesizes deterministic heightmaps and meshes.
+
+## Particle VFX (`vfx` / `zulvox-vfx`)
+
+Particle emitters use the `vfx` component (`preset`, `rate`, `burst`, `lifetimeS`, `speed`, `size`, `gravity`, `spreadDeg`, `colorStart`, `colorEnd`, `maxParticles`, `loop`, `playing`, `seed`). `zulvox-vfx` simulates deterministic ChaCha8-seeded particles outside simulation `StateDigest` hashing.
 
 ## Scene Components
 
@@ -280,9 +296,86 @@ Example:
 {"element":"objective","textKey":"hud.objective"}
 ```
 
+### `animator` (3d)
+
+Skeletal animation playback and locomotion blending controller (`zulvox-anim`).
+
+- `clip`: `string` (default `"idle"`) — Active animation clip name.
+- `playing`: `boolean` (default `true`) — Whether clip playback advances.
+- `loop`: `boolean` (default `true`) — Loop clip when reaching the end.
+- `speed`: `number` (default `1.0`) — Playback rate multiplier.
+- `blendS`: `number` (default `0.15`) — Crossfade duration in seconds.
+- `autoLocomotion`: `boolean` (default `true`) — Auto-switch idle/walk/run/jump clips from velocity.
+
+Example:
+```json
+{"clip":"idle","playing":true,"loop":true,"speed":1.0,"blendS":0.15,"autoLocomotion":true}
+```
+
+### `navAgent` (3d|2d)
+
+Autonomous pathfinding and steering agent (`zulvox-nav`).
+
+- `mode*`: `patrol|chase|flee|wander|idle` (default `—`) — Steering behavior mode.
+- `speed`: `number` (default `3.5`) — Maximum movement speed (m/s).
+- `radius`: `number` (default `0.45`) — Agent navigation clearance radius (m).
+- `target`: `string` (default `null`) — Target entity ID for chase/flee modes.
+- `waypoints`: `[number, number, number][]` (default `[]`) — Ordered world-space patrol waypoints.
+- `aggroRange`: `number` (default `null`) — Optional detection range for chasing.
+- `stopDistance`: `number` (default `0.6`) — Arrival stop distance (m).
+- `loopPatrol`: `boolean` (default `true`) — Wrap patrol waypoints back to start.
+
+Example:
+```json
+{"mode":"patrol","speed":3.5,"radius":0.45,"waypoints":[[0,0,0],[4,0,0]],"loopPatrol":true}
+```
+
+### `terrain` (3d)
+
+Deterministic sculpted heightfield terrain generated from ordered ops (`zulvox-terrain`).
+
+- `width*`: `integer` (default `—`) — Heightfield grid sample count along X.
+- `depth*`: `integer` (default `—`) — Heightfield grid sample count along Z.
+- `size*`: `[number, number]` (default `—`) — World-space footprint [width, depth] in metres.
+- `heightScale`: `number` (default `1.0`) — Vertical scale multiplier for heights.
+- `seed`: `integer` (default `0`) — Deterministic seed for procedural ops.
+- `ops`: `TerrainOp[]` (default `[]`) — Ordered ops: fbm, raise-lower, flatten, smooth, path-carve, terrace, clamp.
+- `lowColor`: `string` (default `null`) — Hex tint for low elevation band.
+- `midColor`: `string` (default `null`) — Hex tint for mid elevation band.
+- `highColor`: `string` (default `null`) — Hex tint for high elevation band.
+
+Example:
+```json
+{"width":33,"depth":33,"size":[32,32],"heightScale":4.0,"seed":7,"ops":[{"op":"fbm","octaves":4,"frequency":0.08,"amplitude":1.0,"lacunarity":2.0,"gain":0.5}],"lowColor":"#334155","highColor":"#cbd5e1"}
+```
+
+### `vfx` (3d|2d)
+
+Deterministic particle emitter for sparks, smoke, embers, and bursts (`zulvox-vfx`).
+
+- `preset`: `string` (default `null`) — Optional named preset identifier.
+- `rate`: `number` (default `12.0`) — Continuous spawn rate (particles/sec).
+- `burst`: `integer` (default `0`) — Immediate burst particle count.
+- `lifetimeS`: `[number, number]` (default `[0.5, 1.2]`) — Min/max particle lifetime in seconds.
+- `speed`: `[number, number]` (default `[0.8, 2.2]`) — Min/max initial speed (m/s).
+- `size`: `[number, number]` (default `[0.18, 0.04]`) — Start and end particle size (m).
+- `gravity`: `number` (default `-2.0`) — Vertical acceleration (m/s²).
+- `spreadDeg`: `number` (default `35.0`) — Cone spread angle in degrees.
+- `colorStart`: `string` (default `"#fde047"`) — Initial hex/RGBA particle color.
+- `colorEnd`: `string` (default `"#f9731600"`) — Final hex/RGBA particle color.
+- `maxParticles`: `integer` (default `128`) — Maximum live particles for this emitter.
+- `loop`: `boolean` (default `true`) — Loop emitter continuously.
+- `playing`: `boolean` (default `true`) — Whether emitter spawns particles.
+- `seed`: `integer` (default `0`) — Deterministic ChaCha8 stream seed.
+
+Example:
+```json
+{"preset":"sparks","rate":12,"burst":0,"lifetimeS":[0.5,1.2],"speed":[0.8,2.2],"size":[0.18,0.04],"gravity":-2.0,"spreadDeg":35.0,"colorStart":"#fde047","colorEnd":"#f9731600","maxParticles":128,"loop":true,"playing":true,"seed":0}
+```
+
 ## Validation Rule Codes
 
-### Error (36)
+### Error (40)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -320,8 +413,12 @@ Example:
 - `playtest-softlock-stuck`: The simulated player stopped making positional progress and became soft-locked or wedged. Fix: Clear tight collider seams, increase doorway/step clearances, or adjust controller slope limits.
 - `playtest-fell-out`: The simulated player fell below `meta.bounds.min[1]` during playtesting. Fix: Extend floor geometry, add guard rails/kill-plane respawns, or expand playable bounds appropriately.
 - `playtest-script-error`: One or more QuickJS gameplay script runtime errors occurred during automated playtesting. Fix: Inspect the reported script error stack/module, fix the exception or budget overrun, and re-run playtesting.
+- `terrain-invalid`: A `terrain` component has invalid dimensions, size, heightScale, ops, or color fields. Fix: Use positive grid `width`/`depth`, positive finite `size`, valid `ops` parameters (e.g. `radius > 0`, `min <= max`), and valid hex colors.
+- `nav-agent-invalid`: A `navAgent` component has invalid speed, radius, stopDistance, aggroRange, waypoints, or dangling target. Fix: Use non-negative finite `speed`/`stopDistance`, positive `radius`, finite waypoints, and point `target` to an existing entity ID.
+- `animator-invalid`: An `animator` component has an empty clip name, invalid playback speed, or negative blend duration. Fix: Set a non-empty `clip` name, finite positive `speed`, and finite non-negative `blendS`.
+- `vfx-invalid`: A `vfx` emitter has invalid rate, lifetime, speed, size, spreadDeg, maxParticles, or color values. Fix: Use non-negative `rate`, positive ordered ranges (`min <= max`), `maxParticles > 0`, `0 <= spreadDeg <= 180`, and valid hex colors.
 
-### Warning (6)
+### Warning (7)
 
 - `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
 - `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
@@ -329,4 +426,5 @@ Example:
 - `ui-text-overflow`: A UI node's text content exceeds its laid-out bounding box. Fix: Widen the container, reduce `fontSize`, or shorten the localized text string.
 - `ui-low-contrast`: A UI node's foreground `color` has insufficient contrast against its effective `background`. Fix: Adjust `color` or `background` hex values to meet WCAG contrast readability guidelines.
 - `ui-zero-size`: A visible UI node resolved to zero width or zero height during layout. Fix: Provide explicit `width`/`height`, `flexGrow`, content, or non-zero parent bounds.
+- `feel-jump-unreachable`: A platform or step gap appears unreachable given the player controller's jump impulse, gravity, and speed. Fix: Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.
 

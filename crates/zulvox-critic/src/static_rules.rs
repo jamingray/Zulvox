@@ -29,6 +29,14 @@ fn push_finding(
     });
 }
 
+fn is_valid_hex_color(s: &str) -> bool {
+    let trimmed = s.trim();
+    let Some(hex) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
         return false;
@@ -664,11 +672,432 @@ pub fn validate_scene(
                         );
                     }
                 }
-                // M5 validation rules land in Phase B.
-                Component::Animator(_)
-                | Component::NavAgent(_)
-                | Component::Terrain(_)
-                | Component::Vfx(_) => {}
+                Component::Animator(anim) => {
+                    if anim.clip.trim().is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "animator-invalid",
+                            "animator clip name must be non-empty".to_string(),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/animator/clip")),
+                        );
+                    }
+                    if !anim.speed.is_finite() || anim.speed <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "animator-invalid",
+                            format!("animator speed {} must be finite and > 0", anim.speed),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/animator/speed")),
+                        );
+                    }
+                    if !anim.blend_s.is_finite() || anim.blend_s < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "animator-invalid",
+                            format!("animator blendS {} must be finite and >= 0", anim.blend_s),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/animator/blendS")),
+                        );
+                    }
+                }
+                Component::NavAgent(nav) => {
+                    if !nav.speed.is_finite() || nav.speed < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            format!("navAgent speed {} must be finite and >= 0", nav.speed),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/speed")),
+                        );
+                    }
+                    if !nav.radius.is_finite() || nav.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            format!("navAgent radius {} must be finite and > 0", nav.radius),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/radius")),
+                        );
+                    }
+                    if !nav.stop_distance.is_finite() || nav.stop_distance < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            format!(
+                                "navAgent stopDistance {} must be finite and >= 0",
+                                nav.stop_distance
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/stopDistance")),
+                        );
+                    }
+                    if let Some(ref target) = nav.target
+                        && !id_set.contains(target.as_str())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            format!("navAgent target '{target}' does not exist in scene"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/target")),
+                        );
+                    }
+                    if let Some(aggro) = nav.aggro_range
+                        && (!aggro.is_finite() || aggro <= 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            format!("navAgent aggroRange {aggro} must be finite and > 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/aggroRange")),
+                        );
+                    }
+                    for (wp_idx, wp) in nav.waypoints.iter().enumerate() {
+                        if !wp.iter().all(|v| v.is_finite()) {
+                            push_finding(
+                                &mut findings,
+                                "nav-agent-invalid",
+                                format!("navAgent waypoint {wp_idx} contains non-finite values"),
+                                Some(eid),
+                                Some(format!(
+                                    "/entities/{idx}/components/navAgent/waypoints/{wp_idx}"
+                                )),
+                            );
+                        }
+                    }
+                    if nav.mode == zulvox_contract::NavAgentMode::Patrol && nav.waypoints.is_empty()
+                    {
+                        push_finding(
+                            &mut findings,
+                            "nav-agent-invalid",
+                            "navAgent in 'patrol' mode requires at least one waypoint".to_string(),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/navAgent/waypoints")),
+                        );
+                    }
+                }
+                Component::Terrain(terrain) => {
+                    if doc.meta.space != SceneSpace::ThreeD {
+                        push_finding(
+                            &mut findings,
+                            "terrain-invalid",
+                            "terrain component is only supported in 3d scenes".to_string(),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/terrain")),
+                        );
+                    }
+                    if terrain.width < 2 || terrain.depth < 2 {
+                        push_finding(
+                            &mut findings,
+                            "terrain-invalid",
+                            format!(
+                                "terrain dimensions {}x{} must be at least 2x2",
+                                terrain.width, terrain.depth
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/terrain")),
+                        );
+                    }
+                    if !terrain.size[0].is_finite()
+                        || terrain.size[0] <= 0.0
+                        || !terrain.size[1].is_finite()
+                        || terrain.size[1] <= 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "terrain-invalid",
+                            format!("terrain size {:?} must be finite and > 0", terrain.size),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/terrain/size")),
+                        );
+                    }
+                    if !terrain.height_scale.is_finite() {
+                        push_finding(
+                            &mut findings,
+                            "terrain-invalid",
+                            format!(
+                                "terrain heightScale {} must be finite",
+                                terrain.height_scale
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/terrain/heightScale")),
+                        );
+                    }
+                    for (color_field, color_opt) in [
+                        ("lowColor", &terrain.low_color),
+                        ("midColor", &terrain.mid_color),
+                        ("highColor", &terrain.high_color),
+                    ] {
+                        if let Some(c) = color_opt
+                            && !is_valid_hex_color(c)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-invalid",
+                                format!("terrain {color_field} '{c}' is not a valid hex color"),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/terrain/{color_field}")),
+                            );
+                        }
+                    }
+                    use zulvox_contract::TerrainOp;
+                    for (op_idx, op) in terrain.ops.iter().enumerate() {
+                        let op_path = format!("/entities/{idx}/components/terrain/ops/{op_idx}");
+                        match op {
+                            TerrainOp::Fbm {
+                                octaves,
+                                frequency,
+                                amplitude,
+                                lacunarity,
+                                gain,
+                            } => {
+                                if *octaves < 1
+                                    || !frequency.is_finite()
+                                    || *frequency <= 0.0
+                                    || !amplitude.is_finite()
+                                    || !lacunarity.is_finite()
+                                    || *lacunarity <= 0.0
+                                    || !gain.is_finite()
+                                    || *gain < 0.0
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!("terrain fbm op {op_idx} has invalid parameters"),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::RaiseLower {
+                                x,
+                                z,
+                                radius,
+                                delta,
+                                falloff,
+                            } => {
+                                if !x.is_finite()
+                                    || !z.is_finite()
+                                    || !radius.is_finite()
+                                    || *radius <= 0.0
+                                    || !delta.is_finite()
+                                    || !falloff.is_finite()
+                                    || *falloff < 0.0
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain raise-lower op {op_idx} has invalid parameters"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::Flatten {
+                                x,
+                                z,
+                                radius,
+                                target_height,
+                                blend,
+                            } => {
+                                if !x.is_finite()
+                                    || !z.is_finite()
+                                    || !radius.is_finite()
+                                    || *radius <= 0.0
+                                    || !target_height.is_finite()
+                                    || !blend.is_finite()
+                                    || !(0.0..=1.0).contains(blend)
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain flatten op {op_idx} has invalid parameters"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::Smooth { x, z, radius, .. } => {
+                                if !x.is_finite()
+                                    || !z.is_finite()
+                                    || !radius.is_finite()
+                                    || *radius <= 0.0
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain smooth op {op_idx} has invalid parameters"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::PathCarve {
+                                points,
+                                width,
+                                target_height,
+                                blend,
+                            } => {
+                                let pts_ok =
+                                    points.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+                                let th_ok = target_height.is_none_or(|h| h.is_finite());
+                                if !pts_ok
+                                    || !width.is_finite()
+                                    || *width <= 0.0
+                                    || !th_ok
+                                    || !blend.is_finite()
+                                    || !(0.0..=1.0).contains(blend)
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain path-carve op {op_idx} has invalid parameters"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::Terrace { steps, blend } => {
+                                if *steps < 1 || !blend.is_finite() || !(0.0..=1.0).contains(blend)
+                                {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain terrace op {op_idx} has invalid parameters"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                            TerrainOp::Clamp { min, max } => {
+                                if !min.is_finite() || !max.is_finite() || min > max {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain clamp op {op_idx} requires finite min <= max (got {min}, {max})"
+                                        ),
+                                        Some(eid),
+                                        Some(op_path),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Component::Vfx(vfx) => {
+                    if !vfx.rate.is_finite() || vfx.rate < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx rate {} must be finite and >= 0", vfx.rate),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/rate")),
+                        );
+                    }
+                    if !vfx.lifetime_s[0].is_finite()
+                        || !vfx.lifetime_s[1].is_finite()
+                        || vfx.lifetime_s[0] <= 0.0
+                        || vfx.lifetime_s[1] < vfx.lifetime_s[0]
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!(
+                                "vfx lifetimeS {:?} must satisfy 0 < min <= max",
+                                vfx.lifetime_s
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/lifetimeS")),
+                        );
+                    }
+                    if !vfx.speed[0].is_finite()
+                        || !vfx.speed[1].is_finite()
+                        || vfx.speed[0] < 0.0
+                        || vfx.speed[1] < vfx.speed[0]
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx speed {:?} must satisfy 0 <= min <= max", vfx.speed),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/speed")),
+                        );
+                    }
+                    if !vfx.size[0].is_finite()
+                        || !vfx.size[1].is_finite()
+                        || vfx.size[0] < 0.0
+                        || vfx.size[1] < 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx size {:?} must be finite and >= 0", vfx.size),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/size")),
+                        );
+                    }
+                    if !vfx.gravity.is_finite() {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx gravity {} must be finite", vfx.gravity),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/gravity")),
+                        );
+                    }
+                    if !(1..=4096).contains(&vfx.max_particles) {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx maxParticles {} must be in 1..=4096", vfx.max_particles),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/maxParticles")),
+                        );
+                    }
+                    if !vfx.spread_deg.is_finite() || !(0.0..=180.0).contains(&vfx.spread_deg) {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx spreadDeg {} must be in 0..=180", vfx.spread_deg),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/spreadDeg")),
+                        );
+                    }
+                    if !is_valid_hex_color(&vfx.color_start) {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!(
+                                "vfx colorStart '{}' is not a valid hex color",
+                                vfx.color_start
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/colorStart")),
+                        );
+                    }
+                    if !is_valid_hex_color(&vfx.color_end) {
+                        push_finding(
+                            &mut findings,
+                            "vfx-invalid",
+                            format!("vfx colorEnd '{}' is not a valid hex color", vfx.color_end),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/vfx/colorEnd")),
+                        );
+                    }
+                }
             }
         }
 

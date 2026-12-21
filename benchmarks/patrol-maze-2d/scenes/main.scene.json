@@ -1,0 +1,367 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Patrol Maze 2D Main",
+    "space": "2d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [-12.0, -8.0, -5.0],
+      "max": [12.0, 8.0, 12.0]
+    },
+    "environment": {
+      "skyColor": "#0f172a"
+    },
+    "strings": {
+      "goal.exit": "Navigate the Maze to the Flag",
+      "hud.title": "Patrol Maze 2D",
+      "hud.progress": "Goals: {goalsReached}/{goalsTotal}",
+      "hud.badge": "Seed 9 | 60 Hz",
+      "hud.pause": "Pause",
+      "hud.reset": "Reset"
+    }
+  },
+  "assets": {
+    "tiles": { "kind": "tileset", "path": "assets/tiles.png" },
+    "hero_tex": { "kind": "texture", "path": "assets/hero.png" },
+    "guard_tex": { "kind": "texture", "path": "assets/guard.png" },
+    "flag_tex": { "kind": "texture", "path": "assets/flag.png" },
+    "sfx_pickup": { "kind": "audio", "path": "assets/pickup.wav" },
+    "sfx_goal": { "kind": "audio", "path": "assets/goal.wav" },
+    "sfx_click": { "kind": "audio", "path": "assets/click.wav" }
+  },
+  "entities": [
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 0.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "camera": { "kind": "ortho-2d", "projection": "orthographic", "orthoSize": 13.0, "pixelsPerUnit": 16.0, "pixelSnap": true, "primary": true, "near": 0.1, "far": 100.0 }
+      }
+    },
+    {
+      "id": "maze_map",
+      "name": "Maze Tilemap",
+      "tags": ["map"],
+      "transform": { "position": [-8.5, -5.5, -0.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "tilemap": {
+          "tileset": "tiles",
+          "cellSize": [1.0, 1.0],
+          "legend": { "#": 0, ".": 1, "=": 2, "*": 3 },
+          "layers": [
+            {
+              "name": "maze",
+              "sortLayer": 0,
+              "solid": false,
+              "rows": [
+                "#################",
+                "#...#...........#",
+                "#...#...........#",
+                "#...#...#.......#",
+                "#...#...#.......#",
+                "#...#...#...#...#",
+                "#.......#...#...#",
+                "#.......#...#...#",
+                "#...........#...#",
+                "#...........#...#",
+                "#################"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "wall_north",
+      "name": "North Wall",
+      "tags": ["wall"],
+      "transform": { "position": [0.0, 5.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [17.0, 1.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "wall_south",
+      "name": "South Wall",
+      "tags": ["wall"],
+      "transform": { "position": [0.0, -5.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [17.0, 1.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "wall_west",
+      "name": "West Wall",
+      "tags": ["wall"],
+      "transform": { "position": [-8.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [1.0, 11.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "wall_east",
+      "name": "East Wall",
+      "tags": ["wall"],
+      "transform": { "position": [8.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [1.0, 11.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "baffle_west",
+      "name": "West Maze Wall",
+      "tags": ["wall"],
+      "transform": { "position": [-4.0, 2.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [1.0, 5.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "baffle_center",
+      "name": "Center Maze Wall",
+      "tags": ["wall"],
+      "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [1.0, 5.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "baffle_east",
+      "name": "East Maze Wall",
+      "tags": ["wall"],
+      "transform": { "position": [4.0, -2.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "rect2d", "size": [1.0, 5.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Maze Runner",
+      "tags": ["player"],
+      "transform": { "position": [-6.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "spawn": { "for": "player" },
+        "sprite": { "asset": "hero_tex", "size": [0.95, 1.15], "sortLayer": 2 },
+        "collider": { "shape": "circle2d", "radius": 0.36, "isTrigger": false, "friction": 0.0 },
+        "controller": { "kind": "topdown2d", "speed": 6.0 }
+      }
+    },
+    {
+      "id": "guard_west",
+      "name": "West Corridor Guard",
+      "tags": ["npc", "guard"],
+      "transform": { "position": [-2.0, -2.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "asset": "guard_tex", "size": [0.95, 1.15], "sortLayer": 2 },
+        "navAgent": {
+          "mode": "patrol",
+          "speed": 2.6,
+          "radius": 0.36,
+          "stopDistance": 0.35,
+          "loopPatrol": true,
+          "waypoints": [
+            [-2.0, -2.5, 0.0],
+            [-2.0, 3.0, 0.0],
+            [-2.0, -2.5, 0.0]
+          ]
+        }
+      }
+    },
+    {
+      "id": "guard_east",
+      "name": "East Corridor Guard",
+      "tags": ["npc", "guard"],
+      "transform": { "position": [2.0, 2.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "asset": "guard_tex", "size": [0.95, 1.15], "sortLayer": 2 },
+        "navAgent": {
+          "mode": "patrol",
+          "speed": 2.6,
+          "radius": 0.36,
+          "stopDistance": 0.35,
+          "loopPatrol": true,
+          "waypoints": [
+            [2.0, 2.5, 0.0],
+            [2.0, -3.0, 0.0],
+            [2.0, 2.5, 0.0]
+          ]
+        }
+      }
+    },
+    {
+      "id": "goal_flag",
+      "name": "Exit Flag",
+      "tags": ["goal"],
+      "transform": { "position": [6.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "asset": "flag_tex", "size": [1.1, 1.6], "sortLayer": 1, "order": 1 },
+        "collider": { "shape": "circle2d", "radius": 0.85, "isTrigger": true },
+        "trigger": { "event": "goal-reached", "once": true },
+        "goal": { "id": "exit", "labelKey": "goal.exit", "order": 1 }
+      }
+    },
+    {
+      "id": "vfx_goal_magic",
+      "name": "Goal Magic Aura",
+      "transform": { "position": [6.0, 0.2, 0.1], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "vfx": { "preset": "magic", "rate": 14.0, "maxParticles": 64, "seed": 9 }
+      }
+    },
+    {
+      "id": "vfx_goal_sparks",
+      "name": "Goal Sparks",
+      "transform": { "position": [6.0, 0.4, 0.1], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "vfx": { "preset": "sparks", "rate": 10.0, "burst": 8, "maxParticles": 64, "seed": 10 }
+      }
+    },
+    {
+      "id": "audio_goal",
+      "name": "Goal Chime",
+      "transform": { "position": [6.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "audio": { "asset": "sfx_goal", "spatial": false, "loop": false, "volume": 0.85, "autoplay": false }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "patrol_maze_hud",
+    "name": "Patrol Maze 2D HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "panel_objective",
+          "kind": "panel",
+          "style": {
+            "position": "absolute",
+            "top": 16.0,
+            "left": 16.0,
+            "width": 340.0,
+            "direction": "column",
+            "gap": 8.0,
+            "padding": [12.0, 16.0, 12.0, 16.0],
+            "background": "#0b1220cc",
+            "borderColor": "#38bdf866",
+            "borderWidth": 1.0,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "lbl_title",
+              "kind": "text",
+              "textKey": "hud.title",
+              "style": {
+                "fontSize": 18.0,
+                "color": "#f8fafc"
+              }
+            },
+            {
+              "id": "lbl_progress",
+              "kind": "text",
+              "textKey": "hud.progress",
+              "style": {
+                "fontSize": 14.0,
+                "color": "#7dd3fc"
+              }
+            },
+            {
+              "id": "bar_goal",
+              "kind": "progress-bar",
+              "value": 0.0,
+              "max": 1.0,
+              "style": {
+                "width": 304.0,
+                "height": 10.0,
+                "background": "#1e293b",
+                "borderColor": "#38bdf866",
+                "borderWidth": 1.0,
+                "borderRadius": 5.0,
+                "color": "#38bdf8"
+              }
+            }
+          ]
+        },
+        {
+          "id": "badge_status",
+          "kind": "badge",
+          "textKey": "hud.badge",
+          "style": {
+            "position": "absolute",
+            "top": 16.0,
+            "right": 16.0,
+            "padding": [8.0, 14.0, 8.0, 14.0],
+            "background": "#1e293be6",
+            "borderColor": "#47556999",
+            "borderWidth": 1.0,
+            "borderRadius": 8.0,
+            "fontSize": 13.0,
+            "color": "#f8fafc"
+          }
+        },
+        {
+          "id": "action_bar",
+          "kind": "container",
+          "style": {
+            "position": "absolute",
+            "bottom": 16.0,
+            "right": 16.0,
+            "direction": "row",
+            "gap": 10.0
+          },
+          "children": [
+            {
+              "id": "btn_pause",
+              "kind": "button",
+              "textKey": "hud.pause",
+              "action": "ui-toggle-pause",
+              "style": {
+                "minWidth": 96.0,
+                "height": 38.0,
+                "padding": [8.0, 16.0, 8.0, 16.0],
+                "background": "#1e293be6",
+                "borderColor": "#38bdf8aa",
+                "borderWidth": 1.0,
+                "borderRadius": 8.0,
+                "fontSize": 14.0,
+                "color": "#f8fafc"
+              }
+            },
+            {
+              "id": "btn_reset",
+              "kind": "button",
+              "textKey": "hud.reset",
+              "action": "ui-reset",
+              "style": {
+                "minWidth": 96.0,
+                "height": 38.0,
+                "padding": [8.0, 16.0, 8.0, 16.0],
+                "background": "#1e293be6",
+                "borderColor": "#f59e0baa",
+                "borderWidth": 1.0,
+                "borderRadius": 8.0,
+                "fontSize": 14.0,
+                "color": "#f8fafc"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

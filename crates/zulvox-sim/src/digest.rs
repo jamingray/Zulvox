@@ -27,11 +27,28 @@ fn finish_hex(h: Sha256) -> String {
 }
 
 /// Computes per-subsystem SHA-256 hashes over deterministic canonical state.
+///
+/// Preserves bit-exact M1–M4 digests when no entity carries `anim_clip` and `vfx_digest` is `None`.
 pub fn compute_digest(
     seed: u64,
     tick: u64,
     entities: &BTreeMap<String, EntityState>,
     goals_reached: &BTreeSet<String>,
+) -> StateDigest {
+    compute_digest_with_vfx(seed, tick, entities, goals_reached, None)
+}
+
+/// Computes per-subsystem SHA-256 hashes including optional active VFX state digest.
+///
+/// Animator fields (`anim_clip`, `anim_time`, `anim_playing`) are mixed ONLY for entities where
+/// `anim_clip` is `Some(...)`, and `vfx_digest` is mixed ONLY when `Some(...)`, keeping M1–M4
+/// scene digests 100% bit-exact identical.
+pub fn compute_digest_with_vfx(
+    seed: u64,
+    tick: u64,
+    entities: &BTreeMap<String, EntityState>,
+    goals_reached: &BTreeSet<String>,
+    vfx_digest: Option<&str>,
 ) -> StateDigest {
     let mut h_tx = Sha256::new();
     let mut h_ph = Sha256::new();
@@ -63,6 +80,20 @@ pub fn compute_digest(
         let sc_json = serde_json::to_string(&ent.script_state).unwrap_or_default();
         h_sc.update((sc_json.len() as u64).to_le_bytes());
         h_sc.update(sc_json.as_bytes());
+
+        if let Some(ref clip) = ent.anim_clip {
+            h_sc.update([0xA1]);
+            h_sc.update((clip.len() as u64).to_le_bytes());
+            h_sc.update(clip.as_bytes());
+            hash_f32(&mut h_sc, ent.anim_time);
+            h_sc.update([u8::from(ent.anim_playing)]);
+        }
+    }
+
+    if let Some(vd) = vfx_digest {
+        h_sc.update([0xF1]);
+        h_sc.update((vd.len() as u64).to_le_bytes());
+        h_sc.update(vd.as_bytes());
     }
 
     let mut h_go = Sha256::new();

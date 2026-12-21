@@ -229,6 +229,159 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     let tools5 = mcp.call("tools/list", json!({}));
     assert_eq!(tools5["result"]["tools"].as_array().unwrap().len(), 51);
 
+    let en5 = mcp.call_tool(
+        "tools.enable",
+        json!({ "toolsets": ["anim", "nav", "terrain", "vfx"] }),
+    );
+    assert_eq!(en5["ok"], true);
+    let tools6 = mcp.call("tools/list", json!({}));
+    assert_eq!(tools6["result"]["tools"].as_array().unwrap().len(), 59);
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m5-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m5-game");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m5", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    let default_tools = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        default_tools["result"]["tools"].as_array().unwrap().len(),
+        32
+    );
+
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter" }),
+    );
+    let en = mcp.call_tool(
+        "tools.enable",
+        json!({ "toolsets": ["anim", "nav", "terrain", "vfx"] }),
+    );
+    assert_eq!(en["ok"], true);
+
+    // 1. anim.clips on a real generated rigged .glb
+    let hero_path = proj.join("assets").join("hero_rigged.glb");
+    std::fs::create_dir_all(hero_path.parent().unwrap()).expect("create assets dir");
+    let spec = zulvox_anim::RiggedCharacterSpec::preset("hero", 42);
+    zulvox_anim::write_rigged_character_glb(&spec, &hero_path).expect("write hero_rigged.glb");
+
+    let clips = mcp.call_tool("anim.clips", json!({ "path": "assets/hero_rigged.glb" }));
+    assert_eq!(clips["ok"], true, "anim.clips failed: {clips}");
+    let clip_names: Vec<&str> = clips["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(clip_names.len(), 3, "expected 3 clips: {clips}");
+    assert!(clip_names.contains(&"idle"), "missing idle: {clips}");
+    assert!(clip_names.contains(&"walk"), "missing walk: {clips}");
+    assert!(clip_names.contains(&"jump"), "missing jump: {clips}");
+
+    // 2. critic.feel
+    let feel = mcp.call_tool("critic.feel", json!({ "seed": 7 }));
+    assert_eq!(feel["ok"], true, "critic.feel failed: {feel}");
+    assert!(
+        feel["jumpHeightM"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected positive jumpHeightM: {feel}"
+    );
+
+    // 3. nav.path + nav.summary
+    let nav_path = mcp.call_tool(
+        "nav.path",
+        json!({
+            "from": [0.0, 0.5, 2.0],
+            "to": [0.0, 0.5, -5.0],
+            "radius": 0.45
+        }),
+    );
+    assert_eq!(nav_path["found"], true, "nav.path failed: {nav_path}");
+    assert!(
+        !nav_path["waypoints"].as_array().unwrap().is_empty(),
+        "expected non-empty waypoints: {nav_path}"
+    );
+
+    let nav_sum = mcp.call_tool("nav.summary", json!({ "radius": 0.45 }));
+    assert_eq!(nav_sum["ok"], true, "nav.summary failed: {nav_sum}");
+    assert!(nav_sum["cols"].as_u64().unwrap_or(0) > 0);
+    assert!(nav_sum["rows"].as_u64().unwrap_or(0) > 0);
+    assert!(nav_sum["walkableRatio"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 4. vfx.presets + vfx.burst
+    let presets = mcp.call_tool("vfx.presets", json!({}));
+    assert_eq!(
+        presets["presets"].as_array().unwrap().len(),
+        7,
+        "expected 7 VFX presets: {presets}"
+    );
+    let burst = mcp.call_tool(
+        "vfx.burst",
+        json!({ "preset": "magic", "position": [0.0, 1.5, -4.0], "count": 20 }),
+    );
+    assert_eq!(burst["ok"], true, "vfx.burst failed: {burst}");
+    assert_eq!(burst["eventName"], "vfx-burst");
+
+    // 5. Terrain entity + terrain.add_op + terrain.sample
+    mcp.call_tool(
+        "entity.add",
+        json!({
+            "entity": {
+                "id": "terrain",
+                "name": "Highland Terrain",
+                "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "terrain": {
+                        "width": 17,
+                        "depth": 17,
+                        "size": [20.0, 20.0],
+                        "heightScale": 1.0,
+                        "seed": 42,
+                        "ops": []
+                    }
+                }
+            }
+        }),
+    );
+    let add_op = mcp.call_tool(
+        "terrain.add_op",
+        json!({
+            "id": "terrain",
+            "op": {
+                "op": "flatten",
+                "x": 0.0,
+                "z": 0.0,
+                "radius": 6.0,
+                "targetHeight": 1.5,
+                "blend": 1.0
+            }
+        }),
+    );
+    assert!(
+        add_op["revisionId"].as_str().is_some(),
+        "expected revisionId from terrain.add_op: {add_op}"
+    );
+    let sample = mcp.call_tool("terrain.sample", json!({ "x": 0.0, "z": 0.0 }));
+    assert_eq!(sample["found"], true, "terrain.sample failed: {sample}");
+    let h = sample["height"].as_f64().unwrap();
+    assert!((h - 1.5).abs() < 0.05, "expected height ~1.5, got {h}");
+    assert!(sample["normal"].as_array().is_some());
+
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }

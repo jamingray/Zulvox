@@ -275,3 +275,197 @@ async fn ui_layout_click_and_audio_routes() {
     server.trigger_shutdown();
     server.wait().await;
 }
+
+#[tokio::test]
+async fn m5_nav_terrain_vfx_and_anim_routes() {
+    let scene_json = json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "M5QueryTest",
+            "space": "3d",
+            "bounds": { "min": [-20.0, -5.0, -20.0], "max": [20.0, 20.0, 20.0] }
+        },
+        "entities": [
+            {
+                "id": "ground",
+                "name": "Ground",
+                "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "terrain": {
+                        "width": 17,
+                        "depth": 17,
+                        "size": [20.0, 20.0],
+                        "heightScale": 1.0,
+                        "seed": 42,
+                        "ops": [
+                            { "op": "raise-lower", "x": 0.0, "z": 0.0, "radius": 4.0, "delta": 2.0, "falloff": 1.0 }
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "wall",
+                "name": "Wall",
+                "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "collider": { "shape": "box", "size": [1.0, 3.0, 6.0] },
+                    "rigidbody": { "kind": "static" }
+                }
+            },
+            {
+                "id": "hero",
+                "name": "Hero",
+                "transform": { "position": [-4.0, 0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "animator": { "clip": "walk", "speed": 1.5, "loop": true, "playing": true, "autoLocomotion": false }
+                }
+            },
+            {
+                "id": "sparks",
+                "name": "Sparks",
+                "transform": { "position": [2.0, 1.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": {
+                    "vfx": { "preset": "magic", "burst": 12, "rate": 20.0, "seed": 7 }
+                }
+            }
+        ]
+    });
+    let scene = zulvox_contract::parse_scene_json(&scene_json.to_string()).expect("parse m5 scene");
+    let mut world = World::from_scene(scene, None, 99);
+    world.step_n(6);
+    let world = Arc::new(Mutex::new(world));
+    let mut cfg = QueryServerConfig::test_worker("ses_m5_api".to_string(), 0);
+    cfg.print_ready_line = false;
+    let server = start_query_server(world, cfg).await.expect("start server");
+    let hs = server.handshake.clone();
+    let client = reqwest::Client::new();
+
+    // Route index advertises all four M5 routes.
+    let index: serde_json::Value = client
+        .get(format!("{}/", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoints: Vec<&str> = index["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "GET /nav/path",
+        "GET /terrain/height",
+        "GET /vfx",
+        "GET /anim/{id}",
+    ] {
+        assert!(
+            endpoints.contains(&expected),
+            "missing {expected} in route index: {endpoints:?}"
+        );
+    }
+
+    // GET /terrain/height inside and outside bounds + malformed query.
+    let th_in: serde_json::Value = client
+        .get(format!("{}/terrain/height?x=0&z=0", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(th_in["found"], true);
+    assert!(th_in["height"].as_f64().unwrap() > 1.5);
+
+    let th_out: serde_json::Value = client
+        .get(format!("{}/terrain/height?x=50&z=50", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(th_out["found"], false);
+    assert!(th_out["height"].is_null());
+
+    let th_bad = client
+        .get(format!("{}/terrain/height?x=NaN&z=0", hs.http_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(th_bad.status().as_u16(), 400);
+
+    // GET /nav/path detours around wall + rejects malformed params with 400.
+    let nav_resp = client
+        .get(format!(
+            "{}/nav/path?from=-4,0,0&to=4,0,0&radius=0.45",
+            hs.http_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(nav_resp.status().is_success());
+    let nav_val: serde_json::Value = nav_resp.json().await.unwrap();
+    assert_eq!(nav_val["found"], true);
+    assert!(nav_val["waypoints"].as_array().unwrap().len() >= 2);
+
+    for bad_qs in [
+        "from=-4,0&to=4,0,0",
+        "from=abc,0,0&to=4,0,0",
+        "from=-4,0,0,1&to=4,0,0",
+        "from=-4,0,0&to=inf,0,0",
+        "from=-4,0,0&to=4,0,0&radius=-1.0",
+        "to=4,0,0",
+    ] {
+        let r = client
+            .get(format!("{}/nav/path?{bad_qs}", hs.http_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status().as_u16(),
+            400,
+            "expected 400 for query '{bad_qs}', got {}",
+            r.status()
+        );
+    }
+
+    // GET /vfx returns active particles and emitter summary.
+    let vfx_val: serde_json::Value = client
+        .get(format!("{}/vfx", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vfx_val["emitter_count"], 1);
+    assert!(vfx_val["total_particles"].as_u64().unwrap() >= 12);
+
+    // GET /anim/{id} returns animator state and 404 for missing/non-animator entities.
+    let anim_resp = client
+        .get(format!("{}/anim/hero", hs.http_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(anim_resp.status().is_success());
+    let anim_val: serde_json::Value = anim_resp.json().await.unwrap();
+    assert_eq!(anim_val["id"], "hero");
+    assert_eq!(anim_val["clip"], "walk");
+    assert!(anim_val["time"].as_f64().unwrap() > 0.0);
+    assert_eq!(anim_val["playing"], true);
+
+    for missing in ["missing_entity", "wall"] {
+        let r = client
+            .get(format!("{}/anim/{missing}", hs.http_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+    }
+
+    server.trigger_shutdown();
+    server.wait().await;
+}

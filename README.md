@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (M0–M4 CLI & MCP)
+## Quick Start (M0–M5 CLI & MCP)
 
 ```powershell
 cargo test --workspace
@@ -29,10 +29,16 @@ cargo run -p zulvox-runtime -- procgen texture dungeon-tileset .\tiles.png --see
 cargo run -p zulvox-runtime -- procgen room 3d .\room.json --width 16 --depth 16 --seed 1 --obstacles 4
 cargo run -p zulvox-runtime -- run .\benchmarks\dungeon-hud-3d --window --present-mode mailbox
 cargo run -p zulvox-runtime -- run .\benchmarks\platformer-hud-2d --window --present-mode mailbox
+cargo run -p zulvox-runtime -- feel .\benchmarks\highland-quest-3d --json
+cargo run -p zulvox-runtime -- nav-path .\benchmarks\highland-quest-3d --from 0,0.5,6 --to 0,1.5,-9 --json
+cargo run -p zulvox-runtime -- nav-path .\benchmarks\patrol-maze-2d --from -6,0,0 --to 6,0,0 --json
+cargo run -p zulvox-runtime -- procgen rigged-character .\hero_rigged.glb --style hero --seed 0
+cargo run -p zulvox-runtime -- run .\benchmarks\highland-quest-3d --window --present-mode mailbox
+cargo run -p zulvox-runtime -- run .\benchmarks\patrol-maze-2d --window --present-mode mailbox
 cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
 ```
 
-To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically). Zulvox exposes **32 default core tools** and **51 total tools** when all 7 on-demand toolsets are enabled via `tools.enable(...)`: `replay`, `scripts`, `view` (with `play.start({ "offscreen": true })` for `view.render`, `view.inspect`, `view.cameras`, `view.project`), `ui` (`ui.read`, `ui.write`, `ui.check`), `audio` (`audio.synth`, `audio.presets`, `audio.status`), `procgen` (`procgen.mesh`, `procgen.texture`, `procgen.room`), and `critic` (`critic.play`, `critic.check_ui`). All logs go to `stderr`.
+To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically). Zulvox exposes **32 default core tools** and **59 total tools** when all 11 on-demand toolsets are enabled via `tools.enable(...)`: `replay`, `scripts`, `view` (with `play.start({ "offscreen": true })` for `view.render`, `view.inspect`, `view.cameras`, `view.project`), `ui` (`ui.read`, `ui.write`, `ui.check`), `audio` (`audio.synth`, `audio.presets`, `audio.status`), `procgen` (`procgen.mesh`, `procgen.texture`, `procgen.room`), `critic` (`critic.play`, `critic.check_ui`), `anim` (`anim.clips`, `critic.feel`), `nav` (`nav.path`, `nav.summary`), `terrain` (`terrain.sample`, `terrain.add_op`), and `vfx` (`vfx.presets`, `vfx.burst`). All logs go to `stderr`.
 
 ## Documentation
 

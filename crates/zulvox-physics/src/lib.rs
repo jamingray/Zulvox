@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
     ColliderComponent, ControllerComponent, RigidBodyComponent, SceneDocument, SceneSpace,
-    TransformDoc,
+    TerrainComponent, TransformDoc,
 };
 
 #[derive(Debug, Error)]
@@ -119,7 +119,17 @@ impl PhysicsWorld {
                     zulvox_contract::Component::Controller(c) => Some(c),
                     _ => None,
                 });
-                world.upsert_entity(id, &ent.transform, rb, col, ctrl);
+                let terrain = ent.components.get("terrain").and_then(|c| match c {
+                    zulvox_contract::Component::Terrain(t) => Some(t),
+                    _ => None,
+                });
+                if let Some(t) = terrain
+                    && scene.meta.space == SceneSpace::ThreeD
+                {
+                    world.add_terrain_entity(id, &ent.transform, t);
+                } else {
+                    world.upsert_entity(id, &ent.transform, rb, col, ctrl);
+                }
             }
         }
         world
@@ -136,6 +146,18 @@ impl PhysicsWorld {
         match &mut self.inner {
             PhysicsInner::Dim3(p) => p.upsert_entity(id, transform, rb, col, ctrl),
             PhysicsInner::Dim2(p) => p.upsert_entity(id, transform, rb, col, ctrl),
+        }
+    }
+
+    /// Adds or replaces a static terrain heightfield entity in 3D worlds (no-op in 2D).
+    pub fn add_terrain_entity(
+        &mut self,
+        id: &str,
+        transform: &TransformDoc,
+        terrain: &TerrainComponent,
+    ) {
+        if let PhysicsInner::Dim3(p) = &mut self.inner {
+            p.add_terrain_entity(id, transform, terrain);
         }
     }
 

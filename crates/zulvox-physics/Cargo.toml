@@ -7,6 +7,7 @@ description = "Unified deterministic 3D + 2D physics wrapper (rapier3d + rapier2
 
 [dependencies]
 zulvox-contract.workspace = true
+zulvox-terrain.workspace = true
 rapier3d.workspace = true
 rapier2d.workspace = true
 serde.workspace = true

@@ -10,3 +10,6 @@ zulvox-contract.workspace = true
 zulvox-terrain.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

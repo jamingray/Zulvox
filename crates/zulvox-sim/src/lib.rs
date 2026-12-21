@@ -10,7 +10,7 @@ pub mod rng;
 pub mod script_api;
 pub mod world;
 
-pub use digest::{StateDigest, compute_digest};
+pub use digest::{StateDigest, compute_digest, compute_digest_with_vfx};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
     verify_replay_world,

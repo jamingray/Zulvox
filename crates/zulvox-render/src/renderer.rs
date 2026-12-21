@@ -88,6 +88,35 @@ struct GpuMesh {
     texture_key: Option<String>,
 }
 
+struct GpuSkinnedMesh {
+    asset_key: String,
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    vertex_count: usize,
+    index_count: u32,
+    scratch_verts: Vec<Vertex3D>,
+}
+
+struct GpuDynamicMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    vertex_capacity: usize,
+    index_capacity: usize,
+    index_count: u32,
+    scratch_verts: Vec<Vertex3D>,
+}
+
+enum DrawBuffer {
+    Static(String),
+    Skinned(String),
+    Vfx,
+}
+
+enum MeshAssetRef {
+    Static(String),
+    Skinned(String),
+}
+
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
     width: u32,
@@ -96,7 +125,7 @@ struct GpuTexture {
 
 struct DrawItem {
     uniform: DrawUniform,
-    mesh_key: String,
+    buffer: DrawBuffer,
     texture_key: String,
     is_alpha_2d: bool,
     sort_key: (i32, i32, String),
@@ -137,6 +166,9 @@ pub struct WgpuRenderer {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, GpuMesh>,
+    skinned_assets: BTreeMap<String, zulvox_anim::SkinnedAsset>,
+    skinned_meshes: BTreeMap<String, GpuSkinnedMesh>,
+    vfx_mesh: Option<GpuDynamicMesh>,
     textures: BTreeMap<String, GpuTexture>,
     ui_pass: UiPass,
     pub hovered_ui: Option<String>,
@@ -351,6 +383,9 @@ impl WgpuRenderer {
             linear_sampler,
             nearest_sampler,
             meshes: BTreeMap::new(),
+            skinned_assets: BTreeMap::new(),
+            skinned_meshes: BTreeMap::new(),
+            vfx_mesh: None,
             textures: BTreeMap::new(),
             ui_pass,
             hovered_ui: None,
@@ -566,23 +601,183 @@ impl WgpuRenderer {
         }
     }
 
-    fn ensure_mesh_asset(&mut self, world: &World, asset_key: &str) -> Option<String> {
+    fn ensure_mesh_asset(&mut self, world: &World, asset_key: &str) -> Option<MeshAssetRef> {
         if asset_key.starts_with("builtin:") {
             return self
                 .meshes
                 .contains_key(asset_key)
-                .then(|| asset_key.to_string());
+                .then(|| MeshAssetRef::Static(asset_key.to_string()));
+        }
+        if self.skinned_assets.contains_key(asset_key) {
+            return Some(MeshAssetRef::Skinned(asset_key.to_string()));
         }
         if self.meshes.contains_key(asset_key) {
-            return Some(asset_key.to_string());
+            return Some(MeshAssetRef::Static(asset_key.to_string()));
         }
         let decl = world.scene.assets.get(asset_key)?;
         let root = self.project_root.as_ref()?;
         let full = root.join(&decl.path);
+        if full.exists()
+            && zulvox_anim::is_skinned_gltf(&full)
+            && let Ok(asset) = zulvox_anim::load_skinned_gltf(&full)
+        {
+            self.skinned_assets.insert(asset_key.to_string(), asset);
+            return Some(MeshAssetRef::Skinned(asset_key.to_string()));
+        }
         let cpu = load_gltf_mesh(&full).ok()?;
         let gpu = self.upload_cpu_mesh(asset_key, &cpu, None);
         self.meshes.insert(asset_key.to_string(), gpu);
-        Some(asset_key.to_string())
+        Some(MeshAssetRef::Static(asset_key.to_string()))
+    }
+
+    fn update_skinned_mesh(
+        &mut self,
+        entity_id: &str,
+        asset_key: &str,
+        ent: &zulvox_sim::EntityState,
+    ) -> Option<(f32, f32)> {
+        let asset = self.skinned_assets.get(asset_key)?;
+        if asset.vertices.is_empty() || asset.indices.is_empty() {
+            return None;
+        }
+        let (clip_name, time_s, looped) = match ent.components.get("animator") {
+            Some(Component::Animator(anim)) => {
+                let requested = ent.anim_clip.as_deref().unwrap_or(anim.clip.as_str());
+                let resolved = if asset.clips.contains_key(requested) {
+                    requested
+                } else if asset.clips.contains_key("idle") {
+                    "idle"
+                } else {
+                    requested
+                };
+                (resolved, ent.anim_time, anim.looped)
+            }
+            _ => {
+                let requested = ent.anim_clip.as_deref().unwrap_or("idle");
+                (requested, ent.anim_time, true)
+            }
+        };
+        let pose = zulvox_anim::evaluate_clip(asset, clip_name, time_s, looped);
+        let skinned = zulvox_anim::skin_mesh_vertices(asset, &pose);
+        let metallic = asset.metallic;
+        let roughness = asset.roughness;
+
+        let needs_rebuild = match self.skinned_meshes.get(entity_id) {
+            Some(gm) => {
+                gm.asset_key != asset_key
+                    || gm.vertex_count != asset.vertices.len()
+                    || gm.index_count != asset.indices.len() as u32
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut verts = Vec::with_capacity(asset.vertices.len());
+            for (src, (pos, normal)) in asset.vertices.iter().zip(skinned.iter()) {
+                verts.push(Vertex3D {
+                    pos: *pos,
+                    normal: *normal,
+                    uv: src.uv,
+                    color: src.color,
+                });
+            }
+            let vb = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(entity_id),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+            let ib = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(entity_id),
+                    contents: bytemuck::cast_slice(&asset.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+            self.skinned_meshes.insert(
+                entity_id.to_string(),
+                GpuSkinnedMesh {
+                    asset_key: asset_key.to_string(),
+                    vb,
+                    ib,
+                    vertex_count: verts.len(),
+                    index_count: asset.indices.len() as u32,
+                    scratch_verts: verts,
+                },
+            );
+        } else {
+            let gm = self
+                .skinned_meshes
+                .get_mut(entity_id)
+                .expect("checked skinned mesh entry");
+            gm.scratch_verts.clear();
+            for (src, (pos, normal)) in asset.vertices.iter().zip(skinned.iter()) {
+                gm.scratch_verts.push(Vertex3D {
+                    pos: *pos,
+                    normal: *normal,
+                    uv: src.uv,
+                    color: src.color,
+                });
+            }
+            self.queue
+                .write_buffer(&gm.vb, 0, bytemuck::cast_slice(&gm.scratch_verts));
+        }
+        Some((metallic, roughness))
+    }
+
+    fn upload_vfx_billboards(&mut self, world: &World, cam_forward: Vec3) -> bool {
+        if world.vfx.total_particles() == 0 {
+            return false;
+        }
+        let right = cam_forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(cam_forward).normalize_or(Vec3::Y);
+        let (bb_verts, bb_indices) = world.vfx.build_billboards(right.to_array(), up.to_array());
+        if bb_verts.is_empty() || bb_indices.is_empty() {
+            return false;
+        }
+        let n = (-cam_forward).normalize_or(Vec3::Z).to_array();
+        let needs_rebuild = match self.vfx_mesh.as_ref() {
+            Some(gm) => bb_verts.len() > gm.vertex_capacity || bb_indices.len() > gm.index_capacity,
+            None => true,
+        };
+        if needs_rebuild {
+            let vertex_capacity = bb_verts.len().max(256).next_power_of_two();
+            let index_capacity = bb_indices.len().max(384).next_power_of_two();
+            let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("__vfx_particles_vb"),
+                size: (vertex_capacity * std::mem::size_of::<Vertex3D>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ib = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("__vfx_particles_ib"),
+                size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vfx_mesh = Some(GpuDynamicMesh {
+                vb,
+                ib,
+                vertex_capacity,
+                index_capacity,
+                index_count: 0,
+                scratch_verts: Vec::with_capacity(vertex_capacity),
+            });
+        }
+        let gm = self.vfx_mesh.as_mut().expect("vfx mesh initialized");
+        gm.scratch_verts.clear();
+        gm.scratch_verts.extend(bb_verts.iter().map(|v| Vertex3D {
+            pos: v.pos,
+            normal: n,
+            uv: v.uv,
+            color: v.color,
+        }));
+        self.queue
+            .write_buffer(&gm.vb, 0, bytemuck::cast_slice(&gm.scratch_verts));
+        self.queue
+            .write_buffer(&gm.ib, 0, bytemuck::cast_slice(&bb_indices));
+        gm.index_count = bb_indices.len() as u32;
+        true
     }
 
     fn build_frame_uniforms(&self, world: &World, cam: &ResolvedCamera) -> FrameUniforms {
@@ -660,8 +855,9 @@ impl WgpuRenderer {
         &mut self,
         world: &World,
         alpha: f32,
-        snap_step: Option<f32>,
+        cam: &ResolvedCamera,
     ) -> (Vec<DrawItem>, Vec<Option<String>>) {
+        let snap_step = cam.snap_step;
         let mut id_to_entity: Vec<Option<String>> = vec![None];
         let mut items = Vec::new();
 
@@ -694,40 +890,141 @@ impl WgpuRenderer {
             };
 
             if let Some(Component::Mesh(mesh)) = ent.components.get("mesh")
-                && let Some(mesh_key) = self.ensure_mesh_asset(world, &mesh.asset)
+                && let Some(asset_ref) = self.ensure_mesh_asset(world, &mesh.asset)
             {
                 let vis_scale = collider_visual_scale(&mesh.asset, col_comp, scale);
                 let model = Mat4::from_scale_rotation_translation(vis_scale, rot, pos);
                 let normal_mat = model.inverse().transpose();
-                let gpu_m = &self.meshes[&mesh_key];
-                let base_color = mesh
-                    .color
-                    .as_deref()
-                    .map(parse_hex_color_linear)
-                    .unwrap_or(gpu_m.base_color);
-                let use_tex = if gpu_m.texture_key.is_some() {
-                    1.0
+                match asset_ref {
+                    MeshAssetRef::Static(mesh_key) => {
+                        let gpu_m = &self.meshes[&mesh_key];
+                        let base_color = mesh
+                            .color
+                            .as_deref()
+                            .map(parse_hex_color_linear)
+                            .unwrap_or(gpu_m.base_color);
+                        let use_tex = if gpu_m.texture_key.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let tex_key = gpu_m
+                            .texture_key
+                            .clone()
+                            .unwrap_or_else(|| "__white".to_string());
+                        let pid = ensure_pick_id();
+                        items.push(DrawItem {
+                            uniform: DrawUniform {
+                                model: model.to_cols_array_2d(),
+                                normal_mat: normal_mat.to_cols_array_2d(),
+                                base_color,
+                                pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
+                                entity_id_pad: [pid, 0, 0, 0],
+                            },
+                            buffer: DrawBuffer::Static(mesh_key),
+                            texture_key: tex_key,
+                            is_alpha_2d: false,
+                            sort_key: (0, 0, eid.clone()),
+                        });
+                    }
+                    MeshAssetRef::Skinned(asset_key) => {
+                        if let Some((metallic, roughness)) =
+                            self.update_skinned_mesh(eid, &asset_key, ent)
+                        {
+                            let base_color = mesh
+                                .color
+                                .as_deref()
+                                .map(parse_hex_color_linear)
+                                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                            let pid = ensure_pick_id();
+                            items.push(DrawItem {
+                                uniform: DrawUniform {
+                                    model: model.to_cols_array_2d(),
+                                    normal_mat: normal_mat.to_cols_array_2d(),
+                                    base_color,
+                                    pbr_flags: [metallic, roughness, 0.0, 0.0],
+                                    entity_id_pad: [pid, 0, 0, 0],
+                                },
+                                buffer: DrawBuffer::Skinned(eid.clone()),
+                                texture_key: "__white".to_string(),
+                                is_alpha_2d: false,
+                                sort_key: (0, 0, eid.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if let Some(Component::Terrain(tc)) = ent.components.get("terrain") {
+                let mut hasher = DefaultHasher::new();
+                eid.hash(&mut hasher);
+                if let Ok(serialized) = serde_json::to_string(tc) {
+                    serialized.hash(&mut hasher);
+                }
+                let cached_grid = world.terrain_grids.get(eid);
+                if let Some(g) = cached_grid {
+                    g.width.hash(&mut hasher);
+                    g.depth.hash(&mut hasher);
+                    g.size[0].to_bits().hash(&mut hasher);
+                    g.size[1].to_bits().hash(&mut hasher);
+                    for h in &g.heights {
+                        h.to_bits().hash(&mut hasher);
+                    }
+                }
+                let mesh_key = format!("terrain:{eid}:{:016x}", hasher.finish());
+                let cached_ok = if self.meshes.contains_key(&mesh_key) {
+                    true
                 } else {
-                    0.0
+                    let owned_grid;
+                    let grid = if let Some(g) = cached_grid {
+                        g
+                    } else {
+                        owned_grid = zulvox_terrain::evaluate_terrain(tc);
+                        &owned_grid
+                    };
+                    let tmesh = zulvox_terrain::build_terrain_mesh(grid, tc);
+                    if tmesh.positions.is_empty() || tmesh.indices.is_empty() {
+                        false
+                    } else {
+                        let vertices: Vec<Vertex3D> = (0..tmesh.positions.len())
+                            .map(|i| Vertex3D {
+                                pos: tmesh.positions[i],
+                                normal: tmesh.normals[i],
+                                uv: tmesh.uvs[i],
+                                color: tmesh.colors[i],
+                            })
+                            .collect();
+                        let cpu = CpuMesh {
+                            vertices,
+                            indices: tmesh.indices,
+                            base_color: [1.0, 1.0, 1.0, 1.0],
+                            metallic: 0.05,
+                            roughness: 0.85,
+                            texture_rgba: None,
+                        };
+                        let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
+                        self.meshes.insert(mesh_key.clone(), gpu_m);
+                        true
+                    }
                 };
-                let tex_key = gpu_m
-                    .texture_key
-                    .clone()
-                    .unwrap_or_else(|| "__white".to_string());
-                let pid = ensure_pick_id();
-                items.push(DrawItem {
-                    uniform: DrawUniform {
-                        model: model.to_cols_array_2d(),
-                        normal_mat: normal_mat.to_cols_array_2d(),
-                        base_color,
-                        pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
-                        entity_id_pad: [pid, 0, 0, 0],
-                    },
-                    mesh_key,
-                    texture_key: tex_key,
-                    is_alpha_2d: false,
-                    sort_key: (0, 0, eid.clone()),
-                });
+                if cached_ok {
+                    let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+                    let normal_mat = model.inverse().transpose();
+                    let pid = ensure_pick_id();
+                    items.push(DrawItem {
+                        uniform: DrawUniform {
+                            model: model.to_cols_array_2d(),
+                            normal_mat: normal_mat.to_cols_array_2d(),
+                            base_color: [1.0, 1.0, 1.0, 1.0],
+                            pbr_flags: [0.05, 0.85, 0.0, 0.0],
+                            entity_id_pad: [pid, 0, 0, 0],
+                        },
+                        buffer: DrawBuffer::Static(mesh_key),
+                        texture_key: "__white".to_string(),
+                        is_alpha_2d: false,
+                        sort_key: (-5, 0, eid.clone()),
+                    });
+                }
             }
 
             if let Some(Component::Tilemap(tm)) = ent.components.get("tilemap") {
@@ -771,7 +1068,7 @@ impl WgpuRenderer {
                             pbr_flags: [0.0, 1.0, 1.0, use_tex],
                             entity_id_pad: [pid, 0, 0, 0],
                         },
-                        mesh_key,
+                        buffer: DrawBuffer::Static(mesh_key),
                         texture_key: tex_key,
                         is_alpha_2d: false,
                         sort_key: (-10, 0, eid.clone()),
@@ -823,7 +1120,7 @@ impl WgpuRenderer {
                         pbr_flags: [0.0, 1.0, 1.0, use_tex],
                         entity_id_pad: [pid, 0, 0, 0],
                     },
-                    mesh_key,
+                    buffer: DrawBuffer::Static(mesh_key),
                     texture_key: tex_key,
                     is_alpha_2d: true,
                     sort_key: (sp.sort_layer, sp.order, eid.clone()),
@@ -831,7 +1128,23 @@ impl WgpuRenderer {
             }
         }
 
-        // Opaque 3D/tilemaps first, then back-to-front sorted 2D sprites.
+        if self.upload_vfx_billboards(world, cam.forward) {
+            items.push(DrawItem {
+                uniform: DrawUniform {
+                    model: Mat4::IDENTITY.to_cols_array_2d(),
+                    normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    pbr_flags: [0.0, 1.0, 1.0, 0.0],
+                    entity_id_pad: [0, 0, 0, 0],
+                },
+                buffer: DrawBuffer::Vfx,
+                texture_key: "__white".to_string(),
+                is_alpha_2d: true,
+                sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
+            });
+        }
+
+        // Opaque 3D/tilemaps first, then back-to-front sorted 2D sprites and VFX particles.
         items.sort_by(|a, b| {
             a.is_alpha_2d
                 .cmp(&b.is_alpha_2d)
@@ -899,15 +1212,30 @@ impl WgpuRenderer {
                 pass.set_pipeline(sprite_pipe);
                 on_sprites = true;
             }
-            let gpu_m = &self.meshes[&item.mesh_key];
+            let (vb, ib, index_count) = match &item.buffer {
+                DrawBuffer::Static(mesh_key) => {
+                    let gpu_m = &self.meshes[mesh_key];
+                    (&gpu_m.vb, &gpu_m.ib, gpu_m.index_count)
+                }
+                DrawBuffer::Skinned(eid) => {
+                    let gpu_sk = &self.skinned_meshes[eid];
+                    (&gpu_sk.vb, &gpu_sk.ib, gpu_sk.index_count)
+                }
+                DrawBuffer::Vfx => {
+                    let Some(gm) = self.vfx_mesh.as_ref() else {
+                        continue;
+                    };
+                    (&gm.vb, &gm.ib, gm.index_count)
+                }
+            };
             let tex = self
                 .textures
                 .get(&item.texture_key)
                 .unwrap_or_else(|| &self.textures["__white"]);
             pass.set_bind_group(2, &tex.bind_group, &[]);
-            pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
-            pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
         }
     }
 
@@ -962,10 +1290,22 @@ impl WgpuRenderer {
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
         for (idx, item) in items.iter().enumerate() {
-            let gpu_m = &self.meshes[&item.mesh_key];
-            pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
-            pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+            let (vb, ib, index_count) = match &item.buffer {
+                DrawBuffer::Static(mesh_key) => {
+                    let gpu_m = &self.meshes[mesh_key];
+                    (&gpu_m.vb, &gpu_m.ib, gpu_m.index_count)
+                }
+                DrawBuffer::Skinned(eid) => {
+                    let gpu_sk = &self.skinned_meshes[eid];
+                    (&gpu_sk.vb, &gpu_sk.ib, gpu_sk.index_count)
+                }
+                // Particles carry entity_id = 0 and use alpha blending; skip them in ID+Depth
+                // so they never overwrite picking IDs or linear depth of geometry behind them.
+                DrawBuffer::Vfx => continue,
+            };
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
         }
     }
 
@@ -986,7 +1326,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, _) = self.prepare_draws(world, alpha, cam.snap_step);
+        let (items, _) = self.prepare_draws(world, alpha, &cam);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1134,7 +1474,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, _) = self.prepare_draws(world, alpha, cam.snap_step);
+        let (items, _) = self.prepare_draws(world, alpha, &cam);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1217,7 +1557,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, id_to_entity) = self.prepare_draws(world, alpha, cam.snap_step);
+        let (items, id_to_entity) = self.prepare_draws(world, alpha, &cam);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();

@@ -3,13 +3,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    Component, ControllerKind, EntityDoc, ProjectManifest, SceneDocument, SceneSpace, TransformDoc,
-    apply_scene_patch, scrub_quat, scrub_vec3,
+    Bounds3, ColliderShape, Component, ControllerKind, EntityDoc, NavAgentMode, ProjectManifest,
+    RigidBodyKind, SceneDocument, SceneSpace, TransformDoc, apply_scene_patch, canonical_zero_f32,
+    scrub_quat, scrub_vec3,
 };
 use zulvox_critic::ValidationReport;
+use zulvox_nav::{
+    NavAgentState, NavGrid, NavObstacle, NavPathResult, compute_agent_steering, find_path,
+};
 use zulvox_physics::{ContactEventKind, PhysicsSnapshot, PhysicsWorld, RaycastHit};
+use zulvox_terrain::HeightfieldGrid;
+use zulvox_vfx::{VfxSummary, VfxSystem};
 
-use crate::digest::{StateDigest, compute_digest};
+use crate::digest::{StateDigest, compute_digest_with_vfx};
 use crate::replay::{DigestCheckpoint, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
 use crate::script_api::{
@@ -73,6 +79,12 @@ pub struct EntityState {
     /// Reserved JSON-serializable behaviour state slot (active in M2 QuickJS scripting).
     #[serde(default)]
     pub script_state: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_clip: Option<String>,
+    #[serde(default)]
+    pub anim_time: f32,
+    #[serde(default)]
+    pub anim_playing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +261,10 @@ pub struct WorldSnapshot {
     pub script_rng_draws: BTreeMap<String, u64>,
     #[serde(default)]
     pub next_spawn_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfx: Option<VfxSystem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nav_agent_states: BTreeMap<String, NavAgentState>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -275,6 +291,10 @@ pub struct World {
     pub rng: DeterministicRng,
     pub entities: BTreeMap<String, EntityState>,
     pub physics: PhysicsWorld,
+    pub vfx: VfxSystem,
+    pub terrain_grids: BTreeMap<String, HeightfieldGrid>,
+    pub nav_grid: Option<NavGrid>,
+    nav_agent_states: BTreeMap<String, NavAgentState>,
     pub input: InputState,
     pub goals_reached: BTreeSet<String>,
     fired_triggers: BTreeSet<String>,
@@ -308,7 +328,33 @@ impl World {
 
         let physics = PhysicsWorld::build_from_scene(&scene, gravity);
         let mut entities = BTreeMap::new();
+        let mut terrain_grids = BTreeMap::new();
+        let mut vfx = VfxSystem::new();
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
+
         for ent in &scene.entities {
+            let (anim_clip, anim_playing) = match ent.components.get("animator") {
+                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
+                _ => (None, false),
+            };
+            if scene.meta.space == SceneSpace::ThreeD
+                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+            {
+                terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
+            }
+            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
+                vfx.register_emitter(&ent.id, ent.transform.position, vc);
+            }
+            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
+                has_nav_agent = true;
+                let r = if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                };
+                max_nav_radius = max_nav_radius.max(r);
+            }
             entities.insert(
                 ent.id.clone(),
                 EntityState {
@@ -325,9 +371,23 @@ impl World {
                     grounded: false,
                     components: ent.components.0.clone(),
                     script_state: BTreeMap::new(),
+                    anim_clip,
+                    anim_time: 0.0,
+                    anim_playing,
                 },
             );
         }
+
+        let nav_grid = if has_nav_agent {
+            let radius = if max_nav_radius > 0.0 {
+                max_nav_radius
+            } else {
+                0.45
+            };
+            Some(build_nav_grid(&scene, &entities, &terrain_grids, radius))
+        } else {
+            None
+        };
 
         let default_context = scene
             .meta
@@ -337,11 +397,10 @@ impl World {
             .map(|i| i.default_context.clone())
             .unwrap_or_else(|| "gameplay".to_string());
 
-        let mut input = InputState {
+        let input = InputState {
             context: default_context,
             ..InputState::default()
         };
-        let _ = &mut input;
 
         Self {
             scene,
@@ -357,6 +416,10 @@ impl World {
             rng: DeterministicRng::new(seed),
             entities,
             physics,
+            vfx,
+            terrain_grids,
+            nav_grid,
+            nav_agent_states: BTreeMap::new(),
             input,
             goals_reached: BTreeSet::new(),
             fired_triggers: BTreeSet::new(),
@@ -501,6 +564,7 @@ impl World {
         let ok = self.physics.set_collider_enabled(id, enabled);
         if let Some(ent) = self.entities.get_mut(id) {
             ent.collider_enabled = enabled;
+            self.nav_grid = None;
             self.state_revision += 1;
             return ok || ent.components.contains_key("collider");
         }
@@ -595,6 +659,24 @@ impl World {
         self.physics
             .upsert_entity(&doc.id, &doc.transform, rb, col, ctrl);
 
+        let (anim_clip, anim_playing) = match doc.components.get("animator") {
+            Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
+            _ => (None, false),
+        };
+        if let Some(Component::Vfx(vc)) = doc.components.get("vfx") {
+            self.vfx
+                .register_emitter(&doc.id, doc.transform.position, vc);
+        }
+        if self.scene.meta.space == SceneSpace::ThreeD
+            && let Some(Component::Terrain(tc)) = doc.components.get("terrain")
+        {
+            self.terrain_grids
+                .insert(doc.id.clone(), zulvox_terrain::evaluate_terrain(tc));
+        }
+        if doc.components.contains_key("collider") || doc.components.contains_key("terrain") {
+            self.nav_grid = None;
+        }
+
         let id = doc.id.clone();
         self.entities.insert(
             id.clone(),
@@ -612,6 +694,9 @@ impl World {
                 grounded: false,
                 components: doc.components.0,
                 script_state: BTreeMap::new(),
+                anim_clip,
+                anim_time: 0.0,
+                anim_playing,
             },
         );
         self.state_revision += 1;
@@ -629,6 +714,9 @@ impl World {
         ent.visible = false;
         ent.collider_enabled = false;
         self.physics.remove_entity(id);
+        self.vfx.remove_emitter(id);
+        self.nav_agent_states.remove(id);
+        self.nav_grid = None;
         self.script_initialized.remove(id);
         self.active_sensor_pairs.retain(|(a, b)| a != id && b != id);
         if let Some(mut engine) = self.script_engine.take() {
@@ -822,6 +910,51 @@ impl World {
             let looped = data.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
             self.play_sound(asset, position, volume, spatial, looped);
         }
+        if name == "vfx-burst" {
+            let pos = data
+                .get("position")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    if arr.len() == 3 {
+                        Some([
+                            arr[0].as_f64()? as f32,
+                            arr[1].as_f64()? as f32,
+                            arr[2].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    target
+                        .as_deref()
+                        .or(source.as_deref())
+                        .and_then(|id| self.entities.get(id))
+                        .map(|e| e.transform.position)
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let preset = data
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let count = data
+                .get("count")
+                .and_then(|v| v.as_u64())
+                .map(|c| c.min(4096) as u32)
+                .unwrap_or(24);
+            let seed = data
+                .get("seed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(self.seed ^ self.next_event_seq);
+            let burst_id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("burst_{}", self.next_event_seq));
+            self.vfx
+                .trigger_burst(&burst_id, pos, None, preset, count, seed);
+        }
         let ev = SimEvent {
             seq: self.next_event_seq,
             tick: self.clock.tick,
@@ -874,6 +1007,80 @@ impl World {
         Ok(())
     }
 
+    /// Samples the highest alive 3D terrain surface at world `(x, z)`, accounting for each
+    /// terrain entity's `transform.position` and `transform.scale`.
+    pub fn sample_terrain_height(&self, x: f32, z: f32) -> Option<f32> {
+        if self.scene.meta.space != SceneSpace::ThreeD || self.terrain_grids.is_empty() {
+            return None;
+        }
+        if !x.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let mut best: Option<f32> = None;
+        for (id, grid) in &self.terrain_grids {
+            let Some(ent) = self.entities.get(id) else {
+                continue;
+            };
+            if !ent.alive {
+                continue;
+            }
+            let sx = ent.transform.scale[0].abs().max(0.001);
+            let sy = ent.transform.scale[1].abs().max(0.001);
+            let sz = ent.transform.scale[2].abs().max(0.001);
+            let lx = (x - ent.transform.position[0]) / sx;
+            let lz = (z - ent.transform.position[2]) / sz;
+            let half_x = grid.size[0] * 0.5;
+            let half_z = grid.size[1] * 0.5;
+            if lx >= -half_x - 1e-4
+                && lx <= half_x + 1e-4
+                && lz >= -half_z - 1e-4
+                && lz <= half_z + 1e-4
+            {
+                let h = ent.transform.position[1] + grid.sample_height(lx, lz) * sy;
+                if h.is_finite() {
+                    best = Some(best.map_or(h, |cur| cur.max(h)));
+                }
+            }
+        }
+        best
+    }
+
+    /// Ensures a navigation grid is built (lazily if absent) and returns a shared reference to it.
+    pub fn ensure_nav_grid(&mut self, radius: f32) -> &NavGrid {
+        if self.nav_grid.is_none() {
+            let clean_r = if radius.is_finite() {
+                radius.max(0.0)
+            } else {
+                0.45
+            };
+            self.nav_grid = Some(build_nav_grid(
+                &self.scene,
+                &self.entities,
+                &self.terrain_grids,
+                clean_r,
+            ));
+        }
+        self.nav_grid.as_ref().expect("nav_grid was just built")
+    }
+
+    /// Computes a deterministic A* navigation path between `from` and `to`, lazily building the
+    /// scene `NavGrid` if needed.
+    pub fn find_nav_path(&mut self, from: [f32; 3], to: [f32; 3], radius: f32) -> NavPathResult {
+        let grid = self.ensure_nav_grid(radius);
+        find_path(grid, from, to)
+    }
+
+    /// Returns a diagnostic summary and canonical digest of active particle emitters.
+    pub fn vfx_summary(&self) -> VfxSummary {
+        self.vfx.summary()
+    }
+
+    /// Returns `(clip, time_s, playing)` for an entity with an active animator state.
+    pub fn anim_info(&self, id: &str) -> Option<(String, f32, bool)> {
+        let ent = self.entities.get(id)?;
+        Some((ent.anim_clip.clone()?, ent.anim_time, ent.anim_playing))
+    }
+
     pub fn raycast(
         &self,
         from: [f32; 3],
@@ -902,7 +1109,7 @@ impl World {
             .entities
             .iter()
             .filter_map(|(id, e)| {
-                if !e.alive {
+                if !e.alive || e.components.contains_key("navAgent") {
                     return None;
                 }
                 match e.components.get("controller") {
@@ -996,6 +1203,247 @@ impl World {
                 }
                 ent.grounded = pose.grounded;
             }
+        }
+
+        // 5b. Step deterministic NavAgent entities (only runs when at least one NavAgent is alive).
+        let nav_agents: Vec<(String, zulvox_contract::NavAgentComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("navAgent") {
+                    Some(Component::NavAgent(nav)) => Some((id.clone(), nav.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+
+        if !nav_agents.is_empty() {
+            let max_r = nav_agents
+                .iter()
+                .map(|(_, n)| {
+                    if n.radius.is_finite() {
+                        n.radius.max(0.0)
+                    } else {
+                        0.45
+                    }
+                })
+                .fold(0.0_f32, f32::max);
+            if self.nav_grid.is_none() {
+                let r = if max_r > 0.0 { max_r } else { 0.45 };
+                self.nav_grid = Some(build_nav_grid(
+                    &self.scene,
+                    &self.entities,
+                    &self.terrain_grids,
+                    r,
+                ));
+            }
+            let fallback_player_pos = self
+                .entities
+                .values()
+                .find(|e| {
+                    e.alive
+                        && matches!(
+                            e.components.get("spawn"),
+                            Some(Component::Spawn(sp)) if sp.for_kind == "player"
+                        )
+                })
+                .or_else(|| {
+                    self.entities.values().find(|e| {
+                        e.alive
+                            && e.components.contains_key("controller")
+                            && !e.components.contains_key("navAgent")
+                    })
+                })
+                .map(|e| e.transform.position);
+
+            for (nid, nav) in nav_agents {
+                let Some(agent_pos) = self.entities.get(&nid).map(|e| e.transform.position) else {
+                    continue;
+                };
+                let target_pos = if let Some(ref tid) = nav.target {
+                    self.entities
+                        .get(tid)
+                        .filter(|e| e.alive)
+                        .map(|e| e.transform.position)
+                } else if matches!(nav.mode, NavAgentMode::Chase | NavAgentMode::Flee) {
+                    fallback_player_pos
+                } else {
+                    None
+                };
+
+                let steer = {
+                    let grid = self.nav_grid.as_ref().expect("nav_grid initialized");
+                    let state = self.nav_agent_states.entry(nid.clone()).or_default();
+                    compute_agent_steering(
+                        agent_pos,
+                        &nav,
+                        state,
+                        target_pos,
+                        grid,
+                        self.clock.tick,
+                    )
+                };
+
+                let (clean_vel, c_vel) = scrub_vec3(steer.velocity);
+                self.nonfinite_scrubbed += c_vel;
+                let ctrl_opt =
+                    self.entities
+                        .get(&nid)
+                        .and_then(|e| match e.components.get("controller") {
+                            Some(Component::Controller(c)) => Some(c.clone()),
+                            _ => None,
+                        });
+
+                if let Some(ctrl) = ctrl_opt {
+                    let mut vy = *self.player_vertical_vel.get(&nid).unwrap_or(&0.0);
+                    let grounded_before = self.entities.get(&nid).is_some_and(|e| e.grounded);
+                    let grav = ctrl.gravity.unwrap_or(default_gravity);
+                    let max_fall = ctrl.max_fall_speed.unwrap_or(40.0);
+                    let step_h = ctrl.step_height.unwrap_or(0.3);
+                    let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
+                    let desired_delta = match ctrl.kind {
+                        ControllerKind::Character3d => {
+                            if grounded_before && vy < 0.0 {
+                                vy = -0.5;
+                            } else {
+                                vy = (vy - grav * dt).max(-max_fall);
+                            }
+                            [clean_vel[0] * dt, vy * dt, clean_vel[2] * dt]
+                        }
+                        ControllerKind::Character2d => {
+                            if grounded_before && vy < 0.0 {
+                                vy = -0.5;
+                            } else {
+                                vy = (vy - grav * dt).max(-max_fall);
+                            }
+                            [clean_vel[0] * dt, vy * dt, 0.0]
+                        }
+                        ControllerKind::Topdown2d => {
+                            vy = 0.0;
+                            [clean_vel[0] * dt, clean_vel[1] * dt, 0.0]
+                        }
+                    };
+                    if let Some(res) =
+                        self.physics
+                            .move_character(&nid, desired_delta, dt, step_h, slope_deg)
+                    {
+                        let (clean_pos, c1) = scrub_vec3(res.position);
+                        let (res_vel, c2) = scrub_vec3(res.velocity);
+                        self.nonfinite_scrubbed += c1 + c2;
+                        let rot_opt = steer.facing_yaw.map(|yaw| {
+                            scrub_quat([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]).0
+                        });
+                        if let Some(ent) = self.entities.get_mut(&nid) {
+                            ent.transform.position = clean_pos;
+                            if let Some(rot) = rot_opt {
+                                ent.transform.rotation = rot;
+                            }
+                            ent.linear_velocity = res_vel;
+                            ent.grounded = res.grounded;
+                        }
+                        if let Some(rot) = rot_opt {
+                            self.physics.set_pose(&nid, clean_pos, rot);
+                        }
+                        if res.grounded && vy < 0.0 {
+                            vy = 0.0;
+                        }
+                        self.player_vertical_vel.insert(nid, vy);
+                    }
+                } else {
+                    let mut next_pos = [
+                        agent_pos[0] + clean_vel[0] * dt,
+                        agent_pos[1] + clean_vel[1] * dt,
+                        agent_pos[2] + clean_vel[2] * dt,
+                    ];
+                    if self.scene.meta.space == SceneSpace::ThreeD
+                        && let Some(gy) = self.sample_terrain_height(next_pos[0], next_pos[2])
+                    {
+                        next_pos[1] = gy;
+                    }
+                    let (clean_pos, c_pos) = scrub_vec3(next_pos);
+                    self.nonfinite_scrubbed += c_pos;
+                    let mut sync_physics = false;
+                    let mut sync_rot = [0.0, 0.0, 0.0, 1.0];
+                    if let Some(ent) = self.entities.get_mut(&nid) {
+                        ent.transform.position = clean_pos;
+                        if let Some(yaw) = steer.facing_yaw {
+                            let (clean_rot, c_rot) =
+                                scrub_quat([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]);
+                            self.nonfinite_scrubbed += c_rot;
+                            ent.transform.rotation = clean_rot;
+                        }
+                        ent.linear_velocity = clean_vel;
+                        sync_rot = ent.transform.rotation;
+                        sync_physics = ent.components.contains_key("collider")
+                            || ent.components.contains_key("rigidbody");
+                    }
+                    if sync_physics {
+                        self.physics.set_pose(&nid, clean_pos, sync_rot);
+                    }
+                }
+            }
+        }
+
+        // 5c. Step deterministic Animator clip selection and playback time.
+        let space = self.scene.meta.space;
+        for ent in self.entities.values_mut() {
+            if !ent.alive {
+                continue;
+            }
+            let Some(Component::Animator(anim)) = ent.components.get("animator") else {
+                continue;
+            };
+            let next_clip = if anim.auto_locomotion {
+                let ctrl_kind = match ent.components.get("controller") {
+                    Some(Component::Controller(c)) => Some(c.kind),
+                    _ => None,
+                };
+                let horiz_speed = match (space, ctrl_kind) {
+                    (SceneSpace::ThreeD, _) => ent.linear_velocity[0].hypot(ent.linear_velocity[2]),
+                    (SceneSpace::TwoD, Some(ControllerKind::Topdown2d)) => {
+                        ent.linear_velocity[0].hypot(ent.linear_velocity[1])
+                    }
+                    (SceneSpace::TwoD, _) => ent.linear_velocity[0].abs(),
+                };
+                if ctrl_kind.is_some()
+                    && !matches!(ctrl_kind, Some(ControllerKind::Topdown2d))
+                    && !ent.grounded
+                    && ent.linear_velocity[1].abs() > 0.2
+                {
+                    "jump".to_string()
+                } else if horiz_speed > 0.25 {
+                    "walk".to_string()
+                } else {
+                    "idle".to_string()
+                }
+            } else {
+                ent.anim_clip.clone().unwrap_or_else(|| anim.clip.clone())
+            };
+
+            if ent.anim_clip.as_deref() != Some(next_clip.as_str()) {
+                ent.anim_clip = Some(next_clip);
+                ent.anim_time = 0.0;
+            } else if ent.anim_playing {
+                let next_t = ent.anim_time + dt * anim.speed;
+                ent.anim_time = canonical_zero_f32(if next_t.is_finite() {
+                    next_t.max(0.0)
+                } else {
+                    0.0
+                });
+            }
+        }
+
+        // 5d. Sync alive VFX emitter poses and step particles (skipped when no emitters exist).
+        if !self.vfx.emitters().is_empty() {
+            for (id, ent) in &self.entities {
+                if ent.alive && ent.components.contains_key("vfx") {
+                    self.vfx.set_emitter_pose(id, ent.transform.position);
+                }
+            }
+            self.vfx.step(dt);
         }
 
         // 6. Emit contact, trigger, and goal events deterministically.
@@ -1173,16 +1621,27 @@ impl World {
     }
 
     pub fn digest(&self) -> StateDigest {
-        compute_digest(
+        let vfx_hex = if self.vfx.emitters().is_empty() {
+            None
+        } else {
+            Some(self.vfx.digest_hex())
+        };
+        compute_digest_with_vfx(
             self.seed,
             self.clock.tick,
             &self.entities,
             &self.goals_reached,
+            vfx_hex.as_deref(),
         )
     }
 
     pub fn snapshot(&self) -> Result<WorldSnapshot, SimError> {
         let physics = self.physics.snapshot()?;
+        let vfx = if self.vfx.emitters().is_empty() {
+            None
+        } else {
+            Some(self.vfx.clone())
+        };
         Ok(WorldSnapshot {
             seed: self.seed,
             clock: self.clock.clone(),
@@ -1201,6 +1660,8 @@ impl World {
             script_disabled_modules: self.script_disabled_modules.clone(),
             script_rng_draws: self.script_rng_draws.clone(),
             next_spawn_seq: self.next_spawn_seq,
+            vfx,
+            nav_agent_states: self.nav_agent_states.clone(),
             physics,
         })
     }
@@ -1225,6 +1686,9 @@ impl World {
         self.script_disabled_modules = snap.script_disabled_modules.clone();
         self.script_rng_draws = snap.script_rng_draws.clone();
         self.next_spawn_seq = snap.next_spawn_seq;
+        self.vfx = snap.vfx.clone().unwrap_or_default();
+        self.nav_agent_states = snap.nav_agent_states.clone();
+        self.nav_grid = None;
         if let Some(mut engine) = self.script_engine.take() {
             let res = engine.on_world_restored(self);
             self.script_engine = Some(engine);
@@ -1246,27 +1710,45 @@ impl World {
 
         // Sync entities & physics cleanly.
         let mut next_entities = BTreeMap::new();
+        let mut next_terrain_grids = BTreeMap::new();
+        let mut next_vfx = VfxSystem::new();
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
         for ent in &outcome.scene.entities {
-            let prev_t = self
-                .entities
-                .get(&ent.id)
-                .map(|old| old.transform)
-                .unwrap_or(ent.transform);
-            let script_state = self
-                .entities
-                .get(&ent.id)
+            let old_ent = self.entities.get(&ent.id);
+            let prev_t = old_ent.map(|old| old.transform).unwrap_or(ent.transform);
+            let script_state = old_ent
                 .map(|old| old.script_state.clone())
                 .unwrap_or_default();
-            let prev_vis = self
-                .entities
-                .get(&ent.id)
-                .map(|old| old.visible)
-                .unwrap_or(true);
-            let prev_col = self
-                .entities
-                .get(&ent.id)
-                .map(|old| old.collider_enabled)
-                .unwrap_or(true);
+            let prev_vis = old_ent.map(|old| old.visible).unwrap_or(true);
+            let prev_col = old_ent.map(|old| old.collider_enabled).unwrap_or(true);
+            let (anim_clip, anim_time, anim_playing) = match ent.components.get("animator") {
+                Some(Component::Animator(a)) => match old_ent.and_then(|o| o.anim_clip.as_ref()) {
+                    Some(prev_clip) => (
+                        Some(prev_clip.clone()),
+                        old_ent.map(|o| o.anim_time).unwrap_or(0.0),
+                        a.playing,
+                    ),
+                    None => (Some(a.clip.clone()), 0.0, a.playing),
+                },
+                _ => (None, 0.0, false),
+            };
+            if outcome.scene.meta.space == SceneSpace::ThreeD
+                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+            {
+                next_terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
+            }
+            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
+                next_vfx.register_emitter(&ent.id, ent.transform.position, vc);
+            }
+            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
+                has_nav_agent = true;
+                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                });
+            }
             next_entities.insert(
                 ent.id.clone(),
                 EntityState {
@@ -1283,16 +1765,315 @@ impl World {
                     grounded: false,
                     components: ent.components.0.clone(),
                     script_state,
+                    anim_clip,
+                    anim_time,
+                    anim_playing,
                 },
             );
         }
 
         let gravity = outcome.scene.effective_gravity(None);
         self.physics = PhysicsWorld::build_from_scene(&outcome.scene, gravity);
+        self.terrain_grids = next_terrain_grids;
+        self.vfx = next_vfx;
+        self.nav_grid = if has_nav_agent {
+            let r = if max_nav_radius > 0.0 {
+                max_nav_radius
+            } else {
+                0.45
+            };
+            Some(build_nav_grid(
+                &outcome.scene,
+                &next_entities,
+                &self.terrain_grids,
+                r,
+            ))
+        } else {
+            None
+        };
         self.entities = next_entities;
         self.scene = outcome.scene;
         self.state_revision += 1;
 
         Ok((outcome.inverse_patch, report))
     }
+}
+
+fn quat_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let [x, y, z, w] = scrub_quat(q).0;
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    [
+        [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+        [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+        [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+    ]
+}
+
+fn rotate_vec3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn rotated_half_extents(m: [[f32; 3]; 3], h: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0].abs() * h[0] + m[0][1].abs() * h[1] + m[0][2].abs() * h[2],
+        m[1][0].abs() * h[0] + m[1][1].abs() * h[1] + m[1][2].abs() * h[2],
+        m[2][0].abs() * h[0] + m[2][1].abs() * h[1] + m[2][2].abs() * h[2],
+    ]
+}
+
+fn build_nav_grid(
+    scene: &SceneDocument,
+    entities: &BTreeMap<String, EntityState>,
+    terrain_grids: &BTreeMap<String, HeightfieldGrid>,
+    agent_radius: f32,
+) -> NavGrid {
+    const MAX_GRID_SIDE: f32 = 160.0;
+    const BASE_CELL_SIZE: f32 = 0.5;
+    const MAX_SLOPE_DEG: f32 = 40.0;
+
+    let space = scene.meta.space;
+    let player_spawn_y = entities
+        .values()
+        .find(|e| {
+            e.alive
+                && matches!(
+                    e.components.get("spawn"),
+                    Some(Component::Spawn(sp)) if sp.for_kind == "player"
+                )
+        })
+        .or_else(|| {
+            entities
+                .values()
+                .find(|e| e.alive && e.components.contains_key("controller"))
+        })
+        .map(|e| e.transform.position[1])
+        .unwrap_or(0.5);
+
+    let mut obstacles = Vec::new();
+    let mut ground_footprints: Vec<[f32; 4]> = Vec::new();
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    let mut expand_bounds = |p: [f32; 3]| {
+        for axis in 0..3 {
+            if p[axis].is_finite() {
+                bmin[axis] = bmin[axis].min(p[axis]);
+                bmax[axis] = bmax[axis].max(p[axis]);
+            }
+        }
+    };
+
+    for ent in entities.values() {
+        if !ent.alive {
+            continue;
+        }
+        expand_bounds(ent.transform.position);
+        let sx = ent.transform.scale[0].abs().max(0.001);
+        let sy = ent.transform.scale[1].abs().max(0.001);
+        let sz = ent.transform.scale[2].abs().max(0.001);
+
+        if let Some(grid) = terrain_grids.get(&ent.id) {
+            let hx = grid.size[0] * sx * 0.5;
+            let hz = grid.size[1] * sz * 0.5;
+            let tx0 = ent.transform.position[0] - hx;
+            let tx1 = ent.transform.position[0] + hx;
+            let tz0 = ent.transform.position[2] - hz;
+            let tz1 = ent.transform.position[2] + hz;
+            ground_footprints.push([tx0, tx1, tz0, tz1]);
+            expand_bounds([tx0, ent.transform.position[1], tz0]);
+            expand_bounds([tx1, ent.transform.position[1], tz1]);
+        }
+
+        if !ent.collider_enabled {
+            continue;
+        }
+        let Some(Component::Collider(col)) = ent.components.get("collider") else {
+            continue;
+        };
+        if col.is_trigger {
+            continue;
+        }
+        if ent.components.contains_key("controller")
+            || ent.components.contains_key("navAgent")
+            || ent.components.contains_key("goal")
+            || ent.components.contains_key("terrain")
+        {
+            continue;
+        }
+        if matches!(
+            ent.components.get("rigidbody"),
+            Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+        ) {
+            continue;
+        }
+
+        let local_half = match col.shape {
+            ColliderShape::Box => {
+                let s = col.size.unwrap_or([1.0, 1.0, 1.0]);
+                [s[0] * sx * 0.5, s[1] * sy * 0.5, s[2] * sz * 0.5]
+            }
+            ColliderShape::Rect2d => {
+                let s = col.size.unwrap_or([1.0, 1.0, 1.0]);
+                [s[0] * sx * 0.5, s[1] * sy * 0.5, 0.2]
+            }
+            ColliderShape::Cylinder => {
+                let r = col.radius.unwrap_or(0.5) * sx.max(sz);
+                let h = col.height.unwrap_or(1.0) * sy * 0.5;
+                [r, h, r]
+            }
+            ColliderShape::Sphere => {
+                let r = col.radius.unwrap_or(0.5) * sx.max(sy).max(sz);
+                [r, r, r]
+            }
+            ColliderShape::Circle2d => {
+                let r = col.radius.unwrap_or(0.5) * sx.max(sy);
+                [r, r, 0.2]
+            }
+            _ => continue,
+        };
+
+        let rot_m = quat_to_mat3(ent.transform.rotation);
+        let offset = rotate_vec3(rot_m, col.center);
+        let center = [
+            ent.transform.position[0] + offset[0],
+            ent.transform.position[1] + offset[1],
+            ent.transform.position[2] + offset[2],
+        ];
+        let ext = rotated_half_extents(rot_m, local_half);
+        let min = [center[0] - ext[0], center[1] - ext[1], center[2] - ext[2]];
+        let max = [center[0] + ext[0], center[1] + ext[1], center[2] + ext[2]];
+        expand_bounds(min);
+        expand_bounds(max);
+
+        if space == SceneSpace::ThreeD
+            && ent.tags.iter().any(|t| t == "ground" || t == "floor")
+            && max[1] <= player_spawn_y
+        {
+            ground_footprints.push([min[0], max[0], min[2], max[2]]);
+            continue;
+        }
+        obstacles.push(NavObstacle::new(min, max));
+    }
+
+    let bounds = scene.meta.bounds.unwrap_or_else(|| {
+        if bmin[0].is_finite() {
+            Bounds3 {
+                min: [bmin[0] - 2.0, bmin[1] - 2.0, bmin[2] - 2.0],
+                max: [bmax[0] + 2.0, bmax[1] + 2.0, bmax[2] + 2.0],
+            }
+        } else {
+            Bounds3 {
+                min: [-16.0, -4.0, -16.0],
+                max: [16.0, 8.0, 16.0],
+            }
+        }
+    });
+
+    let span_u = match space {
+        SceneSpace::ThreeD => (bounds.max[0] - bounds.min[0]).abs(),
+        SceneSpace::TwoD => (bounds.max[0] - bounds.min[0]).abs(),
+    };
+    let span_v = match space {
+        SceneSpace::ThreeD => (bounds.max[2] - bounds.min[2]).abs(),
+        SceneSpace::TwoD => (bounds.max[1] - bounds.min[1]).abs(),
+    };
+    let cell_size = (span_u.max(span_v) / MAX_GRID_SIDE).max(BASE_CELL_SIZE);
+
+    let primary_terrain = if space == SceneSpace::ThreeD {
+        terrain_grids.iter().find_map(|(id, grid)| {
+            let ent = entities.get(id)?;
+            if !ent.alive {
+                return None;
+            }
+            Some((ent.transform.position, ent.transform.scale, grid))
+        })
+    } else {
+        None
+    };
+
+    let identity_terrain = primary_terrain.filter(|(pos, scale, _)| {
+        pos[0].abs() <= 1e-5
+            && pos[1].abs() <= 1e-5
+            && pos[2].abs() <= 1e-5
+            && (scale[0] - 1.0).abs() <= 1e-5
+            && (scale[1] - 1.0).abs() <= 1e-5
+            && (scale[2] - 1.0).abs() <= 1e-5
+    });
+
+    let mut grid = NavGrid::build(
+        space,
+        &bounds,
+        cell_size,
+        agent_radius,
+        &obstacles,
+        identity_terrain.map(|(_, _, g)| g),
+        MAX_SLOPE_DEG,
+    );
+
+    if let Some((pos, scale, tf)) = primary_terrain
+        && identity_terrain.is_none()
+    {
+        let sx = scale[0].abs().max(0.001);
+        let sy = scale[1].abs().max(0.001);
+        let sz = scale[2].abs().max(0.001);
+        let eps = grid.cell_size.max(0.05);
+        for row in 0..grid.rows {
+            let z = grid.origin[1] + (row as f32 + 0.5) * grid.cell_size;
+            for col in 0..grid.cols {
+                let x = grid.origin[0] + (col as f32 + 0.5) * grid.cell_size;
+                let lx = (x - pos[0]) / sx;
+                let lz = (z - pos[2]) / sz;
+                let h = pos[1] + tf.sample_height(lx, lz) * sy;
+                let dhdx = (tf.sample_height(lx + eps / sx, lz)
+                    - tf.sample_height(lx - eps / sx, lz))
+                    * sy
+                    / (2.0 * eps);
+                let dhdz = (tf.sample_height(lx, lz + eps / sz)
+                    - tf.sample_height(lx, lz - eps / sz))
+                    * sy
+                    / (2.0 * eps);
+                let ny = 1.0 / (dhdx * dhdx + 1.0 + dhdz * dhdz).sqrt();
+                let slope = ny.clamp(-1.0, 1.0).acos().to_degrees();
+                let idx = grid.index(col, row);
+                grid.heights[idx] = canonical_zero_f32(if h.is_finite() { h } else { 0.0 });
+                if slope > MAX_SLOPE_DEG {
+                    grid.walkable[idx] = false;
+                }
+            }
+        }
+    }
+
+    // In 3D scenes with explicit ground/terrain slabs, keep empty void outside those
+    // footprints unwalkable so A* never routes agents off the edge of floating arenas.
+    if space == SceneSpace::ThreeD && !ground_footprints.is_empty() {
+        for row in 0..grid.rows {
+            let z = grid.origin[1] + (row as f32 + 0.5) * grid.cell_size;
+            for col in 0..grid.cols {
+                let idx = grid.index(col, row);
+                if !grid.walkable[idx] {
+                    continue;
+                }
+                let x = grid.origin[0] + (col as f32 + 0.5) * grid.cell_size;
+                let on_ground = ground_footprints
+                    .iter()
+                    .any(|fp| x >= fp[0] && x <= fp[1] && z >= fp[2] && z <= fp[3]);
+                if !on_ground {
+                    grid.walkable[idx] = false;
+                }
+            }
+        }
+    }
+
+    grid
 }

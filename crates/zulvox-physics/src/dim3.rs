@@ -7,8 +7,8 @@ use rapier3d::dynamics::{
     MultibodyJointSet, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, SoftBodySet,
 };
 use rapier3d::geometry::{
-    ActiveCollisionTypes, BroadPhaseBvh, ColliderBuilder, ColliderHandle, ColliderSet,
-    CollisionEvent, NarrowPhase, Ray,
+    ActiveCollisionTypes, Array2, BroadPhaseBvh, ColliderBuilder, ColliderHandle, ColliderSet,
+    CollisionEvent, HeightFieldFlags, NarrowPhase, Ray,
 };
 use rapier3d::glamx::Quat;
 use rapier3d::math::{Pose3, Vec3};
@@ -16,7 +16,7 @@ use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilte
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     ColliderComponent, ColliderShape, ControllerComponent, RigidBodyComponent, RigidBodyKind,
-    TransformDoc,
+    TerrainComponent, TransformDoc,
 };
 
 use crate::{
@@ -259,6 +259,76 @@ impl Physics3D {
             self.collider_to_entity
                 .insert(handle_key(ch), id.to_string());
         }
+    }
+
+    /// Inserts or replaces a static terrain heightfield rigidbody/collider for `id`.
+    ///
+    /// Rapier 3D `HeightField` indexes `heights[(row, col)]` with `row` advancing along `+Z`
+    /// (`0..depth`) and `col` advancing along `+X` (`0..width`), matching `HeightfieldGrid`.
+    pub fn add_terrain_entity(
+        &mut self,
+        id: &str,
+        transform: &TransformDoc,
+        terrain: &TerrainComponent,
+    ) {
+        self.remove_entity(id);
+
+        let grid = zulvox_terrain::evaluate_terrain(terrain);
+        let nrows = grid.depth as usize;
+        let ncols = grid.width as usize;
+        if nrows < 2 || ncols < 2 {
+            return;
+        }
+
+        let sx = transform.scale[0].abs().max(0.001);
+        let sy = transform.scale[1].abs().max(0.001);
+        let sz = transform.scale[2].abs().max(0.001);
+
+        let heights = Array2::from_fn(nrows, ncols, |row_z, col_x| {
+            let h = grid.height_at(col_x as u32, row_z as u32);
+            if h.is_finite() { h } else { 0.0 }
+        });
+        let scale = Vec3::new(
+            (grid.size[0] * sx).max(0.001),
+            sy,
+            (grid.size[1] * sz).max(0.001),
+        );
+
+        let pose = pose_from_transform(transform);
+        let bh = self
+            .bodies
+            .insert(RigidBodyBuilder::fixed().pose(pose).build());
+        self.entity_bodies.insert(id.to_string(), bh);
+
+        let cb = ColliderBuilder::heightfield_with_flags(
+            heights,
+            scale,
+            HeightFieldFlags::FIX_INTERNAL_EDGES,
+        )
+        .friction(0.8)
+        .restitution(0.0)
+        .active_collision_types(
+            ActiveCollisionTypes::default()
+                | ActiveCollisionTypes::KINEMATIC_FIXED
+                | ActiveCollisionTypes::KINEMATIC_KINEMATIC,
+        )
+        .active_events(ActiveEvents::COLLISION_EVENTS);
+
+        let ch = self
+            .colliders
+            .insert_with_parent(cb.build(), bh, &mut self.bodies);
+        self.entity_colliders.insert(id.to_string(), ch);
+        self.collider_to_entity
+            .insert(handle_key(ch), id.to_string());
+
+        self.broad_phase.update(
+            &self.integration_parameters,
+            &self.colliders,
+            &self.bodies,
+            &[ch],
+            &[],
+            &mut Vec::new(),
+        );
     }
 
     pub fn remove_entity(&mut self, id: &str) {
