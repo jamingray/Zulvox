@@ -341,7 +341,7 @@ pub struct HudComponent {
     pub text_key: Option<String>,
 }
 
-/// Strictly typed union of all canonical M0/M1 scene components.
+/// Strictly typed union of all canonical M0–M5 scene components.
 ///
 /// In scene JSON, each component is stored as `{ "<kind>": { ...fields } }` inside
 /// `entity.components`. Unknown component keys and unknown fields are rejected.
@@ -363,6 +363,159 @@ pub enum Component {
     Script(ScriptComponent),
     Audio(AudioComponent),
     Hud(HudComponent),
+    Animator(AnimatorComponent),
+    NavAgent(NavAgentComponent),
+    Terrain(TerrainComponent),
+    Vfx(VfxEmitterComponent),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnimatorComponent {
+    #[serde(default = "default_idle_clip")]
+    pub clip: String,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(rename = "loop", default = "default_true")]
+    pub looped: bool,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+    #[serde(default = "default_blend_s")]
+    pub blend_s: f32,
+    #[serde(default = "default_true")]
+    pub auto_locomotion: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NavAgentMode {
+    Patrol,
+    Chase,
+    Flee,
+    Wander,
+    Idle,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NavAgentComponent {
+    pub mode: NavAgentMode,
+    #[serde(default = "default_nav_speed")]
+    pub speed: f32,
+    #[serde(default = "default_nav_radius")]
+    pub radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub waypoints: Vec<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggro_range: Option<f32>,
+    #[serde(default = "default_stop_distance")]
+    pub stop_distance: f32,
+    #[serde(default = "default_true")]
+    pub loop_patrol: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum TerrainOp {
+    Fbm {
+        octaves: u32,
+        frequency: f32,
+        amplitude: f32,
+        lacunarity: f32,
+        gain: f32,
+    },
+    RaiseLower {
+        x: f32,
+        z: f32,
+        radius: f32,
+        delta: f32,
+        falloff: f32,
+    },
+    #[serde(rename_all = "camelCase")]
+    Flatten {
+        x: f32,
+        z: f32,
+        radius: f32,
+        target_height: f32,
+        blend: f32,
+    },
+    Smooth {
+        iterations: u32,
+        x: f32,
+        z: f32,
+        radius: f32,
+    },
+    #[serde(rename_all = "camelCase")]
+    PathCarve {
+        points: Vec<[f32; 2]>,
+        width: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_height: Option<f32>,
+        blend: f32,
+    },
+    Terrace {
+        steps: u32,
+        blend: f32,
+    },
+    Clamp {
+        min: f32,
+        max: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerrainComponent {
+    pub width: u32,
+    pub depth: u32,
+    pub size: [f32; 2],
+    #[serde(default = "default_one")]
+    pub height_scale: f32,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub ops: Vec<TerrainOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VfxEmitterComponent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default = "default_vfx_rate")]
+    pub rate: f32,
+    #[serde(default)]
+    pub burst: u32,
+    #[serde(default = "default_vfx_lifetime")]
+    pub lifetime_s: [f32; 2],
+    #[serde(default = "default_vfx_speed")]
+    pub speed: [f32; 2],
+    #[serde(default = "default_vfx_size")]
+    pub size: [f32; 2],
+    #[serde(default = "default_vfx_gravity")]
+    pub gravity: f32,
+    #[serde(default = "default_vfx_spread_deg")]
+    pub spread_deg: f32,
+    #[serde(default = "default_vfx_color_start")]
+    pub color_start: String,
+    #[serde(default = "default_vfx_color_end")]
+    pub color_end: String,
+    #[serde(default = "default_vfx_max_particles")]
+    pub max_particles: u32,
+    #[serde(rename = "loop", default = "default_true")]
+    pub looped: bool,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(default)]
+    pub seed: u64,
 }
 
 impl Component {
@@ -383,6 +536,10 @@ impl Component {
             Self::Script(_) => "script",
             Self::Audio(_) => "audio",
             Self::Hud(_) => "hud",
+            Self::Animator(_) => "animator",
+            Self::NavAgent(_) => "navAgent",
+            Self::Terrain(_) => "terrain",
+            Self::Vfx(_) => "vfx",
         }
     }
 
@@ -410,6 +567,10 @@ impl Component {
             Self::Script(c) => serde_json::to_value(c),
             Self::Audio(c) => serde_json::to_value(c),
             Self::Hud(c) => serde_json::to_value(c),
+            Self::Animator(c) => serde_json::to_value(c),
+            Self::NavAgent(c) => serde_json::to_value(c),
+            Self::Terrain(c) => serde_json::to_value(c),
+            Self::Vfx(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -433,4 +594,60 @@ fn default_anchor() -> [f32; 2] {
 
 fn default_cell_size() -> [f32; 2] {
     [1.0, 1.0]
+}
+
+fn default_idle_clip() -> String {
+    "idle".to_string()
+}
+
+fn default_blend_s() -> f32 {
+    0.15
+}
+
+fn default_nav_speed() -> f32 {
+    3.5
+}
+
+fn default_nav_radius() -> f32 {
+    0.45
+}
+
+fn default_stop_distance() -> f32 {
+    0.6
+}
+
+fn default_vfx_rate() -> f32 {
+    12.0
+}
+
+fn default_vfx_lifetime() -> [f32; 2] {
+    [0.5, 1.2]
+}
+
+fn default_vfx_speed() -> [f32; 2] {
+    [0.8, 2.2]
+}
+
+fn default_vfx_size() -> [f32; 2] {
+    [0.18, 0.04]
+}
+
+fn default_vfx_gravity() -> f32 {
+    -2.0
+}
+
+fn default_vfx_spread_deg() -> f32 {
+    35.0
+}
+
+fn default_vfx_color_start() -> String {
+    "#fde047".to_string()
+}
+
+fn default_vfx_color_end() -> String {
+    "#f9731600".to_string()
+}
+
+fn default_vfx_max_particles() -> u32 {
+    128
 }

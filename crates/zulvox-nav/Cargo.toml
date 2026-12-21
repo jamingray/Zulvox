@@ -1,0 +1,12 @@
+[package]
+name = "zulvox-nav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Grid/terrain-aware pathfinding and steering agents for Zulvox (M5)."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-terrain.workspace = true
+serde.workspace = true
+thiserror.workspace = true

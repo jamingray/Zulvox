@@ -315,6 +315,41 @@ static RULES: &[RuleMeta] = &[
         remediation: "Inspect the reported script error stack/module, fix the exception or budget overrun, and re-run playtesting.",
         since: "0.4.0",
     },
+    RuleMeta {
+        code: "terrain-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `terrain` component has invalid dimensions, size, heightScale, ops, or color fields.",
+        remediation: "Use positive grid `width`/`depth`, positive finite `size`, valid `ops` parameters (e.g. `radius > 0`, `min <= max`), and valid hex colors.",
+        since: "0.5.0",
+    },
+    RuleMeta {
+        code: "nav-agent-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `navAgent` component has invalid speed, radius, stopDistance, aggroRange, waypoints, or dangling target.",
+        remediation: "Use non-negative finite `speed`/`stopDistance`, positive `radius`, finite waypoints, and point `target` to an existing entity ID.",
+        since: "0.5.0",
+    },
+    RuleMeta {
+        code: "animator-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `animator` component has an empty clip name, invalid playback speed, or negative blend duration.",
+        remediation: "Set a non-empty `clip` name, finite positive `speed`, and finite non-negative `blendS`.",
+        since: "0.5.0",
+    },
+    RuleMeta {
+        code: "vfx-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `vfx` emitter has invalid rate, lifetime, speed, size, spreadDeg, maxParticles, or color values.",
+        remediation: "Use non-negative `rate`, positive ordered ranges (`min <= max`), `maxParticles > 0`, `0 <= spreadDeg <= 180`, and valid hex colors.",
+        since: "0.5.0",
+    },
+    RuleMeta {
+        code: "feel-jump-unreachable",
+        severity: RuleSeverity::Warning,
+        summary: "A platform or step gap appears unreachable given the player controller's jump impulse, gravity, and speed.",
+        remediation: "Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.",
+        since: "0.5.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

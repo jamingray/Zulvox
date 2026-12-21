@@ -1,0 +1,14 @@
+[package]
+name = "zulvox-vfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic particle emitter simulation for Zulvox (M5)."
+
+[dependencies]
+zulvox-contract.workspace = true
+rand_chacha.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

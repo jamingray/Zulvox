@@ -657,6 +657,297 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r#"{"element":"objective","textKey":"hud.objective"}"#,
     },
+    ComponentMeta {
+        name: "animator",
+        space: "3d",
+        summary: "Skeletal animation playback and locomotion blending controller (`zulvox-anim`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "clip",
+                field_type: "string",
+                required: false,
+                default: "\"idle\"",
+                description: "Active animation clip name.",
+            },
+            ComponentFieldMeta {
+                name: "playing",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Whether clip playback advances.",
+            },
+            ComponentFieldMeta {
+                name: "loop",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Loop clip when reaching the end.",
+            },
+            ComponentFieldMeta {
+                name: "speed",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Playback rate multiplier.",
+            },
+            ComponentFieldMeta {
+                name: "blendS",
+                field_type: "number",
+                required: false,
+                default: "0.15",
+                description: "Crossfade duration in seconds.",
+            },
+            ComponentFieldMeta {
+                name: "autoLocomotion",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Auto-switch idle/walk/run/jump clips from velocity.",
+            },
+        ],
+        example_json: r#"{"clip":"idle","playing":true,"loop":true,"speed":1.0,"blendS":0.15,"autoLocomotion":true}"#,
+    },
+    ComponentMeta {
+        name: "navAgent",
+        space: "3d|2d",
+        summary: "Autonomous pathfinding and steering agent (`zulvox-nav`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "mode",
+                field_type: "patrol|chase|flee|wander|idle",
+                required: true,
+                default: "—",
+                description: "Steering behavior mode.",
+            },
+            ComponentFieldMeta {
+                name: "speed",
+                field_type: "number",
+                required: false,
+                default: "3.5",
+                description: "Maximum movement speed (m/s).",
+            },
+            ComponentFieldMeta {
+                name: "radius",
+                field_type: "number",
+                required: false,
+                default: "0.45",
+                description: "Agent navigation clearance radius (m).",
+            },
+            ComponentFieldMeta {
+                name: "target",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Target entity ID for chase/flee modes.",
+            },
+            ComponentFieldMeta {
+                name: "waypoints",
+                field_type: "[number, number, number][]",
+                required: false,
+                default: "[]",
+                description: "Ordered world-space patrol waypoints.",
+            },
+            ComponentFieldMeta {
+                name: "aggroRange",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional detection range for chasing.",
+            },
+            ComponentFieldMeta {
+                name: "stopDistance",
+                field_type: "number",
+                required: false,
+                default: "0.6",
+                description: "Arrival stop distance (m).",
+            },
+            ComponentFieldMeta {
+                name: "loopPatrol",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Wrap patrol waypoints back to start.",
+            },
+        ],
+        example_json: r#"{"mode":"patrol","speed":3.5,"radius":0.45,"waypoints":[[0,0,0],[4,0,0]],"loopPatrol":true}"#,
+    },
+    ComponentMeta {
+        name: "terrain",
+        space: "3d",
+        summary: "Deterministic sculpted heightfield terrain generated from ordered ops (`zulvox-terrain`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "width",
+                field_type: "integer",
+                required: true,
+                default: "—",
+                description: "Heightfield grid sample count along X.",
+            },
+            ComponentFieldMeta {
+                name: "depth",
+                field_type: "integer",
+                required: true,
+                default: "—",
+                description: "Heightfield grid sample count along Z.",
+            },
+            ComponentFieldMeta {
+                name: "size",
+                field_type: "[number, number]",
+                required: true,
+                default: "—",
+                description: "World-space footprint [width, depth] in metres.",
+            },
+            ComponentFieldMeta {
+                name: "heightScale",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Vertical scale multiplier for heights.",
+            },
+            ComponentFieldMeta {
+                name: "seed",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Deterministic seed for procedural ops.",
+            },
+            ComponentFieldMeta {
+                name: "ops",
+                field_type: "TerrainOp[]",
+                required: false,
+                default: "[]",
+                description: "Ordered ops: fbm, raise-lower, flatten, smooth, path-carve, terrace, clamp.",
+            },
+            ComponentFieldMeta {
+                name: "lowColor",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Hex tint for low elevation band.",
+            },
+            ComponentFieldMeta {
+                name: "midColor",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Hex tint for mid elevation band.",
+            },
+            ComponentFieldMeta {
+                name: "highColor",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Hex tint for high elevation band.",
+            },
+        ],
+        example_json: r##"{"width":33,"depth":33,"size":[32,32],"heightScale":4.0,"seed":7,"ops":[{"op":"fbm","octaves":4,"frequency":0.08,"amplitude":1.0,"lacunarity":2.0,"gain":0.5}],"lowColor":"#334155","highColor":"#cbd5e1"}"##,
+    },
+    ComponentMeta {
+        name: "vfx",
+        space: "3d|2d",
+        summary: "Deterministic particle emitter for sparks, smoke, embers, and bursts (`zulvox-vfx`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "preset",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional named preset identifier.",
+            },
+            ComponentFieldMeta {
+                name: "rate",
+                field_type: "number",
+                required: false,
+                default: "12.0",
+                description: "Continuous spawn rate (particles/sec).",
+            },
+            ComponentFieldMeta {
+                name: "burst",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Immediate burst particle count.",
+            },
+            ComponentFieldMeta {
+                name: "lifetimeS",
+                field_type: "[number, number]",
+                required: false,
+                default: "[0.5, 1.2]",
+                description: "Min/max particle lifetime in seconds.",
+            },
+            ComponentFieldMeta {
+                name: "speed",
+                field_type: "[number, number]",
+                required: false,
+                default: "[0.8, 2.2]",
+                description: "Min/max initial speed (m/s).",
+            },
+            ComponentFieldMeta {
+                name: "size",
+                field_type: "[number, number]",
+                required: false,
+                default: "[0.18, 0.04]",
+                description: "Start and end particle size (m).",
+            },
+            ComponentFieldMeta {
+                name: "gravity",
+                field_type: "number",
+                required: false,
+                default: "-2.0",
+                description: "Vertical acceleration (m/s²).",
+            },
+            ComponentFieldMeta {
+                name: "spreadDeg",
+                field_type: "number",
+                required: false,
+                default: "35.0",
+                description: "Cone spread angle in degrees.",
+            },
+            ComponentFieldMeta {
+                name: "colorStart",
+                field_type: "string",
+                required: false,
+                default: "\"#fde047\"",
+                description: "Initial hex/RGBA particle color.",
+            },
+            ComponentFieldMeta {
+                name: "colorEnd",
+                field_type: "string",
+                required: false,
+                default: "\"#f9731600\"",
+                description: "Final hex/RGBA particle color.",
+            },
+            ComponentFieldMeta {
+                name: "maxParticles",
+                field_type: "integer",
+                required: false,
+                default: "128",
+                description: "Maximum live particles for this emitter.",
+            },
+            ComponentFieldMeta {
+                name: "loop",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Loop emitter continuously.",
+            },
+            ComponentFieldMeta {
+                name: "playing",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Whether emitter spawns particles.",
+            },
+            ComponentFieldMeta {
+                name: "seed",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Deterministic ChaCha8 stream seed.",
+            },
+        ],
+        example_json: r##"{"preset":"sparks","rate":12,"burst":0,"lifetimeS":[0.5,1.2],"speed":[0.8,2.2],"size":[0.18,0.04],"gravity":-2.0,"spreadDeg":35.0,"colorStart":"#fde047","colorEnd":"#f9731600","maxParticles":128,"loop":true,"playing":true,"seed":0}"##,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -786,6 +1077,26 @@ typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Ox
     out.push_str("## Automated Playtesting (`critic.play`)\n\n");
     out.push_str(
         "`zulvox-playtest` drives scripted/goal-seeking inputs against headless `zulvox-sim` worlds to catch gameplay defects early and emit `playtest-*` findings (`playtest-no-player`, `playtest-goal-unreachable`, `playtest-softlock-stuck`, `playtest-fell-out`, `playtest-script-error`).\n\n",
+    );
+
+    out.push_str("## Skeletal Animation (`animator` / `zulvox-anim`)\n\n");
+    out.push_str(
+        "Entities may carry an `animator` component (`clip`, `playing`, `loop`, `speed`, `blendS`, `autoLocomotion`). `zulvox-anim` loads glTF/GLB skins and animation clips, evaluates crossfaded skeletal poses, and auto-blends locomotion states.\n\n",
+    );
+
+    out.push_str("## Navigation & Steering (`navAgent` / `zulvox-nav`)\n\n");
+    out.push_str(
+        "Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` builds grid/terrain-aware navigation paths and computes deterministic steering velocities.\n\n",
+    );
+
+    out.push_str("## Procedural Terrain (`terrain` / `zulvox-terrain`)\n\n");
+    out.push_str(
+        "Heightfield worlds are authored declaratively with the `terrain` component (`width`, `depth`, `size`, `heightScale`, `seed`, ordered `ops`: `fbm`, `raise-lower`, `flatten`, `smooth`, `path-carve`, `terrace`, `clamp`, and optional elevation tint colors). `zulvox-terrain` synthesizes deterministic heightmaps and meshes.\n\n",
+    );
+
+    out.push_str("## Particle VFX (`vfx` / `zulvox-vfx`)\n\n");
+    out.push_str(
+        "Particle emitters use the `vfx` component (`preset`, `rate`, `burst`, `lifetimeS`, `speed`, `size`, `gravity`, `spreadDeg`, `colorStart`, `colorEnd`, `maxParticles`, `loop`, `playing`, `seed`). `zulvox-vfx` simulates deterministic ChaCha8-seeded particles outside simulation `StateDigest` hashing.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

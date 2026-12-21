@@ -1,0 +1,12 @@
+[package]
+name = "zulvox-terrain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic heightfield terrain sculpting and mesh synthesis for Zulvox (M5)."
+
+[dependencies]
+zulvox-contract.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+thiserror.workspace = true

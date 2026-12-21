@@ -664,6 +664,11 @@ pub fn validate_scene(
                         );
                     }
                 }
+                // M5 validation rules land in Phase B.
+                Component::Animator(_)
+                | Component::NavAgent(_)
+                | Component::Terrain(_)
+                | Component::Vfx(_) => {}
             }
         }
 

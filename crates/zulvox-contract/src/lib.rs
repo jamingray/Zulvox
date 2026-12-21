@@ -14,11 +14,12 @@ pub mod templates;
 pub mod ui;
 
 pub use components::{
-    AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind, CameraProjection,
-    ColliderComponent, ColliderShape, Component, ControllerComponent, ControllerKind,
-    GoalComponent, HudComponent, LightComponent, LightKind, LockAxes, MeshComponent,
-    RigidBodyComponent, RigidBodyKind, ScriptComponent, SpawnComponent, SpriteComponent,
-    TilemapComponent, TilemapLayer, TriggerComponent, is_builtin_asset,
+    AnimatorComponent, AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind,
+    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
+    ControllerKind, GoalComponent, HudComponent, LightComponent, LightKind, LockAxes,
+    MeshComponent, NavAgentComponent, NavAgentMode, RigidBodyComponent, RigidBodyKind,
+    ScriptComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
+    TilemapComponent, TilemapLayer, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
