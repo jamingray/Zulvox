@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -91,17 +93,23 @@ struct GpuTexture {
     height: u32,
 }
 
-enum MeshHandle {
-    Cached(String),
-    Transient(GpuMesh),
-}
-
 struct DrawItem {
     uniform: DrawUniform,
-    mesh: MeshHandle,
+    mesh_key: String,
     texture_key: String,
     is_alpha_2d: bool,
     sort_key: (i32, i32, String),
+}
+
+pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer DX12 on Windows to avoid third-party Vulkan overlay loader errors and
+        // mailbox swapchain flicker; explicit WGPU_BACKEND env var still overrides this.
+        desc.backends = wgpu::Backends::DX12;
+    }
+    wgpu::Instance::new(desc.with_env())
 }
 
 fn align_up(value: u32, align: u32) -> u32 {
@@ -133,14 +141,16 @@ pub struct WgpuRenderer {
 
 impl WgpuRenderer {
     pub fn new_offscreen(project_root: Option<PathBuf>) -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let req = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
             apply_limit_buckets: false,
-        }))
-        .map_err(|_| RenderError::NoAdapter)?;
+        };
+        let instance = create_wgpu_instance();
+        let adapter = pollster::block_on(instance.request_adapter(&req))
+            .or_else(|_| pollster::block_on(wgpu::Instance::default().request_adapter(&req)))
+            .map_err(|_| RenderError::NoAdapter)?;
         Self::from_adapter(adapter, project_root)
     }
 
@@ -638,7 +648,12 @@ impl WgpuRenderer {
         }
     }
 
-    fn prepare_draws(&mut self, world: &World, alpha: f32) -> (Vec<DrawItem>, Vec<Option<String>>) {
+    fn prepare_draws(
+        &mut self,
+        world: &World,
+        alpha: f32,
+        snap_step: Option<f32>,
+    ) -> (Vec<DrawItem>, Vec<Option<String>>) {
         let mut id_to_entity: Vec<Option<String>> = vec![None];
         let mut items = Vec::new();
 
@@ -646,8 +661,14 @@ impl WgpuRenderer {
             if !ent.alive || !ent.visible {
                 continue;
             }
-            let (pos, rot, scale) =
+            let (mut pos, rot, scale) =
                 interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
+            if let Some(step) = snap_step
+                && (ent.components.contains_key("tilemap") || ent.components.contains_key("sprite"))
+            {
+                pos.x = (pos.x / step).round() * step;
+                pos.y = (pos.y / step).round() * step;
+            }
             let col_comp = match ent.components.get("collider") {
                 Some(Component::Collider(c)) => Some(c),
                 _ => None,
@@ -694,7 +715,7 @@ impl WgpuRenderer {
                         pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
                         entity_id_pad: [pid, 0, 0, 0],
                     },
-                    mesh: MeshHandle::Cached(mesh_key),
+                    mesh_key,
                     texture_key: tex_key,
                     is_alpha_2d: false,
                     sort_key: (0, 0, eid.clone()),
@@ -708,13 +729,30 @@ impl WgpuRenderer {
                     .get(&tm.tileset)
                     .and_then(|decl| self.load_image_texture(&decl.path, true));
                 let dims = tex_info.as_ref().map(|(_, w, h)| (*w, *h));
-                let cpu = build_tilemap_mesh(tm, dims);
-                if !cpu.vertices.is_empty() {
+                let mut hasher = DefaultHasher::new();
+                eid.hash(&mut hasher);
+                dims.hash(&mut hasher);
+                if let Ok(serialized) = serde_json::to_string(tm) {
+                    serialized.hash(&mut hasher);
+                }
+                let mesh_key = format!("tilemap:{eid}:{:016x}", hasher.finish());
+                let cached_ok = if self.meshes.contains_key(&mesh_key) {
+                    true
+                } else {
+                    let cpu = build_tilemap_mesh(tm, dims);
+                    if cpu.vertices.is_empty() {
+                        false
+                    } else {
+                        let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
+                        self.meshes.insert(mesh_key.clone(), gpu_m);
+                        true
+                    }
+                };
+                if cached_ok {
                     let (tex_key, use_tex) = match tex_info {
                         Some((tk, _, _)) => (tk, 1.0),
                         None => ("__white".to_string(), 0.0),
                     };
-                    let gpu_m = self.upload_cpu_mesh(eid, &cpu, Some(tex_key.clone()));
                     let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
                     let pid = ensure_pick_id();
                     items.push(DrawItem {
@@ -725,7 +763,7 @@ impl WgpuRenderer {
                             pbr_flags: [0.0, 1.0, 1.0, use_tex],
                             entity_id_pad: [pid, 0, 0, 0],
                         },
-                        mesh: MeshHandle::Transient(gpu_m),
+                        mesh_key,
                         texture_key: tex_key,
                         is_alpha_2d: false,
                         sort_key: (-10, 0, eid.clone()),
@@ -745,8 +783,26 @@ impl WgpuRenderer {
                     Some((tk, _, _)) => (tk, 1.0),
                     None => ("__white".to_string(), 0.0),
                 };
-                let cpu = build_sprite_quad(sp);
-                let gpu_m = self.upload_cpu_mesh(eid, &cpu, Some(tex_key.clone()));
+                let mesh_key = format!(
+                    "sprite:{:08x}:{:08x}:{:08x}:{:08x}:{}:{}",
+                    sp.size[0].to_bits(),
+                    sp.size[1].to_bits(),
+                    sp.anchor[0].to_bits(),
+                    sp.anchor[1].to_bits(),
+                    sp.flip_x as u8,
+                    sp.flip_y as u8
+                );
+                if !self.meshes.contains_key(&mesh_key) {
+                    let cpu = build_sprite_quad(sp);
+                    let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
+                    self.meshes.insert(mesh_key.clone(), gpu_m);
+                }
+                let mut base_color = sp
+                    .color
+                    .as_deref()
+                    .map(parse_hex_color_linear)
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                base_color[3] *= sp.opacity.clamp(0.0, 1.0);
                 let mut sp_pos = pos;
                 sp_pos.z += (sp.sort_layer as f32) * 0.01 + (sp.order as f32) * 0.001;
                 let model = Mat4::from_scale_rotation_translation(scale, rot, sp_pos);
@@ -755,11 +811,11 @@ impl WgpuRenderer {
                     uniform: DrawUniform {
                         model: model.to_cols_array_2d(),
                         normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
-                        base_color: gpu_m.base_color,
+                        base_color,
                         pbr_flags: [0.0, 1.0, 1.0, use_tex],
                         entity_id_pad: [pid, 0, 0, 0],
                     },
-                    mesh: MeshHandle::Transient(gpu_m),
+                    mesh_key,
                     texture_key: tex_key,
                     is_alpha_2d: true,
                     sort_key: (sp.sort_layer, sp.order, eid.clone()),
@@ -835,10 +891,7 @@ impl WgpuRenderer {
                 pass.set_pipeline(sprite_pipe);
                 on_sprites = true;
             }
-            let gpu_m = match &item.mesh {
-                MeshHandle::Cached(k) => &self.meshes[k],
-                MeshHandle::Transient(m) => m,
-            };
+            let gpu_m = &self.meshes[&item.mesh_key];
             let tex = self
                 .textures
                 .get(&item.texture_key)
@@ -901,10 +954,7 @@ impl WgpuRenderer {
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
         for (idx, item) in items.iter().enumerate() {
-            let gpu_m = match &item.mesh {
-                MeshHandle::Cached(k) => &self.meshes[k],
-                MeshHandle::Transient(m) => m,
-            };
+            let gpu_m = &self.meshes[&item.mesh_key];
             pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
             pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
@@ -928,7 +978,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, _) = self.prepare_draws(world, alpha);
+        let (items, _) = self.prepare_draws(world, alpha, cam.snap_step);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1064,7 +1114,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, _) = self.prepare_draws(world, alpha);
+        let (items, _) = self.prepare_draws(world, alpha, cam.snap_step);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1135,7 +1185,7 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame_ubo));
 
-        let (items, id_to_entity) = self.prepare_draws(world, alpha);
+        let (items, id_to_entity) = self.prepare_draws(world, alpha, cam.snap_step);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();

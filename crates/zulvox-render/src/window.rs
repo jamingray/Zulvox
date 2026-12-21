@@ -184,17 +184,20 @@ impl PlayApp {
         let Some(ref mut gpu) = self.gpu else {
             return;
         };
+        let mut need_reconfigure = false;
         let frame_tex = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated => {
+            wgpu::CurrentSurfaceTexture::Success(t) => t,
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                need_reconfigure = true;
+                t
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 gpu.surface.configure(&gpu.renderer.device, &gpu.config);
                 gpu.recreate_depth();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Lost
             | wgpu::CurrentSurfaceTexture::Validation => return,
         };
         let view = frame_tex
@@ -213,6 +216,10 @@ impl PlayApp {
             );
         }
         gpu.renderer.queue.present(frame_tex);
+        if need_reconfigure {
+            gpu.surface.configure(&gpu.renderer.device, &gpu.config);
+            gpu.recreate_depth();
+        }
         self.total_rendered += 1;
         self.fps_frames += 1;
 
@@ -251,29 +258,50 @@ impl ApplicationHandler for PlayApp {
             }
         };
 
-        let instance = wgpu::Instance::default();
-        let surface = match instance.create_surface(window.clone()) {
-            Ok(s) => s,
+        let instance = crate::renderer::create_wgpu_instance();
+        let (surface, adapter) = match instance.create_surface(window.clone()) {
+            Ok(s) => {
+                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&s),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })) {
+                    Ok(a) => (s, a),
+                    Err(_) => {
+                        let fb_instance = wgpu::Instance::default();
+                        let fb_surface = match fb_instance.create_surface(window.clone()) {
+                            Ok(fs) => fs,
+                            Err(e) => {
+                                self.init_error = Some(RenderError::Surface(e.to_string()));
+                                event_loop.exit();
+                                return;
+                            }
+                        };
+                        match pollster::block_on(fb_instance.request_adapter(
+                            &wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::HighPerformance,
+                                compatible_surface: Some(&fb_surface),
+                                force_fallback_adapter: false,
+                                apply_limit_buckets: false,
+                            },
+                        )) {
+                            Ok(a) => (fb_surface, a),
+                            Err(_) => {
+                                self.init_error = Some(RenderError::NoAdapter);
+                                event_loop.exit();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 self.init_error = Some(RenderError::Surface(e.to_string()));
                 event_loop.exit();
                 return;
             }
         };
-        let adapter =
-            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })) {
-                Ok(a) => a,
-                Err(_) => {
-                    self.init_error = Some(RenderError::NoAdapter);
-                    event_loop.exit();
-                    return;
-                }
-            };
         let renderer = match WgpuRenderer::from_adapter(adapter.clone(), self.project_root.clone())
         {
             Ok(r) => r,
@@ -293,6 +321,12 @@ impl ApplicationHandler for PlayApp {
             .find(|f| f.has_srgb_suffix())
             .unwrap_or(caps.formats[0]);
         let present_mode = pick_present_mode(self.opts.present_mode, &caps);
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            .unwrap_or(caps.alpha_modes[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -300,7 +334,7 @@ impl ApplicationHandler for PlayApp {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };

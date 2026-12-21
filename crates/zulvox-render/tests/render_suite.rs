@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use glam::{Quat, Vec3};
-use zulvox_contract::{TransformDoc, parse_manifest_json, parse_scene_json};
+use zulvox_contract::{Component, TransformDoc, parse_manifest_json, parse_scene_json};
 use zulvox_query::{CameraOverride, InspectRequest, RenderFrameRequest};
-use zulvox_render::{WgpuRenderer, interpolate_transform};
+use zulvox_render::geometry::build_tilemap_mesh;
+use zulvox_render::{WgpuRenderer, interpolate_transform, resolve_camera};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
 use zulvox_sim::{InputCommand, World};
 
@@ -449,4 +450,72 @@ fn gltf_glb_asset_loads_and_renders_with_pbr() {
     assert!(pyr.min_depth_m.is_finite() && pyr.min_depth_m > 0.5);
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tilemap_uvs_are_inset_strictly_inside_atlas_cells() {
+    let tm2d = repo_root().join("benchmarks").join("tilemap-2d");
+    let world = load_world(&tm2d, 1, false);
+    let tm = match world.entities["level_map"].components.get("tilemap") {
+        Some(Component::Tilemap(tm)) => tm,
+        other => panic!("expected tilemap component, got {other:?}"),
+    };
+    let cpu = build_tilemap_mesh(tm, Some((64, 32)));
+    assert!(!cpu.vertices.is_empty());
+    assert_eq!(cpu.vertices.len() % 4, 0);
+
+    for quad in cpu.vertices.as_chunks::<4>().0 {
+        let mid_u = 0.25 * (quad[0].uv[0] + quad[1].uv[0] + quad[2].uv[0] + quad[3].uv[0]);
+        let mid_v = 0.25 * (quad[0].uv[1] + quad[1].uv[1] + quad[2].uv[1] + quad[3].uv[1]);
+        let ac = (mid_u * 4.0).floor() as u32;
+        let ar = (mid_v * 2.0).floor() as u32;
+        let min_u = (ac as f32) / 4.0;
+        let max_u = ((ac + 1) as f32) / 4.0;
+        let min_v = (ar as f32) / 2.0;
+        let max_v = ((ar + 1) as f32) / 2.0;
+        for v in quad {
+            assert!(
+                v.uv[0] > min_u && v.uv[0] < max_u,
+                "u={} not strictly inside ({min_u}, {max_u})",
+                v.uv[0]
+            );
+            assert!(
+                v.uv[1] > min_v && v.uv[1] < max_v,
+                "v={} not strictly inside ({min_v}, {max_v})",
+                v.uv[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn ortho_pixel_snap_keeps_followed_player_locked_with_zero_relative_shake() {
+    let kd2d = repo_root().join("benchmarks").join("key-door-2d");
+    let mut world = load_world(&kd2d, 1, true);
+    world.apply_input(InputCommand {
+        action: "move".to_string(),
+        pressed: None,
+        axis: Some([1.0, 0.0]),
+        frames: Some(20),
+    });
+    world.step_n(12);
+    let player = &world.entities["player"];
+    for i in 0..20 {
+        let alpha = (i as f32) / 19.0;
+        let cam = resolve_camera(&world, 1280, 720, alpha, None);
+        let step = cam
+            .snap_step
+            .expect("ortho pixel_snap camera sets snap_step");
+        let (mut pos, _, _) =
+            interpolate_transform(&player.prev_transform, &player.transform, alpha);
+        pos.x = (pos.x / step).round() * step;
+        pos.y = (pos.y / step).round() * step;
+        let dx = (pos.x - cam.basis.eye[0]).abs();
+        let dy = (pos.y - cam.basis.eye[1]).abs();
+        assert!(
+            dx < 1e-6 && dy < 1e-6,
+            "alpha={alpha}: relative shake dx={dx}, dy={dy} (player={pos:?}, eye={:?})",
+            cam.basis.eye
+        );
+    }
 }

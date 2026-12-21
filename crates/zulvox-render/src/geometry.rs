@@ -504,10 +504,13 @@ pub fn build_tilemap_mesh(tm: &TilemapComponent, tileset_dims: Option<(u32, u32)
     let mut indices = Vec::new();
     let cw = tm.cell_size[0];
     let ch = tm.cell_size[1];
-    let (cols, rows_atlas) = match tileset_dims {
-        Some((w, h)) => ((w / 16).max(1), (h / 16).max(1)),
-        None => (4, 2),
-    };
+    let (tex_w, tex_h) = tileset_dims.unwrap_or((64, 32));
+    let cols = (tex_w / 16).max(1);
+    let rows_atlas = (tex_h / 16).max(1);
+    // Inset tile UVs slightly inside each atlas cell so nearest-neighbor sampling never
+    // rounds onto a neighboring tile's border texel during camera panning or fractional scaling.
+    let eps_u = 0.15 / (tex_w.max(1) as f32);
+    let eps_v = 0.15 / (tex_h.max(1) as f32);
 
     let mut layers: Vec<_> = tm.layers.iter().collect();
     layers.sort_by_key(|l| l.sort_layer);
@@ -529,10 +532,10 @@ pub fn build_tilemap_mesh(tm: &TilemapComponent, tileset_dims: Option<(u32, u32)
                 let x1 = x0 + cw;
                 let ac = tile_id % cols;
                 let ar = (tile_id / cols) % rows_atlas;
-                let u0 = (ac as f32) / (cols as f32);
-                let u1 = ((ac + 1) as f32) / (cols as f32);
-                let v0 = (ar as f32) / (rows_atlas as f32);
-                let v1 = ((ar + 1) as f32) / (rows_atlas as f32);
+                let u0 = (ac as f32) / (cols as f32) + eps_u;
+                let u1 = ((ac + 1) as f32) / (cols as f32) - eps_u;
+                let v0 = (ar as f32) / (rows_atlas as f32) + eps_v;
+                let v1 = ((ar + 1) as f32) / (rows_atlas as f32) - eps_v;
                 let base = verts.len() as u32;
                 let white = [1.0, 1.0, 1.0, 1.0];
                 let n = [0.0, 0.0, 1.0];

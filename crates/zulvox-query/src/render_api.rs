@@ -287,12 +287,8 @@ pub fn resolve_camera_basis(
     let (mut eye, mut target) = match cam.kind {
         CameraKind::Ortho2d => {
             let center = target_pos.unwrap_or([cam_pos[0], cam_pos[1], 0.0]);
-            let mut ex = center[0];
-            let mut ey = center[1];
-            if pixel_snap {
-                ex = (ex * ppu).round() / ppu;
-                ey = (ey * ppu).round() / ppu;
-            }
+            let ex = center[0];
+            let ey = center[1];
             ([ex, ey, cam_pos[2].max(5.0)], [ex, ey, 0.0])
         }
         CameraKind::Follow | CameraKind::ThirdPerson | CameraKind::Orbit => {

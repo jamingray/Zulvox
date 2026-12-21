@@ -13,6 +13,9 @@ pub struct ResolvedCamera {
     pub proj: Mat4,
     pub view_proj: Mat4,
     pub forward: Vec3,
+    /// When pixel-snapping an orthographic 2D camera, the world-space step equal to 1 screen pixel
+    /// so followed sprites, tilemaps, and camera snap in lockstep with zero relative shake.
+    pub snap_step: Option<f32>,
 }
 
 /// Linearly interpolates position/scale and shortest-arc slerps rotation between ticks.
@@ -57,7 +60,17 @@ pub fn resolve_camera(
     alpha: f32,
     override_cam: Option<&CameraOverride>,
 ) -> ResolvedCamera {
-    let basis = resolve_camera_basis(world, alpha, override_cam);
+    let mut basis = resolve_camera_basis(world, alpha, override_cam);
+    let snap_step = if basis.projection == "orthographic" && basis.pixel_snap {
+        let step = (basis.ortho_size / (height.max(1) as f32)).max(1e-6);
+        basis.eye[0] = (basis.eye[0] / step).round() * step;
+        basis.eye[1] = (basis.eye[1] / step).round() * step;
+        basis.target[0] = (basis.target[0] / step).round() * step;
+        basis.target[1] = (basis.target[1] / step).round() * step;
+        Some(step)
+    } else {
+        None
+    };
     let eye = Vec3::from_array(basis.eye);
     let target = Vec3::from_array(basis.target);
     let up = Vec3::from_array(basis.up);
@@ -84,6 +97,7 @@ pub fn resolve_camera(
         proj,
         view_proj: proj * view,
         forward,
+        snap_step,
     }
 }
 
