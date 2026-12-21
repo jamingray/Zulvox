@@ -203,3 +203,309 @@ fn m5_components_roundtrip_and_rules_registered() {
         assert!(list_components().iter().any(|c| c.name == name));
     }
 }
+
+#[test]
+fn m7_mesh_shader_and_entity_prefab_backwards_compat_roundtrip() {
+    use zulvox_contract::Component;
+
+    // Legacy scene JSON without shader / shaderParams / prefab must deserialize cleanly.
+    let legacy = r##"{
+        "schemaVersion": 1,
+        "meta": { "name": "Legacy", "space": "3d" },
+        "entities": [{
+            "id": "cube",
+            "name": "Cube",
+            "components": {
+                "mesh": { "asset": "builtin:box", "color": "#ffffff" }
+            }
+        }]
+    }"##;
+    let doc = parse_scene_json(legacy).expect("legacy scene parses");
+    assert_eq!(doc.entities[0].prefab, None);
+    let serialized = doc.to_canonical_json().expect("serialize legacy");
+    assert!(!serialized.contains("\"shader\""));
+    assert!(!serialized.contains("\"shaderParams\""));
+    assert!(!serialized.contains("\"prefab\""));
+
+    // New fields roundtrip accurately.
+    let modern = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Modern", "space": "3d" },
+        "entities": [{
+            "id": "orb",
+            "name": "Orb",
+            "prefab": "prefabs/orb.prefab.json",
+            "components": {
+                "mesh": {
+                    "asset": "builtin:sphere",
+                    "shader": "shaders/crystal.wgsl",
+                    "shaderParams": {
+                        "p0": [0.2, 0.8, 1.0, 1.0],
+                        "glow": [2.0, 0.0, 0.0, 0.0]
+                    }
+                }
+            }
+        }]
+    }"#;
+    let doc = parse_scene_json(modern).expect("modern scene parses");
+    assert_eq!(
+        doc.entities[0].prefab.as_deref(),
+        Some("prefabs/orb.prefab.json")
+    );
+    match doc.entities[0].components.get("mesh").unwrap() {
+        Component::Mesh(m) => {
+            assert_eq!(m.shader.as_deref(), Some("shaders/crystal.wgsl"));
+            assert_eq!(m.shader_params.len(), 2);
+            assert_eq!(m.shader_params["p0"], [0.2, 0.8, 1.0, 1.0]);
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    let rt = parse_scene_json(&doc.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, doc);
+}
+
+#[test]
+fn m7_shader_packing_composition_and_templates() {
+    use std::collections::BTreeMap;
+    use zulvox_contract::{
+        compose_custom_pbr_wgsl, list_shader_templates, pack_shader_params,
+        render_shader_wgsl_docs, shader_template_source,
+    };
+
+    let mut params = BTreeMap::new();
+    params.insert("p2".to_string(), [2.0, 2.0, 2.0, 2.0]);
+    params.insert("p0".to_string(), [0.0, 0.0, 0.0, 1.0]);
+    params.insert("zeta".to_string(), [9.0, 9.0, 9.0, 9.0]);
+    params.insert("alpha".to_string(), [1.0, 1.0, 1.0, 1.0]);
+    params.insert("mid".to_string(), [5.0, 5.0, 5.0, 5.0]);
+    let packed = pack_shader_params(&params);
+    assert_eq!(packed[0], [0.0, 0.0, 0.0, 1.0]); // explicit p0
+    assert_eq!(packed[1], [1.0, 1.0, 1.0, 1.0]); // sorted extra "alpha"
+    assert_eq!(packed[2], [2.0, 2.0, 2.0, 2.0]); // explicit p2
+    assert_eq!(packed[3], [5.0, 5.0, 5.0, 5.0]); // sorted extra "mid" ("zeta" overflows)
+
+    let forbidden = [
+        "@compute",
+        "@vertex",
+        "@fragment",
+        "@group",
+        "@binding",
+        "var<storage",
+        "var<uniform",
+        "var<workgroup",
+        "texture_storage_",
+        "atomic<",
+        "loop {",
+    ];
+    let templates = list_shader_templates();
+    assert_eq!(templates.len(), 4);
+    for meta in templates {
+        let src = shader_template_source(meta.name).expect("template source exists");
+        assert!(src.contains("fn shade_surface(in: SurfaceInput) -> vec4<f32>"));
+        for bad in forbidden {
+            assert!(
+                !src.contains(bad),
+                "template '{}' contains forbidden token '{bad}'",
+                meta.name
+            );
+        }
+        let composed = compose_custom_pbr_wgsl(src);
+        assert!(composed.contains("time_params: vec4<f32>"));
+        assert!(composed.contains("custom_params: array<vec4<f32>, 4>"));
+        assert!(composed.contains("aces_tonemap"));
+    }
+
+    let docs = render_shader_wgsl_docs();
+    assert!(docs.contains("SurfaceInput"));
+    assert!(docs.contains("crystal_pulse"));
+}
+
+#[test]
+fn m7_prefab_instantiation_transforms_remaps_and_overrides() {
+    use std::collections::BTreeMap;
+    use zulvox_contract::{Component, instantiate_prefab, parse_prefab_json};
+
+    let raw = r##"{
+        "schemaVersion": 1,
+        "id": "turret",
+        "name": "Turret Prefab",
+        "entities": [
+            {
+                "id": "base",
+                "name": "Base",
+                "transform": { "position": [0, 0, 0] },
+                "components": {
+                    "mesh": { "asset": "builtin:cylinder", "color": "#444444" }
+                }
+            },
+            {
+                "id": "sensor",
+                "name": "Sensor",
+                "parent": "base",
+                "transform": { "position": [2, 1, 0] },
+                "components": {
+                    "mesh": { "asset": "builtin:box", "color": "#00ff00" },
+                    "navAgent": { "mode": "chase", "target": "base" },
+                    "camera": { "kind": "follow", "target": "base" }
+                }
+            }
+        ]
+    }"##;
+    let prefab = parse_prefab_json(raw).expect("valid prefab");
+
+    // 90 deg rotation around +Y maps +X to -Z.
+    let half = std::f32::consts::FRAC_PI_4;
+    let rot_y_90 = [0.0, half.sin(), 0.0, half.cos()];
+    let mut overrides = BTreeMap::new();
+    overrides.insert("name".to_string(), json!("Custom Turret"));
+    overrides.insert("color".to_string(), json!("#ff0000"));
+    overrides.insert(
+        "sensor.mesh".to_string(),
+        json!({ "color": "#0088ff", "castShadow": false }),
+    );
+    overrides.insert(
+        "sensor.navAgent".to_string(),
+        json!({ "speed": 99.0, "unknownField": true }),
+    );
+
+    let inst = instantiate_prefab(
+        &prefab,
+        "turret_01",
+        [10.0, 2.0, 5.0],
+        Some(rot_y_90),
+        Some([2.0, 3.0, 1.0]),
+        Some(&overrides),
+        Some("prefabs/turret.prefab.json"),
+    );
+
+    assert_eq!(inst.entities.len(), 2);
+    let root = &inst.entities[0];
+    let child = &inst.entities[1];
+
+    assert_eq!(root.id, "turret_01");
+    assert_eq!(root.name, "Custom Turret");
+    assert_eq!(root.prefab.as_deref(), Some("prefabs/turret.prefab.json"));
+    assert_eq!(root.transform.position, [10.0, 2.0, 5.0]);
+    assert_eq!(root.transform.scale, [2.0, 3.0, 1.0]);
+    match root.components.get("mesh").unwrap() {
+        Component::Mesh(m) => assert_eq!(m.color.as_deref(), Some("#ff0000")),
+        other => panic!("unexpected component: {other:?}"),
+    }
+
+    assert_eq!(child.id, "turret_01__sensor");
+    assert_eq!(child.parent.as_deref(), Some("turret_01"));
+    assert_eq!(child.prefab.as_deref(), Some("prefabs/turret.prefab.json"));
+    // Local offset [2, 1, 0] scaled by [2, 3, 1] -> [4, 3, 0], rotated +90 deg Y -> [0, 3, -4], translated -> [10, 5, 1].
+    assert!((child.transform.position[0] - 10.0).abs() < 1e-4);
+    assert!((child.transform.position[1] - 5.0).abs() < 1e-4);
+    assert!((child.transform.position[2] - 1.0).abs() < 1e-4);
+    match child.components.get("mesh").unwrap() {
+        Component::Mesh(m) => {
+            assert_eq!(m.color.as_deref(), Some("#0088ff"));
+            assert!(!m.cast_shadow);
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    match child.components.get("navAgent").unwrap() {
+        Component::NavAgent(n) => {
+            assert_eq!(n.target.as_deref(), Some("turret_01"));
+            // Invalid override with unknown field fell back safely.
+            assert_eq!(n.speed, 3.5);
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    match child.components.get("camera").unwrap() {
+        Component::Camera(c) => assert_eq!(c.target.as_deref(), Some("turret_01")),
+        other => panic!("unexpected component: {other:?}"),
+    }
+}
+
+#[test]
+fn m7_persistence_checksum_settings_strings_and_rules() {
+    use std::collections::BTreeMap;
+    use zulvox_contract::{
+        PresentMode, RuleSeverity, SCHEMA_VERSION, SaveSlotDocument, SettingsDocument,
+        StringsCatalog, find_rule, resolve_string,
+    };
+
+    let mut data = BTreeMap::new();
+    data.insert("score".to_string(), json!(42));
+    let mut save = SaveSlotDocument {
+        schema_version: SCHEMA_VERSION,
+        slot: "slot_1".to_string(),
+        scene: "scenes/main.scene.json".to_string(),
+        tick: 120,
+        seed: 7,
+        timestamp_unix_s: 1_700_000_000,
+        goals_reached: vec!["finish".to_string()],
+        player_position: Some([1.0, 2.0, 3.0]),
+        data,
+        state_digest: Some("abc123".to_string()),
+        checksum: String::new(),
+    };
+    assert!(!save.verify_checksum());
+    save.checksum = save.compute_checksum();
+    assert_eq!(save.checksum.len(), 64);
+    assert!(save.verify_checksum());
+
+    save.tick += 1;
+    assert!(!save.verify_checksum());
+
+    let settings = SettingsDocument::default();
+    assert_eq!(settings.audio_master, 1.0);
+    assert!(!settings.audio_muted);
+    assert_eq!(settings.present_mode, PresentMode::Mailbox);
+    assert_eq!(settings.fps_cap, None);
+    assert_eq!(settings.width, 1280);
+    assert_eq!(settings.height, 720);
+    assert_eq!(settings.locale, "en");
+
+    let mut fr_entries = BTreeMap::new();
+    fr_entries.insert("hud.play".to_string(), "Jouer".to_string());
+    let fr = StringsCatalog {
+        schema_version: SCHEMA_VERSION,
+        locale: "fr".to_string(),
+        entries: fr_entries,
+    };
+    let mut en_entries = BTreeMap::new();
+    en_entries.insert("hud.play".to_string(), "Play".to_string());
+    en_entries.insert("hud.quit".to_string(), "Quit".to_string());
+    let en = StringsCatalog {
+        schema_version: SCHEMA_VERSION,
+        locale: "en".to_string(),
+        entries: en_entries,
+    };
+    let mut scene_strings = BTreeMap::new();
+    scene_strings.insert("hud.quit".to_string(), "Scene Quit".to_string());
+    scene_strings.insert("hud.scene".to_string(), "Scene Only".to_string());
+
+    assert_eq!(
+        resolve_string("hud.play", Some(&fr), Some(&en), &scene_strings),
+        "Jouer"
+    );
+    assert_eq!(
+        resolve_string("hud.quit", Some(&fr), Some(&en), &scene_strings),
+        "Quit"
+    );
+    assert_eq!(
+        resolve_string("hud.scene", Some(&fr), Some(&en), &scene_strings),
+        "Scene Only"
+    );
+    assert_eq!(
+        resolve_string("hud.missing", Some(&fr), Some(&en), &scene_strings),
+        "hud.missing"
+    );
+
+    let expected_rules = [
+        ("shader-invalid", RuleSeverity::Error),
+        ("shader-sandbox-violation", RuleSeverity::Error),
+        ("prefab-missing", RuleSeverity::Error),
+        ("prefab-cycle", RuleSeverity::Error),
+        ("strings-missing-locale-key", RuleSeverity::Warning),
+    ];
+    for (code, sev) in expected_rules {
+        let meta = find_rule(code).expect(code);
+        assert_eq!(meta.since, "0.7.0");
+        assert_eq!(meta.severity, sev);
+    }
+}

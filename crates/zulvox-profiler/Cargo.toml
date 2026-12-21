@@ -1,0 +1,11 @@
+[package]
+name = "zulvox-profiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-GPU deterministic tick flight recorder and performance profiler for Zulvox."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

@@ -163,6 +163,8 @@ fn generate_room_3d(
                 color: Some("#4cc9f0".to_string()),
                 cast_shadow: true,
                 receive_shadow: true,
+                shader: None,
+                shader_params: std::collections::BTreeMap::new(),
             }))
             .with_component(Component::Collider(ColliderComponent {
                 shape: ColliderShape::Capsule,
@@ -245,6 +247,8 @@ fn generate_room_3d(
                     color: Some("#52b788".to_string()),
                     cast_shadow: false,
                     receive_shadow: true,
+                    shader: None,
+                    shader_params: std::collections::BTreeMap::new(),
                 }))
                 .with_component(Component::Collider(ColliderComponent {
                     shape: ColliderShape::Cylinder,
@@ -480,6 +484,8 @@ fn static_box_3d(
             color: Some(color.to_string()),
             cast_shadow: tag != "ground",
             receive_shadow: true,
+            shader: None,
+            shader_params: std::collections::BTreeMap::new(),
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,

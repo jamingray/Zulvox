@@ -297,6 +297,8 @@ fn floor_3d() -> EntityDoc {
             color: Some("#2b3a4a".to_string()),
             cast_shadow: false,
             receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -332,6 +334,8 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             color: Some("#4cc9f0".to_string()),
             cast_shadow: true,
             receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule,
@@ -366,6 +370,8 @@ fn crate_3d(id: &str, pos: [f32; 3]) -> EntityDoc {
             color: Some("#f4a261".to_string()),
             cast_shadow: true,
             receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -398,6 +404,8 @@ fn goal_3d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             color: Some("#52b788".to_string()),
             cast_shadow: false,
             receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Cylinder,

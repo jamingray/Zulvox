@@ -8,8 +8,11 @@ pub mod components;
 pub mod explain;
 pub mod manifest;
 pub mod patch;
+pub mod persistence;
+pub mod prefab;
 pub mod rules;
 pub mod scene;
+pub mod shader;
 pub mod templates;
 pub mod ui;
 
@@ -31,10 +34,18 @@ pub use manifest::{
     ProjectRenderConfig, ProjectWindowConfig, default_input_map_2d, default_input_map_3d,
 };
 pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
+pub use persistence::{
+    SaveSlotDocument, SettingsDocument, StringsAuditReport, StringsCatalog, resolve_string,
+};
+pub use prefab::{InstantiatedPrefab, PrefabDocument, instantiate_prefab, parse_prefab_json};
 pub use rules::{RuleMeta, RuleSeverity, all_rules, find_rule};
 pub use scene::{
     AssetDecl, AssetKind, Bounds3, EntityDoc, EnvironmentConfig, FogConfig, SceneBudgets,
     SceneDocument, SceneMeta, SceneSpace, TransformDoc, parse_manifest_json, parse_scene_json,
+};
+pub use shader::{
+    SURFACE_INPUT_WGSL, ShaderTemplateMeta, compose_custom_pbr_wgsl, list_shader_templates,
+    pack_shader_params, render_shader_wgsl_docs, shader_template_source,
 };
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
 pub use ui::{UiDocument, UiNode, UiNodeKind, UiStyle};

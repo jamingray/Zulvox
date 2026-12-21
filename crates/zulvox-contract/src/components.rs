@@ -76,6 +76,10 @@ pub struct MeshComponent {
     pub cast_shadow: bool,
     #[serde(default = "default_true")]
     pub receive_shadow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_params: BTreeMap<String, [f32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

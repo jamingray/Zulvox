@@ -235,10 +235,22 @@ fn read_revision_record(project_root: &Path, rev_id: &str) -> Option<RevisionRec
     serde_json::from_str(&raw).ok()
 }
 
+fn clean_zero_f32(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-4 {
+        0.0
+    } else {
+        v
+    }
+}
+
 fn quat_to_euler_deg(q: [f32; 4]) -> [f32; 3] {
     let quat = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
     let (y, x, z) = quat.to_euler(EulerRot::YXZ);
-    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+    [
+        clean_zero_f32(x.to_degrees()),
+        clean_zero_f32(y.to_degrees()),
+        clean_zero_f32(z.to_degrees()),
+    ]
 }
 
 fn euler_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
@@ -697,6 +709,8 @@ impl EditorApp {
             color: Some("#38bdf8".to_string()),
             cast_shadow: true,
             receive_shadow: true,
+            shader: None,
+            shader_params: std::collections::BTreeMap::new(),
         }));
         let summary = format!("Added prop '{id}'");
         let res = if let (Some(rt), Some(client)) =
@@ -1978,6 +1992,9 @@ fn vec3_grid_row(ui: &mut Ui, label: &str, vals: &mut [f32; 3], speed: f64) -> b
                     .strong()
                     .size(10.0),
             );
+            if vals[i] == 0.0 {
+                vals[i] = 0.0;
+            }
             let resp = ui.add_sized(
                 Vec2::new(44.0, 19.0),
                 egui::DragValue::new(&mut vals[i])
@@ -2006,10 +2023,17 @@ fn finding_row(ui: &mut Ui, code: &str, severity: RuleSeverity, msg: &str) {
 
 fn render_component_summary(ui: &mut Ui, comp: &Component) {
     let lines: Vec<String> = match comp {
-        Component::Mesh(m) => vec![
-            format!("asset: {}", m.asset),
-            format!("shadow cast/recv: {}/{}", m.cast_shadow, m.receive_shadow),
-        ],
+        Component::Mesh(m) => {
+            let mut lines = vec![format!("asset: {}", m.asset)];
+            if let Some(ref s) = m.shader {
+                lines.push(format!("shader: {s}"));
+            }
+            lines.push(format!(
+                "shadow cast/recv: {}/{}",
+                m.cast_shadow, m.receive_shadow
+            ));
+            lines
+        }
         Component::Sprite(s) => vec![
             format!(
                 "size: [{:.2}, {:.2}]  layer: {}",
@@ -2229,6 +2253,42 @@ impl Drop for EditorApp {
                 handle.shutdown();
                 rt.block_on(handle.wait());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quat_to_euler_deg_eliminates_negative_zero() {
+        let id = quat_to_euler_deg([0.0, 0.0, 0.0, 1.0]);
+        for v in id {
+            assert_eq!(v, 0.0);
+            assert!(!v.is_sign_negative(), "expected +0.0, got {v:?}");
+        }
+
+        let id_neg = quat_to_euler_deg([-0.0, -0.0, -0.0, 1.0]);
+        for v in id_neg {
+            assert_eq!(v, 0.0);
+            assert!(!v.is_sign_negative(), "expected +0.0, got {v:?}");
+        }
+
+        for deg in [0.0_f32, 45.0, 90.0, -90.0, 180.0, -135.0] {
+            let half = deg.to_radians() * 0.5;
+            let q = [0.0, half.sin(), 0.0, half.cos()];
+            let euler = quat_to_euler_deg(q);
+            assert_eq!(euler[0], 0.0);
+            assert!(
+                !euler[0].is_sign_negative(),
+                "yaw={deg}: x was negative zero"
+            );
+            assert_eq!(euler[2], 0.0);
+            assert!(
+                !euler[2].is_sign_negative(),
+                "yaw={deg}: z was negative zero"
+            );
         }
     }
 }

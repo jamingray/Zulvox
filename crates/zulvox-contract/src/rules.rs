@@ -350,6 +350,41 @@ static RULES: &[RuleMeta] = &[
         remediation: "Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.",
         since: "0.5.0",
     },
+    RuleMeta {
+        code: "shader-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A custom WGSL surface shader failed to load or validate against `naga` (`wgsl-in`) and `SurfaceInput`.",
+        remediation: "Fix WGSL syntax/type errors and ensure `fn shade_surface(in: SurfaceInput) -> vec4<f32>` is defined (see `zulvox://docs/shader-wgsl`).",
+        since: "0.7.0",
+    },
+    RuleMeta {
+        code: "shader-sandbox-violation",
+        severity: RuleSeverity::Error,
+        summary: "A custom WGSL surface shader uses a forbidden directive, binding, storage/atomic qualifier, or raw unbounded loop.",
+        remediation: "Remove `@compute`/`@vertex`/`@fragment`, `@group`/`@binding`, `var<storage|uniform|workgroup>`, `texture_storage_`, `atomic<`, and raw `loop {` blocks.",
+        since: "0.7.0",
+    },
+    RuleMeta {
+        code: "prefab-missing",
+        severity: RuleSeverity::Error,
+        summary: "An entity or prefab declaration references a `*.prefab.json` file that does not exist inside the project.",
+        remediation: "Create the missing prefab file at the declared relative path or update the reference.",
+        since: "0.7.0",
+    },
+    RuleMeta {
+        code: "prefab-cycle",
+        severity: RuleSeverity::Error,
+        summary: "A prefab definition recursively references itself directly or indirectly.",
+        remediation: "Break the circular prefab reference so instantiation forms a finite tree.",
+        since: "0.7.0",
+    },
+    RuleMeta {
+        code: "strings-missing-locale-key",
+        severity: RuleSeverity::Warning,
+        summary: "A localization catalog is missing one or more keys present in the base locale.",
+        remediation: "Add the missing translated entries to the locale's `strings.<locale>.json` catalog so UI falls back cleanly without missing text.",
+        since: "0.7.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

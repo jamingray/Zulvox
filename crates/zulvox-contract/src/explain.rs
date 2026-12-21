@@ -147,6 +147,20 @@ static COMPONENTS: &[ComponentMeta] = &[
                 default: "true",
                 description: "Receives shadows.",
             },
+            ComponentFieldMeta {
+                name: "shader",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional project-relative custom WGSL surface shader path.",
+            },
+            ComponentFieldMeta {
+                name: "shaderParams",
+                field_type: "Record<string, [number, number, number, number]>",
+                required: false,
+                default: "{}",
+                description: "Optional custom vec4 shader parameters packed into p0..p3.",
+            },
         ],
         example_json: r##"{"asset":"builtin:box","color":"#4ea8de","castShadow":true,"receiveShadow":true}"##,
     },
@@ -1113,6 +1127,26 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
     out.push_str("## Supervisor Editor (`zulvox-editor`)\n\n");
     out.push_str(
         "`zulvox-editor` is a native `winit` + `wgpu` + `egui` desktop shell sharing `WgpuRenderer` directly with the engine viewport. It lets humans orbit and inspect the live scene with camera overrides, edit entities/components via the Shared Workspace Service, review critic diagnostics, and supervise AI-driven changes in real time.\n\n",
+    );
+
+    out.push_str("## Custom WGSL Surface Shaders (`shader` / `shaderParams`)\n\n");
+    out.push_str(
+        "3D meshes accept optional `shader` (`.wgsl` path defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`) and `shaderParams` (up to 4 `vec4<f32>` slots mapped via `p0`..`p3` then sorted keys). User shaders are sandboxed and validated offline with `naga` (`wgsl-in`). See `zulvox://docs/shader-wgsl` and built-in templates `crystal_pulse`, `hologram_scan`, `lava_flow`, and `toon_rim`.\n\n",
+    );
+
+    out.push_str("## Prefabs (`*.prefab.json`)\n\n");
+    out.push_str(
+        "Reusable entity subtrees are stored as `PrefabDocument` JSON (`schemaVersion`, `id`, `name`, `description`, `assets`, `entities`). Instantiation prefixes child IDs (`<prefix>__<localId>`), rotates/scales child offsets around the root pivot, remaps `parent`/`camera.target`/`navAgent.target`, records `entity.prefab` provenance, and applies component/shorthand overrides.\n\n",
+    );
+
+    out.push_str("## Persistence, Settings & Localization\n\n");
+    out.push_str(
+        "`SaveSlotDocument` stores deterministic save state (`slot`, `scene`, `tick`, `seed`, `goalsReached`, `playerPosition`, `data`, `stateDigest`) protected by a canonical SHA-256 `checksum`. `SettingsDocument` persists audio, `presentMode`, `fpsCap`, window size, and `locale`. `StringsCatalog` resolves UI text with fallback `active locale -> en -> scene.meta.strings -> key`, audited via `StringsAuditReport`.\n\n",
+    );
+
+    out.push_str("## Flight Recorder Profiler (`zulvox-profiler`)\n\n");
+    out.push_str(
+        "`zulvox-profiler` is a zero-GPU ring-buffer tick profiler (`DEFAULT_RING_CAPACITY = 600`) capturing per-tick `TickSample` timings, computing `ProfileSummary`, diagnosing root causes via `ProfileWhyReport`, and comparing baseline vs. current runs via `diff_profiles`.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

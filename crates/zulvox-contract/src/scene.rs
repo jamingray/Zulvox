@@ -238,6 +238,8 @@ pub struct EntityDoc {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<String>,
     #[serde(default)]
     pub transform: TransformDoc,
     #[serde(default)]
@@ -252,6 +254,7 @@ impl EntityDoc {
             parent: None,
             tags: Vec::new(),
             layer: None,
+            prefab: None,
             transform: TransformDoc::default(),
             components: ComponentMap::new(),
         }

@@ -19,11 +19,12 @@ members = [
     "crates/zulvox-anim",
     "crates/zulvox-nav",
     "crates/zulvox-vfx",
+    "crates/zulvox-profiler",
     "crates/zulvox-editor",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -44,6 +45,8 @@ zulvox-terrain = { path = "crates/zulvox-terrain" }
 zulvox-anim = { path = "crates/zulvox-anim" }
 zulvox-nav = { path = "crates/zulvox-nav" }
 zulvox-vfx = { path = "crates/zulvox-vfx" }
+zulvox-profiler = { path = "crates/zulvox-profiler" }
+naga = { version = "31.0", features = ["wgsl-in"] }
 taffy = "0.17"
 cpal = "0.18"
 wgpu = "31.0"
