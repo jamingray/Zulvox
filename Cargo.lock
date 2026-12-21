@@ -1026,6 +1026,7 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
+ "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -1040,6 +1041,12 @@ dependencies = [
  "unicode-segmentation",
  "vello_cpu",
 ]
+
+[[package]]
+name = "epaint_default_fonts"
+version = "0.38.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce0a6abdf4287d0cf22a9f1e0e7397e1a8cf7ac7210c5161e82db904e7fdafe4"
 
 [[package]]
 name = "equivalent"
@@ -6013,11 +6020,29 @@ dependencies = [
 name = "zulvox-editor"
 version = "0.6.0"
 dependencies = [
+ "bytemuck",
+ "clap",
  "egui",
  "egui-winit",
+ "glam 0.33.12",
+ "image",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "wgpu",
  "winit",
+ "zulvox-contract",
+ "zulvox-critic",
+ "zulvox-playtest",
+ "zulvox-query",
  "zulvox-render",
+ "zulvox-script",
+ "zulvox-sim",
+ "zulvox-workspace",
 ]
 
 [[package]]
@@ -6167,6 +6192,7 @@ dependencies = [
  "zulvox-terrain",
  "zulvox-ui",
  "zulvox-vfx",
+ "zulvox-workspace",
 ]
 
 [[package]]
@@ -6220,6 +6246,10 @@ dependencies = [
 name = "zulvox-ui"
 version = "0.6.0"
 dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
  "serde",
  "taffy",
  "thiserror 2.0.21",
@@ -6243,11 +6273,15 @@ dependencies = [
 name = "zulvox-workspace"
 version = "0.6.0"
 dependencies = [
+ "axum",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "uuid",
  "zulvox-contract",
  "zulvox-critic",

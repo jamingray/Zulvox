@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.5.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.6.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -76,6 +76,18 @@ Heightfield worlds are authored declaratively with the `terrain` component (`wid
 ## Particle VFX (`vfx` / `zulvox-vfx`)
 
 Particle emitters use the `vfx` component (`preset`, `rate`, `burst`, `lifetimeS`, `speed`, `size`, `gravity`, `spreadDeg`, `colorStart`, `colorEnd`, `maxParticles`, `loop`, `playing`, `seed`). `zulvox-vfx` simulates deterministic ChaCha8-seeded particles outside simulation `StateDigest` hashing.
+
+## `@zulvox/ui` TSX/CSS Compilation
+
+In addition to raw `SceneDocument.ui` JSON, Zulvox compiles declarative **`@zulvox/ui` TSX + CSS** views down to canonical `UiDocument` trees (`taffy` flexbox layout, `ui-*` critic checks, and GPU `UiPass` rendering). Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and menus remain deterministic, inspectable, and hot-reloadable.
+
+## Shared Workspace Service & Live Presence
+
+The Shared Workspace Service daemon coordinates multiple clients (CLI, MCP agents, and human editors) over a single authoritative project workspace with transaction locks, revision broadcasts, undo/redo history, and live presence (active actors, selected entities, and viewport cameras) so concurrent edits never silently clobber each other.
+
+## Supervisor Editor (`zulvox-editor`)
+
+`zulvox-editor` is a native `winit` + `wgpu` + `egui` desktop shell sharing `WgpuRenderer` directly with the engine viewport. It lets humans orbit and inspect the live scene with camera overrides, edit entities/components via the Shared Workspace Service, review critic diagnostics, and supervise AI-driven changes in real time.
 
 ## Scene Components
 

@@ -18,7 +18,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let server = ZulvoxMcpServer::new().serve(stdio()).await?;
+    let handler = ZulvoxMcpServer::new();
+    let server = handler.clone().serve(stdio()).await?;
     server.waiting().await?;
+    handler.leave_service().await;
     Ok(())
 }

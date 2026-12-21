@@ -4,9 +4,13 @@
 //! append-only JSONL activity journal, one-click `revert` (as a new revision),
 //! and persistent cross-session agent `notes`.
 
+pub mod client;
+pub mod service;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,10 +18,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zulvox_contract::{
-    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, UiDocument,
-    apply_scene_patch, generate_template, parse_manifest_json, parse_scene_json,
+    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, TransformDoc,
+    UiDocument, apply_scene_patch, generate_template, parse_manifest_json, parse_scene_json,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
+
+pub use client::{
+    ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
+    PresenceLeaveResponse, PresenceResponse, RevertResponse, SceneResponse, WorkspaceServiceClient,
+};
+pub use service::{
+    PRESENCE_TTL_S, PresenceEntry, PresenceHeartbeatRequest, PresenceKind, PresenceLeaveRequest,
+    SERVICE_DISCOVERY_FILE, ServiceDiscovery, WorkspaceEvent, WorkspaceServiceHandle,
+    discovery_path, start_workspace_service,
+};
 
 const META_DIR: &str = ".zulvox";
 const HEAD_FILE: &str = "head.json";
@@ -51,6 +65,12 @@ pub enum WorkspaceError {
     UnknownTemplate(String),
     #[error("scene patch failed validation")]
     ValidationRefused(ValidationReport),
+    #[error("refusing to bind non-loopback address {0}; workspace service is loopback-only")]
+    NonLoopbackBind(IpAddr),
+    #[error("workspace service error: {0}")]
+    Service(String),
+    #[error("HTTP client error: {0}")]
+    Http(#[from] reqwest::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,23 +709,76 @@ impl Workspace {
         self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
     }
 
+    pub fn set_entity_transform(
+        &mut self,
+        scene_rel: Option<&str>,
+        id: &str,
+        transform: TransformDoc,
+        actor: &str,
+        summary: &str,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        let idx = doc
+            .entities
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| WorkspaceError::EntityMissing(id.to_string()))?;
+        let ops = serde_json::json!([
+            {
+                "op": "replace",
+                "path": format!("/entities/{idx}/transform"),
+                "value": transform
+            }
+        ]);
+        self.apply_scene_patch(actor, Some(&rel), &ops, summary, false)
+    }
+
+    pub fn read_revision(&self, revision_id: &str) -> Result<RevisionRecord, WorkspaceError> {
+        if revision_id.is_empty()
+            || revision_id.contains('/')
+            || revision_id.contains('\\')
+            || revision_id.contains("..")
+        {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "invalid revision id: {revision_id}"
+            )));
+        }
+        let rec_path = self
+            .meta_dir()
+            .join(REVISIONS_DIR)
+            .join(revision_id)
+            .join("revision.json");
+        if !rec_path.is_file() {
+            return Err(WorkspaceError::RevisionMissing(revision_id.to_string()));
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(&rec_path)?)?)
+    }
+
+    /// Reads journal entries newest-first up to `limit` and loads their corresponding `RevisionRecord`s.
+    pub fn read_activity_records(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RevisionRecord>, WorkspaceError> {
+        let entries = self.activity(limit, None)?;
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match self.read_revision(&entry.revision_id) {
+                Ok(rec) => records.push(rec),
+                Err(WorkspaceError::RevisionMissing(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(records)
+    }
+
     /// Reverts a previous revision by applying its stored inverse patches as a NEW revert revision.
     pub fn revert(
         &mut self,
         actor: &str,
         target_revision_id: &str,
     ) -> Result<String, WorkspaceError> {
-        let rec_path = self
-            .meta_dir()
-            .join(REVISIONS_DIR)
-            .join(target_revision_id)
-            .join("revision.json");
-        if !rec_path.is_file() {
-            return Err(WorkspaceError::RevisionMissing(
-                target_revision_id.to_string(),
-            ));
-        }
-        let rec: RevisionRecord = serde_json::from_str(&fs::read_to_string(&rec_path)?)?;
+        let rec = self.read_revision(target_revision_id)?;
         if rec.inverse_patches.is_empty() && rec.previous_text_files.is_empty() {
             return Err(WorkspaceError::CannotRevert(format!(
                 "revision '{target_revision_id}' has no inverse patches or previous file snapshots"

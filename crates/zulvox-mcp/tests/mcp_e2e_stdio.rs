@@ -125,10 +125,16 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     let list = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(list.len(), 32, "expected 32 lean core default tools");
 
-    // Verify canonical @zulvox/api resource is exposed
+    // Verify canonical @zulvox/api and @zulvox/ui resources are exposed
     let res_dts = mcp.call("resources/read", json!({ "uri": "zulvox://docs/api.d.ts" }));
     let dts_text = res_dts["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(dts_text.contains("declare module \"@zulvox/api\""));
+
+    let res_ui_dts = mcp.call("resources/read", json!({ "uri": "zulvox://docs/ui.d.ts" }));
+    let ui_dts_text = res_ui_dts["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ui_dts_text.contains("declare module \"@zulvox/ui\""));
 
     // 3D lifecycle
     mcp.call_tool(
@@ -227,7 +233,7 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     );
     assert_eq!(en4["ok"], true);
     let tools5 = mcp.call("tools/list", json!({}));
-    assert_eq!(tools5["result"]["tools"].as_array().unwrap().len(), 51);
+    assert_eq!(tools5["result"]["tools"].as_array().unwrap().len(), 52);
 
     let en5 = mcp.call_tool(
         "tools.enable",
@@ -235,7 +241,12 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     );
     assert_eq!(en5["ok"], true);
     let tools6 = mcp.call("tools/list", json!({}));
-    assert_eq!(tools6["result"]["tools"].as_array().unwrap().len(), 59);
+    assert_eq!(tools6["result"]["tools"].as_array().unwrap().len(), 60);
+
+    let en6 = mcp.call_tool("tools.enable", json!({ "toolsets": ["workspace"] }));
+    assert_eq!(en6["ok"], true);
+    let tools7 = mcp.call("tools/list", json!({}));
+    assert_eq!(tools7["result"]["tools"].as_array().unwrap().len(), 62);
 
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -799,5 +810,180 @@ export function update(ctx: ScriptContext, _dt: number): void {
     );
 
     mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-m6-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("m6-game");
+    zulvox_workspace::Workspace::create(&proj, "3d-starter", Some("M6 Showcase"))
+        .expect("create project");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let service = rt
+        .block_on(zulvox_workspace::start_workspace_service(
+            proj.clone(),
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            0,
+        ))
+        .expect("start workspace service");
+    let disc_file = zulvox_workspace::discovery_path(&proj);
+    assert!(disc_file.is_file(), "expected .zulvox/service.json");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m6", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    mcp.call_tool("project.open", json!({ "dir": proj }));
+    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["ui", "workspace"] }));
+    assert_eq!(en["ok"], true);
+
+    let presence = mcp.call_tool("workspace.presence", json!({}));
+    assert_eq!(presence["ok"], true);
+    assert_eq!(presence["serviceConnected"], true, "presence: {presence}");
+    assert!(
+        presence["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "mcp-agent" && e["name"] == "zulvox-mcp"),
+        "expected mcp-agent presence entry: {presence}"
+    );
+
+    let css = r#"
+        :root {
+            --bg-panel: #0b1220cc;
+            --bg-surface: #1e293be6;
+            --border-accent: #38bdf866;
+            --text-primary: #f8fafc;
+            --text-accent: #7dd3fc;
+        }
+        .hud-root { position: relative; width: 100%; height: 100%; }
+        .panel {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            width: 340px;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px 16px;
+            background: var(--bg-panel);
+            border: 1px solid var(--border-accent);
+            border-radius: 10px;
+        }
+        .title { font-size: 18px; color: var(--text-primary); }
+        .stat { font-size: 14px; color: var(--text-accent); }
+        .track {
+            width: 304px;
+            height: 10px;
+            background: #1e293b;
+            border: 1px solid var(--border-accent);
+            border-radius: 5px;
+            color: #38bdf8;
+        }
+        .badge {
+            position: absolute;
+            top: 16px;
+            right: 16px;
+            padding: 8px 14px;
+            background: var(--bg-surface);
+            border: 1px solid #47556999;
+            border-radius: 8px;
+            font-size: 13px;
+            color: var(--text-primary);
+        }
+    "#;
+    let tsx = r#"
+        import { Badge, Container, Panel, ProgressBar, Text } from "@zulvox/ui";
+        export default function ShowcaseHud() {
+            return (
+                <Container id="hud_root" className="hud-root">
+                    <Panel id="panel_obj" className="panel">
+                        <Text id="lbl_title" className="title">Dungeon Sanctum</Text>
+                        <Text id="lbl_goals" className="stat">Goals: {goalsReached}/{goalsTotal}</Text>
+                        <ProgressBar id="bar_goal" className="track" value={0} max={1} />
+                    </Panel>
+                    <Badge id="badge_fps" className="badge">Seed 7 | 60 Hz</Badge>
+                </Container>
+            );
+        }
+    "#;
+
+    let compiled = mcp.call_tool(
+        "ui.compile_tsx",
+        json!({
+            "tsxSource": tsx,
+            "cssSource": css,
+            "id": "dungeon_hud",
+            "name": "Dungeon Sanctum HUD",
+            "writeToScene": true,
+            "summary": "Compile TSX showcase HUD"
+        }),
+    );
+    assert_eq!(compiled["ok"], true, "ui.compile_tsx failed: {compiled}");
+    assert_eq!(compiled["ui"]["id"], "dungeon_hud");
+    assert_eq!(
+        compiled["validation"]["ok"], true,
+        "validation failed: {compiled}"
+    );
+    let rev_id = compiled["revisionId"].as_str().unwrap().to_string();
+
+    let ui_check = mcp.call_tool("ui.check", json!({}));
+    assert_eq!(ui_check["ok"], true, "ui.check failed: {ui_check}");
+    assert_eq!(ui_check["errors"], 0, "ui.check errors: {ui_check}");
+    assert_eq!(ui_check["warnings"], 0, "ui.check warnings: {ui_check}");
+
+    let rev_latest = mcp.call_tool("workspace.revision", json!({}));
+    assert_eq!(rev_latest["revisionId"], rev_id);
+    assert!(
+        rev_latest["inversePatches"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty()),
+        "expected inversePatches in revision record: {rev_latest}"
+    );
+
+    let rev_explicit = mcp.call_tool("workspace.revision", json!({ "revisionId": rev_id }));
+    assert_eq!(rev_explicit["revisionId"], rev_id);
+
+    mcp.call_tool("revert", json!({ "revisionId": rev_id }));
+    let ui_after_revert = mcp.call_tool("ui.read", json!({}));
+    assert!(
+        ui_after_revert["ui"].is_null(),
+        "expected scene UI reverted to null: {ui_after_revert}"
+    );
+
+    let service_url = service.discovery.http_url.clone();
+    mcp.close();
+
+    // Verify clean leave on MCP shutdown.
+    let client = zulvox_workspace::WorkspaceServiceClient::from_url(service_url);
+    let after_presence = rt
+        .block_on(client.presence())
+        .expect("presence after close");
+    assert!(
+        !after_presence
+            .entries
+            .iter()
+            .any(|e| e.kind == zulvox_workspace::PresenceKind::McpAgent),
+        "expected mcp-agent to leave on close: {after_presence:?}"
+    );
+
+    service.shutdown();
+    rt.block_on(service.wait());
+    assert!(
+        !disc_file.exists(),
+        "expected .zulvox/service.json removed on shutdown"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_root);
 }

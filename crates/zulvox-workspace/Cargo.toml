@@ -3,7 +3,7 @@ name = "zulvox-workspace"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Revisioned project store, atomic edits, JSONL activity journal, revert, and notes."
+description = "Revisioned project store, atomic edits, JSONL activity journal, revert, notes, and loopback workspace service."
 
 [dependencies]
 zulvox-contract.workspace = true
@@ -14,3 +14,7 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+axum.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tracing.workspace = true

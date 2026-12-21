@@ -2,7 +2,7 @@ mod selftest;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,7 +29,8 @@ use zulvox_query::{
 use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
-use zulvox_ui::{DEFAULT_VIEWPORTS, parse_hex_rgba};
+use zulvox_ui::{DEFAULT_VIEWPORTS, audit_ui_layout, compile_tsx_ui, parse_hex_rgba};
+use zulvox_workspace::start_workspace_service;
 
 #[derive(Parser)]
 #[command(
@@ -112,6 +113,78 @@ enum Commands {
         #[command(subcommand)]
         action: ProcgenCommands,
     },
+    /// Run the shared loopback Workspace Service daemon (`.zulvox/service.json`).
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceCommands,
+    },
+    /// Compile and optionally audit declarative `@zulvox/ui` TSX/CSS HUD documents.
+    Ui {
+        #[command(subcommand)]
+        action: UiCommands,
+    },
+    /// Launch the native `zulvox-editor` GUI on a project directory.
+    Edit(Box<EditArgs>),
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommands {
+    /// Serve the loopback HTTP + WebSocket workspace daemon until Ctrl+C or stdin EOF.
+    Serve(Box<WorkspaceServeArgs>),
+}
+
+#[derive(clap::Args)]
+struct WorkspaceServeArgs {
+    /// Project directory containing `zulvox.project.json`.
+    path: PathBuf,
+    /// Loopback port to bind (0 = ephemeral OS port).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+    /// Exit cleanly when stdin reaches EOF (prevents orphan daemons on Windows).
+    #[arg(long)]
+    parent_pipe: bool,
+}
+
+#[derive(Subcommand)]
+enum UiCommands {
+    /// Compile a `@zulvox/ui` TSX file (+ optional CSS) into canonical `UiDocument` JSON.
+    Compile(Box<UiCompileArgs>),
+}
+
+#[derive(clap::Args)]
+struct UiCompileArgs {
+    /// Path to the `.tsx` UI source file.
+    tsx_path: PathBuf,
+    /// Optional path to a `.css` stylesheet.
+    #[arg(long)]
+    css: Option<PathBuf>,
+    /// Output `UiDocument.id`.
+    #[arg(long, default_value = "hud")]
+    id: String,
+    /// Output `UiDocument.name`.
+    #[arg(long, default_value = "HUD")]
+    name: String,
+    /// Optional output file path for canonical JSON (prints JSON to stdout when omitted without `--check`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Audit the compiled UI across `DEFAULT_VIEWPORTS` and exit 1 on errors.
+    #[arg(long)]
+    check: bool,
+    /// Optional JSON file mapping localization keys to strings for `--check`.
+    #[arg(long)]
+    strings: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct EditArgs {
+    /// Project directory containing `zulvox.project.json`.
+    path: PathBuf,
+    /// Initial editor window width in logical pixels.
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    /// Initial editor window height in logical pixels.
+    #[arg(long, default_value_t = 720)]
+    height: u32,
 }
 
 #[derive(clap::Args)]
@@ -476,6 +549,15 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 cmd_procgen_rigged_character(*args).map(DispatchOutcome::Exit)
             }
         },
+        Commands::Workspace { action } => match action {
+            WorkspaceCommands::Serve(args) => {
+                cmd_workspace_serve(*args).await.map(DispatchOutcome::Exit)
+            }
+        },
+        Commands::Ui { action } => match action {
+            UiCommands::Compile(args) => cmd_ui_compile(*args).map(DispatchOutcome::Exit),
+        },
+        Commands::Edit(args) => cmd_edit(*args).map(DispatchOutcome::Exit),
     }
 }
 
@@ -1390,4 +1472,155 @@ fn cmd_procgen_rigged_character(args: ProcgenRiggedCharacterArgs) -> Result<Exit
         serde_json::to_string_pretty(&summary).expect("rigged character summary serializes")
     );
     Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_workspace_serve(args: WorkspaceServeArgs) -> Result<ExitCode, String> {
+    let handle = start_workspace_service(args.path, IpAddr::from([127, 0, 0, 1]), args.port)
+        .await
+        .map_err(|e| format!("failed to start workspace service: {e}"))?;
+
+    let disc_json = serde_json::to_string(&handle.discovery)
+        .map_err(|e| format!("failed to serialize discovery JSON: {e}"))?;
+    let mut stdout = std::io::stdout();
+    writeln!(stdout, "zulvox-workspace-ready {disc_json}")
+        .map_err(|e| format!("failed to write ready handshake: {e}"))?;
+    stdout
+        .flush()
+        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+
+    if args.parent_pipe {
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut stdin = std::io::stdin();
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = eof_rx => {}
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    handle.shutdown();
+    handle.wait().await;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_ui_compile(args: UiCompileArgs) -> Result<ExitCode, String> {
+    let tsx_src = fs::read_to_string(&args.tsx_path)
+        .map_err(|e| format!("failed to read TSX {}: {e}", args.tsx_path.display()))?;
+    let css_src = match args.css.as_deref() {
+        Some(path) => Some(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read CSS {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let doc = compile_tsx_ui(&tsx_src, css_src.as_deref(), &args.id, &args.name)
+        .map_err(|e| format!("TSX UI compile failed: {e}"))?;
+    let json = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("failed to serialize UiDocument: {e}"))?;
+
+    if let Some(ref out_path) = args.out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        fs::write(out_path, format!("{json}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+
+    if args.check {
+        let strings: BTreeMap<String, String> = match args.strings.as_deref() {
+            Some(path) => {
+                let raw = fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read strings {}: {e}", path.display()))?;
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid strings JSON {}: {e}", path.display()))?
+            }
+            None => BTreeMap::new(),
+        };
+        let bindings = BTreeMap::new();
+        let findings = audit_ui_layout(&doc, &strings, &bindings, DEFAULT_VIEWPORTS);
+        let errors = findings
+            .iter()
+            .filter(|f| f.severity == zulvox_contract::RuleSeverity::Error)
+            .count();
+        let warnings = findings
+            .iter()
+            .filter(|f| f.severity == zulvox_contract::RuleSeverity::Warning)
+            .count();
+        if errors == 0 {
+            println!(
+                "UI OK: {} ({errors} errors, {warnings} warnings)",
+                args.tsx_path.display()
+            );
+            for f in &findings {
+                println!("  [{:?}] ({}) {}", f.severity, f.viewport, f.message);
+            }
+            Ok(ExitCode::SUCCESS)
+        } else {
+            println!(
+                "UI FAIL: {} ({errors} errors, {warnings} warnings)",
+                args.tsx_path.display()
+            );
+            for f in &findings {
+                println!(
+                    "  [{:?}] ({}) {} — Fix: {}",
+                    f.severity, f.viewport, f.message, f.remediation
+                );
+            }
+            Ok(ExitCode::from(1))
+        }
+    } else {
+        if args.out.is_none() {
+            println!("{json}");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn cmd_edit(args: EditArgs) -> Result<ExitCode, String> {
+    let exe_name = if cfg!(windows) {
+        "zulvox-editor.exe"
+    } else {
+        "zulvox-editor"
+    };
+    let current = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+    let editor_bin = current
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_string())?
+        .join(exe_name);
+    if !editor_bin.is_file() {
+        return Err(format!(
+            "sibling editor binary not found at {}",
+            editor_bin.display()
+        ));
+    }
+    let status = std::process::Command::new(&editor_bin)
+        .arg(&args.path)
+        .arg("--width")
+        .arg(args.width.to_string())
+        .arg("--height")
+        .arg(args.height.to_string())
+        .status()
+        .map_err(|e| format!("failed to launch {}: {e}", editor_bin.display()))?;
+    match status.code() {
+        Some(code) => Ok(ExitCode::from(code.clamp(0, 255) as u8)),
+        None => Ok(ExitCode::FAILURE),
+    }
 }

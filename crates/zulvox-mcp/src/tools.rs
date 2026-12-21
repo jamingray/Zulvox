@@ -15,6 +15,7 @@ pub const TOOLSET_ANIM: &str = "anim";
 pub const TOOLSET_NAV: &str = "nav";
 pub const TOOLSET_TERRAIN: &str = "terrain";
 pub const TOOLSET_VFX: &str = "vfx";
+pub const TOOLSET_WORKSPACE: &str = "workspace";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -33,7 +34,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "replay.verify" => Some(TOOLSET_REPLAY),
         "script.list" | "script.logs" | "script.stats" => Some(TOOLSET_SCRIPTS),
         "view.render" | "view.inspect" | "view.cameras" | "view.project" => Some(TOOLSET_VIEW),
-        "ui.read" | "ui.write" | "ui.check" => Some(TOOLSET_UI),
+        "ui.read" | "ui.write" | "ui.check" | "ui.compile_tsx" => Some(TOOLSET_UI),
         "audio.synth" | "audio.presets" | "audio.status" => Some(TOOLSET_AUDIO),
         "procgen.mesh" | "procgen.texture" | "procgen.room" => Some(TOOLSET_PROCGEN),
         "critic.play" | "critic.check_ui" => Some(TOOLSET_CRITIC),
@@ -41,6 +42,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "nav.path" | "nav.summary" => Some(TOOLSET_NAV),
         "terrain.sample" | "terrain.add_op" => Some(TOOLSET_TERRAIN),
         "vfx.presets" | "vfx.burst" => Some(TOOLSET_VFX),
+        "workspace.presence" | "workspace.revision" => Some(TOOLSET_WORKSPACE),
         _ => None,
     }
 }
@@ -367,7 +369,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -537,6 +539,24 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "ui.compile_tsx",
+            "Compile `@zulvox/ui` TSX (+ optional CSS) into a canonical UiDocument, optionally committing it to the scene as a validated, revertible revision.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tsxPath": { "type": "string", "description": "Project-relative path to a .tsx file." },
+                    "tsxSource": { "type": "string", "description": "Inline TSX source code (alternative to tsxPath)." },
+                    "cssPath": { "type": "string", "description": "Optional project-relative path to a .css stylesheet." },
+                    "cssSource": { "type": "string", "description": "Optional inline CSS stylesheet source." },
+                    "id": { "type": "string", "default": "hud" },
+                    "name": { "type": "string", "default": "HUD" },
+                    "scene": { "type": "string" },
+                    "writeToScene": { "type": "boolean", "default": false },
+                    "summary": { "type": "string" }
                 }
             }),
         ));
@@ -766,6 +786,24 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "target": { "type": "string" },
                     "id": { "type": "string" },
                     "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_WORKSPACE) {
+        tools.push(tool(
+            "workspace.presence",
+            "List live connected editors, MCP agents, and CLI sessions plus Shared Workspace Service status.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "workspace.revision",
+            "Return the full RevisionRecord (including inversePatches and changedFiles) by revisionId or latest head revision.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "revisionId": { "type": "string", "description": "Optional revision ID; defaults to the latest head revision." }
                 }
             }),
         ));

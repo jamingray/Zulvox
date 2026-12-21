@@ -1,0 +1,95 @@
+/* Dungeon Sanctum HUD design tokens */
+:root {
+  --hud-bg-panel: #0b1220cc;
+  --hud-bg-surface: #1e293be6;
+  --hud-border-accent: #38bdf866;
+  --hud-border-strong: #38bdf8aa;
+  --hud-border-amber: #f59e0baa;
+  --hud-border-muted: #47556999;
+  --hud-text-primary: #f8fafc;
+  --hud-text-accent: #7dd3fc;
+  --hud-accent: #38bdf8;
+  --hud-track-bg: #1e293b;
+  --hud-radius-lg: 10px;
+  --hud-radius-md: 8px;
+}
+
+.hud-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.panel {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 340px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--hud-bg-panel);
+  border: 1px solid var(--hud-border-accent);
+  border-radius: var(--hud-radius-lg);
+}
+
+.title {
+  font-size: 18px;
+  color: var(--hud-text-primary);
+}
+
+.progress-label {
+  font-size: 14px;
+  color: var(--hud-text-accent);
+}
+
+.progress-track {
+  width: 304px;
+  height: 10px;
+  background: var(--hud-track-bg);
+  border: 1px solid var(--hud-border-accent);
+  border-radius: 5px;
+  color: var(--hud-accent);
+}
+
+.badge {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  padding: 8px 14px;
+  background: var(--hud-bg-surface);
+  border: 1px solid var(--hud-border-muted);
+  border-radius: var(--hud-radius-md);
+  font-size: 13px;
+  color: var(--hud-text-primary);
+}
+
+.btn-row {
+  position: absolute;
+  bottom: 16px;
+  right: 16px;
+  flex-direction: row;
+  gap: 10px;
+}
+
+.btn-pause,
+.btn-reset {
+  min-width: 96px;
+  height: 38px;
+  padding: 8px 16px;
+  background: var(--hud-bg-surface);
+  border-width: 1px;
+  border-radius: var(--hud-radius-md);
+  font-size: 14px;
+  color: var(--hud-text-primary);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-pause {
+  border-color: var(--hud-border-strong);
+}
+
+.btn-reset {
+  border-color: var(--hud-border-amber);
+}
