@@ -61,6 +61,16 @@ fn prefab_create_list_read_instantiate_and_revert() {
         receive_shadow: true,
         shader: None,
         shader_params: BTreeMap::new(),
+        albedo_map: None,
+        normal_map: None,
+        metallic_roughness_map: None,
+        emissive_map: None,
+        ao_map: None,
+        metallic: None,
+        roughness: None,
+        normal_scale: None,
+        emissive: None,
+        emissive_strength: None,
     }));
     proj.ws
         .entity_add("tester", None, root, Some("add crate root"))
@@ -76,6 +86,16 @@ fn prefab_create_list_read_instantiate_and_revert() {
         receive_shadow: true,
         shader: None,
         shader_params: BTreeMap::new(),
+        albedo_map: None,
+        normal_map: None,
+        metallic_roughness_map: None,
+        emissive_map: None,
+        ao_map: None,
+        metallic: None,
+        roughness: None,
+        normal_scale: None,
+        emissive: None,
+        emissive_strength: None,
     }));
     proj.ws
         .entity_add("tester", None, child, Some("add crate lid"))

@@ -21,7 +21,38 @@ pub struct CpuMesh {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    pub normal_scale: f32,
+    pub emissive_factor: [f32; 3],
     pub texture_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub normal_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub emissive_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub ao_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl CpuMesh {
+    pub fn simple(
+        vertices: Vec<Vertex3D>,
+        indices: Vec<u32>,
+        base_color: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+    ) -> Self {
+        Self {
+            vertices,
+            indices,
+            base_color,
+            metallic,
+            roughness,
+            normal_scale: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            texture_rgba: None,
+            normal_rgba: None,
+            metallic_roughness_rgba: None,
+            emissive_rgba: None,
+            ao_rgba: None,
+        }
+    }
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -216,14 +247,7 @@ fn build_box() -> CpuMesh {
         [-h, -h, h],
         [0.0, -1.0, 0.0],
     );
-    CpuMesh {
-        vertices: v,
-        indices: i,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.05,
-        roughness: 0.6,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(v, i, [1.0, 1.0, 1.0, 1.0], 0.05, 0.6)
 }
 
 fn build_plane_xz() -> CpuMesh {
@@ -238,14 +262,7 @@ fn build_plane_xz() -> CpuMesh {
         [-0.5, 0.0, -0.5],
         [0.0, 1.0, 0.0],
     );
-    CpuMesh {
-        vertices: v,
-        indices: i,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.0,
-        roughness: 0.85,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(v, i, [1.0, 1.0, 1.0, 1.0], 0.0, 0.85)
 }
 
 fn build_quad_xy() -> CpuMesh {
@@ -260,14 +277,7 @@ fn build_quad_xy() -> CpuMesh {
         [-0.5, 0.5, 0.0],
         [0.0, 0.0, 1.0],
     );
-    CpuMesh {
-        vertices: v,
-        indices: i,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.0,
-        roughness: 0.8,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(v, i, [1.0, 1.0, 1.0, 1.0], 0.0, 0.8)
 }
 
 fn build_uv_sphere(sectors: u32, stacks: u32) -> CpuMesh {
@@ -299,14 +309,7 @@ fn build_uv_sphere(sectors: u32, stacks: u32) -> CpuMesh {
             indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    CpuMesh {
-        vertices: verts,
-        indices,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.25,
-        roughness: 0.35,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.25, 0.35)
 }
 
 fn build_cylinder(sectors: u32) -> CpuMesh {
@@ -379,14 +382,7 @@ fn build_cylinder(sectors: u32) -> CpuMesh {
         indices.extend_from_slice(&[bot_center, bot_center + 1 + se, bot_center + 2 + se]);
     }
 
-    CpuMesh {
-        vertices: verts,
-        indices,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.1,
-        roughness: 0.5,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.1, 0.5)
 }
 
 fn build_capsule(sectors: u32, rings: u32) -> CpuMesh {
@@ -429,14 +425,7 @@ fn build_capsule(sectors: u32, rings: u32) -> CpuMesh {
             indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    CpuMesh {
-        vertices: verts,
-        indices,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.1,
-        roughness: 0.45,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.1, 0.45)
 }
 
 pub fn build_sprite_quad(sprite: &SpriteComponent) -> CpuMesh {
@@ -464,8 +453,8 @@ pub fn build_sprite_quad(sprite: &SpriteComponent) -> CpuMesh {
     color[3] *= sprite.opacity.clamp(0.0, 1.0);
     let n = [0.0, 0.0, 1.0];
     let white = [1.0, 1.0, 1.0, 1.0];
-    CpuMesh {
-        vertices: vec![
+    CpuMesh::simple(
+        vec![
             Vertex3D {
                 pos: [x0, y0, 0.0],
                 normal: n,
@@ -491,12 +480,11 @@ pub fn build_sprite_quad(sprite: &SpriteComponent) -> CpuMesh {
                 color: white,
             },
         ],
-        indices: vec![0, 1, 2, 0, 2, 3],
-        base_color: color,
-        metallic: 0.0,
-        roughness: 1.0,
-        texture_rgba: None,
-    }
+        vec![0, 1, 2, 0, 2, 3],
+        color,
+        0.0,
+        1.0,
+    )
 }
 
 pub fn build_tilemap_mesh(tm: &TilemapComponent, tileset_dims: Option<(u32, u32)>) -> CpuMesh {
@@ -568,14 +556,7 @@ pub fn build_tilemap_mesh(tm: &TilemapComponent, tileset_dims: Option<(u32, u32)
         }
     }
 
-    CpuMesh {
-        vertices: verts,
-        indices,
-        base_color: [1.0, 1.0, 1.0, 1.0],
-        metallic: 0.0,
-        roughness: 1.0,
-        texture_rgba: None,
-    }
+    CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.0, 1.0)
 }
 
 fn gltf_image_to_rgba(img: &gltf::image::Data) -> (u32, u32, Vec<u8>) {
@@ -610,7 +591,36 @@ fn gltf_image_to_rgba(img: &gltf::image::Data) -> (u32, u32, Vec<u8>) {
     (w, h, rgba)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct GltfMaterialExtract {
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    normal_scale: f32,
+    emissive_factor: [f32; 3],
+    texture_rgba: Option<(u32, u32, Vec<u8>)>,
+    normal_rgba: Option<(u32, u32, Vec<u8>)>,
+    metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
+    emissive_rgba: Option<(u32, u32, Vec<u8>)>,
+    ao_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl Default for GltfMaterialExtract {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 0.6,
+            normal_scale: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            texture_rgba: None,
+            normal_rgba: None,
+            metallic_roughness_rgba: None,
+            emissive_rgba: None,
+            ao_rgba: None,
+        }
+    }
+}
+
 fn collect_gltf_node(
     node: &gltf::Node<'_>,
     parent_xform: Mat4,
@@ -618,10 +628,7 @@ fn collect_gltf_node(
     images: &[gltf::image::Data],
     out_verts: &mut Vec<Vertex3D>,
     out_indices: &mut Vec<u32>,
-    base_color: &mut [f32; 4],
-    metallic: &mut f32,
-    roughness: &mut f32,
-    texture_rgba: &mut Option<(u32, u32, Vec<u8>)>,
+    mat_out: &mut GltfMaterialExtract,
 ) {
     let local = Mat4::from_cols_array_2d(&node.transform().matrix());
     let world = parent_xform * local;
@@ -632,13 +639,35 @@ fn collect_gltf_node(
             let mat = prim.material();
             let pbr = mat.pbr_metallic_roughness();
             if out_verts.is_empty() {
-                *base_color = pbr.base_color_factor();
-                *metallic = pbr.metallic_factor();
-                *roughness = pbr.roughness_factor();
+                mat_out.base_color = pbr.base_color_factor();
+                mat_out.metallic = pbr.metallic_factor();
+                mat_out.roughness = pbr.roughness_factor();
+                mat_out.emissive_factor = mat.emissive_factor();
                 if let Some(info) = pbr.base_color_texture()
                     && let Some(img) = images.get(info.texture().source().index())
                 {
-                    *texture_rgba = Some(gltf_image_to_rgba(img));
+                    mat_out.texture_rgba = Some(gltf_image_to_rgba(img));
+                }
+                if let Some(info) = mat.normal_texture() {
+                    mat_out.normal_scale = info.scale();
+                    if let Some(img) = images.get(info.texture().source().index()) {
+                        mat_out.normal_rgba = Some(gltf_image_to_rgba(img));
+                    }
+                }
+                if let Some(info) = pbr.metallic_roughness_texture()
+                    && let Some(img) = images.get(info.texture().source().index())
+                {
+                    mat_out.metallic_roughness_rgba = Some(gltf_image_to_rgba(img));
+                }
+                if let Some(info) = mat.emissive_texture()
+                    && let Some(img) = images.get(info.texture().source().index())
+                {
+                    mat_out.emissive_rgba = Some(gltf_image_to_rgba(img));
+                }
+                if let Some(info) = mat.occlusion_texture()
+                    && let Some(img) = images.get(info.texture().source().index())
+                {
+                    mat_out.ao_rgba = Some(gltf_image_to_rgba(img));
                 }
             }
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
@@ -716,10 +745,7 @@ fn collect_gltf_node(
             images,
             out_verts,
             out_indices,
-            base_color,
-            metallic,
-            roughness,
-            texture_rgba,
+            mat_out,
         );
     }
 }
@@ -730,10 +756,7 @@ pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
         gltf::import(path).map_err(|e| format!("failed to load glTF {}: {e}", path.display()))?;
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut base_color = [1.0, 1.0, 1.0, 1.0];
-    let mut metallic = 0.0;
-    let mut roughness = 0.6;
-    let mut texture_rgba = None;
+    let mut mat_out = GltfMaterialExtract::default();
 
     let scene = doc
         .default_scene()
@@ -747,10 +770,7 @@ pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
             &images,
             &mut vertices,
             &mut indices,
-            &mut base_color,
-            &mut metallic,
-            &mut roughness,
-            &mut texture_rgba,
+            &mut mat_out,
         );
     }
     if vertices.is_empty() {
@@ -762,9 +782,15 @@ pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
     Ok(CpuMesh {
         vertices,
         indices,
-        base_color,
-        metallic,
-        roughness,
-        texture_rgba,
+        base_color: mat_out.base_color,
+        metallic: mat_out.metallic,
+        roughness: mat_out.roughness,
+        normal_scale: mat_out.normal_scale,
+        emissive_factor: mat_out.emissive_factor,
+        texture_rgba: mat_out.texture_rgba,
+        normal_rgba: mat_out.normal_rgba,
+        metallic_roughness_rgba: mat_out.metallic_roughness_rgba,
+        emissive_rgba: mat_out.emissive_rgba,
+        ao_rgba: mat_out.ao_rgba,
     })
 }

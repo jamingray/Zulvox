@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v1.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v1.2.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -130,6 +130,16 @@ Zulvox `v1.1.0` keeps `schemaVersion: 1` backwards-compatible while adding optio
 - **`environment.postFx` (`PostFxConfig`):** Optional linear HDR post-FX pipeline: `enabled` (default `true`), `exposure` (`> 0`, default `1.05`), `bloom` (`BloomConfig`: `enabled`, `threshold` default `1.0`, `knee` default `0.5`, `intensity` default `0.38`, `radius` default `1.5`), `vignette` (`0.0..=1.0`, default `0.18`), `saturation` (`0.0..=3.0`, default `1.04`), `contrast` (`0.2..=3.0`, default `1.0`), `chromaticAberration` (`0.0..=0.05`, default `0.0`). When `enabled` is `true` and `bloom` is omitted, the renderer applies `BloomConfig::default()`. Invalid values emit `postfx-config-invalid`.
 - **Custom WGSL shaders:** `FrameUniforms` extends to 768 bytes with `light_view_proj`, `shadow_params`, and `shadow_extra`, plus `@group(3)` depth/comparison-sampler bindings and uniform-control-flow 3x3 PCF `sample_shadow_pcf`. Fragment output returns linear HDR when `shadow_extra.z > 0.5` or ACES-tonemapped sRGB-ready RGB otherwise.
 
+## v1.2.0 Cascaded Shadows, SSAO, SSR & PBR Materials
+
+Zulvox `v1.2.0` extends `schemaVersion: 1` additively (100% backwards-compatible with `v1.0.0`/`v1.1.0` scenes):
+
+- **`environment.shadows` CSM extensions (`ShadowConfig`):** `cascades` (`1..=3`, default `3`), `cascadeLambda` (`0.0..=1.0`, default `0.65`), `maxDistance` (`> 0.0`, default `70.0`). Invalid values emit `shadow-config-invalid`.
+- **`environment.postFx.ssao` (`SsaoConfig`):** Optional screen-space ambient occlusion: `enabled` (default `true`), `radius` (`> 0`, default `0.75`), `bias` (`>= 0`, default `0.03`), `intensity` (`>= 0`, default `1.0`), `samples` (`8..=32`, default `16`). Invalid values emit `postfx-config-invalid`.
+- **`environment.postFx.ssr` (`SsrConfig`):** Optional screen-space reflections: `enabled` (default `true`), `maxSteps` (`4..=128`, default `32`), `maxDistance` (`> 0`, default `24.0`), `thickness` (`> 0`, default `0.35`), `maxRoughness` (`0.0..=1.0`, default `0.55`), `intensity` (`>= 0`, default `0.65`). Invalid values emit `postfx-config-invalid`.
+- **`mesh` PBR maps & emissive (`MeshComponent`):** Optional texture keys (`albedoMap`, `normalMap`, `metallicRoughnessMap`, `emissiveMap`, `aoMap`, checked via `dangling-asset`), scalars (`metallic`, `roughness` in `0.0..=1.0`; `normalScale >= 0.0`; `emissiveStrength >= 0.0`), and hex color `emissive`. Invalid scalar/color fields emit `pbr-material-invalid`.
+- **Custom WGSL shader wrapper v1.2.0:** `FrameUniforms` stays 768 bytes, `DrawUniform` extends to 272 bytes (`emissive_factor`, `map_flags`), `@group(2)` binds 7 PBR texture/sampler slots, `@group(3)` binds `texture_depth_2d_array` + `sampler_comparison` + `ShadowUniforms` (816 bytes), using `textureSampleCompareLevel` with `sample_csm_shadow` / `sample_shadow_layer_pcf`, `oct_encode`, and dual entry points `fs_main` and `fs_main_hdr`.
+
 ## Scene Components
 
 Fields marked `*` are required. Unknown keys are refused.
@@ -166,6 +176,16 @@ Example:
 - `receiveShadow`: `boolean` (default `true`) — Receives shadows.
 - `shader`: `string` (default `null`) — Optional project-relative custom WGSL surface shader path.
 - `shaderParams`: `Record<string, [number, number, number, number]>` (default `{}`) — Optional custom vec4 shader parameters packed into p0..p3.
+- `albedoMap`: `string` (default `null`) — Optional albedo texture asset key (sRGB).
+- `normalMap`: `string` (default `null`) — Optional tangent-space normal map texture asset key.
+- `metallicRoughnessMap`: `string` (default `null`) — Optional glTF metallic-roughness texture asset key (G=roughness, B=metallic).
+- `emissiveMap`: `string` (default `null`) — Optional emissive texture asset key.
+- `aoMap`: `string` (default `null`) — Optional ambient occlusion texture asset key (R channel).
+- `metallic`: `number` (default `null`) — Optional scalar metallic override in 0.0..=1.0.
+- `roughness`: `number` (default `null`) — Optional scalar roughness override in 0.0..=1.0.
+- `normalScale`: `number` (default `null`) — Optional normal map strength multiplier (>= 0.0).
+- `emissive`: `string` (default `null`) — Optional emissive hex color (e.g. #ffaa44).
+- `emissiveStrength`: `number` (default `null`) — Optional HDR emissive multiplier (>= 0.0).
 
 Example:
 ```json
@@ -430,7 +450,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (49)
+### Error (50)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -481,6 +501,7 @@ Example:
 - `asset-gen-disabled`: External asset-generation hook invoked while hooks or external commands are disabled in `.zulvox/asset-gen.json`. Fix: Enable `enabled` and `allowExternalCommands` in `.zulvox/asset-gen.json` for trusted providers, or use the safe built-in `procgen-local` fallback.
 - `shadow-config-invalid`: An `environment.shadows` configuration has an invalid `resolution`, `orthoExtent`, `bias`, `normalBias`, `softness`, or `strength`. Fix: Use a power-of-two `resolution` in `256..=4096`, finite `orthoExtent > 0`, non-negative finite `bias`/`normalBias`/`softness`, and `strength` in `0.0..=1.0`.
 - `postfx-config-invalid`: An `environment.postFx` configuration (or nested `bloom` settings) contains non-finite or out-of-range values. Fix: Use finite `exposure > 0`, non-negative finite `bloom` parameters, `vignette` in `0.0..=1.0`, `saturation` in `0.0..=3.0`, `contrast` in `0.2..=3.0`, and `chromaticAberration` in `0.0..=0.05`.
+- `pbr-material-invalid`: A `mesh` component specifies invalid PBR scalar or color fields (`metallic`, `roughness`, `normalScale`, `emissive`, or `emissiveStrength`). Fix: Use finite `metallic` and `roughness` in `0.0..=1.0`, finite `normalScale >= 0.0`, a valid hex `emissive` color, and finite `emissiveStrength >= 0.0`.
 
 ### Warning (8)
 

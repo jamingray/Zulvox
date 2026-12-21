@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.beacon": "Reach the Golden Exit Beacon",
+    "hud.title": "PBR Shadows Gallery 3D",
+    "hud.objective": "Explore CSM, Spot/Point, SSAO, SSR & PBR Maps",
+    "hud.controls": "WASD Move | Space Jump"
+  }
+}

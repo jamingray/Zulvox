@@ -15,7 +15,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M8** | `v0.8.0` | Done | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
 | **M9** | `v1.0.0` | Done | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
 | **v1.1** | `v1.1.0` | Done | Real-time directional PCF shadow maps (`2048×2048`), HDR `Rgba16Float` selective bloom, exposure, ACES, contrast/saturation, vignette |
-| **Post-1.1** | `v1.2+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (SSAO/SSR, virtual geo, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
+| **v1.2** | `v1.2.0` | Done | Unified 11-layer shadow array (3-cascade CSM + 2 spot + 6-face point cubemap), MRT HDR SSAO/SSR, standalone external 5-map PBR textures, `pbr-shadows-gallery-3d` |
+| **Post-1.2** | `v1.3+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (IBL cubemaps, deferred, DoF/motion blur, virtual geo, RT GI, clouds, ocean), WebGPU web parity, macOS/mobile |
 
 ## Checkpoint Exit Gates
 
@@ -133,13 +134,20 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] Approved `1280×720` screenshots (`0 B` stderr): `v1_1-citadel-shadows-bloom.png` (`312,470` B), `v1_1-editor-citadel-shadows.png` (`324,180` B), `v1_1-neon-courier-2d.png` (`150,733` B); DX12 window smoke tests clean (`0 B` stdout/`0 B` stderr).
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**175/175 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds, and `docgen` idempotency pass; tag `v1.1.0`.
 
+### Post-1.0 Release `v1.2.0` — CSM, Point/Spot Shadows, SSAO/SSR & Standalone External PBR Maps
+- [x] Additive `v1.2.0` contract (`schemaVersion: 1`, `8a1b7c0`): extended `ShadowConfig` (`cascades`, `cascadeLambda`, `maxDistance`), added `SsaoConfig` & `SsrConfig`, extended `MeshComponent` with 10 optional PBR map/factor fields, added `pbr-material-invalid` (`58` total rules), `272 B` `DrawUniform`, `816 B` `ShadowUniforms`, 7-slot `@group(2)` & 3-slot `@group(3)` (`texture_depth_2d_array` + `textureSampleCompareLevel`), dual `fs_main`/`fs_main_hdr` (all 4 shader templates pass `naga 31.0.1`); emitted `docs/contract/v1.2.0-freeze.json` (`98127ce0...aa04`).
+- [x] `zulvox-render`: embedded glTF normal/MR/emissive/AO extraction (`geometry.rs`), 11-layer `Depth32Float` shadow array (`0..3` PSSM CSM, `3..5` Spot, `5..11` 6-face Point cubemap) with dynamic-offset `11×256 B` uniform slices (`shadow.rs`), MRT `g_normal_rough` + sampleable `hdr_depth` + half-res SSAO (5×5 bilateral blur) & SSR (4-step binary refinement + Fresnel/roughness/edge fades) + emissive-preserving composite (`postfx.rs`), linear vs sRGB texture caching with 1×1 fallbacks and `ColorWrites::empty()` on MRT target 1 for `sprite_pipe`; **22/22** `zulvox-render` DX12 GPU tests pass.
+- [x] Created `benchmarks/pbr-shadows-gallery-3d` (66 entities, 5 deterministic 256×256 PBR PNGs, `validate` `0e/0w`, `ui-check` `0e/0w`, `playtest --seed 7` 76t, 1/1 goals) and enabled CSM/SSAO/SSR on `games/citadel-of-sparks-3d` (**8/8 golden `StateDigest` checks exact**).
+- [x] Approved `1280×720` screenshots (`0 B` stderr): `v1_2-pbr-gallery.png`, `v1_2-editor-pbr-gallery.png` (`347,542` B), and `v1_2-citadel-csm-ssao-ssr.png` (`339,350` B); DX12 window smokes on `benchmarks/pbr-shadows-gallery-3d` clean (`0 B` stdout / `0 B` stderr).
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, `cargo test --workspace --no-fail-fast` (**183/183 tests** across 22 crates, 0 warnings), `cargo check --offline -p zulvox-player --no-default-features`, release builds (`zulvox.exe`, `zulvox-mcp.exe`, `zulvox-player.exe`), and `docgen` idempotency pass (`c1b0709d...93bd`); tag `v1.2.0`.
+
 ## Known Limitations & Post-1.0 Backlog
 
-Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0` evaluation so future releases can prioritize them cleanly:
+Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0`/`v1.2.0` evaluation so future releases can prioritize them cleanly:
 
 ### Rendering & GPU
-- Forward PBR renderer supports up to **8 lights**, hemisphere ambient, fog, **real-time directional 3×3 PCF shadow maps** (`v1.1.0`), **HDR `Rgba16Float` selective bloom / exposure / ACES / contrast / saturation / vignette / chromatic aberration** (`v1.1.0`), and sandboxed `*.shader.wgsl` surface shaders.
-- **Not yet implemented:** point/spot shadows, cascaded shadow maps (CSM), deferred rendering, SSAO/SSR, depth-of-field / motion blur, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
+- Forward PBR renderer supports up to **8 lights**, hemisphere ambient, fog, **unified 11-layer `Depth32Float` shadow array** (`v1.2.0`: 3-cascade PSSM CSM + 2 perspective spot lights + 6-face point cubemap shadows via `textureSampleCompareLevel`), **HDR `Rgba16Float` MRT SSAO / SSR / selective bloom / exposure / ACES / contrast / saturation / vignette / chromatic aberration** (`v1.1.0`–`v1.2.0`), **5-map standalone external & embedded glTF PBR textures** (`v1.2.0`), and sandboxed `*.shader.wgsl` surface shaders.
+- **Not yet implemented:** IBL environment cubemaps (metallic dark surfaces currently rely on ambient diffuse + SSR), deferred rendering, depth-of-field / motion blur, virtualized geometry, ray-traced GI, volumetric clouds, and ocean water.
 - **Web/WASM renderer parity:** `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player rather than full WebGPU/WebGL2 PBR shader parity with native `zulvox-player`.
 
 ### Supervisor Editor (`zulvox-editor`)
@@ -147,8 +155,8 @@ Tracked explicitly from `v0.8.0`/`v1.0.0`/`v1.1.0` evaluation so future releases
 - **Not yet implemented:** full in-editor inspectors/editors for arbitrary component fields, visual node/shader graphs, embedded script editor, timeline/animation curve editor, and prefab asset browser/drag-drop.
 
 ### External Asset Formats & Audio
-- Currently imports **glTF 2.0 (`.glb`/`.gltf`)** static & rigged skeletal meshes (embedded base-color/metallic/roughness), **`.png`/`.jpeg`** textures/sprites/tilesets, **`.wav`** (PCM16/float32) audio, and **`*.shader.wgsl`** shaders.
-- **Not yet implemented:** direct `.fbx`, `.obj`, or `.blend` import, standalone external normal/roughness/metallic texture slots on `MeshComponent`, and compressed `.mp3`/`.ogg` audio decoding.
+- Currently imports **glTF 2.0 (`.glb`/`.gltf`)** static & rigged skeletal meshes (embedded base-color/normal/metallic-roughness/emissive/occlusion), **`.png`/`.jpeg`** textures/sprites/tilesets (including standalone external `albedoMap`/`normalMap`/`metallicRoughnessMap`/`emissiveMap`/`aoMap` slots on `MeshComponent`), **`.wav`** (PCM16/float32) audio, and **`*.shader.wgsl`** shaders.
+- **Not yet implemented:** direct `.fbx`, `.obj`, or `.blend` import, `KHR_materials_emissive_strength` glTF extension flag, and compressed `.mp3`/`.ogg` audio decoding.
 
 ### Platforms, Distribution & Networking
 - Windows DX12 native executables (`zulvox-player.exe`, `zulvox-editor.exe`, exported `<game>.exe`) are fully verified; native Linux ELF embedding requires an offline/online Linux Rust toolchain cache (`build-linux.sh` / `Dockerfile.linux` provided for portable bundles).

@@ -31,7 +31,10 @@
                                                      "bias":  0.0018,
                                                      "normalBias":  0.035,
                                                      "softness":  1.4,
-                                                     "strength":  0.78
+                                                     "strength":  0.78,
+                                                     "cascades":  3,
+                                                     "cascadeLambda":  0.65,
+                                                     "maxDistance":  70.0
                                                  },
                                      "postFx":  {
                                                     "enabled":  true,
@@ -46,7 +49,22 @@
                                                     "vignette":  0.16,
                                                     "saturation":  1.06,
                                                     "contrast":  1.0,
-                                                    "chromaticAberration":  0.0
+                                                    "chromaticAberration":  0.0,
+                                                    "ssao":  {
+                                                                 "enabled":  true,
+                                                                 "radius":  0.7,
+                                                                 "bias":  0.03,
+                                                                 "intensity":  0.75,
+                                                                 "samples":  16
+                                                             },
+                                                    "ssr":  {
+                                                                "enabled":  true,
+                                                                "maxSteps":  32,
+                                                                "maxDistance":  22.0,
+                                                                "thickness":  0.35,
+                                                                "maxRoughness":  0.5,
+                                                                "intensity":  0.45
+                                                            }
                                                 }
                                  },
                  "strings":  {

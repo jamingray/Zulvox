@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "name": "PBR Shadows Gallery 3D",
+  "kind": "3d",
+  "startupScene": "scenes/gallery.scene.json",
+  "engineVersion": "1.2.0",
+  "physics": {
+    "gravity": [
+      0.0,
+      -9.81,
+      0.0
+    ],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [
+      0.15,
+      0.23,
+      0.36,
+      1.0
+    ],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "PBR Shadows Gallery 3D",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": {
+          "kind": "axis2",
+          "keys": [
+            "KeyW",
+            "KeyS",
+            "KeyA",
+            "KeyD"
+          ],
+          "gamepad": "left-stick"
+        },
+        "jump": {
+          "kind": "button",
+          "keys": [
+            "Space"
+          ],
+          "gamepad": "south"
+        }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.pbr-shadows-gallery-3d",
+    "displayName": "PBR Shadows Gallery 3D",
+    "executableName": "pbr-shadows-gallery-3d"
+  }
+}

@@ -29,7 +29,11 @@ use crate::geometry::{
 };
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
-use crate::shadow::{ShadowDraw, ShadowResources, compute_light_view_proj};
+use crate::shadow::{
+    SHADOW_LAYER_COUNT, SHADOW_LAYER_CSM_START, SHADOW_LAYER_POINT_START, SHADOW_LAYER_SPOT_START,
+    ShadowDraw, ShadowPassSlice, ShadowResources, ShadowUniforms, compute_csm_cascades,
+    compute_point_face_view_projs, compute_spot_view_proj,
+};
 use crate::ui_pass::UiPass;
 
 const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -86,17 +90,24 @@ struct DrawUniform {
     pbr_flags: [f32; 4],     // x=metallic, y=roughness, z=unlit_2d, w=use_texture
     entity_id_pad: [u32; 4], // x=entity_id, y=receive_shadow(0/1)
     custom_params: [[f32; 4]; 4],
+    emissive_factor: [f32; 4], // rgb = linear emissive * strength, w = normal_scale
+    map_flags: [f32; 4],       // x=use_normal_map, y=use_mr_map, z=use_emissive_map, w=use_ao_map
 }
 
 const _: () = assert!(std::mem::size_of::<FrameUniforms>() == 768);
-const _: () = assert!(std::mem::size_of::<DrawUniform>() == 240);
+const _: () = assert!(std::mem::size_of::<DrawUniform>() == 272);
 
 struct FrameSetup {
     uniforms: FrameUniforms,
+    shadow_uniforms: ShadowUniforms,
+    shadow_slices: [ShadowPassSlice; SHADOW_LAYER_COUNT as usize],
+    shadow_active_layers: [bool; SHADOW_LAYER_COUNT as usize],
     shadow_active: bool,
     shadow_cfg: ShadowConfig,
     postfx_active: bool,
     postfx_cfg: PostFxConfig,
+    view_proj: Mat4,
+    camera_pos: [f32; 3],
 }
 
 struct GpuMesh {
@@ -106,7 +117,13 @@ struct GpuMesh {
     base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
+    normal_scale: f32,
+    emissive_factor: [f32; 3],
     texture_key: Option<String>,
+    normal_key: Option<String>,
+    mr_key: Option<String>,
+    emissive_key: Option<String>,
+    ao_key: Option<String>,
 }
 
 struct GpuSkinnedMesh {
@@ -138,8 +155,32 @@ enum MeshAssetRef {
     Skinned(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MaterialKey {
+    albedo: String,
+    normal: String,
+    mr: String,
+    emissive: String,
+    ao: String,
+    nearest: bool,
+}
+
+impl MaterialKey {
+    fn albedo_only(albedo: String, nearest: bool) -> Self {
+        Self {
+            albedo,
+            normal: "__flat_normal".to_string(),
+            mr: "__white_linear".to_string(),
+            emissive: "__black".to_string(),
+            ao: "__white_linear".to_string(),
+            nearest,
+        }
+    }
+}
+
 struct GpuTexture {
-    bind_group: wgpu::BindGroup,
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
     width: u32,
     height: u32,
 }
@@ -147,7 +188,7 @@ struct GpuTexture {
 struct DrawItem {
     uniform: DrawUniform,
     buffer: DrawBuffer,
-    texture_key: String,
+    material_key: MaterialKey,
     custom_shader_key: Option<String>,
     is_alpha_2d: bool,
     cast_shadow: bool,
@@ -194,6 +235,7 @@ pub struct WgpuRenderer {
     skinned_meshes: BTreeMap<String, GpuSkinnedMesh>,
     vfx_mesh: Option<GpuDynamicMesh>,
     textures: BTreeMap<String, GpuTexture>,
+    material_bgs: HashMap<MaterialKey, wgpu::BindGroup>,
     shadow_resources: ShadowResources,
     postfx: PostFxPass,
     ui_pass: UiPass,
@@ -253,25 +295,32 @@ impl WgpuRenderer {
                 count: None,
             }],
         });
+        let pbr_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let pbr_sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("zulvox-tex-bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                pbr_tex_entry(0),
+                pbr_sampler_entry(1),
+                pbr_tex_entry(2),
+                pbr_tex_entry(3),
+                pbr_tex_entry(4),
+                pbr_tex_entry(5),
+                pbr_sampler_entry(6),
             ],
         });
 
@@ -286,7 +335,6 @@ impl WgpuRenderer {
 
         let shadow_resources = ShadowResources::new(
             &device,
-            &frame_bgl,
             &draws_bgl,
             vertex_layout(),
             ShadowConfig::default().resolution,
@@ -428,6 +476,7 @@ impl WgpuRenderer {
             skinned_meshes: BTreeMap::new(),
             vfx_mesh: None,
             textures: BTreeMap::new(),
+            material_bgs: HashMap::new(),
             shadow_resources,
             postfx,
             ui_pass,
@@ -435,8 +484,11 @@ impl WgpuRenderer {
             pressed_ui: None,
         };
 
-        // Upload 1x1 white fallback texture and all built-in primitives.
-        this.upload_texture_rgba("__white", 1, 1, &[255, 255, 255, 255], false);
+        // Upload 1x1 fallback PBR textures and all built-in primitives.
+        this.upload_texture_rgba("__white", 1, 1, &[255, 255, 255, 255], true);
+        this.upload_texture_rgba("__flat_normal", 1, 1, &[128, 128, 255, 255], false);
+        this.upload_texture_rgba("__white_linear", 1, 1, &[255, 255, 255, 255], false);
+        this.upload_texture_rgba("__black", 1, 1, &[0, 0, 0, 255], true);
         for name in BUILTIN_ASSETS {
             let cpu = build_builtin_mesh(name);
             let gpu = this.upload_cpu_mesh(name, &cpu, None);
@@ -463,7 +515,36 @@ impl WgpuRenderer {
         if self.color_pipelines.contains_key(&format) {
             return;
         }
+        let is_hdr_mrt = format == HDR_COLOR_FORMAT;
+        let entry_point = if is_hdr_mrt { "fs_main_hdr" } else { "fs_main" };
         let make = |label: &str, alpha_blend: bool, depth_write: bool| {
+            let targets_single = [Some(wgpu::ColorTargetState {
+                format,
+                blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let targets_mrt = [
+                Some(wgpu::ColorTargetState {
+                    format,
+                    blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: HDR_COLOR_FORMAT,
+                    blend: None,
+                    // Alpha-blended sprites & VFX must never overwrite opaque normal/roughness.
+                    write_mask: if alpha_blend {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                }),
+            ];
+            let targets: &[Option<wgpu::ColorTargetState>] = if is_hdr_mrt {
+                &targets_mrt
+            } else {
+                &targets_single
+            };
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
@@ -489,12 +570,8 @@ impl WgpuRenderer {
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &self.pbr_shader,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
+                        entry_point: Some(entry_point),
+                        targets,
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
                     multiview_mask: None,
@@ -591,6 +668,30 @@ impl WgpuRenderer {
                 label: Some(shader_key),
                 source: wgpu::ShaderSource::Wgsl(composed.into()),
             });
+        let is_hdr_mrt = format == HDR_COLOR_FORMAT;
+        let entry_point = if is_hdr_mrt { "fs_main_hdr" } else { "fs_main" };
+        let targets_single = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let targets_mrt = [
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: HDR_COLOR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let targets: &[Option<wgpu::ColorTargetState>] = if is_hdr_mrt {
+            &targets_mrt
+        } else {
+            &targets_single
+        };
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -617,12 +718,8 @@ impl WgpuRenderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    entry_point: Some(entry_point),
+                    targets,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
                 multiview_mask: None,
@@ -662,14 +759,12 @@ impl WgpuRenderer {
         self.draws_capacity = next_cap;
     }
 
-    fn upload_texture_rgba(
-        &mut self,
-        key: &str,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        nearest: bool,
-    ) {
+    fn upload_texture_rgba(&mut self, key: &str, width: u32, height: u32, rgba: &[u8], srgb: bool) {
+        let format = if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(key),
             size: wgpu::Extent3d {
@@ -680,7 +775,7 @@ impl WgpuRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -705,46 +800,113 @@ impl WgpuRenderer {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = if nearest {
-            &self.nearest_sampler
-        } else {
-            &self.linear_sampler
-        };
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(key),
-            layout: &self.tex_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
         self.textures.insert(
             key.to_string(),
             GpuTexture {
-                bind_group,
+                _tex: tex,
+                view,
                 width,
                 height,
             },
         );
     }
 
-    fn load_image_texture(&mut self, rel_path: &str, nearest: bool) -> Option<(String, u32, u32)> {
-        if let Some(t) = self.textures.get(rel_path) {
-            return Some((rel_path.to_string(), t.width, t.height));
+    fn load_image_texture(&mut self, rel_path: &str, srgb: bool) -> Option<(String, u32, u32)> {
+        let key = format!("tex:{}:{rel_path}", if srgb { "srgb" } else { "lin" });
+        if let Some(t) = self.textures.get(&key) {
+            return Some((key, t.width, t.height));
         }
         let root = self.project_root.as_ref()?;
         let full = root.join(rel_path);
         let bytes = std::fs::read(&full).ok()?;
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        self.upload_texture_rgba(rel_path, w, h, img.as_raw(), nearest);
-        Some((rel_path.to_string(), w, h))
+        self.upload_texture_rgba(&key, w, h, img.as_raw(), srgb);
+        Some((key, w, h))
+    }
+
+    fn resolve_mesh_map(
+        &mut self,
+        world: &World,
+        opt_ref: Option<&str>,
+        srgb: bool,
+    ) -> Option<String> {
+        let raw = opt_ref?;
+        let rel_path = world
+            .scene
+            .assets
+            .get(raw)
+            .map(|d| d.path.as_str())
+            .unwrap_or(raw);
+        if !Self::is_safe_relative_path(rel_path) {
+            return None;
+        }
+        self.load_image_texture(rel_path, srgb).map(|(k, _, _)| k)
+    }
+
+    fn ensure_material_bg(&mut self, key: &MaterialKey) {
+        if self.material_bgs.contains_key(key) {
+            return;
+        }
+        let get_view = |name: &str, fallback: &str| -> &wgpu::TextureView {
+            &self
+                .textures
+                .get(name)
+                .unwrap_or_else(|| &self.textures[fallback])
+                .view
+        };
+        let albedo_sampler = if key.nearest {
+            &self.nearest_sampler
+        } else {
+            &self.linear_sampler
+        };
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-material-bg"),
+            layout: &self.tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(get_view(&key.albedo, "__white")),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(albedo_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(get_view(
+                        &key.normal,
+                        "__flat_normal",
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(get_view(
+                        &key.mr,
+                        "__white_linear",
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(get_view(
+                        &key.emissive,
+                        "__black",
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(get_view(
+                        &key.ao,
+                        "__white_linear",
+                    )),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        self.material_bgs.insert(key.clone(), bg);
     }
 
     fn upload_cpu_mesh(
@@ -756,12 +918,32 @@ impl WgpuRenderer {
         let texture_key = if let Some(tk) = tex_override {
             Some(tk)
         } else if let Some((w, h, ref rgba)) = cpu.texture_rgba {
-            let tk = format!("mesh-tex:{label}");
-            self.upload_texture_rgba(&tk, w, h, rgba, false);
+            let tk = format!("mesh-albedo:{label}");
+            self.upload_texture_rgba(&tk, w, h, rgba, true);
             Some(tk)
         } else {
             None
         };
+        let normal_key = cpu.normal_rgba.as_ref().map(|(w, h, rgba)| {
+            let tk = format!("mesh-normal:{label}");
+            self.upload_texture_rgba(&tk, *w, *h, rgba, false);
+            tk
+        });
+        let mr_key = cpu.metallic_roughness_rgba.as_ref().map(|(w, h, rgba)| {
+            let tk = format!("mesh-mr:{label}");
+            self.upload_texture_rgba(&tk, *w, *h, rgba, false);
+            tk
+        });
+        let emissive_key = cpu.emissive_rgba.as_ref().map(|(w, h, rgba)| {
+            let tk = format!("mesh-emissive:{label}");
+            self.upload_texture_rgba(&tk, *w, *h, rgba, true);
+            tk
+        });
+        let ao_key = cpu.ao_rgba.as_ref().map(|(w, h, rgba)| {
+            let tk = format!("mesh-ao:{label}");
+            self.upload_texture_rgba(&tk, *w, *h, rgba, false);
+            tk
+        });
         let vb = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -783,7 +965,13 @@ impl WgpuRenderer {
             base_color: cpu.base_color,
             metallic: cpu.metallic,
             roughness: cpu.roughness,
+            normal_scale: cpu.normal_scale,
+            emissive_factor: cpu.emissive_factor,
             texture_key,
+            normal_key,
+            mr_key,
+            emissive_key,
+            ao_key,
         }
     }
 
@@ -998,7 +1186,9 @@ impl WgpuRenderer {
         let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         let mut light_count = 0usize;
-        let mut shadow_light: Option<(usize, Vec3)> = None;
+        let mut dir_shadow: Option<(usize, Vec3)> = None;
+        let mut spot_candidates: Vec<(usize, Vec3, Vec3, f32, f32, f32)> = Vec::new();
+        let mut point_candidate: Option<(usize, Vec3, f32, f32)> = None;
         for ent in world.entities.values() {
             if !ent.alive || light_count >= MAX_LIGHTS {
                 continue;
@@ -1010,49 +1200,69 @@ impl WgpuRenderer {
                     LightKind::Spot => 2.0,
                 };
                 let col = parse_hex_color_linear(&l.color);
-                // Directional light keeps the crisp angled default when rotation is identity.
-                let dir = if l.kind == LightKind::Directional {
-                    let q = Quat::from_xyzw(
-                        ent.transform.rotation[0],
-                        ent.transform.rotation[1],
-                        ent.transform.rotation[2],
-                        ent.transform.rotation[3],
-                    );
-                    let q = if q.length_squared() > 1e-6 {
-                        q.normalize()
-                    } else {
-                        Quat::IDENTITY
-                    };
-                    if q.dot(Quat::IDENTITY).abs() < 0.9999 {
-                        (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
-                    } else {
-                        default_sun_dir
-                    }
+                let q = Quat::from_xyzw(
+                    ent.transform.rotation[0],
+                    ent.transform.rotation[1],
+                    ent.transform.rotation[2],
+                    ent.transform.rotation[3],
+                );
+                let q = if q.length_squared() > 1e-6 {
+                    q.normalize()
                 } else {
-                    Vec3::NEG_Y
+                    Quat::IDENTITY
                 };
-                if shadows_allowed
-                    && l.kind == LightKind::Directional
-                    && l.cast_shadow
-                    && shadow_light.is_none()
-                {
-                    shadow_light = Some((light_count, dir));
+                // Preserve historical angled sun default / downward spot default when unrotated.
+                let dir = match l.kind {
+                    LightKind::Directional => {
+                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                            (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
+                        } else {
+                            default_sun_dir
+                        }
+                    }
+                    LightKind::Spot => {
+                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                            (q * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y)
+                        } else {
+                            Vec3::NEG_Y
+                        }
+                    }
+                    LightKind::Point => Vec3::NEG_Y,
+                };
+                let pos = Vec3::from_array(ent.transform.position);
+                let range = l.range.unwrap_or(25.0).max(1.0);
+                let outer_rad = l.angle_deg.unwrap_or(35.0).to_radians();
+                if shadows_allowed && l.cast_shadow {
+                    match l.kind {
+                        LightKind::Directional if dir_shadow.is_none() => {
+                            dir_shadow = Some((light_count, dir));
+                        }
+                        LightKind::Spot => {
+                            spot_candidates.push((
+                                light_count,
+                                pos,
+                                dir,
+                                outer_rad,
+                                range,
+                                l.intensity,
+                            ));
+                        }
+                        LightKind::Point => {
+                            let replace = point_candidate
+                                .map(|(_, _, _, best_i)| l.intensity > best_i)
+                                .unwrap_or(true);
+                            if replace {
+                                point_candidate = Some((light_count, pos, range, l.intensity));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 lights[light_count] = GpuLight {
-                    pos_kind: [
-                        ent.transform.position[0],
-                        ent.transform.position[1],
-                        ent.transform.position[2],
-                        kind_f,
-                    ],
-                    dir_range: [dir.x, dir.y, dir.z, l.range.unwrap_or(25.0)],
+                    pos_kind: [pos.x, pos.y, pos.z, kind_f],
+                    dir_range: [dir.x, dir.y, dir.z, range],
                     color_intensity: [col[0], col[1], col[2], l.intensity],
-                    spot_pad: [
-                        l.angle_deg.unwrap_or(35.0).to_radians().cos(),
-                        0.0,
-                        0.0,
-                        0.0,
-                    ],
+                    spot_pad: [outer_rad.cos(), 0.0, 0.0, 0.0],
                 };
                 light_count += 1;
             }
@@ -1072,26 +1282,68 @@ impl WgpuRenderer {
             light_count = 1;
         }
 
-        let (shadow_active, shadow_light_idx, light_view_proj, shadow_params, shadow_strength) =
-            if let Some((idx, dir)) = shadow_light {
-                let res = shadow_cfg.resolution.clamp(128, 4096);
-                let lvp = compute_light_view_proj(
-                    dir,
-                    Vec3::from_array(cam.basis.target),
-                    shadow_cfg.ortho_extent,
-                    res,
-                );
-                let params = [
-                    1.0,
-                    shadow_cfg.bias.max(0.0),
-                    shadow_cfg.normal_bias.max(0.0),
-                    (1.0 / res as f32) * shadow_cfg.softness.max(0.0),
-                ];
-                (true, idx, lvp, params, shadow_cfg.strength.clamp(0.0, 1.0))
+        let res = shadow_cfg.resolution.clamp(128, 2048);
+        let bias = shadow_cfg.bias.max(0.0);
+        let normal_bias = shadow_cfg.normal_bias.max(0.0);
+        let softness = shadow_cfg.softness.max(0.0);
+        let strength = shadow_cfg.strength.clamp(0.0, 1.0);
+        let texel_step = 1.0 / res as f32;
+
+        let mut shadow_uniforms = ShadowUniforms::zeroed();
+        shadow_uniforms.dir_meta = [0.0, res as f32, bias, normal_bias];
+        shadow_uniforms.dir_extra = [strength, texel_step, softness, 0.0];
+        let mut shadow_slices = [ShadowPassSlice::zeroed(); SHADOW_LAYER_COUNT as usize];
+        let mut shadow_active_layers = [false; SHADOW_LAYER_COUNT as usize];
+        let mut any_shadow_active = false;
+
+        let (dir_enabled, shadow_light_idx, light_view_proj, shadow_params, shadow_strength) =
+            if let Some((idx, dir)) = dir_shadow {
+                let (csm_mats, csm_splits, cascade_count) =
+                    compute_csm_cascades(cam, dir, &shadow_cfg, res);
+                shadow_uniforms.csm_splits = csm_splits;
+                shadow_uniforms.dir_meta[0] = cascade_count as f32;
+                for c in 0..3 {
+                    let cols = csm_mats[c].to_cols_array_2d();
+                    shadow_uniforms.csm_view_proj[c] = cols;
+                    if c < cascade_count as usize {
+                        shadow_slices[SHADOW_LAYER_CSM_START + c].view_proj = cols;
+                        shadow_active_layers[SHADOW_LAYER_CSM_START + c] = true;
+                    }
+                }
+                any_shadow_active = true;
+                let params = [1.0, bias, normal_bias, texel_step * softness];
+                (true, idx, csm_mats[0], params, strength)
             } else {
-                (false, 0, Mat4::IDENTITY, [0.0, 0.0, 0.0, 1.0 / 2048.0], 0.0)
+                (false, 0, Mat4::IDENTITY, [0.0, 0.0, 0.0, texel_step], 0.0)
             };
 
+        spot_candidates.sort_by(|a, b| b.5.total_cmp(&a.5).then_with(|| a.0.cmp(&b.0)));
+        for (slot, (l_idx, pos, dir, outer_rad, range, _intensity)) in
+            spot_candidates.into_iter().take(2).enumerate()
+        {
+            let vp = compute_spot_view_proj(pos, dir, outer_rad, range);
+            let cols = vp.to_cols_array_2d();
+            shadow_uniforms.spot_view_proj[slot] = cols;
+            shadow_uniforms.spot_meta[slot] = [1.0, l_idx as f32, 0.0002, strength];
+            shadow_slices[SHADOW_LAYER_SPOT_START + slot].view_proj = cols;
+            shadow_active_layers[SHADOW_LAYER_SPOT_START + slot] = true;
+            any_shadow_active = true;
+        }
+
+        if let Some((l_idx, pos, range, _intensity)) = point_candidate {
+            let faces = compute_point_face_view_projs(pos, range);
+            for (face, vp) in faces.into_iter().enumerate() {
+                let cols = vp.to_cols_array_2d();
+                shadow_uniforms.point_view_proj[face] = cols;
+                shadow_slices[SHADOW_LAYER_POINT_START + face].view_proj = cols;
+                shadow_active_layers[SHADOW_LAYER_POINT_START + face] = true;
+            }
+            shadow_uniforms.point_meta = [1.0, l_idx as f32, 0.0002, strength];
+            shadow_uniforms.point_pos_range = [pos.x, pos.y, pos.z, range];
+            any_shadow_active = true;
+        }
+
+        let _ = dir_enabled;
         let uniforms = FrameUniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             camera_pos: [cam.basis.eye[0], cam.basis.eye[1], cam.basis.eye[2], 1.0],
@@ -1117,10 +1369,15 @@ impl WgpuRenderer {
         };
         FrameSetup {
             uniforms,
-            shadow_active,
+            shadow_uniforms,
+            shadow_slices,
+            shadow_active_layers,
+            shadow_active: any_shadow_active,
             shadow_cfg,
             postfx_active,
             postfx_cfg,
+            view_proj: cam.view_proj,
+            camera_pos: cam.basis.eye,
         }
     }
 
@@ -1176,33 +1433,109 @@ impl WgpuRenderer {
                 };
                 match asset_ref {
                     MeshAssetRef::Static(mesh_key) => {
-                        let gpu_m = &self.meshes[&mesh_key];
+                        let (
+                            mesh_base_color,
+                            mesh_metallic,
+                            mesh_roughness,
+                            mesh_normal_scale,
+                            mesh_emissive_factor,
+                            emb_albedo,
+                            emb_normal,
+                            emb_mr,
+                            emb_emissive,
+                            emb_ao,
+                        ) = {
+                            let gpu_m = &self.meshes[&mesh_key];
+                            (
+                                gpu_m.base_color,
+                                gpu_m.metallic,
+                                gpu_m.roughness,
+                                gpu_m.normal_scale,
+                                gpu_m.emissive_factor,
+                                gpu_m.texture_key.clone(),
+                                gpu_m.normal_key.clone(),
+                                gpu_m.mr_key.clone(),
+                                gpu_m.emissive_key.clone(),
+                                gpu_m.ao_key.clone(),
+                            )
+                        };
+                        let ext_albedo =
+                            self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                        let ext_normal =
+                            self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                        let ext_mr = self.resolve_mesh_map(
+                            world,
+                            mesh.metallic_roughness_map.as_deref(),
+                            false,
+                        );
+                        let ext_emissive =
+                            self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                        let ext_ao = self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+
+                        let albedo_opt = ext_albedo.or(emb_albedo);
+                        let normal_opt = ext_normal.or(emb_normal);
+                        let mr_opt = ext_mr.or(emb_mr);
+                        let emissive_opt = ext_emissive.or(emb_emissive);
+                        let ao_opt = ext_ao.or(emb_ao);
+
                         let base_color = mesh
                             .color
                             .as_deref()
                             .map(parse_hex_color_linear)
-                            .unwrap_or(gpu_m.base_color);
-                        let use_tex = if gpu_m.texture_key.is_some() {
-                            1.0
-                        } else {
-                            0.0
+                            .unwrap_or(mesh_base_color);
+                        let metallic = mesh.metallic.unwrap_or(mesh_metallic).clamp(0.0, 1.0);
+                        let roughness = mesh.roughness.unwrap_or(mesh_roughness).clamp(0.05, 1.0);
+                        let normal_scale = mesh.normal_scale.unwrap_or(mesh_normal_scale);
+                        let mut em_rgb = mesh
+                            .emissive
+                            .as_deref()
+                            .map(|h| {
+                                let c = parse_hex_color_linear(h);
+                                [c[0], c[1], c[2]]
+                            })
+                            .unwrap_or(mesh_emissive_factor);
+                        if emissive_opt.is_some()
+                            && mesh.emissive.is_none()
+                            && mesh_emissive_factor == [0.0, 0.0, 0.0]
+                        {
+                            em_rgb = [1.0, 1.0, 1.0];
+                        }
+                        let em_strength = mesh.emissive_strength.unwrap_or(1.0).max(0.0);
+                        let emissive_factor = [
+                            em_rgb[0] * em_strength,
+                            em_rgb[1] * em_strength,
+                            em_rgb[2] * em_strength,
+                            normal_scale,
+                        ];
+                        let map_flags = [
+                            if normal_opt.is_some() { 1.0 } else { 0.0 },
+                            if mr_opt.is_some() { 1.0 } else { 0.0 },
+                            if emissive_opt.is_some() { 1.0 } else { 0.0 },
+                            if ao_opt.is_some() { 1.0 } else { 0.0 },
+                        ];
+                        let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                        let material_key = MaterialKey {
+                            albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
+                            normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
+                            mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                            emissive: emissive_opt.unwrap_or_else(|| "__black".to_string()),
+                            ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                            nearest: false,
                         };
-                        let tex_key = gpu_m
-                            .texture_key
-                            .clone()
-                            .unwrap_or_else(|| "__white".to_string());
                         let pid = ensure_pick_id();
                         items.push(DrawItem {
                             uniform: DrawUniform {
                                 model: model.to_cols_array_2d(),
                                 normal_mat: normal_mat.to_cols_array_2d(),
                                 base_color,
-                                pbr_flags: [gpu_m.metallic, gpu_m.roughness, 0.0, use_tex],
+                                pbr_flags: [metallic, roughness, 0.0, use_tex],
                                 entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
                                 custom_params,
+                                emissive_factor,
+                                map_flags,
                             },
                             buffer: DrawBuffer::Static(mesh_key),
-                            texture_key: tex_key,
+                            material_key,
                             custom_shader_key,
                             is_alpha_2d: false,
                             cast_shadow: mesh.cast_shadow,
@@ -1213,23 +1546,75 @@ impl WgpuRenderer {
                         if let Some((metallic, roughness)) =
                             self.update_skinned_mesh(eid, &asset_key, ent)
                         {
+                            let albedo_opt =
+                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                            let normal_opt =
+                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                            let mr_opt = self.resolve_mesh_map(
+                                world,
+                                mesh.metallic_roughness_map.as_deref(),
+                                false,
+                            );
+                            let emissive_opt =
+                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ao_opt =
+                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+
                             let base_color = mesh
                                 .color
                                 .as_deref()
                                 .map(parse_hex_color_linear)
                                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                            let eff_metallic = mesh.metallic.unwrap_or(metallic).clamp(0.0, 1.0);
+                            let eff_roughness =
+                                mesh.roughness.unwrap_or(roughness).clamp(0.05, 1.0);
+                            let normal_scale = mesh.normal_scale.unwrap_or(1.0);
+                            let mut em_rgb = mesh
+                                .emissive
+                                .as_deref()
+                                .map(|h| {
+                                    let c = parse_hex_color_linear(h);
+                                    [c[0], c[1], c[2]]
+                                })
+                                .unwrap_or([0.0, 0.0, 0.0]);
+                            if emissive_opt.is_some() && mesh.emissive.is_none() {
+                                em_rgb = [1.0, 1.0, 1.0];
+                            }
+                            let em_strength = mesh.emissive_strength.unwrap_or(1.0).max(0.0);
+                            let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                            let map_flags = [
+                                if normal_opt.is_some() { 1.0 } else { 0.0 },
+                                if mr_opt.is_some() { 1.0 } else { 0.0 },
+                                if emissive_opt.is_some() { 1.0 } else { 0.0 },
+                                if ao_opt.is_some() { 1.0 } else { 0.0 },
+                            ];
+                            let material_key = MaterialKey {
+                                albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
+                                normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
+                                mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                emissive: emissive_opt.unwrap_or_else(|| "__black".to_string()),
+                                ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                nearest: false,
+                            };
                             let pid = ensure_pick_id();
                             items.push(DrawItem {
                                 uniform: DrawUniform {
                                     model: model.to_cols_array_2d(),
                                     normal_mat: normal_mat.to_cols_array_2d(),
                                     base_color,
-                                    pbr_flags: [metallic, roughness, 0.0, 0.0],
+                                    pbr_flags: [eff_metallic, eff_roughness, 0.0, use_tex],
                                     entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
                                     custom_params,
+                                    emissive_factor: [
+                                        em_rgb[0] * em_strength,
+                                        em_rgb[1] * em_strength,
+                                        em_rgb[2] * em_strength,
+                                        normal_scale,
+                                    ],
+                                    map_flags,
                                 },
                                 buffer: DrawBuffer::Skinned(eid.clone()),
-                                texture_key: "__white".to_string(),
+                                material_key,
                                 custom_shader_key,
                                 is_alpha_2d: false,
                                 cast_shadow: mesh.cast_shadow,
@@ -1279,14 +1664,13 @@ impl WgpuRenderer {
                                 color: tmesh.colors[i],
                             })
                             .collect();
-                        let cpu = CpuMesh {
+                        let cpu = CpuMesh::simple(
                             vertices,
-                            indices: tmesh.indices,
-                            base_color: [1.0, 1.0, 1.0, 1.0],
-                            metallic: 0.05,
-                            roughness: 0.85,
-                            texture_rgba: None,
-                        };
+                            tmesh.indices,
+                            [1.0, 1.0, 1.0, 1.0],
+                            0.05,
+                            0.85,
+                        );
                         let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
                         self.meshes.insert(mesh_key.clone(), gpu_m);
                         true
@@ -1304,9 +1688,11 @@ impl WgpuRenderer {
                             pbr_flags: [0.05, 0.85, 0.0, 0.0],
                             entity_id_pad: [pid, 1, 0, 0],
                             custom_params: [[0.0; 4]; 4],
+                            emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                            map_flags: [0.0; 4],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
-                        texture_key: "__white".to_string(),
+                        material_key: MaterialKey::albedo_only("__white".to_string(), false),
                         custom_shader_key: None,
                         is_alpha_2d: false,
                         cast_shadow: false,
@@ -1356,9 +1742,11 @@ impl WgpuRenderer {
                             pbr_flags: [0.0, 1.0, 1.0, use_tex],
                             entity_id_pad: [pid, 0, 0, 0],
                             custom_params: [[0.0; 4]; 4],
+                            emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                            map_flags: [0.0; 4],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
-                        texture_key: tex_key,
+                        material_key: MaterialKey::albedo_only(tex_key, true),
                         custom_shader_key: None,
                         is_alpha_2d: false,
                         cast_shadow: false,
@@ -1411,9 +1799,11 @@ impl WgpuRenderer {
                         pbr_flags: [0.0, 1.0, 1.0, use_tex],
                         entity_id_pad: [pid, 0, 0, 0],
                         custom_params: [[0.0; 4]; 4],
+                        emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                        map_flags: [0.0; 4],
                     },
                     buffer: DrawBuffer::Static(mesh_key),
-                    texture_key: tex_key,
+                    material_key: MaterialKey::albedo_only(tex_key, true),
                     custom_shader_key: None,
                     is_alpha_2d: true,
                     cast_shadow: false,
@@ -1431,9 +1821,11 @@ impl WgpuRenderer {
                     pbr_flags: [0.0, 1.0, 1.0, 0.0],
                     entity_id_pad: [0, 0, 0, 0],
                     custom_params: [[0.0; 4]; 4],
+                    emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                    map_flags: [0.0; 4],
                 },
                 buffer: DrawBuffer::Vfx,
-                texture_key: "__white".to_string(),
+                material_key: MaterialKey::albedo_only("__white".to_string(), false),
                 custom_shader_key: None,
                 is_alpha_2d: true,
                 cast_shadow: false,
@@ -1447,6 +1839,9 @@ impl WgpuRenderer {
                 .cmp(&b.is_alpha_2d)
                 .then_with(|| a.sort_key.cmp(&b.sort_key))
         });
+        for item in &items {
+            self.ensure_material_bg(&item.material_key);
+        }
         (items, id_to_entity)
     }
 
@@ -1467,27 +1862,62 @@ impl WgpuRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_color_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         color_view: &wgpu::TextureView,
+        normal_rough_view: Option<&wgpu::TextureView>,
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         clear: wgpu::Color,
         items: &[DrawItem],
     ) {
         let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
+        let single_att = [Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear),
+                store: wgpu::StoreOp::Store,
+            },
+        })];
+        let mrt_att = normal_rough_view.map(|nr_view| {
+            [
+                Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: nr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Clear b < 0.0 so sky/unlit pixels are skipped by SSAO and SSR.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: -1.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ]
+        });
+        let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] = match &mrt_att {
+            Some(att) => att,
+            None => &single_att,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("zulvox-color-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
@@ -1555,11 +1985,8 @@ impl WgpuRenderer {
                     (&gm.vb, &gm.ib, gm.index_count)
                 }
             };
-            let tex = self
-                .textures
-                .get(&item.texture_key)
-                .unwrap_or_else(|| &self.textures["__white"]);
-            pass.set_bind_group(2, &tex.bind_group, &[]);
+            let mat_bg = &self.material_bgs[&item.material_key];
+            pass.set_bind_group(2, mat_bg, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
@@ -1616,7 +2043,6 @@ impl WgpuRenderer {
         pass.set_pipeline(&self.id_depth_pipeline);
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
-        pass.set_bind_group(3, &self.shadow_resources.shadow_bg, &[]);
         for (idx, item) in items.iter().enumerate() {
             let (vb, ib, index_count) = match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
@@ -1666,38 +2092,46 @@ impl WgpuRenderer {
         setup: &FrameSetup,
         items: &[DrawItem],
     ) {
+        self.shadow_resources
+            .upload_uniforms(&self.queue, &setup.shadow_uniforms);
         if setup.shadow_active {
             self.shadow_resources
                 .ensure_resolution(&self.device, setup.shadow_cfg.resolution);
             let meshes = &self.meshes;
             let skinned_meshes = &self.skinned_meshes;
-            let casters = items.iter().enumerate().filter_map(|(idx, item)| {
-                if !item.cast_shadow || item.is_alpha_2d {
-                    return None;
-                }
-                let (vb, ib, index_count) = match &item.buffer {
-                    DrawBuffer::Static(mesh_key) => {
-                        let gm = meshes.get(mesh_key)?;
-                        (&gm.vb, &gm.ib, gm.index_count)
+            let casters: Vec<ShadowDraw<'_>> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    if !item.cast_shadow || item.is_alpha_2d {
+                        return None;
                     }
-                    DrawBuffer::Skinned(eid) => {
-                        let gs = skinned_meshes.get(eid)?;
-                        (&gs.vb, &gs.ib, gs.index_count)
-                    }
-                    DrawBuffer::Vfx => return None,
-                };
-                Some(ShadowDraw {
-                    draw_idx: idx as u32,
-                    vb,
-                    ib,
-                    index_count,
+                    let (vb, ib, index_count) = match &item.buffer {
+                        DrawBuffer::Static(mesh_key) => {
+                            let gm = meshes.get(mesh_key)?;
+                            (&gm.vb, &gm.ib, gm.index_count)
+                        }
+                        DrawBuffer::Skinned(eid) => {
+                            let gs = skinned_meshes.get(eid)?;
+                            (&gs.vb, &gs.ib, gs.index_count)
+                        }
+                        DrawBuffer::Vfx => return None,
+                    };
+                    Some(ShadowDraw {
+                        draw_idx: idx as u32,
+                        vb,
+                        ib,
+                        index_count,
+                    })
                 })
-            });
-            self.shadow_resources.encode_shadow_pass(
+                .collect();
+            self.shadow_resources.encode_shadow_passes(
+                &self.queue,
                 encoder,
-                &self.frame_bg,
                 &self.draws_bg,
-                casters,
+                &setup.shadow_slices,
+                &setup.shadow_active_layers,
+                &casters,
             );
         } else {
             self.shadow_resources.ensure_initialized(encoder);
@@ -1749,6 +2183,7 @@ impl WgpuRenderer {
             self.encode_color_pass(
                 &mut encoder,
                 &targets.hdr_color_view,
+                Some(&targets.g_normal_rough_view),
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
@@ -1761,11 +2196,14 @@ impl WgpuRenderer {
                 color_view,
                 format,
                 &setup.postfx_cfg,
+                setup.view_proj,
+                setup.camera_pos,
             );
         } else {
             self.encode_color_pass(
                 &mut encoder,
                 color_view,
+                None,
                 depth_view,
                 format,
                 Self::clear_color(world),
@@ -1944,6 +2382,7 @@ impl WgpuRenderer {
             self.encode_color_pass(
                 &mut encoder,
                 &targets.hdr_color_view,
+                Some(&targets.g_normal_rough_view),
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
@@ -1956,11 +2395,14 @@ impl WgpuRenderer {
                 &color_view,
                 OFFSCREEN_COLOR_FORMAT,
                 &setup.postfx_cfg,
+                setup.view_proj,
+                setup.camera_pos,
             );
         } else {
             self.encode_color_pass(
                 &mut encoder,
                 &color_view,
+                None,
                 &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 Self::clear_color(world),
@@ -2073,6 +2515,7 @@ impl WgpuRenderer {
             self.encode_color_pass(
                 &mut enc_c,
                 &targets.hdr_color_view,
+                Some(&targets.g_normal_rough_view),
                 &targets.hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 Self::clear_color(world),
@@ -2085,11 +2528,14 @@ impl WgpuRenderer {
                 &color_view,
                 OFFSCREEN_COLOR_FORMAT,
                 &setup.postfx_cfg,
+                setup.view_proj,
+                setup.camera_pos,
             );
         } else {
             self.encode_color_pass(
                 &mut enc_c,
                 &color_view,
+                None,
                 &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 Self::clear_color(world),
