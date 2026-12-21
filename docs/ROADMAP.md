@@ -1,0 +1,37 @@
+# Zulvox Roadmap & Checkpoint Ledger
+
+Every milestone delivers a working, verified artifact, passes all automated exit gates, updates this file, regenerates `docs/for-ai/zulvox-for-ai.md`, and creates a git tag (`v0.X.0`).
+
+| Milestone | Tag | Status | Headline Deliverable |
+| :--- | :--- | :--- | :--- |
+| **M0** | `v0.0.1` | Done | Repo governance, workspace skeleton, `zulvox-contract`, static rule engine v1, `zulvox validate` & `docgen` |
+| **M1** | `v0.1.0` | In Progress | Deterministic 3D+2D sim core, Rapier 3D/2D physics, Workspace revisions/revert, HTTP/WS Query API, **`zulvox-mcp` v1** |
+| **M2** | `v0.2.0` | Pending | TypeScript → QuickJS (`rquickjs`) scripting, static typecheck build gate, hot reload, Key-and-Door benchmark (3D & 2D) |
+| **M3** | `v0.3.0` | Pending | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
+| **M4** | `v0.4.0` | Pending | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
+| **M5** | `v0.5.0` | Pending | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
+| **M6** | `v0.6.0` | Pending | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
+| **M7** | `v0.7.0` | Pending | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
+| **M8** | `v0.8.0` | Pending | Standalone exporter: Windows `.exe` → Linux native → Web/WASM + release `--self-test` matrix |
+| **M9** | `v1.0.0` | Pending | Contract freeze (`v1.0.0`), Streamable HTTP MCP, `zulvox-mcp install`, opt-in asset-gen hooks, 2 flagship showcase games |
+| **Post-1.0** | `v1.1+` | Deferred | Rollback networked multiplayer & split-screen, HD Renderer tier (virtual geo, RT GI, clouds, ocean), macOS/mobile |
+
+## Checkpoint Exit Gates
+
+### Milestone 0 (`v0.0.1`) — Foundations & Contract
+- [x] Dual `MIT OR Apache-2.0` license, `.gitignore`, `README.md`, `docs/ARCHITECTURE.md`, ADRs `0001`–`0005`.
+- [x] `zulvox-contract`: strict `ProjectManifest`, `SceneDocument`, interleaved 3D+2D component schemas, RFC 6902 patch/inverse-patch, rule metadata, explain registry, 4 starter templates (`3d-starter`, `2d-starter`, `3d-empty`, `2d-empty`).
+- [x] `zulvox-critic`: 29 deterministic static rules with positive & negative fixture tests for every rule.
+- [x] `zulvox-runtime`: `project init`, `validate --json`, and idempotent `docgen`.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass (14/14).
+- [x] Smoke-init and validate `3d-starter` and `2d-starter`; tag `v0.0.1`.
+
+### Milestone 1 (`v0.1.0`) — Deterministic 3D+2D Sim, Physics, Query API & Core MCP
+- [ ] `zulvox-physics`: unified `rapier3d` + `rapier2d` (`enhanced-determinism`, `serde-serialize`), rigidbodies, triggers, 3D & 2D character controllers, raycasts, overlaps.
+- [ ] `zulvox-sim`: deterministic `World` (`BTreeMap`), configurable `tickRate` (`1..=240` Hz), `prev_transform`/`transform` interpolation readiness, ChaCha8 RNG, `InputLog`, `EventBus`, `GoalTracker`, `WorldSnapshot`/`restore`, per-subsystem SHA-256 `StateDigest`.
+- [ ] `zulvox-workspace`: `.zulvox/` immutable revisions, atomic scene patches, JSONL journal, `revert`, project `notes`.
+- [ ] `zulvox-query`: loopback-only `axum` HTTP/WS Query API v1, `zulvox-ready` handshake, session/nonce guard, frame/state stamps.
+- [ ] `zulvox-runtime`: `--headless --serve`, `--parent-pipe` orphan protection, `--self-test`, `replay verify`.
+- [ ] `zulvox-mcp`: native `rmcp` `stdio` server with 28 default core tools + on-demand `replay` toolset + 3 `zulvox://` resources + ephemeral worker supervisor (`CREATE_NO_WINDOW`).
+- [ ] 4 benchmark projects (`physics-drop-3d`, `physics-drop-2d`, `goal-walk-3d`, `goal-walk-2d`) passing determinism (30/60/120 Hz), snapshot/restore, 4-worker concurrency, replay verification, and end-to-end stdio MCP test.
+- [ ] `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` pass; tag `v0.1.0`.

@@ -1,0 +1,20 @@
+[package]
+name = "zulvox-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zulvox CLI and engine runtime host (project init, validate, docgen, headless run, self-test, replay)."
+
+[[bin]]
+name = "zulvox"
+path = "src/main.rs"
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-critic.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

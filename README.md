@@ -1,0 +1,30 @@
+# Zulvox
+
+**Zulvox** is an AI-first, general-purpose **3D mesh + 2D game engine** written in Rust and engineered from the ground up so autonomous AI coding agents can **author, validate, build, playtest, visually inspect, profile, and fix** games over a native **Model Context Protocol (MCP)** server — while keeping humans in full supervisory control.
+
+## Core Design Principles
+
+- **Interleaved 3D + 2D from Milestone 1:** One canonical scene and component contract supports 3D glTF meshes, lights, perspective cameras, and 3D physics alongside 2D sprites, tilemaps, orthographic pixel-snapped cameras, and 2D physics.
+- **Strict Determinism, Unlocked Rendering:** Simulation runs on a configurable fixed tick rate (`meta.tickRate`, `1..=240` Hz, default `60` Hz) with deterministic ordering, seeded ChaCha8 RNG, Rapier `enhanced-determinism`, full snapshot/restore, and per-subsystem SHA-256 `StateDigest` hashing. Rendering (M3+) is completely decoupled and unlocked (60/120/144/240+ FPS) via `prev_transform` → `transform` interpolation.
+- **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
+- **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
+
+## Quick Start (M0 CLI)
+
+```powershell
+cargo test --workspace
+cargo run -p zulvox-runtime -- project init .\my-game-3d --template 3d-starter
+cargo run -p zulvox-runtime -- validate .\my-game-3d --json
+cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
+```
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture, crate DAG, coordinate conventions, and invariants.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Living milestone plan and exit-gate ledger (M0–M9 + Post-1.0).
+- [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0005`).
+- [docs/for-ai/zulvox-for-ai.md](docs/for-ai/zulvox-for-ai.md) — Auto-generated single-file AI reference.
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

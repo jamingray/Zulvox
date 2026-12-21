@@ -1,0 +1,12 @@
+[package]
+name = "zulvox-critic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic static scene validator, UI critic (M4), and automated playtester (M4) for Zulvox."
+
+[dependencies]
+zulvox-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

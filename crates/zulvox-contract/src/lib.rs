@@ -1,0 +1,97 @@
+//! Canonical single-source-of-truth contract for the Zulvox game engine.
+//!
+//! All project manifests, scene documents, interleaved 3D + 2D components,
+//! RFC 6902 patching with inverse patches, rule metadata, self-documentation
+//! (`explain.*`), and starter project templates live here.
+
+pub mod components;
+pub mod explain;
+pub mod manifest;
+pub mod patch;
+pub mod rules;
+pub mod scene;
+pub mod templates;
+
+pub use components::{
+    AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind, CameraProjection,
+    ColliderComponent, ColliderShape, Component, ControllerComponent, ControllerKind,
+    GoalComponent, HudComponent, LightComponent, LightKind, LockAxes, MeshComponent,
+    RigidBodyComponent, RigidBodyKind, ScriptComponent, SpawnComponent, SpriteComponent,
+    TilemapComponent, TilemapLayer, TriggerComponent, is_builtin_asset,
+};
+pub use explain::{
+    ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
+    render_for_ai_markdown, search_explain,
+};
+pub use manifest::{
+    ApplicationMeta, DEFAULT_TICK_RATE, InputActionDecl, InputActionKind, InputMapConfig,
+    MAX_TICK_RATE, MIN_TICK_RATE, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
+    ProjectRenderConfig, ProjectWindowConfig, default_input_map_2d, default_input_map_3d,
+};
+pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
+pub use rules::{RuleMeta, RuleSeverity, all_rules, find_rule};
+pub use scene::{
+    AssetDecl, AssetKind, Bounds3, EntityDoc, EnvironmentConfig, FogConfig, SceneBudgets,
+    SceneDocument, SceneMeta, SceneSpace, TransformDoc, parse_manifest_json, parse_scene_json,
+};
+pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
+
+/// Current canonical schema version for manifests and scenes.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Engine contract version.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Query API semantic version.
+pub const QUERY_API_VERSION: &str = "1.0.0";
+
+/// Scrubs non-finite float values (`NaN`, `±Infinity`) to `0.0`, returning `(value, was_scrubbed)`.
+#[inline]
+pub fn scrub_f32(v: f32) -> (f32, bool) {
+    if v.is_finite() {
+        (canonical_zero_f32(v), false)
+    } else {
+        (0.0, true)
+    }
+}
+
+/// Canonicalizes `-0.0` to `+0.0` so bit-exact state digests never vary on signed zero.
+#[inline]
+pub fn canonical_zero_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Scrubs a 3-vector of `f32`, returning the scrubbed array and count of scrubbed components.
+#[inline]
+pub fn scrub_vec3(v: [f32; 3]) -> ([f32; 3], u64) {
+    let mut out = [0.0; 3];
+    let mut count = 0;
+    for i in 0..3 {
+        let (val, bad) = scrub_f32(v[i]);
+        out[i] = val;
+        if bad {
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
+/// Scrubs a quaternion `[x, y, z, w]`, falling back to identity if non-finite or zero-length.
+#[inline]
+pub fn scrub_quat(q: [f32; 4]) -> ([f32; 4], u64) {
+    let mut out = [0.0; 4];
+    let mut count = 0;
+    for i in 0..4 {
+        let (val, bad) = scrub_f32(q[i]);
+        out[i] = val;
+        if bad {
+            count += 1;
+        }
+    }
+    let len_sq = out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3];
+    if len_sq <= 1e-12 || !len_sq.is_finite() {
+        ([0.0, 0.0, 0.0, 1.0], count.max(1))
+    } else {
+        (out, count)
+    }
+}

@@ -1,0 +1,9 @@
+/target
+**/.zulvox/
+*.log
+*.zprof
+*.trace.json
+self-test.json
+self-test-*.png
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zulvox-contract",
+    "crates/zulvox-critic",
+    "crates/zulvox-runtime",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zulvox-contract = { path = "crates/zulvox-contract" }
+zulvox-critic = { path = "crates/zulvox-critic" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "1.2"
+json-patch = "6.0"
+thiserror = "2.0"
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

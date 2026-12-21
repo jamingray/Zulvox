@@ -1,0 +1,279 @@
+# Zulvox for AI
+
+Auto-generated from `zulvox-contract` v0.0.1 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+
+## What Zulvox Is
+
+Zulvox is an AI-first, deterministic 3D mesh + 2D game engine written in Rust and driven over MCP (`zulvox-mcp`). A project contains `zulvox.project.json` and scene files (`*.scene.json`) validated strictly against `zulvox-contract` (`deny_unknown_fields`).
+
+- **Coordinates (3D):** Right-handed, `+X` right, `+Y` up, `-Z` forward; metres; radians (unless field ends in `Deg`).
+- **Coordinates (2D):** Planar `XY` (`+X` right, `+Y` up), `Z` sort depth, `pixelsPerUnit` mapping.
+- **Rotations:** Unit quaternions `[x, y, z, w]`; positions: `[x, y, z]` arrays.
+- **Tick Rate vs. Render FPS:** Simulation runs on configurable fixed `meta.tickRate` (`1..=240` Hz, default `60`). Rendering (M3+) is unlocked and interpolated.
+
+## Built-in Assets
+
+- `builtin:box`
+- `builtin:sphere`
+- `builtin:capsule`
+- `builtin:cylinder`
+- `builtin:plane`
+- `builtin:quad`
+- `builtin:pixel`
+
+## Scene Components
+
+Fields marked `*` are required. Unknown keys are refused.
+
+### `camera` (3d|2d)
+
+Defines a perspective (3D) or orthographic (2D) camera. Exactly one camera per scene must set primary: true.
+
+- `kind*`: `fixed|follow|first-person|third-person|orbit|ortho-2d` (default `—`) — Camera rig behavior.
+- `projection`: `perspective|orthographic` (default `perspective`) — Projection mode.
+- `fov`: `number` (default `60`) — Vertical FOV in degrees (perspective).
+- `orthoSize`: `number` (default `10`) — Visible world height in metres (orthographic).
+- `pixelsPerUnit`: `number` (default `16`) — Pixels per metre for 2D crisp framing.
+- `pixelSnap`: `boolean` (default `false`) — Snap camera translation to pixel grid.
+- `primary`: `boolean` (default `false`) — Active main camera.
+- `target`: `string` (default `null`) — Entity ID to follow/look at.
+- `distance`: `number` (default `null`) — Follow/orbit arm length in metres.
+- `near`: `number` (default `0.1`) — Near clip plane in metres.
+- `far`: `number` (default `1000`) — Far clip plane in metres.
+
+Example:
+```json
+{"kind":"fixed","projection":"perspective","fov":60,"primary":true,"near":0.1,"far":500}
+```
+
+### `mesh` (3d)
+
+3D renderable mesh referencing a scene asset key or builtin primitive.
+
+- `asset*`: `string` (default `—`) — Scene asset key or builtin:<name>.
+- `material`: `string` (default `null`) — Optional material asset key.
+- `color`: `string` (default `null`) — Hex tint color (e.g. #ff8844).
+- `castShadow`: `boolean` (default `true`) — Casts directional shadows.
+- `receiveShadow`: `boolean` (default `true`) — Receives shadows.
+
+Example:
+```json
+{"asset":"builtin:box","color":"#4ea8de","castShadow":true,"receiveShadow":true}
+```
+
+### `sprite` (2d)
+
+2D textured or solid-color quad sprite rendered on the XY plane.
+
+- `asset`: `string` (default `null`) — Texture asset key.
+- `color`: `string` (default `null`) — Hex tint color.
+- `size`: `[number, number]` (default `[1, 1]`) — World size in metres.
+- `pixelsPerUnit`: `number` (default `null`) — Override pixels-per-unit.
+- `anchor`: `[number, number]` (default `[0.5, 0.5]`) — Normalized pivot.
+- `sortLayer`: `integer` (default `0`) — Draw sort layer.
+- `order`: `integer` (default `0`) — Order within sort layer.
+- `flipX`: `boolean` (default `false`) — Mirror horizontally.
+- `flipY`: `boolean` (default `false`) — Mirror vertically.
+- `opacity`: `number` (default `1.0`) — Alpha opacity 0..1.
+- `visible`: `boolean` (default `true`) — Visibility toggle.
+
+Example:
+```json
+{"color":"#52b788","size":[1,1],"sortLayer":1,"order":0}
+```
+
+### `tilemap` (2d)
+
+2D grid tilemap referencing a tileset asset with ASCII legend layers.
+
+- `tileset*`: `string` (default `—`) — Tileset asset key.
+- `cellSize`: `[number, number]` (default `[1, 1]`) — Cell size in metres.
+- `legend`: `object` (default `{}`) — Character -> tile index map.
+- `layers`: `TilemapLayer[]` (default `[]`) — Row strings and solid flag.
+
+Example:
+```json
+{"tileset":"tiles","cellSize":[1,1],"legend":{"#":1},"layers":[{"name":"ground","sortLayer":0,"rows":["####"],"solid":true}]}
+```
+
+### `collider` (3d|2d)
+
+Physics collision or sensor shape. Must match meta.space (3D vs 2D shapes).
+
+- `shape*`: `box|sphere|capsule|cylinder|rect2d|circle2d|capsule2d|trimesh|heightfield` (default `—`) — Collider geometry.
+- `size`: `[number, number, number]` (default `null`) — Full extents for box/rect2d.
+- `radius`: `number` (default `null`) — Radius for sphere/circle2d/capsule/cylinder.
+- `height`: `number` (default `null`) — Total height for capsule/cylinder.
+- `center`: `[number, number, number]` (default `[0, 0, 0]`) — Local offset from entity origin.
+- `isTrigger`: `boolean` (default `false`) — Sensor volume (no solid push).
+- `friction`: `number` (default `null`) — Surface friction override.
+- `restitution`: `number` (default `null`) — Bounciness 0..1 override.
+
+Example:
+```json
+{"shape":"box","size":[1,1,1],"isTrigger":false}
+```
+
+### `rigidbody` (3d|2d)
+
+Physics simulation body (static, dynamic, or kinematic).
+
+- `kind*`: `static|dynamic|kinematic` (default `—`) — Body simulation mode.
+- `mass`: `number` (default `null`) — Optional explicit mass in kg.
+- `friction`: `number` (default `null`) — Default friction.
+- `restitution`: `number` (default `null`) — Default restitution.
+- `ccd`: `boolean` (default `false`) — Continuous collision detection.
+- `lockAxes`: `LockAxes` (default `null`) — Lock translation/rotation axes.
+- `gravityScale`: `number` (default `1.0`) — Gravity multiplier.
+
+Example:
+```json
+{"kind":"dynamic","mass":1.0,"restitution":0.2}
+```
+
+### `controller` (3d|2d)
+
+Deterministic character movement controller (3D, 2D platformer, or 2D top-down).
+
+- `kind*`: `character3d|character2d|topdown2d` (default `—`) — Controller mode matching meta.space.
+- `speed*`: `number` (default `—`) — Horizontal movement speed (m/s).
+- `jump`: `number` (default `0`) — Jump impulse/speed (m/s).
+- `gravity`: `number` (default `null`) — Optional gravity magnitude override.
+- `maxFallSpeed`: `number` (default `null`) — Terminal fall speed (m/s).
+- `stepHeight`: `number` (default `0.3`) — Auto-step climb height (m).
+- `slopeLimitDeg`: `number` (default `45`) — Max walkable slope in degrees.
+
+Example:
+```json
+{"kind":"character3d","speed":6.0,"jump":7.0}
+```
+
+### `light` (3d)
+
+Scene light source (directional, point, or spot).
+
+- `kind*`: `directional|point|spot` (default `—`) — Light emitter type.
+- `color*`: `string` (default `—`) — Hex color (e.g. #fff4e0).
+- `intensity*`: `number` (default `—`) — Light intensity.
+- `range`: `number` (default `null`) — Attenuation range for point/spot.
+- `angleDeg`: `number` (default `null`) — Cone angle in degrees for spot lights.
+- `castShadow`: `boolean` (default `false`) — Shadow casting flag.
+
+Example:
+```json
+{"kind":"directional","color":"#fff6e5","intensity":2.5,"castShadow":true}
+```
+
+### `spawn` (3d|2d)
+
+Marks an entity spawn point (e.g. for: "player").
+
+- `for*`: `string` (default `—`) — Actor role ("player", "npc", "item").
+
+Example:
+```json
+{"for":"player"}
+```
+
+### `goal` (3d|2d)
+
+Objective marker tracked by GoalTracker and self-test/playtester.
+
+- `id*`: `string` (default `—`) — Unique goal ID.
+- `labelKey*`: `string` (default `—`) — Key in meta.strings.
+- `order`: `integer` (default `null`) — Optional strict sequence order 1..=n.
+
+Example:
+```json
+{"id":"finish","labelKey":"goal.finish","order":1}
+```
+
+### `trigger` (3d|2d)
+
+Emits a named event when overlapped by another body (requires collider with isTrigger: true).
+
+- `event*`: `string` (default `—`) — Event name emitted on enter.
+- `once`: `boolean` (default `false`) — Fire only once per session.
+
+Example:
+```json
+{"event":"checkpoint-hit","once":true}
+```
+
+### `script` (3d|2d)
+
+Attaches a TypeScript/JavaScript behaviour module (executed in QuickJS from M2 onward).
+
+- `module*`: `string` (default `—`) — Relative module path inside project.
+- `props`: `object` (default `{}`) — Typed configuration passed via ctx.props.
+
+Example:
+```json
+{"module":"scripts/door.ts","props":{"locked":true}}
+```
+
+### `audio` (3d|2d)
+
+Audio emitter component (active mixer in M4; validated now).
+
+- `asset*`: `string` (default `—`) — Audio asset key.
+- `spatial`: `boolean` (default `false`) — 3D/2D distance attenuation.
+- `loop`: `boolean` (default `false`) — Loop playback.
+- `volume`: `number` (default `1.0`) — Linear volume.
+- `autoplay`: `boolean` (default `false`) — Start on scene load.
+- `range`: `number` (default `null`) — Max audible distance in metres.
+
+Example:
+```json
+{"asset":"sfx_jump","spatial":false,"loop":false,"volume":0.8}
+```
+
+### `hud` (3d|2d)
+
+Declarative HUD element binding (rendered in M4; string key validated now).
+
+- `element*`: `string` (default `—`) — HUD widget identifier.
+- `textKey`: `string` (default `null`) — Optional key in meta.strings.
+
+Example:
+```json
+{"element":"objective","textKey":"hud.objective"}
+```
+
+## Validation Rule Codes
+
+### Error (27)
+
+- `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
+- `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
+- `duplicate-entity-id`: Two or more entities share the same `id`. Fix: Rename duplicate entity IDs so every entity in the scene has a unique stable `id`.
+- `dangling-parent`: An entity's `parent` references an entity ID that does not exist in the scene. Fix: Set `parent` to an existing entity ID or `null` to make it a root entity.
+- `parent-cycle`: An entity's parent hierarchy loops back onto itself. Fix: Break the cycle by reparenting one entity in the loop to `null` or a non-descendant.
+- `dangling-asset`: A component references an asset key that is not declared in `scene.assets` (and is not a valid `builtin:` asset). Fix: Add the missing asset entry to `scene.assets` or reference a valid `builtin:<name>` asset.
+- `dangling-target`: A `camera.target` references an entity ID that does not exist in the scene. Fix: Point `camera.target` to an existing entity ID or omit it.
+- `asset-path-not-relative`: An `assets[*].path` is absolute, specifies a drive letter, or escapes the project root with `..`. Fix: Use a clean project-relative POSIX path (e.g. `assets/crate.glb`) or a `builtin:<name>` asset.
+- `asset-builtin-unknown`: An asset path starts with `builtin:` but does not match a built-in primitive. Fix: Use one of: builtin:box, builtin:sphere, builtin:capsule, builtin:cylinder, builtin:plane, builtin:quad, builtin:pixel.
+- `asset-file-missing`: A project-relative asset file declared in `scene.assets` does not exist on disk. Fix: Create or import the file at the declared relative path, or update the asset declaration.
+- `transform-not-finite`: An entity transform contains NaN or infinite values. Fix: Replace non-finite numbers in position, rotation, or scale with finite floats.
+- `scale-zero`: An entity has a zero axis in `transform.scale`. Fix: Use non-zero scale values on all axes (default `[1, 1, 1]`).
+- `rotation-not-unit`: An entity's `transform.rotation` quaternion is not unit length (|q| deviates from 1.0 by more than 0.001). Fix: Normalize the quaternion `[x, y, z, w]` so `x² + y² + z² + w² = 1` (identity is `[0, 0, 0, 1]`).
+- `primary-camera`: The scene must have exactly one `camera` component with `primary: true`. Fix: Ensure exactly one entity carries a `camera` component marked `"primary": true`.
+- `camera-projection-invalid`: A camera specifies an invalid `fov`, `orthoSize`, `near`, `far`, or `pixelsPerUnit` value. Fix: Use `0 < fov < 180`, `orthoSize > 0`, `pixelsPerUnit > 0`, `near > 0`, and `far > near`.
+- `player-spawn`: The scene has no entity carrying a `spawn` component with `for: "player"`. Fix: Add a `spawn` component `{ "for": "player" }` to the player entity or a spawn marker.
+- `missing-collider`: A dynamic `rigidbody` or `trigger` entity has no `collider` component. Fix: Attach a `collider` component matching the entity's shape and scene dimension (`3d` or `2d`).
+- `trigger-needs-trigger-collider`: An entity with a `trigger` component has a collider with `isTrigger: false`. Fix: Set `"isTrigger": true` on the entity's `collider` component.
+- `collider-shape-invalid`: A `collider` component has missing or non-positive dimensions (size, radius, or height), or invalid friction/restitution. Fix: Provide positive finite `size` (box/rect2d), `radius` (sphere/circle2d/capsule/cylinder), and `height` (capsule/cylinder).
+- `collider-dimension-mismatch`: A collider shape does not match `meta.space` (e.g. `rect2d` in a `3d` scene or `box` in a `2d` scene). Fix: Use `box|sphere|capsule|cylinder|trimesh|heightfield` in `3d` scenes and `rect2d|circle2d|capsule2d` in `2d` scenes.
+- `controller-invalid`: A `controller` has invalid parameters (negative speed/jump/gravity) or mismatches `meta.space`. Fix: Use `character3d` in `3d` scenes and `character2d|topdown2d` in `2d` scenes, with non-negative speeds.
+- `out-of-bounds`: An entity's position lies outside `meta.bounds`. Fix: Move the entity inside `meta.bounds` or expand `meta.bounds` to enclose the playable area.
+- `goal-order`: Goals specifying `order` do not form a strict consecutive sequence `1..=n`. Fix: Number ordered goals sequentially starting at 1 with no gaps or duplicates.
+- `tick-rate-invalid`: The effective simulation `tickRate` is outside the supported range `1..=240` Hz. Fix: Set `tickRate` between `1` and `240` Hz (default `60`). Rendering FPS remains unlocked regardless.
+- `input-conflict`: Two actions in the same input context bind the same keyboard key. Fix: Assign distinct key bindings to each action within the same context.
+- `missing-string`: A `goal.labelKey` or `hud.textKey` references a key missing from `meta.strings`. Fix: Add the missing key and localized display text to `scene.meta.strings`.
+- `script-module-missing`: A `script.module` references a module file that does not exist inside the project. Fix: Create the TypeScript/JavaScript behaviour file under the project folder or fix `script.module`.
+
+### Warning (2)
+
+- `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
+- `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
+
