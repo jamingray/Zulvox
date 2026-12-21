@@ -4,6 +4,8 @@
 //! authenticates managed worker mutations via `x-zulvox-session` + `x-zulvox-nonce`,
 //! and stamps every response with `x-zulvox-api`, `x-zulvox-frame`, and `x-zulvox-stamp`.
 
+pub mod render_api;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -14,13 +16,20 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, watch};
-use zulvox_contract::{QUERY_API_VERSION, SceneDocument};
+use zulvox_contract::{Component, QUERY_API_VERSION, SceneDocument};
 use zulvox_sim::{InputCommand, World, WorldSnapshot};
+
+pub use render_api::{
+    CameraBasisInfo, CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick,
+    RenderBackend, RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
+    project_world_point, resolve_camera_basis, world_ray_from_pixel,
+};
 
 #[derive(Debug, Error)]
 pub enum QueryError {
@@ -41,6 +50,7 @@ pub enum SessionKind {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceFlags {
     pub window: bool,
+    pub offscreen_gpu: bool,
     pub gamepads: bool,
     pub audio_output: bool,
 }
@@ -58,7 +68,7 @@ pub struct SessionHandshake {
     pub devices: DeviceFlags,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QueryServerConfig {
     pub bind_ip: IpAddr,
     pub port: u16,
@@ -66,6 +76,8 @@ pub struct QueryServerConfig {
     pub kind: SessionKind,
     pub nonce: Option<String>,
     pub print_ready_line: bool,
+    pub has_window: bool,
+    pub renderer: Option<Arc<dyn RenderBackend>>,
 }
 
 impl QueryServerConfig {
@@ -77,6 +89,8 @@ impl QueryServerConfig {
             kind: SessionKind::Standalone,
             nonce: None,
             print_ready_line: true,
+            has_window: false,
+            renderer: None,
         }
     }
 
@@ -88,6 +102,8 @@ impl QueryServerConfig {
             kind: SessionKind::Test,
             nonce: None,
             print_ready_line: true,
+            has_window: false,
+            renderer: None,
         }
     }
 }
@@ -100,6 +116,8 @@ pub struct AppState {
     pub nonce: String,
     pub http_url: String,
     pub ws_url: String,
+    pub has_window: bool,
+    pub renderer: Option<Arc<dyn RenderBackend>>,
     pub events_tx: broadcast::Sender<String>,
     pub shutdown_tx: watch::Sender<bool>,
 }
@@ -250,6 +268,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/session", get(get_session))
         .route("/state", get(get_state))
         .route("/frame", get(get_frame))
+        .route("/frame.png", get(get_frame_png))
+        .route("/render", post(post_render))
+        .route("/inspect", post(post_inspect))
+        .route("/cameras", get(get_cameras))
+        .route("/camera/project", get(get_camera_project))
+        .route("/camera/ray", get(get_camera_ray))
         .route("/digest", get(get_digest))
         .route("/entities", get(get_entities))
         .route("/entity/{id}", get(get_entity))
@@ -308,7 +332,8 @@ pub async fn start_query_server(
         ws_url: ws_url.clone(),
         pid: std::process::id(),
         devices: DeviceFlags {
-            window: false,
+            window: cfg.has_window,
+            offscreen_gpu: cfg.renderer.is_some(),
             gamepads: false,
             audio_output: false,
         },
@@ -321,6 +346,8 @@ pub async fn start_query_server(
         nonce,
         http_url,
         ws_url,
+        has_window: cfg.has_window,
+        renderer: cfg.renderer,
         events_tx,
         shutdown_tx,
     };
@@ -363,6 +390,12 @@ async fn get_index() -> Json<Value> {
             "GET /session",
             "GET /state",
             "GET /frame",
+            "GET /frame.png",
+            "POST /render",
+            "POST /inspect",
+            "GET /cameras",
+            "GET /camera/project",
+            "GET /camera/ray",
             "GET /digest",
             "GET /entities",
             "GET /entity/{id}",
@@ -400,7 +433,12 @@ async fn get_session(State(state): State<AppState>, headers: HeaderMap) -> Json<
         "httpUrl": state.http_url,
         "wsUrl": state.ws_url,
         "pid": std::process::id(),
-        "devices": { "window": false, "gamepads": false, "audioOutput": false }
+        "devices": {
+            "window": state.has_window,
+            "offscreenGpu": state.renderer.is_some(),
+            "gamepads": false,
+            "audioOutput": false
+        }
     });
     if authed {
         obj["nonce"] = Value::String(state.nonce.clone());
@@ -416,6 +454,240 @@ async fn get_state(State(state): State<AppState>) -> Json<Value> {
 async fn get_frame(State(state): State<AppState>) -> Json<u64> {
     let w = state.world.lock().await;
     Json(w.clock.tick)
+}
+
+fn parse_vec3_param(s: &str) -> Option<[f32; 3]> {
+    let mut parts = s.split(',').map(|p| p.trim().parse::<f32>().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+#[derive(Deserialize)]
+struct FramePngQuery {
+    width: Option<u32>,
+    height: Option<u32>,
+    alpha: Option<f32>,
+    eye: Option<String>,
+    target: Option<String>,
+    fov: Option<f32>,
+    ortho_size: Option<f32>,
+}
+
+async fn get_frame_png(State(state): State<AppState>, Query(q): Query<FramePngQuery>) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    let camera = match (
+        q.eye.as_deref().and_then(parse_vec3_param),
+        q.target.as_deref().and_then(parse_vec3_param),
+    ) {
+        (Some(eye), Some(target)) => Some(CameraOverride {
+            eye,
+            target,
+            fov_deg: q.fov,
+            ortho_size: q.ortho_size,
+        }),
+        _ => None,
+    };
+    let req = RenderFrameRequest {
+        width: q.width,
+        height: q.height,
+        alpha: q.alpha,
+        camera,
+        save_path: None,
+        include_base64: Some(false),
+    };
+    let w = state.world.lock().await;
+    match renderer.render_png(&w, &req) {
+        Ok(frame) => {
+            let mut resp = frame.png_bytes.into_response();
+            resp.headers_mut()
+                .insert("content-type", HeaderValue::from_static("image/png"));
+            resp
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+    }
+}
+
+async fn post_render(
+    State(state): State<AppState>,
+    Json(req): Json<RenderFrameRequest>,
+) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    let rendered = {
+        let w = state.world.lock().await;
+        renderer.render_png(&w, &req)
+    };
+    let frame = match rendered {
+        Ok(f) => f,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+    };
+    let saved_path = if let Some(ref save_to) = req.save_path {
+        let p = std::path::Path::new(save_to);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(p, &frame.png_bytes) {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "save_failed",
+                format!("failed to write PNG to {}: {e}", p.display()),
+            );
+        }
+        Some(save_to.clone())
+    } else {
+        None
+    };
+    let mut out = json!({
+        "ok": true,
+        "width": frame.width,
+        "height": frame.height,
+        "bytes": frame.png_bytes.len(),
+        "tick": frame.tick,
+        "stamp": frame.stamp,
+        "adapter": frame.adapter,
+        "backend": frame.backend,
+    });
+    if let Some(sp) = saved_path {
+        out["savedPath"] = Value::String(sp);
+    }
+    if req.include_base64.unwrap_or(false) {
+        out["pngBase64"] =
+            Value::String(base64::engine::general_purpose::STANDARD.encode(&frame.png_bytes));
+    }
+    Json(out).into_response()
+}
+
+async fn post_inspect(State(state): State<AppState>, Json(req): Json<InspectRequest>) -> Response {
+    let Some(ref renderer) = state.renderer else {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "no_renderer",
+            "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
+        );
+    };
+    let w = state.world.lock().await;
+    match renderer.inspect(&w, &req) {
+        Ok(report) => {
+            Json(serde_json::to_value(report).expect("inspect report serializes")).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed", e),
+    }
+}
+
+async fn get_cameras(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    let primary = resolve_camera_basis(&w, 1.0, None);
+    let cameras: Vec<_> = w
+        .entities
+        .values()
+        .filter_map(|e| match e.components.get("camera") {
+            Some(Component::Camera(c)) => Some(json!({
+                "id": e.id,
+                "name": e.name,
+                "primary": c.primary,
+                "kind": c.kind,
+                "projection": c.projection,
+                "position": e.transform.position,
+                "target": c.target,
+                "fov": c.fov,
+                "orthoSize": c.ortho_size,
+                "pixelsPerUnit": c.pixels_per_unit,
+                "pixelSnap": c.pixel_snap,
+            })),
+            _ => None,
+        })
+        .collect();
+    Json(json!({
+        "primary": primary,
+        "cameras": cameras,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ProjectQuery {
+    entity: Option<String>,
+    x: Option<f32>,
+    y: Option<f32>,
+    z: Option<f32>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+async fn get_camera_project(
+    State(state): State<AppState>,
+    Query(q): Query<ProjectQuery>,
+) -> Response {
+    let w = state.world.lock().await;
+    let point = if let Some(ref eid) = q.entity {
+        let Some(ent) = w.entities.get(eid) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("entity '{eid}' not found"),
+            );
+        };
+        ent.transform.position
+    } else if let (Some(x), Some(y), Some(z)) = (q.x, q.y, q.z) {
+        [x, y, z]
+    } else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "provide either ?entity=<id> or ?x=&y=&z=",
+        );
+    };
+    let width = q.width.unwrap_or(1280).max(1);
+    let height = q.height.unwrap_or(720).max(1);
+    let cam = resolve_camera_basis(&w, 1.0, None);
+    let (px, py, depth, in_front, in_bounds) = project_world_point(&cam, point, width, height);
+    Json(json!({
+        "world": point,
+        "px": px,
+        "py": py,
+        "depthM": depth,
+        "inFront": in_front,
+        "inBounds": in_bounds,
+        "width": width,
+        "height": height,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CameraRayQuery {
+    px: f32,
+    py: f32,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+async fn get_camera_ray(
+    State(state): State<AppState>,
+    Query(q): Query<CameraRayQuery>,
+) -> Json<Value> {
+    let w = state.world.lock().await;
+    let width = q.width.unwrap_or(1280).max(1);
+    let height = q.height.unwrap_or(720).max(1);
+    let cam = resolve_camera_basis(&w, 1.0, None);
+    let (origin, dir) = world_ray_from_pixel(&cam, q.px, q.py, width, height);
+    Json(json!({
+        "origin": origin,
+        "dir": dir,
+        "width": width,
+        "height": height,
+    }))
 }
 
 async fn get_digest(State(state): State<AppState>) -> Json<Value> {

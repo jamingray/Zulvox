@@ -14,6 +14,7 @@ zulvox-contract.workspace = true
 zulvox-critic.workspace = true
 zulvox-sim.workspace = true
 zulvox-script.workspace = true
+zulvox-render.workspace = true
 zulvox-query.workspace = true
 clap.workspace = true
 serde.workspace = true

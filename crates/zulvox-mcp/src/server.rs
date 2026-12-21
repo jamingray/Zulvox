@@ -21,7 +21,9 @@ use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
 use zulvox_workspace::Workspace;
 
-use crate::tools::{TOOLSET_REPLAY, TOOLSET_SCRIPTS, build_tool_list, toolset_for_tool};
+use crate::tools::{
+    TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_VIEW, build_tool_list, toolset_for_tool,
+};
 use crate::worker::ManagedWorker;
 
 struct ServerState {
@@ -474,12 +476,17 @@ impl ZulvoxMcpServer {
                         Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
                     }
                 };
+                let offscreen = args
+                    .get("offscreen")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
                 match ManagedWorker::spawn(
                     &target_path,
                     Some(&project_root),
                     session_id.clone(),
                     seed,
+                    offscreen,
                 ) {
                     Ok(worker) => {
                         let out = json!({
@@ -748,6 +755,83 @@ impl ZulvoxMcpServer {
                 )
                 .await
             }
+            "view.render" => {
+                let mut body = json!({});
+                if let Some(w) = args.get("width") {
+                    body["width"] = w.clone();
+                }
+                if let Some(h) = args.get("height") {
+                    body["height"] = h.clone();
+                }
+                if let (Some(eye), Some(target)) = (args.get("eye"), args.get("target")) {
+                    let mut cam = json!({ "eye": eye, "target": target });
+                    if let Some(fov) = args.get("fov") {
+                        cam["fovDeg"] = fov.clone();
+                    }
+                    if let Some(os) = args.get("orthoSize") {
+                        cam["orthoSize"] = os.clone();
+                    }
+                    body["camera"] = cam;
+                }
+                if let Some(sp) = args.get("savePath") {
+                    body["savePath"] = sp.clone();
+                }
+                if let Some(b64) = args.get("includeBase64") {
+                    body["includeBase64"] = b64.clone();
+                }
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/render",
+                    Some(body),
+                )
+                .await
+            }
+            "view.inspect" => {
+                let mut body = json!({});
+                for k in ["width", "height", "camera", "focus", "pick"] {
+                    if let Some(v) = args.get(k) {
+                        body[k] = v.clone();
+                    }
+                }
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/inspect",
+                    Some(body),
+                )
+                .await
+            }
+            "view.cameras" => {
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    "/cameras",
+                    None,
+                )
+                .await
+            }
+            "view.project" => {
+                let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1280);
+                let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(720);
+                let path = if let Some(eid) = Self::arg_opt_str(&args, "entity") {
+                    format!("/camera/project?entity={eid}&width={w}&height={h}")
+                } else if let Some(pos) = args.get("position").and_then(|v| v.as_array())
+                    && pos.len() == 3
+                {
+                    format!(
+                        "/camera/project?x={}&y={}&z={}&width={w}&height={h}",
+                        pos[0], pos[1], pos[2]
+                    )
+                } else {
+                    return Ok(Self::err_json(
+                        "invalid_args",
+                        "provide 'entity' or 'position' [x,y,z]",
+                    ));
+                };
+                self.proxy_worker(Self::arg_opt_str(&args, "sessionId"), "GET", &path, None)
+                    .await
+            }
             "tools.enable" => {
                 let list = match args.get("toolsets").and_then(|v| v.as_array()) {
                     Some(a) => a,
@@ -757,7 +841,7 @@ impl ZulvoxMcpServer {
                 let mut enabled = Vec::new();
                 for item in list {
                     if let Some(ts) = item.as_str()
-                        && (ts == TOOLSET_REPLAY || ts == TOOLSET_SCRIPTS)
+                        && (ts == TOOLSET_REPLAY || ts == TOOLSET_SCRIPTS || ts == TOOLSET_VIEW)
                     {
                         st.enabled_toolsets.insert(ts.to_string());
                         enabled.push(ts.to_string());

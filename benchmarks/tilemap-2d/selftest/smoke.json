@@ -1,0 +1,12 @@
+{
+  "selfTest": 1,
+  "description": "Tilemap 2D smoke test verifying clean physics, camera, and tilemap setup.",
+  "maxFrames": 120,
+  "steps": [
+    { "frames": 60 }
+  ],
+  "expect": {
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0
+  }
+}

@@ -216,8 +216,94 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     let tools3 = mcp.call("tools/list", json!({}));
     assert_eq!(tools3["result"]["tools"].as_array().unwrap().len(), 36);
 
+    let en3 = mcp.call_tool("tools.enable", json!({ "toolsets": ["view"] }));
+    assert_eq!(en3["ok"], true);
+    let tools4 = mcp.call("tools/list", json!({}));
+    assert_eq!(tools4["result"]["tools"].as_array().unwrap().len(), 40);
+
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_e2e_offscreen_render_and_inspect() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let kd3d = manifest_dir
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("key-door-3d");
+    let tmp_png = std::env::temp_dir().join(format!(
+        "zulvox-mcp-m3-{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-m3", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    mcp.call_tool("project.open", json!({ "dir": kd3d }));
+    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["view"] }));
+    assert_eq!(en["ok"], true);
+
+    mcp.call_tool("play.start", json!({ "seed": 7, "offscreen": true }));
+
+    let render = mcp.call_tool(
+        "view.render",
+        json!({
+            "width": 320,
+            "height": 180,
+            "savePath": tmp_png,
+        }),
+    );
+    assert_eq!(render["width"], 320);
+    assert_eq!(render["height"], 180);
+    let png_bytes = std::fs::read(&tmp_png).expect("saved PNG exists");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected PNG magic header"
+    );
+
+    let inspect = mcp.call_tool(
+        "view.inspect",
+        json!({
+            "width": 320,
+            "height": 180,
+            "focus": ["player", "door", "key_item"],
+        }),
+    );
+    assert!(
+        inspect["visibleCount"].as_u64().unwrap_or(0) >= 3,
+        "expected at least 3 visible entities: {inspect}"
+    );
+    assert_eq!(inspect["tone"]["isFlatBlack"], false, "tone: {inspect}");
+
+    let cams = mcp.call_tool("view.cameras", json!({}));
+    assert!(
+        cams["cameras"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+            || cams.get("primary").is_some(),
+        "expected cameras payload: {cams}"
+    );
+
+    let proj = mcp.call_tool("view.project", json!({ "entity": "player" }));
+    assert!(
+        proj.get("px").is_some() || proj.get("screen").is_some() || proj.get("x").is_some(),
+        "expected projected point payload: {proj}"
+    );
+
+    mcp.call_tool("play.stop", json!({}));
+    mcp.close();
+    let _ = std::fs::remove_file(&tmp_png);
 }
 
 #[test]

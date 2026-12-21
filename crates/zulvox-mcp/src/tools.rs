@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 pub const TOOLSET_REPLAY: &str = "replay";
 pub const TOOLSET_SCRIPTS: &str = "scripts";
+pub const TOOLSET_VIEW: &str = "view";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -23,6 +24,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "replay.verify" => Some(TOOLSET_REPLAY),
         "script.list" | "script.logs" | "script.stats" => Some(TOOLSET_SCRIPTS),
+        "view.render" | "view.inspect" | "view.cameras" | "view.project" => Some(TOOLSET_VIEW),
         _ => None,
     }
 }
@@ -206,12 +208,13 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Headless Play & Testing (8)
         tool(
             "play.start",
-            "Spawn an isolated ephemeral headless engine worker on the latest committed scene revision.",
+            "Spawn an isolated ephemeral engine worker (headless or offscreen GPU) on the latest committed scene revision.",
             json!({
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string" },
-                    "seed": { "type": "integer", "default": 0 }
+                    "seed": { "type": "integer", "default": 0 },
+                    "offscreen": { "type": "boolean", "default": false }
                 }
             }),
         ),
@@ -348,7 +351,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (available in M2: `replay`, `scripts`).",
+            "Enable one or more optional domain toolsets for this session (available in M3: `replay`, `scripts`, `view`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -424,6 +427,64 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             json!({
                 "type": "object",
                 "properties": { "sessionId": { "type": "string" } }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_VIEW) {
+        tools.push(tool(
+            "view.render",
+            "Render an offscreen PNG frame from the running GPU worker (requires play.start({ offscreen: true })).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "default": 640 },
+                    "height": { "type": "integer", "default": 360 },
+                    "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "fov": { "type": "number" },
+                    "orthoSize": { "type": "number" },
+                    "savePath": { "type": "string" },
+                    "includeBase64": { "type": "boolean", "default": false },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "view.inspect",
+            "Run GPU ID+Depth perception audit on the running worker: visible entities, focus occlusion, Rapier ground gap, tone stats, and optional pixel pick.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "default": 320 },
+                    "height": { "type": "integer", "default": 180 },
+                    "camera": { "type": "object" },
+                    "focus": { "type": "array", "items": { "type": "string" } },
+                    "pick": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "view.cameras",
+            "List scene cameras and the resolved primary camera basis.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ));
+        tools.push(tool(
+            "view.project",
+            "Project an entity or world position into pixel coordinates of the active camera.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "entity": { "type": "string" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "width": { "type": "integer", "default": 1280 },
+                    "height": { "type": "integer", "default": 720 },
+                    "sessionId": { "type": "string" }
+                }
             }),
         ));
     }

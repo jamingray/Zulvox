@@ -6,6 +6,7 @@ members = [
     "crates/zulvox-physics",
     "crates/zulvox-sim",
     "crates/zulvox-script",
+    "crates/zulvox-render",
     "crates/zulvox-workspace",
     "crates/zulvox-query",
     "crates/zulvox-runtime",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -23,8 +24,17 @@ zulvox-critic = { path = "crates/zulvox-critic" }
 zulvox-physics = { path = "crates/zulvox-physics" }
 zulvox-sim = { path = "crates/zulvox-sim" }
 zulvox-script = { path = "crates/zulvox-script" }
+zulvox-render = { path = "crates/zulvox-render" }
 zulvox-workspace = { path = "crates/zulvox-workspace" }
 zulvox-query = { path = "crates/zulvox-query" }
+wgpu = "31.0"
+winit = "0.30"
+glam = "0.33"
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+base64 = "0.22"
 rquickjs = { version = "0.15", features = ["std", "loader", "parallel"] }
 oxc_allocator = "0.163"
 oxc_ast = "0.163"

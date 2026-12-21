@@ -756,6 +756,15 @@ typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Ox
 - **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play.reload_module`).\n\n",
     );
 
+    out.push_str("## Rendering & Visual Perception (`wgpu` / `/inspect`)\n\n");
+    out.push_str(
+        "Rendering lives strictly inside `zulvox-render` (`wgpu` 3D PBR + 2D sprites/tilemaps + glTF 2.0/GLB + native `winit` Play window).\n\n\
+- **Unlocked FPS + interpolation:** `zulvox run <proj> --window [--present-mode vsync|mailbox|immediate] [--fps-cap N]` renders freely while stepping fixed ticks at `meta.tickRate` (`1..=240` Hz) and interpolating `prev_transform` → `transform`.\n\
+- **Offscreen GPU capture:** `zulvox run <proj> --offscreen [--screenshot out.png] [--serve]` renders PNG frames without opening a window.\n\
+- **Query API visual endpoints:** `GET /frame.png`, `POST /render`, `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`.\n\
+- **MCP `view` toolset:** Enable via `tools.enable([\"view\"])` for `view.render`, `view.inspect`, `view.cameras`, and `view.project` (after `play.start({ offscreen: true })`).\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

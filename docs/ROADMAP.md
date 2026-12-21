@@ -7,8 +7,8 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **M0** | `v0.0.1` | Done | Repo governance, workspace skeleton, `zulvox-contract`, static rule engine v1, `zulvox validate` & `docgen` |
 | **M1** | `v0.1.0` | Done | Deterministic 3D+2D sim core, Rapier 3D/2D physics, Workspace revisions/revert, HTTP/WS Query API, **`zulvox-mcp` v1** |
 | **M2** | `v0.2.0` | Done | TypeScript → QuickJS (`rquickjs`) scripting, static typecheck build gate, hot reload, Key-and-Door benchmark (3D & 2D) |
-| **M3** | `v0.3.0` | Next | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
-| **M4** | `v0.4.0` | Pending | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
+| **M3** | `v0.3.0` | Done | Unified `wgpu` 3D PBR + 2D Sprite/Tilemap renderer, unlocked-FPS native Play window, PNG capture & `/inspect` (ID+Depth) |
+| **M4** | `v0.4.0` | Next | Canonical UI Tree IR (`taffy` + `wgpu`) + UI Critic, spatial Audio + `audio.synth`, procedural tools, `critic.play` |
 | **M5** | `v0.5.0` | Pending | glTF skeletal animation & feel probes, 3D/2D navigation & NPCs, heightfield terrain op-stack, deterministic VFX |
 | **M6** | `v0.6.0` | Pending | Shared Workspace Service daemon, native `egui` + `wgpu` Supervisor Editor (gizmos, diff/revert, presence), `@zulvox/ui` TSX/CSS |
 | **M7** | `v0.7.0` | Pending | Flight-recorder profiler (`/profile/why`, `profile.diff`), sandboxed `*.shader.wgsl`, Prefabs, Save/Settings/Strings |
@@ -44,3 +44,13 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] `zulvox-workspace`, `zulvox-query`, `zulvox-runtime`, `zulvox-contract`, `zulvox-mcp`: revisioned script read/write/revert, Query API routes (`POST /live/reload/module`, `GET /scripts`, `GET /scripts/logs`), `zulvox build --require-tsc --json`, 32 default core MCP tools + optional `scripts` toolset (36 total with `replay` + `scripts`) + `zulvox://docs/api.d.ts`.
 - [x] `key-door-3d` and `key-door-2d` pass `zulvox build --require-tsc --json` (`engine: "tsc+oxc"`), `blocked` (`maxGoals: 0`), `solve` (`goals: ["exit"]`), and `replay verify` (`5b9b443d...`, `a826dca5...`); all 4 M1 benchmarks re-verified cleanly.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass (30/30); tag `v0.2.0`.
+
+### Milestone 3 (`v0.3.0`) — Unified `wgpu` Renderer, Play Window, PNG Capture & `/inspect`
+- [x] `zulvox-render`: GPU crates (`wgpu 31.0`, `winit 0.30`, `gltf 1.4`, `image 0.25`, `glam 0.33`, `bytemuck`, `pollster`) isolated in `crates/zulvox-render`; unified Cook-Torrance GGX PBR 3D shader + hemisphere ambient + fog + ACES tonemap + alpha-sorted 2D sprites & nearest-filtered tilemaps; MRT `R32Uint` ID + `R32Float` linearized `view_depth_m` pass; 7 `builtin:*` watertight mesh generators + `.glb`/`.gltf` loader; `interpolate_transform` (lerp + shortest-arc slerp) for unlocked-FPS rendering.
+- [x] `zulvox-render::window`: `winit 0.30` native Play window (`vsync`/`mailbox`/`immediate`, optional `--fps-cap`, fixed-tick accumulator decoupled from render FPS, keyboard mapping to `InputMapConfig`, `--max-render-frames` smoke exit); executed on the OS main thread outside Tokio `rt.block_on(...)`.
+- [x] `zulvox-query`: GPU-free `render_api` (`RenderBackend` trait, DTOs, pure-math camera basis/projection/ray helpers) + routes `GET /frame.png`, `POST /render`, `POST /inspect`, `GET /cameras`, `GET /camera/project`, `GET /camera/ray`, and `DeviceFlags::offscreen_gpu`.
+- [x] `zulvox-runtime`: `--offscreen`, `--window`, `--present-mode`, `--fps-cap`, `--width`, `--height`, `--screenshot`, `--max-render-frames` wired into `zulvox run`.
+- [x] `zulvox-mcp` & `zulvox-contract`: `offscreen` flag on `play.start`, on-demand `view` toolset (`view.render`, `view.inspect`, `view.cameras`, `view.project`) keeping default core tools at **32** (**40** total with `replay` + `scripts` + `view`), and updated `docs/for-ai/zulvox-for-ai.md` via `zulvox docgen`.
+- [x] `benchmarks/tilemap-2d`: 64×32 RGBA pixel-art atlas (`assets/tiles.png`), validated (`ok: true`, 0 errors, 0 warnings), smoke-tested (`f7690764...`), and visually verified alongside `key-door-3d` (`5b9b443d...`, unchanged from M2) and `key-door-2d` (`a826dca5...`, unchanged from M2) via `--offscreen --screenshot` and `read_file`.
+- [x] Native window smoke test (`zulvox run benchmarks/key-door-3d --window --present-mode immediate --max-render-frames 10`) exited 0 cleanly.
+- [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace`, and `cargo test --workspace` pass (**35/35**); tag `v0.3.0`.

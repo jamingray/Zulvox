@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (M0–M2 CLI & MCP)
+## Quick Start (M0–M3 CLI & MCP)
 
 ```powershell
 cargo test --workspace
@@ -18,11 +18,13 @@ cargo run -p zulvox-runtime -- validate .\my-game-3d --json
 cargo run -p zulvox-runtime -- build .\benchmarks\key-door-3d --require-tsc --json
 cargo run -p zulvox-runtime -- run .\benchmarks\key-door-3d --headless --self-test solve --save-replay .\run.zreplay.json
 cargo run -p zulvox-runtime -- replay verify .\benchmarks\key-door-3d .\run.zreplay.json
-cargo run -p zulvox-runtime -- run .\benchmarks\key-door-2d --headless --self-test solve
+cargo run -p zulvox-runtime -- run .\benchmarks\key-door-2d --offscreen --self-test solve --screenshot .\kd2d.png
+cargo run -p zulvox-runtime -- run .\benchmarks\tilemap-2d --offscreen --self-test smoke --screenshot .\tilemap.png
+cargo run -p zulvox-runtime -- run .\benchmarks\key-door-3d --window --present-mode mailbox
 cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
 ```
 
-To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless workers resolve automatically). All logs go to `stderr`.
+To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless/offscreen workers resolve automatically). Enable the on-demand `view` toolset (`tools.enable(["view"])`) with `play.start({ "offscreen": true })` to access `view.render`, `view.inspect`, `view.cameras`, and `view.project`. All logs go to `stderr`.
 
 ## Documentation
 

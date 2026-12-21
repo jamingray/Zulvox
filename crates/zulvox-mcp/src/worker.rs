@@ -60,13 +60,17 @@ impl ManagedWorker {
         project_root: Option<&Path>,
         session_id: String,
         seed: u64,
+        offscreen: bool,
     ) -> Result<Self, String> {
         let bin = Self::resolve_zulvox_bin()?;
         let mut cmd = Command::new(&bin);
-        cmd.arg("run")
-            .arg(scene_or_project)
-            .arg("--headless")
-            .arg("--serve")
+        cmd.arg("run").arg(scene_or_project);
+        if offscreen {
+            cmd.arg("--offscreen");
+        } else {
+            cmd.arg("--headless");
+        }
+        cmd.arg("--serve")
             .arg("--port")
             .arg("0")
             .arg("--seed")

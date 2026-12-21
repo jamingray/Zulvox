@@ -10,11 +10,15 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
 use zulvox_contract::{
-    ProjectManifest, ProjectTemplate, generate_template, parse_manifest_json, parse_scene_json,
+    PresentMode, ProjectManifest, ProjectTemplate, SceneSpace, default_input_map_2d,
+    default_input_map_3d, generate_template, parse_manifest_json, parse_scene_json,
     render_for_ai_markdown,
 };
 use zulvox_critic::validate_scene_json;
-use zulvox_query::{QueryServerConfig, SessionKind, start_query_server};
+use zulvox_query::{
+    QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
+};
+use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
 
@@ -56,51 +60,78 @@ enum Commands {
         out: PathBuf,
     },
     /// Run a project or scene headlessly, serve the loopback Query API, or execute a self-test.
-    Run {
-        /// Project directory, zulvox.project.json, or *.scene.json path.
-        path: PathBuf,
-        /// Optional explicit project root for resolving scripts when `path` is a revision snapshot scene.
-        #[arg(long)]
-        project_root: Option<PathBuf>,
-        /// Run with no window/GPU (required in M1/M2).
-        #[arg(long, default_value_t = true)]
-        headless: bool,
-        /// Start the loopback HTTP/WS Query API server.
-        #[arg(long)]
-        serve: bool,
-        /// Port for the Query API server (0 = ephemeral OS port).
-        #[arg(long, default_value_t = 7700)]
-        port: u16,
-        /// Deterministic world seed.
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// Optional fixed tick count to advance before exiting (when not --serve).
-        #[arg(long)]
-        frames: Option<u64>,
-        /// Optional output path for a deterministic `.zreplay.json` input & digest log.
-        #[arg(long)]
-        save_replay: Option<PathBuf>,
-        /// Managed session ID (used by zulvox-mcp workers).
-        #[arg(long)]
-        session_id: Option<String>,
-        /// Managed session kind (`standalone` or `test`).
-        #[arg(long, default_value = "standalone")]
-        session_kind: String,
-        /// Exit cleanly when stdin reaches EOF (prevents orphan workers on Windows).
-        #[arg(long)]
-        parent_pipe: bool,
-        /// Run a deterministic self-test scenario (`smoke`, name under `selftest/`, or path).
-        #[arg(long)]
-        self_test: Option<String>,
-        /// Optional output JSON file path for `--self-test`.
-        #[arg(long)]
-        self_test_out: Option<PathBuf>,
-    },
+    Run(Box<RunArgs>),
     /// Verify a `.zreplay.json` recording against a project or scene.
     Replay {
         #[command(subcommand)]
         action: ReplayCommands,
     },
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Project directory, zulvox.project.json, or *.scene.json path.
+    path: PathBuf,
+    /// Optional explicit project root for resolving scripts when `path` is a revision snapshot scene.
+    #[arg(long)]
+    project_root: Option<PathBuf>,
+    /// Run with no window/GPU (default unless --offscreen or --window is passed).
+    #[arg(long, default_value_t = true)]
+    headless: bool,
+    /// Initialize an offscreen wgpu renderer (enables /frame.png, /render, /inspect, and --screenshot).
+    #[arg(long)]
+    offscreen: bool,
+    /// Open an unlocked-FPS native Play window on the OS main thread.
+    #[arg(long)]
+    window: bool,
+    /// Swapchain presentation mode for --window (`vsync`, `mailbox`, `immediate`).
+    #[arg(long)]
+    present_mode: Option<String>,
+    /// Optional render FPS cap for --window (omit for uncapped).
+    #[arg(long)]
+    fps_cap: Option<u32>,
+    /// Viewport or screenshot width in pixels.
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    /// Viewport or screenshot height in pixels.
+    #[arg(long, default_value_t = 720)]
+    height: u32,
+    /// Optional PNG output path captured via the offscreen wgpu renderer.
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+    /// Exit cleanly after rendering this many frames in --window mode (useful for smoke tests).
+    #[arg(long)]
+    max_render_frames: Option<u64>,
+    /// Start the loopback HTTP/WS Query API server.
+    #[arg(long)]
+    serve: bool,
+    /// Port for the Query API server (0 = ephemeral OS port).
+    #[arg(long, default_value_t = 7700)]
+    port: u16,
+    /// Deterministic world seed.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Optional fixed tick count to advance before exiting (when not --serve).
+    #[arg(long)]
+    frames: Option<u64>,
+    /// Optional output path for a deterministic `.zreplay.json` input & digest log.
+    #[arg(long)]
+    save_replay: Option<PathBuf>,
+    /// Managed session ID (used by zulvox-mcp workers).
+    #[arg(long)]
+    session_id: Option<String>,
+    /// Managed session kind (`standalone` or `test`).
+    #[arg(long, default_value = "standalone")]
+    session_kind: String,
+    /// Exit cleanly when stdin reaches EOF (prevents orphan workers on Windows).
+    #[arg(long)]
+    parent_pipe: bool,
+    /// Run a deterministic self-test scenario (`smoke`, name under `selftest/`, or path).
+    #[arg(long)]
+    self_test: Option<String>,
+    /// Optional output JSON file path for `--self-test`.
+    #[arg(long)]
+    self_test_out: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -118,6 +149,31 @@ enum ProjectCommands {
 enum ReplayCommands {
     /// Replay recorded inputs and verify every per-second StateDigest checkpoint.
     Verify { target: PathBuf, replay: PathBuf },
+}
+
+struct WindowLaunch {
+    world: Arc<Mutex<World>>,
+    project_root: Option<PathBuf>,
+    input_map: zulvox_contract::InputMapConfig,
+    opts: WindowRunOptions,
+    save_replay: Option<PathBuf>,
+    scene_name: String,
+}
+
+enum DispatchOutcome {
+    Exit(ExitCode),
+    RunWindow(Box<WindowLaunch>),
+}
+
+fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "vsync" | "fifo" => Ok(PresentMode::Vsync),
+        "mailbox" => Ok(PresentMode::Mailbox),
+        "immediate" | "uncapped" => Ok(PresentMode::Immediate),
+        other => Err(format!(
+            "unknown --present-mode '{other}'; expected one of: vsync, mailbox, immediate"
+        )),
+    }
 }
 
 fn main() -> ExitCode {
@@ -142,8 +198,35 @@ fn main() -> ExitCode {
         }
     };
 
+    // Execute winit Play window outside `rt.block_on(...)` so `blocking_lock()` never panics
+    // on a Tokio worker thread while keeping `rt` alive for the optional Query API server.
     match rt.block_on(dispatch(cli)) {
-        Ok(code) => code,
+        Ok(DispatchOutcome::Exit(code)) => code,
+        Ok(DispatchOutcome::RunWindow(launch)) => {
+            let WindowLaunch {
+                world,
+                project_root,
+                input_map,
+                opts,
+                save_replay,
+                scene_name,
+            } = *launch;
+            let res = run_play_window(world.clone(), project_root, input_map, opts);
+            if let Some(rpath) = save_replay {
+                let w = world.blocking_lock();
+                if let Err(e) = save_replay_file(&w, &scene_name, &rpath) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(2)
@@ -151,7 +234,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
+async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
     match cli.command {
         Commands::Project {
             action:
@@ -160,32 +243,49 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     template,
                     name,
                 },
-        } => cmd_project_init(&dir, &template, name.as_deref()),
-        Commands::Validate { path, json } => cmd_validate(&path, json),
+        } => cmd_project_init(&dir, &template, name.as_deref()).map(DispatchOutcome::Exit),
+        Commands::Validate { path, json } => cmd_validate(&path, json).map(DispatchOutcome::Exit),
         Commands::Build {
             path,
             json,
             require_tsc,
-        } => cmd_build(&path, json, require_tsc),
-        Commands::Docgen { out } => cmd_docgen(&out),
-        Commands::Run {
-            path,
-            project_root,
-            headless: _,
-            serve,
-            port,
-            seed,
-            frames,
-            save_replay,
-            session_id,
-            session_kind,
-            parent_pipe,
-            self_test,
-            self_test_out,
-        } => {
+        } => cmd_build(&path, json, require_tsc).map(DispatchOutcome::Exit),
+        Commands::Docgen { out } => cmd_docgen(&out).map(DispatchOutcome::Exit),
+        Commands::Run(args) => {
+            let RunArgs {
+                path,
+                project_root,
+                headless: _,
+                offscreen,
+                window,
+                present_mode,
+                fps_cap,
+                width,
+                height,
+                screenshot,
+                max_render_frames,
+                serve,
+                port,
+                seed,
+                frames,
+                save_replay,
+                session_id,
+                session_kind,
+                parent_pipe,
+                self_test,
+                self_test_out,
+            } = *args;
             cmd_run(
                 &path,
                 project_root.as_deref(),
+                offscreen,
+                window,
+                present_mode.as_deref(),
+                fps_cap,
+                width,
+                height,
+                screenshot.as_deref(),
+                max_render_frames,
                 serve,
                 port,
                 seed,
@@ -201,7 +301,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::Replay {
             action: ReplayCommands::Verify { target, replay },
-        } => cmd_replay_verify(&target, &replay),
+        } => cmd_replay_verify(&target, &replay).map(DispatchOutcome::Exit),
     }
 }
 
@@ -417,10 +517,40 @@ fn detect_project_root(
     None
 }
 
+fn write_screenshot(
+    renderer: &SharedWgpuRenderer,
+    world: &World,
+    width: u32,
+    height: u32,
+    out_path: &Path,
+) -> Result<(), String> {
+    let req = RenderFrameRequest {
+        width: Some(width.max(64)),
+        height: Some(height.max(64)),
+        ..Default::default()
+    };
+    let frame = renderer.render_png(world, &req)?;
+    if let Some(p) = out_path.parent()
+        && !p.as_os_str().is_empty()
+    {
+        fs::create_dir_all(p).map_err(|e| format!("failed to create {}: {e}", p.display()))?;
+    }
+    fs::write(out_path, &frame.png_bytes)
+        .map_err(|e| format!("failed to write screenshot {}: {e}", out_path.display()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     path: &Path,
     explicit_project_root: Option<&Path>,
+    offscreen: bool,
+    window: bool,
+    present_mode_arg: Option<&str>,
+    fps_cap_arg: Option<u32>,
+    width: u32,
+    height: u32,
+    screenshot: Option<&Path>,
+    max_render_frames: Option<u64>,
     serve: bool,
     port: u16,
     seed: u64,
@@ -431,7 +561,7 @@ async fn cmd_run(
     parent_pipe: bool,
     self_test: Option<&str>,
     self_test_out: Option<&Path>,
-) -> Result<ExitCode, String> {
+) -> Result<DispatchOutcome, String> {
     let (resolved_root, manifest, scene_path) = resolve_target(path)?;
     let project_root = detect_project_root(explicit_project_root, resolved_root, &scene_path);
     let raw = fs::read_to_string(&scene_path)
@@ -439,6 +569,7 @@ async fn cmd_run(
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
     let scene_name = scene.meta.name.clone();
+    let scene_space = scene.meta.space;
     let has_scripts = scene
         .entities
         .iter()
@@ -453,7 +584,17 @@ async fn cmd_run(
         world.enable_recording(true);
     }
 
-    // Mode 1: Deterministic self-test scenario runner
+    let need_offscreen = (offscreen || screenshot.is_some()) && !window;
+    let offscreen_renderer: Option<Arc<SharedWgpuRenderer>> = if need_offscreen {
+        Some(Arc::new(
+            SharedWgpuRenderer::new_offscreen(project_root.clone())
+                .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?,
+        ))
+    } else {
+        None
+    };
+
+    // Mode 1: Deterministic self-test scenario runner (optionally capturing final PNG screenshot)
     if let Some(scenario_arg) = self_test {
         let (sc_name, scenario) = selftest::load_scenario(scenario_arg, project_root.as_deref())?;
         let report = selftest::execute_self_test(&mut world, sc_name, &scenario);
@@ -471,18 +612,86 @@ async fn cmd_run(
         if let Some(rpath) = save_replay {
             save_replay_file(&world, &scene_name, rpath)?;
         }
+        if let Some(spath) = screenshot
+            && let Some(ref r) = offscreen_renderer
+        {
+            write_screenshot(r, &world, width, height, spath)?;
+        }
         println!(
             "zulvox-self-test {}",
             serde_json::to_string(&report).expect("self-test report serializes")
         );
-        return if report.ok {
-            Ok(ExitCode::SUCCESS)
+        return Ok(DispatchOutcome::Exit(if report.ok {
+            ExitCode::SUCCESS
         } else {
-            Ok(ExitCode::from(1))
-        };
+            ExitCode::from(1)
+        }));
     }
 
-    // Mode 2: Headless serving Query API worker
+    // Mode 2: Native unlocked-FPS Play window (optionally paired with Query API server)
+    if window {
+        let present_mode = match present_mode_arg {
+            Some(raw) => parse_present_mode(raw)?,
+            None => manifest
+                .as_ref()
+                .map(|m| m.window.present_mode)
+                .unwrap_or(PresentMode::Mailbox),
+        };
+        let fps_cap = fps_cap_arg.or_else(|| manifest.as_ref().and_then(|m| m.window.fps_cap));
+        let input_map = manifest
+            .as_ref()
+            .map(|m| m.input.clone())
+            .unwrap_or_else(|| match scene_space {
+                SceneSpace::TwoD => default_input_map_2d(),
+                SceneSpace::ThreeD => default_input_map_3d(),
+            });
+        let title = manifest
+            .as_ref()
+            .map(|m| m.window.title.clone())
+            .unwrap_or_else(|| format!("Zulvox — {scene_name}"));
+        let shared = Arc::new(Mutex::new(world));
+        if serve {
+            let kind = match session_kind {
+                "test" => SessionKind::Test,
+                "standalone" => SessionKind::Standalone,
+                other => {
+                    return Err(format!(
+                        "unknown --session-kind '{other}' (expected 'standalone' or 'test')"
+                    ));
+                }
+            };
+            let cfg = QueryServerConfig {
+                bind_ip: IpAddr::from([127, 0, 0, 1]),
+                port,
+                session_id: session_id.unwrap_or_else(|| format!("ses_{}", seed)),
+                kind,
+                nonce: None,
+                print_ready_line: true,
+                has_window: true,
+                renderer: None,
+            };
+            let _server = start_query_server(shared.clone(), cfg)
+                .await
+                .map_err(|e| format!("failed to start Query API: {e}"))?;
+        }
+        return Ok(DispatchOutcome::RunWindow(Box::new(WindowLaunch {
+            world: shared,
+            project_root,
+            input_map,
+            opts: WindowRunOptions {
+                present_mode,
+                fps_cap,
+                width: width.max(64),
+                height: height.max(64),
+                title,
+                max_frames: max_render_frames,
+            },
+            save_replay: save_replay.map(ToOwned::to_owned),
+            scene_name,
+        })));
+    }
+
+    // Mode 3: Headless / offscreen-GPU serving Query API worker
     if serve {
         let kind = match session_kind {
             "test" => SessionKind::Test,
@@ -493,6 +702,8 @@ async fn cmd_run(
                 ));
             }
         };
+        let renderer_trait: Option<Arc<dyn RenderBackend>> =
+            offscreen_renderer.map(|r| r as Arc<dyn RenderBackend>);
         let cfg = QueryServerConfig {
             bind_ip: IpAddr::from([127, 0, 0, 1]),
             port,
@@ -500,6 +711,8 @@ async fn cmd_run(
             kind,
             nonce: None,
             print_ready_line: true,
+            has_window: false,
+            renderer: renderer_trait,
         };
         let shared = Arc::new(Mutex::new(world));
         let server = start_query_server(shared.clone(), cfg)
@@ -528,14 +741,19 @@ async fn cmd_run(
             let w = shared.lock().await;
             save_replay_file(&w, &scene_name, rpath)?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(DispatchOutcome::Exit(ExitCode::SUCCESS));
     }
 
-    // Mode 3: Batch headless ticks
+    // Mode 4: Batch headless (or offscreen screenshot) ticks
     let count = frames.unwrap_or(60);
     world.step_n(count);
     if let Some(rpath) = save_replay {
         save_replay_file(&world, &scene_name, rpath)?;
+    }
+    if let Some(spath) = screenshot
+        && let Some(ref r) = offscreen_renderer
+    {
+        write_screenshot(r, &world, width, height, spath)?;
     }
     let summary = serde_json::json!({
         "summary": world.summary(),
@@ -545,7 +763,7 @@ async fn cmd_run(
         "{}",
         serde_json::to_string_pretty(&summary).expect("summary serializes")
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(DispatchOutcome::Exit(ExitCode::SUCCESS))
 }
 
 fn save_replay_file(world: &World, scene_name: &str, path: &Path) -> Result<(), String> {

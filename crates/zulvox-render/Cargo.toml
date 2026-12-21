@@ -1,0 +1,27 @@
+[package]
+name = "zulvox-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified wgpu 3D PBR + 2D Sprite/Tilemap renderer, offscreen PNG capture, ID+Depth /inspect, and unlocked-FPS native Play window for Zulvox."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-sim.workspace = true
+zulvox-query.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+zulvox-script.workspace = true
+uuid.workspace = true
