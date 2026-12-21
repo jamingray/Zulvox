@@ -1,0 +1,20 @@
+[package]
+name = "zulvox-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic standalone export, ZPAK archiving, web bundling, and matrix orchestration for Zulvox."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-critic.workspace = true
+zulvox-script.workspace = true
+zulvox-ui.workspace = true
+zulvox-playtest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

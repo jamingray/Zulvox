@@ -1149,6 +1149,14 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
         "`zulvox-profiler` is a zero-GPU ring-buffer tick profiler (`DEFAULT_RING_CAPACITY = 600`) capturing per-tick `TickSample` timings, computing `ProfileSummary`, diagnosing root causes via `ProfileWhyReport`, and comparing baseline vs. current runs via `diff_profiles`.\n\n",
     );
 
+    out.push_str("## Standalone Export & Packaging (`zulvox-export` / `zulvox-player`)\n\n");
+    out.push_str(
+        "Projects export to deterministic standalone bundles targeting `windows`, `linux`, or `web` using the checksummed **`ZPAK`** archive format (magic header + SHA-256-verified footer).\n\n\
+- **CLI commands:** `zulvox export` (preflight + bundle), `zulvox export-verify` (verify `.zpak` integrity and optional smoke/self-test), and `zulvox export-matrix` (multi-target build matrix).\n\
+- **Standalone player:** `zulvox-player` boots an exported `.zpak` directly with zero editor/MCP/workspace dependencies (`--no-default-features` omits window/GPU crates for headless verification).\n\
+- **MCP `export` toolset:** Enable via `tools.enable([\"export\"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

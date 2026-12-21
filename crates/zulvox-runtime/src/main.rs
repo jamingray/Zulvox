@@ -1,5 +1,3 @@
-mod selftest;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -18,6 +16,7 @@ use zulvox_contract::{
     parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
+use zulvox_playtest::selftest::{execute_self_test, load_scenario};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_room, list_mesh_kinds, list_texture_kinds,
@@ -1014,8 +1013,8 @@ async fn cmd_run(
 
     // Mode 1: Deterministic self-test scenario runner (optionally capturing final PNG screenshot)
     if let Some(scenario_arg) = self_test {
-        let (sc_name, scenario) = selftest::load_scenario(scenario_arg, project_root.as_deref())?;
-        let report = selftest::execute_self_test(&mut world, sc_name, &scenario);
+        let (sc_name, scenario) = load_scenario(scenario_arg, project_root.as_deref())?;
+        let report = execute_self_test(&mut world, sc_name, &scenario);
         let report_json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize self-test report: {e}"))?;
         if let Some(out_path) = self_test_out {

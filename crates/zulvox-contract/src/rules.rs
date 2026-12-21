@@ -385,6 +385,20 @@ static RULES: &[RuleMeta] = &[
         remediation: "Add the missing translated entries to the locale's `strings.<locale>.json` catalog so UI falls back cleanly without missing text.",
         since: "0.7.0",
     },
+    RuleMeta {
+        code: "export-preflight-failed",
+        severity: RuleSeverity::Error,
+        summary: "Project failed static validation, UI check, or TypeScript build gate during standalone export preflight.",
+        remediation: "Run `zulvox validate`, `zulvox ui-check`, and `zulvox build --require-tsc` to resolve all reported errors before exporting.",
+        since: "0.8.0",
+    },
+    RuleMeta {
+        code: "export-pak-corrupted",
+        severity: RuleSeverity::Error,
+        summary: "Embedded or sidecar `.zpak` archive failed SHA-256 integrity verification.",
+        remediation: "Re-export the standalone build with `zulvox export` so the `.zpak` payload and footer checksum match.",
+        since: "0.8.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

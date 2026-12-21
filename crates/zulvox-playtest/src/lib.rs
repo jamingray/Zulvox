@@ -13,7 +13,12 @@ use zulvox_critic::Finding;
 use zulvox_sim::{InputCommand, StateDigest, World};
 
 pub mod feel;
+pub mod selftest;
 pub use feel::{FeelReport, measure_character_feel};
+pub use selftest::{
+    ActionStep, AxisStep, FramesStep, SelfTestExpect, SelfTestReport, SelfTestScenario,
+    SelfTestStep, TeleportStep, WaitEventStep, execute_self_test, load_scenario,
+};
 
 const DEFAULT_MAX_TICKS: u64 = 900;
 const DEFAULT_MAX_STUCK_TICKS: u64 = 45;

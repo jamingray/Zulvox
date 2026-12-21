@@ -9,7 +9,6 @@ use zulvox_sim::{InputCommand, StateDigest, World};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelfTestScenario {
     pub self_test: u32,
-    #[allow(dead_code)]
     #[serde(default)]
     pub description: String,
 

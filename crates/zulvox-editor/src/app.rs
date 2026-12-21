@@ -1324,7 +1324,7 @@ impl EditorApp {
             );
         }
 
-        // Single sleek bottom-left viewport HUD strip sized dynamically (avoids game HUD corners).
+        // Single sleek bottom-right viewport HUD strip sized dynamically (avoids game HUD corners).
         let mode_str = match self.mode {
             EditorMode::Edit => "EDIT",
             EditorMode::Play => "PLAY",
@@ -1358,7 +1358,10 @@ impl EditorApp {
             vp_painter.layout_no_wrap(status_txt, FontId::monospace(10.0), TEXT_PRIMARY);
         let bot_size = bot_galley.size() + Vec2::new(14.0, 8.0);
         let bot_pill = Rect::from_min_size(
-            Pos2::new(rect.min.x + 10.0, rect.max.y - bot_size.y - 10.0),
+            Pos2::new(
+                (rect.max.x - bot_size.x - 10.0).max(rect.min.x + 10.0),
+                rect.max.y - bot_size.y - 10.0,
+            ),
             bot_size,
         );
         vp_painter.rect_filled(
