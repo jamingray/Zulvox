@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use zulvox_contract::{ProjectManifest, parse_manifest_json, parse_scene_json};
+use zulvox_contract::{
+    GraphicsQualityPreset, ProjectManifest, RayTracingMode, parse_manifest_json, parse_scene_json,
+};
 use zulvox_export::{extract_embedded_to_cache, extract_pak_file_to_cache, verify_pak_file};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario};
 use zulvox_playtest::{PlaytestConfig, run_playtest};
@@ -13,11 +15,13 @@ use zulvox_sim::World;
 #[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
-use zulvox_contract::PresentMode;
+use zulvox_contract::{
+    GraphicsSettings, LowLatencyMode, PresentMode, ShadowQuality, UpscalerMode, UpscalerQuality,
+};
 #[cfg(feature = "window")]
 use zulvox_query::{RenderBackend, RenderFrameRequest};
 #[cfg(feature = "window")]
-use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
+use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, load_project_settings, run_play_window};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -77,6 +81,12 @@ struct Cli {
     /// Capture a PNG screenshot via the offscreen wgpu renderer (implies --offscreen).
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// Graphics quality preset override (`low`, `medium`, `high`, `ultra`).
+    #[arg(long)]
+    graphics_preset: Option<String>,
+    /// Ray tracing mode override (`off`, `shadows`, `reflections`, `rtx_lighting`, `path_tracing`).
+    #[arg(long)]
+    ray_tracing: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -122,6 +132,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         return Err("--self-test and --playtest cannot be used together".to_string());
     }
 
+    let graphics_preset = cli
+        .graphics_preset
+        .as_deref()
+        .map(parse_graphics_preset)
+        .transpose()?;
+    let ray_tracing = cli
+        .ray_tracing
+        .as_deref()
+        .map(parse_ray_tracing_mode)
+        .transpose()?;
+
     #[cfg(not(feature = "window"))]
     if cli.window || cli.offscreen || cli.screenshot.is_some() {
         return Err(
@@ -149,13 +170,35 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 
     #[cfg(feature = "window")]
+    let present_mode_override = cli
+        .present_mode
+        .as_deref()
+        .map(parse_present_mode)
+        .transpose()?;
+    #[cfg(feature = "window")]
+    let graphics_override = resolve_graphics_override(
+        load_project_settings(Some(&project_root)).graphics,
+        graphics_preset,
+        ray_tracing,
+        present_mode_override,
+    );
+    #[cfg(not(feature = "window"))]
+    let _ = (graphics_preset, ray_tracing);
+
+    #[cfg(feature = "window")]
     let need_offscreen = (cli.offscreen || cli.screenshot.is_some()) && !cli.window;
     #[cfg(feature = "window")]
     let offscreen_renderer = if need_offscreen {
-        Some(
-            SharedWgpuRenderer::new_offscreen(Some(project_root.clone()))
-                .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?,
-        )
+        let shared = SharedWgpuRenderer::new_offscreen(Some(project_root.clone()))
+            .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?;
+        if let Some(ref gfx) = graphics_override {
+            let mut renderer = shared
+                .0
+                .lock()
+                .map_err(|_| "renderer mutex poisoned".to_string())?;
+            renderer.set_graphics_settings(Some(gfx.clone()));
+        }
+        Some(shared)
     } else {
         None
     };
@@ -220,10 +263,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if let Some(count) = cli.frames {
                 world.step_n(count);
             }
-            let present_mode = match cli.present_mode.as_deref() {
-                Some(raw) => parse_present_mode(raw)?,
-                None => manifest.window.present_mode,
-            };
+            let present_mode = present_mode_override.unwrap_or(manifest.window.present_mode);
             let fps_cap = cli.fps_cap.or(manifest.window.fps_cap);
             let title = if manifest.window.title.is_empty() {
                 format!("Zulvox — {scene_name}")
@@ -238,6 +278,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 height: render_height,
                 title,
                 max_frames: cli.max_render_frames,
+                graphics_preset,
+                initial_graphics: graphics_override,
+                open_settings_overlay: false,
             };
             let shared = Arc::new(tokio::sync::Mutex::new(world));
             run_play_window(shared, Some(project_root), input_map, opts)
@@ -325,6 +368,85 @@ fn write_json_file(out_path: &Path, json: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))
 }
 
+fn parse_graphics_preset(raw: &str) -> Result<GraphicsQualityPreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(GraphicsQualityPreset::Low),
+        "medium" => Ok(GraphicsQualityPreset::Medium),
+        "high" => Ok(GraphicsQualityPreset::High),
+        "ultra" => Ok(GraphicsQualityPreset::Ultra),
+        other => Err(format!(
+            "unknown --graphics-preset '{other}'; expected one of: low, medium, high, ultra"
+        )),
+    }
+}
+
+fn parse_ray_tracing_mode(raw: &str) -> Result<RayTracingMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(RayTracingMode::Off),
+        "shadows" => Ok(RayTracingMode::Shadows),
+        "reflections" => Ok(RayTracingMode::Reflections),
+        "rtx_lighting" => Ok(RayTracingMode::RtxLighting),
+        "path_tracing" => Ok(RayTracingMode::PathTracing),
+        other => Err(format!(
+            "unknown --ray-tracing '{other}'; expected one of: off, shadows, reflections, rtx_lighting, path_tracing"
+        )),
+    }
+}
+
+#[cfg(feature = "window")]
+fn scene_preserving_graphics_defaults() -> GraphicsSettings {
+    GraphicsSettings {
+        quality_preset: GraphicsQualityPreset::Custom,
+        upscaler: UpscalerMode::Off,
+        upscaler_quality: UpscalerQuality::Quality,
+        render_scale: 1.0,
+        ray_tracing: RayTracingMode::Off,
+        shadow_quality: ShadowQuality::High,
+        ssao: true,
+        ssr: true,
+        bloom: true,
+        volumetric_clouds: true,
+        ocean: true,
+        dof: true,
+        motion_blur: false,
+        low_latency: LowLatencyMode::Off,
+        frame_gen: false,
+        present_mode: PresentMode::Mailbox,
+    }
+}
+
+#[cfg(feature = "window")]
+fn resolve_graphics_override(
+    base: Option<GraphicsSettings>,
+    preset: Option<GraphicsQualityPreset>,
+    ray_tracing: Option<RayTracingMode>,
+    present_mode_override: Option<PresentMode>,
+) -> Option<GraphicsSettings> {
+    if preset.is_none() && ray_tracing.is_none() {
+        return None;
+    }
+    let mut settings = if let Some(p) = preset {
+        let mut s = GraphicsSettings::from_preset(p);
+        if let Some(pm) = present_mode_override {
+            s.present_mode = pm;
+        } else if let Some(b) = base {
+            s.present_mode = b.present_mode;
+        }
+        s
+    } else {
+        let mut s = base.unwrap_or_else(scene_preserving_graphics_defaults);
+        if let Some(pm) = present_mode_override {
+            s.present_mode = pm;
+        }
+        s
+    };
+    if let Some(rt) = ray_tracing {
+        settings.ray_tracing = rt;
+        settings.quality_preset = GraphicsQualityPreset::Custom;
+    }
+    Some(settings)
+}
+
 #[cfg(feature = "window")]
 fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
     match raw.to_ascii_lowercase().as_str() {
@@ -359,4 +481,23 @@ fn write_screenshot(
     }
     fs::write(out_path, &frame.png_bytes)
         .map_err(|e| format!("failed to write screenshot {}: {e}", out_path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_override_flags_parse_cleanly() {
+        assert_eq!(
+            parse_graphics_preset("medium").unwrap(),
+            GraphicsQualityPreset::Medium
+        );
+        assert!(parse_graphics_preset("custom").is_err());
+        assert_eq!(
+            parse_ray_tracing_mode("path_tracing").unwrap(),
+            RayTracingMode::PathTracing
+        );
+        assert!(parse_ray_tracing_mode("invalid").is_err());
+    }
 }

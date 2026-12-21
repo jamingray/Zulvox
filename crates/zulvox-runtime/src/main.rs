@@ -11,10 +11,11 @@ use tokio::sync::Mutex;
 use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
 use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
 use zulvox_contract::{
-    AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, PresentMode, ProjectManifest,
-    ProjectTemplate, SaveSlotDocument, SceneSpace, build_contract_freeze_snapshot,
-    default_input_map_2d, default_input_map_3d, generate_template, list_shader_templates,
-    parse_manifest_json, parse_scene_json, render_for_ai_markdown,
+    AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
+    LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
+    SaveSlotDocument, SceneSpace, ShadowQuality, UpscalerMode, UpscalerQuality,
+    build_contract_freeze_snapshot, default_input_map_2d, default_input_map_3d, generate_template,
+    list_shader_templates, parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
 use zulvox_export::{
@@ -31,7 +32,11 @@ use zulvox_profiler::{ProfileSummary, diff_profiles};
 use zulvox_query::{
     QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
 };
-use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, run_play_window};
+use zulvox_render::{
+    GraphicsOverlayState, SharedWgpuRenderer, WgpuRenderer, WindowRunOptions,
+    build_settings_overlay_doc, graphics_settings_from_scene, load_project_settings,
+    run_play_window,
+};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
 use zulvox_ui::{DEFAULT_VIEWPORTS, audit_ui_layout, compile_tsx_ui, parse_hex_rgba};
@@ -166,6 +171,12 @@ enum Commands {
     Assets {
         #[command(subcommand)]
         action: AssetsCommands,
+    },
+    /// Probe and report GPU adapter, DXR 1.1 inline RT, and Streamline/DLSS capabilities.
+    GraphicsInfo {
+        /// Emit pretty-printed GraphicsCapabilities JSON to stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -618,6 +629,21 @@ struct RunArgs {
     /// Optional output JSON file path for `--self-test`.
     #[arg(long)]
     self_test_out: Option<PathBuf>,
+    /// Graphics quality preset override (`low`, `medium`, `high`, `ultra`).
+    #[arg(long)]
+    graphics_preset: Option<String>,
+    /// Ray tracing mode override (`off`, `shadows`, `reflections`, `rtx_lighting`, `path_tracing`).
+    #[arg(long)]
+    ray_tracing: Option<String>,
+    /// Upscaler mode override (`off`, `tsr`, `dlss`).
+    #[arg(long)]
+    upscaler: Option<String>,
+    /// Upscaler quality preset override (`performance`, `balanced`, `quality`, `ultra_quality`, `native`).
+    #[arg(long)]
+    upscaler_quality: Option<String>,
+    /// Open the in-game Graphics Settings modal overlay in --window or --offscreen/--screenshot mode.
+    #[arg(long)]
+    settings_overlay: bool,
 }
 
 #[derive(Subcommand)]
@@ -660,6 +686,124 @@ fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
             "unknown --present-mode '{other}'; expected one of: vsync, mailbox, immediate"
         )),
     }
+}
+
+fn parse_graphics_preset(raw: &str) -> Result<GraphicsQualityPreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(GraphicsQualityPreset::Low),
+        "medium" => Ok(GraphicsQualityPreset::Medium),
+        "high" => Ok(GraphicsQualityPreset::High),
+        "ultra" => Ok(GraphicsQualityPreset::Ultra),
+        other => Err(format!(
+            "unknown --graphics-preset '{other}'; expected one of: low, medium, high, ultra"
+        )),
+    }
+}
+
+fn parse_ray_tracing_mode(raw: &str) -> Result<RayTracingMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(RayTracingMode::Off),
+        "shadows" => Ok(RayTracingMode::Shadows),
+        "reflections" => Ok(RayTracingMode::Reflections),
+        "rtx_lighting" => Ok(RayTracingMode::RtxLighting),
+        "path_tracing" => Ok(RayTracingMode::PathTracing),
+        other => Err(format!(
+            "unknown --ray-tracing '{other}'; expected one of: off, shadows, reflections, rtx_lighting, path_tracing"
+        )),
+    }
+}
+
+fn parse_upscaler_mode(raw: &str) -> Result<UpscalerMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(UpscalerMode::Off),
+        "tsr" => Ok(UpscalerMode::Tsr),
+        "dlss" => Ok(UpscalerMode::Dlss),
+        other => Err(format!(
+            "unknown --upscaler '{other}'; expected one of: off, tsr, dlss"
+        )),
+    }
+}
+
+fn parse_upscaler_quality(raw: &str) -> Result<UpscalerQuality, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "performance" => Ok(UpscalerQuality::Performance),
+        "balanced" => Ok(UpscalerQuality::Balanced),
+        "quality" => Ok(UpscalerQuality::Quality),
+        "ultra_quality" => Ok(UpscalerQuality::UltraQuality),
+        "native" => Ok(UpscalerQuality::Native),
+        other => Err(format!(
+            "unknown --upscaler-quality '{other}'; expected one of: performance, balanced, quality, ultra_quality, native"
+        )),
+    }
+}
+
+fn scene_preserving_graphics_defaults() -> GraphicsSettings {
+    GraphicsSettings {
+        quality_preset: GraphicsQualityPreset::Custom,
+        upscaler: UpscalerMode::Off,
+        upscaler_quality: UpscalerQuality::Quality,
+        render_scale: 1.0,
+        ray_tracing: RayTracingMode::Off,
+        shadow_quality: ShadowQuality::High,
+        ssao: true,
+        ssr: true,
+        bloom: true,
+        volumetric_clouds: true,
+        ocean: true,
+        dof: true,
+        motion_blur: false,
+        low_latency: LowLatencyMode::Off,
+        frame_gen: false,
+        present_mode: PresentMode::Mailbox,
+    }
+}
+
+fn resolve_graphics_override(
+    base: Option<GraphicsSettings>,
+    preset: Option<GraphicsQualityPreset>,
+    ray_tracing: Option<RayTracingMode>,
+    upscaler: Option<UpscalerMode>,
+    upscaler_quality: Option<UpscalerQuality>,
+    present_mode_override: Option<PresentMode>,
+) -> Option<GraphicsSettings> {
+    if preset.is_none() && ray_tracing.is_none() && upscaler.is_none() && upscaler_quality.is_none()
+    {
+        return None;
+    }
+
+    let mut settings = if let Some(p) = preset {
+        let mut s = GraphicsSettings::from_preset(p);
+        if let Some(pm) = present_mode_override {
+            s.present_mode = pm;
+        } else if let Some(b) = base {
+            s.present_mode = b.present_mode;
+        }
+        s
+    } else {
+        let mut s = base.unwrap_or_else(scene_preserving_graphics_defaults);
+        if let Some(pm) = present_mode_override {
+            s.present_mode = pm;
+        }
+        s
+    };
+
+    let mut customized = false;
+    if let Some(rt) = ray_tracing {
+        settings.ray_tracing = rt;
+        customized = true;
+    }
+    if let Some(u) = upscaler {
+        settings.upscaler = u;
+        customized = true;
+    }
+    if let Some(uq) = upscaler_quality {
+        settings.upscaler_quality = uq;
+        customized = true;
+    }
+    if customized || preset.is_none() {
+        settings.quality_preset = GraphicsQualityPreset::Custom;
+    }
+    Some(settings)
 }
 
 fn main() -> ExitCode {
@@ -761,6 +905,11 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 parent_pipe,
                 self_test,
                 self_test_out,
+                graphics_preset,
+                ray_tracing,
+                upscaler,
+                upscaler_quality,
+                settings_overlay,
             } = *args;
             cmd_run(
                 &path,
@@ -783,6 +932,11 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 parent_pipe,
                 self_test.as_deref(),
                 self_test_out.as_deref(),
+                graphics_preset.as_deref(),
+                ray_tracing.as_deref(),
+                upscaler.as_deref(),
+                upscaler_quality.as_deref(),
+                settings_overlay,
             )
             .await
         }
@@ -863,6 +1017,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             }
             AssetsCommands::Generate(args) => cmd_assets_generate(*args).map(DispatchOutcome::Exit),
         },
+        Commands::GraphicsInfo { json } => cmd_graphics_info(json).map(DispatchOutcome::Exit),
     }
 }
 
@@ -1122,9 +1277,32 @@ async fn cmd_run(
     parent_pipe: bool,
     self_test: Option<&str>,
     self_test_out: Option<&Path>,
+    graphics_preset_arg: Option<&str>,
+    ray_tracing_arg: Option<&str>,
+    upscaler_arg: Option<&str>,
+    upscaler_quality_arg: Option<&str>,
+    settings_overlay: bool,
 ) -> Result<DispatchOutcome, String> {
+    let present_mode_override = present_mode_arg.map(parse_present_mode).transpose()?;
+    let graphics_preset = graphics_preset_arg.map(parse_graphics_preset).transpose()?;
+    let ray_tracing_override = ray_tracing_arg.map(parse_ray_tracing_mode).transpose()?;
+    let upscaler_override = upscaler_arg.map(parse_upscaler_mode).transpose()?;
+    let upscaler_quality_override = upscaler_quality_arg
+        .map(parse_upscaler_quality)
+        .transpose()?;
+
     let (resolved_root, manifest, scene_path) = resolve_target(path)?;
     let project_root = detect_project_root(explicit_project_root, resolved_root, &scene_path);
+    let saved_graphics = load_project_settings(project_root.as_deref()).graphics;
+    let graphics_override = resolve_graphics_override(
+        saved_graphics.clone(),
+        graphics_preset,
+        ray_tracing_override,
+        upscaler_override,
+        upscaler_quality_override,
+        present_mode_override,
+    );
+
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
@@ -1147,10 +1325,34 @@ async fn cmd_run(
 
     let need_offscreen = (offscreen || screenshot.is_some()) && !window;
     let offscreen_renderer: Option<Arc<SharedWgpuRenderer>> = if need_offscreen {
-        Some(Arc::new(
-            SharedWgpuRenderer::new_offscreen(project_root.clone())
-                .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?,
-        ))
+        let shared = SharedWgpuRenderer::new_offscreen(project_root.clone())
+            .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?;
+        if graphics_override.is_some() || settings_overlay {
+            let mut renderer = shared
+                .0
+                .lock()
+                .map_err(|_| "renderer mutex poisoned".to_string())?;
+            if let Some(ref gfx) = graphics_override {
+                renderer.set_graphics_settings(Some(gfx.clone()));
+            }
+            if settings_overlay {
+                renderer.sync_scene_dxr_hint(&world.scene);
+                let active_settings = graphics_override
+                    .clone()
+                    .or_else(|| saved_graphics.clone())
+                    .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
+                let caps = renderer.graphics_capabilities();
+                renderer.overlay_doc = Some(build_settings_overlay_doc(
+                    &GraphicsOverlayState {
+                        open: true,
+                        settings: active_settings,
+                        ..GraphicsOverlayState::default()
+                    },
+                    &caps,
+                ));
+            }
+        }
+        Some(Arc::new(shared))
     } else {
         None
     };
@@ -1191,8 +1393,8 @@ async fn cmd_run(
 
     // Mode 2: Native unlocked-FPS Play window (optionally paired with Query API server)
     if window {
-        let present_mode = match present_mode_arg {
-            Some(raw) => parse_present_mode(raw)?,
+        let present_mode = match present_mode_override {
+            Some(pm) => pm,
             None => manifest
                 .as_ref()
                 .map(|m| m.window.present_mode)
@@ -1246,6 +1448,9 @@ async fn cmd_run(
                 height: height.max(64),
                 title,
                 max_frames: max_render_frames,
+                graphics_preset,
+                initial_graphics: graphics_override,
+                open_settings_overlay: settings_overlay,
             },
             save_replay: save_replay.map(ToOwned::to_owned),
             scene_name,
@@ -2913,5 +3118,147 @@ fn cmd_assets_generate(args: AssetsGenerateArgs) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::from(1))
         }
+    }
+}
+
+fn cmd_graphics_info(json: bool) -> Result<ExitCode, String> {
+    let renderer = WgpuRenderer::new_offscreen(None)
+        .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?;
+    let caps = renderer.graphics_capabilities();
+    if json {
+        let text = serde_json::to_string_pretty(&caps)
+            .map_err(|e| format!("failed to serialize GraphicsCapabilities: {e}"))?;
+        println!("{text}");
+    } else {
+        println!("Adapter:       {}", caps.adapter);
+        println!("Backend:       {}", caps.backend);
+        println!(
+            "Vendor:        {} (0x{:04x}, nvidia={})",
+            caps.vendor_name, caps.vendor_id, caps.is_nvidia
+        );
+        println!(
+            "DXR 1.1 RT:    {}",
+            if caps.dxr_inline_rt {
+                "supported"
+            } else {
+                "unavailable"
+            }
+        );
+        println!(
+            "Streamline:    interposer={} dlss_sr={} dlss_rr={} dlss_fg={} reflex={}",
+            caps.streamline_interposer,
+            caps.dlss_sr_available,
+            caps.dlss_rr_available,
+            caps.dlss_fg_available,
+            caps.reflex_sdk_available
+        );
+        println!(
+            "Active Modes:  upscaler={} rt={} low_latency={} frame_gen={}",
+            caps.active_upscaler,
+            caps.active_ray_tracing,
+            caps.active_low_latency,
+            caps.active_frame_gen
+        );
+        if !caps.notes.is_empty() {
+            println!("Notes:");
+            for note in &caps.notes {
+                println!("  - {note}");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_flag_parsers_accept_canonical_and_reject_unknown() {
+        assert_eq!(
+            parse_graphics_preset("low").unwrap(),
+            GraphicsQualityPreset::Low
+        );
+        assert_eq!(
+            parse_graphics_preset("ULTRA").unwrap(),
+            GraphicsQualityPreset::Ultra
+        );
+        assert!(parse_graphics_preset("custom").is_err());
+        assert!(parse_graphics_preset("potato").is_err());
+
+        assert_eq!(
+            parse_ray_tracing_mode("path_tracing").unwrap(),
+            RayTracingMode::PathTracing
+        );
+        assert_eq!(
+            parse_ray_tracing_mode("rtx_lighting").unwrap(),
+            RayTracingMode::RtxLighting
+        );
+        assert!(parse_ray_tracing_mode("raytraced").is_err());
+
+        assert_eq!(parse_upscaler_mode("off").unwrap(), UpscalerMode::Off);
+        assert_eq!(parse_upscaler_mode("tsr").unwrap(), UpscalerMode::Tsr);
+        assert_eq!(parse_upscaler_mode("DLSS").unwrap(), UpscalerMode::Dlss);
+        assert!(parse_upscaler_mode("fsr").is_err());
+
+        assert_eq!(
+            parse_upscaler_quality("ultra_quality").unwrap(),
+            UpscalerQuality::UltraQuality
+        );
+        assert_eq!(
+            parse_upscaler_quality("performance").unwrap(),
+            UpscalerQuality::Performance
+        );
+        assert!(parse_upscaler_quality("max").is_err());
+    }
+
+    #[test]
+    fn resolve_graphics_override_preserves_scene_flags_without_preset() {
+        assert!(resolve_graphics_override(None, None, None, None, None, None).is_none());
+
+        let rt_only = resolve_graphics_override(
+            None,
+            None,
+            Some(RayTracingMode::PathTracing),
+            None,
+            None,
+            None,
+        )
+        .expect("override should be produced");
+        assert_eq!(rt_only.ray_tracing, RayTracingMode::PathTracing);
+        assert_eq!(rt_only.quality_preset, GraphicsQualityPreset::Custom);
+        assert_eq!(rt_only.upscaler, UpscalerMode::Off);
+        assert_eq!(rt_only.shadow_quality, ShadowQuality::High);
+        assert!(rt_only.ssao);
+        assert!(rt_only.ssr);
+        assert!(rt_only.bloom);
+        assert!(rt_only.volumetric_clouds);
+        assert!(rt_only.ocean);
+        assert!(rt_only.dof);
+        assert!(!rt_only.motion_blur);
+        assert_eq!(rt_only.low_latency, LowLatencyMode::Off);
+        assert!(!rt_only.frame_gen);
+        assert_eq!(rt_only.present_mode, PresentMode::Mailbox);
+
+        let preset_and_upscaler = resolve_graphics_override(
+            None,
+            Some(GraphicsQualityPreset::Low),
+            None,
+            Some(UpscalerMode::Tsr),
+            Some(UpscalerQuality::Balanced),
+            Some(PresentMode::Vsync),
+        )
+        .expect("override should be produced");
+        assert_eq!(
+            preset_and_upscaler.quality_preset,
+            GraphicsQualityPreset::Custom
+        );
+        assert_eq!(preset_and_upscaler.upscaler, UpscalerMode::Tsr);
+        assert_eq!(
+            preset_and_upscaler.upscaler_quality,
+            UpscalerQuality::Balanced
+        );
+        assert_eq!(preset_and_upscaler.present_mode, PresentMode::Vsync);
+        assert!(!preset_and_upscaler.bloom);
     }
 }

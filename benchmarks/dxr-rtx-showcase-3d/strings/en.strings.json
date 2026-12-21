@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.rtx": "Step onto the Golden Calibration Ring",
+    "hud.title": "RTX HALL OF MIRRORS",
+    "hud.subtitle": "Hardware DXR 1.1 | Off-Screen Neon Reflections",
+    "hud.controls": "WASD Move  |  F10 Graphics Settings"
+  }
+}

@@ -1,7 +1,7 @@
 //! Screen-space alpha-blended 2D UI overlay pass with SDF rounded bordered rects
 //! and an embedded crisp 8x12 ASCII bitmap font atlas (`32..=126`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -552,18 +552,12 @@ fn build_ui_geometry(
     doc: &UiDocument,
     width: u32,
     height: u32,
-    world: &World,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
     hovered_id: Option<&str>,
     pressed_id: Option<&str>,
 ) -> (Vec<UiVertex>, Vec<u32>) {
-    let bindings = world.ui_bindings();
-    let Ok(layout) = layout_ui(
-        doc,
-        width as f32,
-        height as f32,
-        &world.scene.meta.strings,
-        &bindings,
-    ) else {
+    let Ok(layout) = layout_ui(doc, width as f32, height as f32, strings, bindings) else {
         return (Vec::new(), Vec::new());
     };
 
@@ -813,18 +807,88 @@ fn build_ui_geometry(
     (verts, indices)
 }
 
-/// GPU 2D UI overlay pass rendered after the world color pass with `LoadOp::Load` and no depth test.
-pub struct UiPass {
-    shader: wgpu::ShaderModule,
-    layout: wgpu::PipelineLayout,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+struct UiLayerBuffers {
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
-    font_bg: wgpu::BindGroup,
     vb: wgpu::Buffer,
     vb_capacity: usize,
     ib: wgpu::Buffer,
     ib_capacity: usize,
+}
+
+impl UiLayerBuffers {
+    fn new(device: &wgpu::Device, uniform_bgl: &wgpu::BindGroupLayout, label_suffix: &str) -> Self {
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("zulvox-ui-ubo-{label_suffix}")),
+            contents: bytemuck::bytes_of(&UiUniforms {
+                viewport: [1280.0, 720.0, 0.0, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("zulvox-ui-ubo-bg-{label_suffix}")),
+            layout: uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let vb_capacity = 1024usize;
+        let ib_capacity = 1536usize;
+        let vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("zulvox-ui-vb-{label_suffix}")),
+            size: (vb_capacity * std::mem::size_of::<UiVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("zulvox-ui-ib-{label_suffix}")),
+            size: (ib_capacity * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            uniform_buf,
+            uniform_bg,
+            vb,
+            vb_capacity,
+            ib,
+            ib_capacity,
+        }
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, verts: usize, indices: usize) {
+        if verts > self.vb_capacity {
+            let cap = verts.next_power_of_two().max(1024);
+            self.vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("zulvox-ui-vb"),
+                size: (cap * std::mem::size_of::<UiVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vb_capacity = cap;
+        }
+        if indices > self.ib_capacity {
+            let cap = indices.next_power_of_two().max(1536);
+            self.ib = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("zulvox-ui-ib"),
+                size: (cap * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.ib_capacity = cap;
+        }
+    }
+}
+
+/// GPU 2D UI overlay pass rendered after the world color pass with `LoadOp::Load` and no depth test.
+pub struct UiPass {
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    uniform_bgl: wgpu::BindGroupLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    font_bg: wgpu::BindGroup,
+    layers: Vec<UiLayerBuffers>,
 }
 
 impl UiPass {
@@ -872,22 +936,6 @@ impl UiPass {
             label: Some("zulvox-ui-layout"),
             bind_group_layouts: &[Some(&uniform_bgl), Some(&font_bgl)],
             immediate_size: 0,
-        });
-
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("zulvox-ui-ubo"),
-            contents: bytemuck::bytes_of(&UiUniforms {
-                viewport: [1280.0, 720.0, 0.0, 0.0],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("zulvox-ui-ubo-bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
         });
 
         let atlas_rgba = build_font_atlas_rgba();
@@ -950,32 +998,15 @@ impl UiPass {
             ],
         });
 
-        let vb_capacity = 1024usize;
-        let ib_capacity = 1536usize;
-        let vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("zulvox-ui-vb"),
-            size: (vb_capacity * std::mem::size_of::<UiVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("zulvox-ui-ib"),
-            size: (ib_capacity * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let layers = vec![UiLayerBuffers::new(device, &uniform_bgl, "0")];
 
         Self {
             shader,
             layout,
+            uniform_bgl,
             pipelines: HashMap::new(),
-            uniform_buf,
-            uniform_bg,
             font_bg,
-            vb,
-            vb_capacity,
-            ib,
-            ib_capacity,
+            layers,
         }
     }
 
@@ -1015,27 +1046,96 @@ impl UiPass {
         self.pipelines.insert(format, pipe);
     }
 
-    fn ensure_buffers(&mut self, device: &wgpu::Device, verts: usize, indices: usize) {
-        if verts > self.vb_capacity {
-            let cap = verts.next_power_of_two().max(1024);
-            self.vb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("zulvox-ui-vb"),
-                size: (cap * std::mem::size_of::<UiVertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.vb_capacity = cap;
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_document(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        doc: &UiDocument,
+        strings: &BTreeMap<String, String>,
+        bindings: &BTreeMap<String, String>,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+    ) {
+        self.encode_document_slot(
+            device, queue, encoder, color_view, format, width, height, doc, strings, bindings,
+            hovered_id, pressed_id, 0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_document_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        doc: &UiDocument,
+        strings: &BTreeMap<String, String>,
+        bindings: &BTreeMap<String, String>,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+        slot: usize,
+    ) {
+        let (verts, indices) = build_ui_geometry(
+            doc, width, height, strings, bindings, hovered_id, pressed_id,
+        );
+        if indices.is_empty() {
+            return;
         }
-        if indices > self.ib_capacity {
-            let cap = indices.next_power_of_two().max(1536);
-            self.ib = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("zulvox-ui-ib"),
-                size: (cap * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.ib_capacity = cap;
+        self.ensure_pipeline(device, format);
+        while self.layers.len() <= slot {
+            let suffix = self.layers.len().to_string();
+            self.layers
+                .push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
         }
+        let layer = &mut self.layers[slot];
+        layer.ensure_capacity(device, verts.len(), indices.len());
+        queue.write_buffer(
+            &layer.uniform_buf,
+            0,
+            bytemuck::bytes_of(&UiUniforms {
+                viewport: [width as f32, height as f32, 0.0, 0.0],
+            }),
+        );
+        queue.write_buffer(&layer.vb, 0, bytemuck::cast_slice(&verts));
+        queue.write_buffer(&layer.ib, 0, bytemuck::cast_slice(&indices));
+
+        let pipe = &self.pipelines[&format];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(if slot == 0 {
+                "zulvox-ui-pass"
+            } else {
+                "zulvox-ui-overlay-pass"
+            }),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &layer.uniform_bg, &[]);
+        pass.set_bind_group(1, &self.font_bg, &[]);
+        pass.set_vertex_buffer(0, layer.vb.slice(..));
+        pass.set_index_buffer(layer.ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1055,44 +1155,21 @@ impl UiPass {
         let Some(ref doc) = world.scene.ui else {
             return;
         };
-        let (verts, indices) = build_ui_geometry(doc, width, height, world, hovered_id, pressed_id);
-        if indices.is_empty() {
-            return;
-        }
-        self.ensure_pipeline(device, format);
-        self.ensure_buffers(device, verts.len(), indices.len());
-        queue.write_buffer(
-            &self.uniform_buf,
+        let bindings = world.ui_bindings();
+        self.encode_document_slot(
+            device,
+            queue,
+            encoder,
+            color_view,
+            format,
+            width,
+            height,
+            doc,
+            &world.scene.meta.strings,
+            &bindings,
+            hovered_id,
+            pressed_id,
             0,
-            bytemuck::bytes_of(&UiUniforms {
-                viewport: [width as f32, height as f32, 0.0, 0.0],
-            }),
         );
-        queue.write_buffer(&self.vb, 0, bytemuck::cast_slice(&verts));
-        queue.write_buffer(&self.ib, 0, bytemuck::cast_slice(&indices));
-
-        let pipe = &self.pipelines[&format];
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("zulvox-ui-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &self.uniform_bg, &[]);
-        pass.set_bind_group(1, &self.font_bg, &[]);
-        pass.set_vertex_buffer(0, self.vb.slice(..));
-        pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
     }
 }

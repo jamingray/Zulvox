@@ -1,0 +1,3103 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "RTX Hall of Mirrors",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -24.0,
+        -4.0,
+        -24.0
+      ],
+      "max": [
+        24.0,
+        18.0,
+        26.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#0b1120",
+      "ambientColor": "#7da2cf",
+      "ambientIntensity": 0.28,
+      "fog": {
+        "color": "#0f172a",
+        "density": 0.008
+      },
+      "ibl": {
+        "enabled": true,
+        "preset": "night",
+        "intensity": 0.65,
+        "skybox": true,
+        "rotationDeg": 15.0,
+        "resolution": 128
+      },
+      "shadows": {
+        "enabled": true,
+        "resolution": 2048,
+        "orthoExtent": 26.0,
+        "bias": 0.0015,
+        "normalBias": 0.03,
+        "softness": 1.25,
+        "strength": 0.88,
+        "cascades": 3,
+        "cascadeLambda": 0.65,
+        "maxDistance": 65.0
+      },
+      "dxr": {
+        "enabled": true,
+        "mode": "rtx_lighting",
+        "shadows": true,
+        "reflections": true,
+        "gi": true,
+        "giRaysPerPixel": 2,
+        "giIntensity": 1.15,
+        "reflectionMaxRoughness": 0.55,
+        "reflectionIntensity": 1.0,
+        "maxDistance": 60.0,
+        "denoise": true,
+        "pathTraceBounces": 2
+      },
+      "postFx": {
+        "enabled": true,
+        "exposure": 1.0,
+        "bloom": {
+          "enabled": true,
+          "threshold": 1.1,
+          "knee": 0.45,
+          "intensity": 0.35,
+          "radius": 1.4
+        },
+        "vignette": 0.16,
+        "saturation": 1.06,
+        "contrast": 1.04,
+        "chromaticAberration": 0.0,
+        "ssao": {
+          "enabled": true,
+          "radius": 0.85,
+          "bias": 0.025,
+          "intensity": 1.0,
+          "samples": 16
+        },
+        "ssr": {
+          "enabled": true,
+          "maxSteps": 40,
+          "maxDistance": 24.0,
+          "thickness": 0.35,
+          "maxRoughness": 0.55,
+          "intensity": 0.68
+        }
+      }
+    },
+    "strings": {
+      "goal.rtx": "Step onto the Golden Calibration Ring",
+      "hud.title": "RTX HALL OF MIRRORS",
+      "hud.subtitle": "Hardware DXR 1.1 | Off-Screen Neon Reflections",
+      "hud.controls": "WASD Move  |  F10 Graphics Settings"
+    }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "gallery_sun",
+      "name": "Warm Golden Raking Sun",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          11.0,
+          14.0,
+          8.0
+        ],
+        "rotation": [
+          -0.305983,
+          0.396092,
+          0.141915,
+          0.854017
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "directional",
+          "color": "#ffe6c4",
+          "intensity": 2.6,
+          "castShadow": true
+        }
+      }
+    },
+    {
+      "id": "hall_fill_cyan",
+      "name": "Gallery Cyan Side Fill",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          -6.0,
+          3.8,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#38e8ff",
+          "intensity": 11.0,
+          "range": 22.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "hall_fill_magenta",
+      "name": "Gallery Magenta Side Fill",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          6.0,
+          3.8,
+          1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#ff5ca8",
+          "intensity": 10.0,
+          "range": 22.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "courtyard_rim_amber",
+      "name": "Golden Centerpiece Rim Glow",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          4.6,
+          -5.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#ffbf66",
+          "intensity": 12.0,
+          "range": 22.0,
+          "castShadow": false
+        }
+      }
+    },
+    {
+      "id": "main_camera",
+      "name": "RTX Hall Hero Camera",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          3.2,
+          11.5
+        ],
+        "rotation": [
+          -0.051644,
+          0.0,
+          0.0,
+          0.998666
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "kind": "fixed",
+          "projection": "perspective",
+          "fov": 48.0,
+          "near": 0.1,
+          "far": 160.0,
+          "primary": true
+        }
+      }
+    },
+    {
+      "id": "mirror_floor",
+      "name": "Polished Obsidian Mirror Floor",
+      "tags": [
+        "ground",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#1e293b",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.08
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            30.0,
+            0.5,
+            44.0
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "floor_trim_left",
+      "name": "Brushed Steel Runner Left",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -2.4,
+          0.01,
+          -0.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.14,
+          0.02,
+          22.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#64748b",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.84,
+          "roughness": 0.26
+        }
+      }
+    },
+    {
+      "id": "floor_trim_right",
+      "name": "Brushed Steel Runner Right",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          2.4,
+          0.01,
+          -0.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.14,
+          0.02,
+          22.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#64748b",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.84,
+          "roughness": 0.26
+        }
+      }
+    },
+    {
+      "id": "hall_curb_left",
+      "name": "Slate Gallery Curb Left",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -9.2,
+          0.15,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.7,
+          0.3,
+          24.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#2a3444",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.1,
+          "roughness": 0.62
+        }
+      }
+    },
+    {
+      "id": "hall_curb_right",
+      "name": "Slate Gallery Curb Right",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          9.2,
+          0.15,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.7,
+          0.3,
+          24.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#2a3444",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.1,
+          "roughness": 0.62
+        }
+      }
+    },
+    {
+      "id": "mirror_left_slab",
+      "name": "Left Angled Monolith Chrome Mirror",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          -4.4,
+          2.75,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.2,
+          5.1,
+          0.25
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#d4dce6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.96,
+          "roughness": 0.04
+        }
+      }
+    },
+    {
+      "id": "mirror_left_base",
+      "name": "Left Angled Monolith Slate Base",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -4.4,
+          0.11,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.84,
+          0.22,
+          0.63
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#1f2937",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.25,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "mirror_left_cap",
+      "name": "Left Angled Monolith Slate Crown",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -4.4,
+          5.42,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.8,
+          0.24,
+          0.53
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "mirror_left_frame_l",
+      "name": "Left Angled Monolith Mullion L",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -5.9187,
+          2.75,
+          1.3075
+        ],
+        "rotation": [
+          0.0,
+          0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          0.24,
+          5.1,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "mirror_left_frame_r",
+      "name": "Left Angled Monolith Mullion R",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -2.8813,
+          2.75,
+          -0.3075
+        ],
+        "rotation": [
+          0.0,
+          0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          0.24,
+          5.1,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "mirror_right_slab",
+      "name": "Right Angled Monolith Chrome Mirror",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          4.4,
+          2.75,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          -0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.2,
+          5.1,
+          0.25
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#d4dce6",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.96,
+          "roughness": 0.04
+        }
+      }
+    },
+    {
+      "id": "mirror_right_base",
+      "name": "Right Angled Monolith Slate Base",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          4.4,
+          0.11,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          -0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.84,
+          0.22,
+          0.63
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#1f2937",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.25,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "mirror_right_cap",
+      "name": "Right Angled Monolith Slate Crown",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          4.4,
+          5.42,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          -0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          3.8,
+          0.24,
+          0.53
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "mirror_right_frame_l",
+      "name": "Right Angled Monolith Mullion L",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          2.8813,
+          2.75,
+          -0.3075
+        ],
+        "rotation": [
+          0.0,
+          -0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          0.24,
+          5.1,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "mirror_right_frame_r",
+      "name": "Right Angled Monolith Mullion R",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          5.9187,
+          2.75,
+          1.3075
+        ],
+        "rotation": [
+          0.0,
+          -0.241922,
+          0.0,
+          0.970296
+        ],
+        "scale": [
+          0.24,
+          5.1,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "mirror_rear_slab",
+      "name": "Grand Rear Mirror Chrome Mirror",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          3.12,
+          -8.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          6.8,
+          5.8,
+          0.25
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#d8e2ee",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.97,
+          "roughness": 0.03
+        }
+      }
+    },
+    {
+      "id": "mirror_rear_base",
+      "name": "Grand Rear Mirror Slate Base",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.11,
+          -8.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          7.44,
+          0.22,
+          0.63
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#1f2937",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.25,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "mirror_rear_cap",
+      "name": "Grand Rear Mirror Slate Crown",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          6.14,
+          -8.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          7.4,
+          0.24,
+          0.53
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.35,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "mirror_rear_frame_l",
+      "name": "Grand Rear Mirror Mullion L",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          -3.52,
+          3.12,
+          -8.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.24,
+          5.8,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "mirror_rear_frame_r",
+      "name": "Grand Rear Mirror Mullion R",
+      "tags": [
+        "architecture"
+      ],
+      "transform": {
+        "position": [
+          3.52,
+          3.12,
+          -8.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.24,
+          5.8,
+          0.41
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#273244",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.42,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "center_ped_base",
+      "name": "Central Marble Pedestal Base",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.15,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.35
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            2.8,
+            0.3,
+            2.8
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "center_ped_mid",
+      "name": "Central Marble Pedestal Body",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.5,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#d8e0ea",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.3
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            2.0,
+            0.4,
+            2.0
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "center_ped_brass",
+      "name": "Pedestal Brushed Brass Band",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.725,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          2.08,
+          0.05,
+          2.08
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#f5b942",
+          "castShadow": false,
+          "receiveShadow": true,
+          "metallic": 0.92,
+          "roughness": 0.16
+        }
+      }
+    },
+    {
+      "id": "center_ped_cap",
+      "name": "Central Marble Pedestal Crown",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.93,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#e2e8f0",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.25
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            1.45,
+            0.36,
+            1.45
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "center_sphere_stem",
+      "name": "Centerpiece Chrome Stem",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.4,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.14,
+          0.58,
+          0.14
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.9,
+          "roughness": 0.18
+        }
+      }
+    },
+    {
+      "id": "center_gold_sphere",
+      "name": "Hero Brushed-Gold Mirror Sphere",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.34,
+          -2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.36,
+          1.36,
+          1.36
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#f5b942",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.92,
+          "roughness": 0.14
+        }
+      }
+    },
+    {
+      "id": "accent_cyan_base",
+      "name": "Accent Pedestal Cyan Base",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          -2.55,
+          0.12,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.2,
+          "roughness": 0.45
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            1.1,
+            0.24,
+            1.1
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "accent_cyan_shaft",
+      "name": "Accent Pedestal Cyan Shaft",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          -2.55,
+          0.64,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.58,
+          0.8,
+          0.58
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "accent_cyan_collar",
+      "name": "Accent Pedestal Cyan Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -2.55,
+          1.07,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.06,
+          0.68
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.88,
+          "roughness": 0.22
+        }
+      }
+    },
+    {
+      "id": "accent_cyan_orb",
+      "name": "Accent Cyan Emitter Orb",
+      "tags": [
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          -2.55,
+          1.44,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.68,
+          0.68
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#00e5ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.15,
+          "roughness": 0.12,
+          "emissive": "#00e5ff",
+          "emissiveStrength": 2.4
+        }
+      }
+    },
+    {
+      "id": "accent_amber_base",
+      "name": "Accent Pedestal Amber Base",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          2.55,
+          0.12,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.2,
+          "roughness": 0.45
+        },
+        "collider": {
+          "shape": "box",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            1.1,
+            0.24,
+            1.1
+          ],
+          "isTrigger": false
+        },
+        "rigidbody": {
+          "kind": "static",
+          "gravityScale": 1.0,
+          "ccd": false
+        }
+      }
+    },
+    {
+      "id": "accent_amber_shaft",
+      "name": "Accent Pedestal Amber Shaft",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          2.55,
+          0.64,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.58,
+          0.8,
+          0.58
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.35
+        }
+      }
+    },
+    {
+      "id": "accent_amber_collar",
+      "name": "Accent Pedestal Amber Collar",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          2.55,
+          1.07,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.06,
+          0.68
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.88,
+          "roughness": 0.22
+        }
+      }
+    },
+    {
+      "id": "accent_amber_orb",
+      "name": "Accent Amber Emitter Orb",
+      "tags": [
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          2.55,
+          1.44,
+          -3.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.68,
+          0.68,
+          0.68
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#ffae00",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.15,
+          "roughness": 0.12,
+          "emissive": "#ffae00",
+          "emissiveStrength": 2.4
+        }
+      }
+    },
+    {
+      "id": "rear_ped_left",
+      "name": "Rear Mirror Pedestal Left",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          -4.8,
+          0.42,
+          -6.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.95,
+          0.84,
+          0.95
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.3,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "rear_chrome_left",
+      "name": "Rear Chrome Sphere Left",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          -4.8,
+          1.32,
+          -6.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.96,
+          0.96,
+          0.96
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#e2e8f0",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.98,
+          "roughness": 0.04
+        }
+      }
+    },
+    {
+      "id": "rear_ped_right",
+      "name": "Rear Mirror Pedestal Right",
+      "tags": [
+        "plinth"
+      ],
+      "transform": {
+        "position": [
+          4.8,
+          0.42,
+          -6.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.95,
+          0.84,
+          0.95
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#334155",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.3,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "rear_chrome_right",
+      "name": "Rear Chrome Sphere Right",
+      "tags": [
+        "hero",
+        "mirror"
+      ],
+      "transform": {
+        "position": [
+          4.8,
+          1.32,
+          -6.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.96,
+          0.96,
+          0.96
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#e2e8f0",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.98,
+          "roughness": 0.04
+        }
+      }
+    },
+    {
+      "id": "col_l_0_base",
+      "name": "Colonnade Base L0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          0.18,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_0_shaft",
+      "name": "Colonnade Marble Shaft L0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          3.06,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_l_0_cap",
+      "name": "Colonnade Capital L0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          5.93,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_1_base",
+      "name": "Colonnade Base L1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          0.18,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_1_shaft",
+      "name": "Colonnade Marble Shaft L1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          3.06,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_l_1_cap",
+      "name": "Colonnade Capital L1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          5.93,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_2_base",
+      "name": "Colonnade Base L2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          0.18,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_2_shaft",
+      "name": "Colonnade Marble Shaft L2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          3.06,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_l_2_cap",
+      "name": "Colonnade Capital L2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          5.93,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_3_base",
+      "name": "Colonnade Base L3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          0.18,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_3_shaft",
+      "name": "Colonnade Marble Shaft L3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          3.06,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_l_3_cap",
+      "name": "Colonnade Capital L3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          5.93,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_l_beam",
+      "name": "Colonnade Architrave Beam L",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          -7.2,
+          6.32,
+          -2.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.15,
+          0.44,
+          16.5
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#64748b",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.08,
+          "roughness": 0.52
+        }
+      }
+    },
+    {
+      "id": "col_r_0_base",
+      "name": "Colonnade Base R0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          0.18,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_0_shaft",
+      "name": "Colonnade Marble Shaft R0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          3.06,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_r_0_cap",
+      "name": "Colonnade Capital R0",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          5.93,
+          -10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_1_base",
+      "name": "Colonnade Base R1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          0.18,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_1_shaft",
+      "name": "Colonnade Marble Shaft R1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          3.06,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_r_1_cap",
+      "name": "Colonnade Capital R1",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          5.93,
+          -5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_2_base",
+      "name": "Colonnade Base R2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          0.18,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_2_shaft",
+      "name": "Colonnade Marble Shaft R2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          3.06,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_r_2_cap",
+      "name": "Colonnade Capital R2",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          5.93,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_3_base",
+      "name": "Colonnade Base R3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          0.18,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.16,
+          0.36,
+          1.16
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_3_shaft",
+      "name": "Colonnade Marble Shaft R3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          3.06,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.76,
+          5.4,
+          0.76
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#cbd5e1",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.04,
+          "roughness": 0.38
+        }
+      }
+    },
+    {
+      "id": "col_r_3_cap",
+      "name": "Colonnade Capital R3",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          5.93,
+          5.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.18,
+          0.34,
+          1.18
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#94a3b8",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.05,
+          "roughness": 0.45
+        }
+      }
+    },
+    {
+      "id": "col_r_beam",
+      "name": "Colonnade Architrave Beam R",
+      "tags": [
+        "colonnade"
+      ],
+      "transform": {
+        "position": [
+          7.2,
+          6.32,
+          -2.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.15,
+          0.44,
+          16.5
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#64748b",
+          "castShadow": true,
+          "receiveShadow": true,
+          "metallic": 0.08,
+          "roughness": 0.52
+        }
+      }
+    },
+    {
+      "id": "neon_behind_magenta",
+      "name": "Behind-Camera Neon Monolith Magenta",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          -6.4,
+          3.6,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          2.2,
+          7.2,
+          0.65
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#ff2e93",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#ff2e93",
+          "emissiveStrength": 3.8
+        }
+      }
+    },
+    {
+      "id": "neon_behind_cyan_l",
+      "name": "Behind-Camera Cyan Arch Pier Left",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          -2.4,
+          3.5,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.1,
+          7.0,
+          0.65
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#00e5ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#00e5ff",
+          "emissiveStrength": 3.6
+        }
+      }
+    },
+    {
+      "id": "neon_behind_cyan_r",
+      "name": "Behind-Camera Cyan Arch Pier Right",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          2.4,
+          3.5,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.1,
+          7.0,
+          0.65
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#00e5ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#00e5ff",
+          "emissiveStrength": 3.6
+        }
+      }
+    },
+    {
+      "id": "neon_behind_cyan_top",
+      "name": "Behind-Camera Cyan Arch Lintel",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          6.5,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          5.9,
+          1.0,
+          0.65
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#00e5ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#00e5ff",
+          "emissiveStrength": 3.8
+        }
+      }
+    },
+    {
+      "id": "neon_behind_cyan_bar_hi",
+      "name": "Behind-Camera Cyan Crossbar Upper",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          4.1,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          3.7,
+          0.55,
+          0.45
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#38e8ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#38e8ff",
+          "emissiveStrength": 3.2
+        }
+      }
+    },
+    {
+      "id": "neon_behind_cyan_bar_lo",
+      "name": "Behind-Camera Cyan Crossbar Lower",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.7,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          3.7,
+          0.48,
+          0.45
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#38e8ff",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#38e8ff",
+          "emissiveStrength": 3.2
+        }
+      }
+    },
+    {
+      "id": "neon_behind_amber",
+      "name": "Behind-Camera Neon Monolith Amber",
+      "tags": [
+        "dxr_proof",
+        "emissive"
+      ],
+      "transform": {
+        "position": [
+          6.4,
+          3.6,
+          16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          2.2,
+          7.2,
+          0.65
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#ffae00",
+          "castShadow": false,
+          "receiveShadow": false,
+          "metallic": 0.08,
+          "roughness": 0.12,
+          "emissive": "#ffae00",
+          "emissiveStrength": 3.8
+        }
+      }
+    },
+    {
+      "id": "rtx_goal",
+      "name": "Golden Calibration Ring Goal",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.03,
+          2.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.55,
+          0.06,
+          1.55
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#f5b942",
+          "emissive": "#f5b942",
+          "emissiveStrength": 1.6,
+          "metallic": 0.72,
+          "roughness": 0.2,
+          "castShadow": false,
+          "receiveShadow": false
+        },
+        "collider": {
+          "shape": "cylinder",
+          "center": [
+            0.0,
+            1.2,
+            0.0
+          ],
+          "radius": 1.8,
+          "height": 2.4,
+          "isTrigger": true
+        },
+        "goal": {
+          "id": "rtx_goal",
+          "labelKey": "goal.rtx",
+          "order": 1
+        },
+        "trigger": {
+          "event": "goal-reached",
+          "once": true
+        }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Gallery Observer",
+      "tags": [
+        "player"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          6.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:capsule",
+          "color": "#38bdf8",
+          "metallic": 0.35,
+          "roughness": 0.28,
+          "castShadow": true,
+          "receiveShadow": true
+        },
+        "collider": {
+          "shape": "capsule",
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.4,
+          "height": 1.8,
+          "friction": 0.0,
+          "isTrigger": false
+        },
+        "controller": {
+          "kind": "character3d",
+          "speed": 6.4,
+          "jump": 7.0,
+          "stepHeight": 0.4,
+          "slopeLimitDeg": 45.0
+        },
+        "spawn": {
+          "for": "player"
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "rtx_hall_hud",
+    "name": "RTX Hall of Mirrors HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "panel_header",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "top": 16.0,
+            "left": 16.0,
+            "width": 396.0,
+            "padding": [
+              10.0,
+              14.0,
+              10.0,
+              14.0
+            ],
+            "gap": 5.0,
+            "background": "#0b1120d8",
+            "borderColor": "#38bdf866",
+            "borderWidth": 1.0,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "lbl_title",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.title",
+              "style": {
+                "color": "#f8fafc",
+                "fontSize": 17.0
+              },
+              "children": []
+            },
+            {
+              "id": "lbl_subtitle",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.subtitle",
+              "style": {
+                "color": "#38e8ff",
+                "fontSize": 12.0
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "badge_controls",
+          "kind": "badge",
+          "visible": true,
+          "textKey": "hud.controls",
+          "style": {
+            "position": "absolute",
+            "bottom": 16.0,
+            "left": 16.0,
+            "padding": [
+              7.0,
+              12.0,
+              7.0,
+              12.0
+            ],
+            "background": "#0b1120d8",
+            "borderColor": "#f5b94277",
+            "color": "#e2e8f0",
+            "borderWidth": 1.0,
+            "borderRadius": 8.0,
+            "fontSize": 12.0
+          },
+          "children": []
+        }
+      ]
+    }
+  }
+}

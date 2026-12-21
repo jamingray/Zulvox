@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "name": "DXR RTX Showcase 3D",
+  "kind": "3d",
+  "startupScene": "scenes/rtx_hall.scene.json",
+  "engineVersion": "1.5.0",
+  "physics": {
+    "gravity": [
+      0.0,
+      -9.81,
+      0.0
+    ],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "hd",
+    "clearColor": [
+      0.043,
+      0.067,
+      0.125,
+      1.0
+    ],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "RTX Hall of Mirrors - Hardware DXR 1.1",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": {
+          "kind": "axis2",
+          "keys": [
+            "KeyW",
+            "KeyS",
+            "KeyA",
+            "KeyD"
+          ],
+          "gamepad": "left-stick"
+        },
+        "jump": {
+          "kind": "button",
+          "keys": [
+            "Space"
+          ],
+          "gamepad": "south"
+        }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.dxr-rtx-showcase-3d",
+    "displayName": "RTX Hall of Mirrors",
+    "executableName": "dxr-rtx-showcase-3d"
+  }
+}

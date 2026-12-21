@@ -1,0 +1,256 @@
+//! Honest NVIDIA hardware, DXR 1.1, and Streamline/NGX DLL probing.
+//!
+//! Uses zero-dependency Windows `LoadLibraryW` / `FreeLibrary` probing (immediately freeing
+//! handles so zero DLL locks are held). Never fakes DLSS, Reflex SDK, or DLSS-G support.
+
+use zulvox_contract::{
+    GraphicsCapabilities, GraphicsSettings, LowLatencyMode, RayTracingMode, UpscalerMode,
+};
+
+/// Result of probing the GPU adapter and optional NVIDIA Streamline/NGX runtime DLLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaProbeReport {
+    pub adapter_name: String,
+    pub backend_name: String,
+    pub vendor_id: u32,
+    pub vendor_name: String,
+    pub is_nvidia: bool,
+    pub streamline_interposer: bool,
+    pub dlss_sr: bool,
+    pub dlss_rr: bool,
+    pub dlss_fg: bool,
+    pub reflex_sdk: bool,
+}
+
+/// Maps a PCI vendor ID to a human-readable GPU vendor name.
+pub fn vendor_name_from_id(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x10DE => "NVIDIA",
+        0x1002 => "AMD",
+        0x8086 => "Intel",
+        _ => "Other",
+    }
+}
+
+/// Probes adapter vendor metadata and optional Streamline / NGX DLLs on disk.
+pub fn probe_nvidia(info: &wgpu::AdapterInfo) -> NvidiaProbeReport {
+    let vendor_name = vendor_name_from_id(info.vendor).to_string();
+    let is_nvidia = info.vendor == 0x10DE;
+    let (streamline_interposer, dlss_sr, dlss_rr, dlss_fg, reflex_sdk) = probe_streamline_dlls();
+    NvidiaProbeReport {
+        adapter_name: info.name.clone(),
+        backend_name: format!("{:?}", info.backend),
+        vendor_id: info.vendor,
+        vendor_name,
+        is_nvidia,
+        streamline_interposer,
+        dlss_sr,
+        dlss_rr,
+        dlss_fg,
+        reflex_sdk,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_streamline_dlls() -> (bool, bool, bool, bool, bool) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+        fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("ZULVOX_STREAMLINE_DIR")
+        && !custom.trim().is_empty()
+    {
+        search_dirs.push(PathBuf::from(custom));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+        search_dirs.push(dir.join("streamline"));
+    }
+    search_dirs.push(PathBuf::from(r"C:\Windows\System32"));
+
+    let can_load_any = |names: &[&str]| -> bool {
+        for dir in &search_dirs {
+            for name in names {
+                let candidate = dir.join(name);
+                if !candidate.is_file() {
+                    continue;
+                }
+                let wide: Vec<u16> = OsStr::new(&candidate)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: `wide` is a valid NUL-terminated UTF-16 path; non-null handles are
+                // immediately released via `FreeLibrary`.
+                unsafe {
+                    let handle = LoadLibraryW(wide.as_ptr());
+                    if !handle.is_null() {
+                        let _ = FreeLibrary(handle);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    (
+        can_load_any(&["sl.interposer.dll"]),
+        can_load_any(&["sl.dlss.dll", "nvngx_dlss.dll"]),
+        can_load_any(&["sl.dlss_d.dll", "nvngx_dlssd.dll"]),
+        can_load_any(&["sl.dlss_g.dll", "nvngx_dlssg.dll"]),
+        can_load_any(&["sl.reflex.dll"]),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_streamline_dlls() -> (bool, bool, bool, bool, bool) {
+    (false, false, false, false, false)
+}
+
+/// Computes an honest [`GraphicsCapabilities`] summary combining hardware support, DLL probe
+/// results, and the currently requested graphics/DXR settings.
+pub fn resolve_capabilities(
+    probe: &NvidiaProbeReport,
+    dxr_inline_rt: bool,
+    active_settings: Option<&GraphicsSettings>,
+    scene_dxr_mode: Option<RayTracingMode>,
+) -> GraphicsCapabilities {
+    let mut notes = Vec::new();
+
+    if !dxr_inline_rt {
+        notes.push(
+            "Adapter/backend does not expose EXPERIMENTAL_RAY_QUERY; hardware DXR 1.1 is unavailable."
+                .to_string(),
+        );
+    }
+    if probe.is_nvidia && !probe.streamline_interposer {
+        notes.push(
+            "Streamline interposer (sl.interposer.dll) not found; DLSS/Reflex/DLSS-G use built-in engine fallbacks."
+                .to_string(),
+        );
+    }
+
+    let req_upscaler = active_settings
+        .map(|s| s.upscaler)
+        .unwrap_or(UpscalerMode::Off);
+    let active_upscaler = match req_upscaler {
+        UpscalerMode::Off => "Off".to_string(),
+        UpscalerMode::Tsr => "TSR (Built-in Temporal + RCAS)".to_string(),
+        UpscalerMode::Dlss => {
+            if probe.streamline_interposer && probe.dlss_sr {
+                notes.push(
+                    "Streamline DLSS SR DLLs detected, using built-in TSR until v1.6 native NGX hook lands."
+                        .to_string(),
+                );
+                "TSR (Streamline DLSS DLLs found; v1.6 hook pending)".to_string()
+            } else {
+                notes.push(
+                    "DLSS requested without sl.interposer.dll + sl.dlss.dll/nvngx_dlss.dll; falling back to built-in TSR."
+                        .to_string(),
+                );
+                "TSR (DLSS fallback)".to_string()
+            }
+        }
+    };
+
+    let req_rt = active_settings
+        .map(|s| s.ray_tracing)
+        .or(scene_dxr_mode)
+        .unwrap_or(RayTracingMode::Off);
+    let active_ray_tracing = match (req_rt, dxr_inline_rt) {
+        (RayTracingMode::Off, _) => "Off".to_string(),
+        (_, false) => {
+            notes.push(
+                "Ray tracing mode requested on non-DXR device; falling back to raster/voxel path."
+                    .to_string(),
+            );
+            "Software Fallback (no DXR 1.1)".to_string()
+        }
+        (RayTracingMode::Shadows, true) => "DXR 1.1 Shadows".to_string(),
+        (RayTracingMode::Reflections, true) => "DXR 1.1 Reflections".to_string(),
+        (RayTracingMode::RtxLighting, true) => "DXR 1.1 RTX Lighting".to_string(),
+        (RayTracingMode::PathTracing, true) => "DXR 1.1 Path Tracing".to_string(),
+    };
+
+    let req_ll = active_settings
+        .map(|s| s.low_latency)
+        .unwrap_or(LowLatencyMode::Off);
+    let active_low_latency = match req_ll {
+        LowLatencyMode::Off => "Off".to_string(),
+        LowLatencyMode::On => {
+            if probe.reflex_sdk {
+                notes.push(
+                    "sl.reflex.dll detected; active frame pacer uses engine queue-depth-1 until v1.6 Reflex SDK hook."
+                        .to_string(),
+                );
+                "Engine Queue-Depth-1 Pacer (On; Reflex DLL detected)".to_string()
+            } else {
+                notes.push(
+                    "Reflex SDK (sl.reflex.dll) unavailable; using engine queue-depth-1 pacing."
+                        .to_string(),
+                );
+                "Engine Queue-Depth-1 Pacer (On)".to_string()
+            }
+        }
+        LowLatencyMode::Boost => {
+            if probe.reflex_sdk {
+                notes.push(
+                    "sl.reflex.dll detected; active frame pacer uses engine wait-idle until v1.6 Reflex SDK hook."
+                        .to_string(),
+                );
+                "Engine Wait-Idle Pacer (Boost; Reflex DLL detected)".to_string()
+            } else {
+                notes.push(
+                    "Reflex SDK (sl.reflex.dll) unavailable; using engine wait-idle pacing."
+                        .to_string(),
+                );
+                "Engine Wait-Idle Pacer (Boost)".to_string()
+            }
+        }
+    };
+
+    let req_fg = active_settings.is_some_and(|s| s.frame_gen);
+    let active_frame_gen = if !req_fg {
+        "Off".to_string()
+    } else if probe.streamline_interposer && probe.dlss_fg {
+        notes.push(
+            "Streamline DLSS-G DLLs detected; frame generation swapchain hook lands in v1.6."
+                .to_string(),
+        );
+        "Off (Streamline DLLs detected; v1.6 hook pending)".to_string()
+    } else {
+        notes.push(
+            "Frame Generation requires Streamline sl.interposer.dll + sl.dlss_g.dll/nvngx_dlssg.dll and v1.6 swapchain hook."
+                .to_string(),
+        );
+        "Off (requires Streamline sl.dlss_g.dll + v1.6 hook)".to_string()
+    };
+
+    GraphicsCapabilities {
+        adapter: probe.adapter_name.clone(),
+        backend: probe.backend_name.clone(),
+        vendor_id: probe.vendor_id,
+        vendor_name: probe.vendor_name.clone(),
+        is_nvidia: probe.is_nvidia,
+        dxr_inline_rt,
+        streamline_interposer: probe.streamline_interposer,
+        dlss_sr_available: probe.dlss_sr,
+        dlss_rr_available: probe.dlss_rr,
+        dlss_fg_available: probe.dlss_fg,
+        reflex_sdk_available: probe.reflex_sdk,
+        active_upscaler,
+        active_ray_tracing,
+        active_low_latency,
+        active_frame_gen,
+        notes,
+    }
+}

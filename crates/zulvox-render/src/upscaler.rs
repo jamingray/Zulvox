@@ -1,0 +1,717 @@
+//! Built-in Temporal Super Resolution (TSR) with YCoCg variance clamping and RCAS sharpening.
+//!
+//! Runs after `PostFxPass` (which outputs linear ACES-tonemapped color into `Rgba16Float`) and
+//! presents sharpened output directly into the native-resolution target view.
+
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
+use wgpu::util::DeviceExt;
+
+use crate::postfx::{HDR_COLOR_FORMAT, HDR_DEPTH_FORMAT};
+
+const TSR_STEADY_ALPHA: f32 = 0.12;
+const TSR_VARIANCE_GAMMA: f32 = 1.25;
+const RCAS_SHARPNESS: f32 = 0.35;
+
+/// Computes the 16-phase Halton (2, 3) subpixel camera jitter in NDC units (`[-1/w, 1/w]`).
+pub fn halton_jitter_ndc(frame_idx: u64, render_w: u32, render_h: u32) -> [f32; 2] {
+    let idx = (frame_idx % 16) + 1;
+    let h2 = halton(idx, 2) - 0.5;
+    let h3 = halton(idx, 3) - 0.5;
+    let w = render_w.max(1) as f32;
+    let h = render_h.max(1) as f32;
+    [h2 * 2.0 / w, h3 * 2.0 / h]
+}
+
+fn halton(mut index: u64, base: u64) -> f32 {
+    let mut f = 1.0_f32;
+    let mut r = 0.0_f32;
+    let b = base as f32;
+    while index > 0 {
+        f /= b;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct TsrUniforms {
+    inv_view_proj: [[f32; 4]; 4],
+    prev_view_proj: [[f32; 4]; 4],
+    dims: [f32; 4],       // render_w, render_h, out_w, out_h
+    params: [f32; 4],     // alpha, sharpness, variance_gamma, history_valid
+    jitter_ndc: [f32; 4], // jx, jy, 0, 0
+}
+
+const _: () = assert!(std::mem::size_of::<TsrUniforms>() == 176);
+
+const TSR_SHADER_WGSL: &str = r#"
+struct TsrUniforms {
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    dims: vec4<f32>,
+    params: vec4<f32>,
+    jitter_ndc: vec4<f32>,
+}
+
+struct FullscreenOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> FullscreenOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let pos = positions[idx];
+    var out: FullscreenOut;
+    out.clip_pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = vec2<f32>(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    return out;
+}
+
+@group(0) @binding(0)
+var<uniform> u: TsrUniforms;
+
+@group(1) @binding(0)
+var t_curr: texture_2d<f32>;
+@group(1) @binding(1)
+var t_history: texture_2d<f32>;
+@group(1) @binding(2)
+var t_depth: texture_depth_2d;
+@group(1) @binding(3)
+var s_linear: sampler;
+
+fn sanitize(c: vec3<f32>) -> vec3<f32> {
+    let ok = (c.x == c.x) && (c.y == c.y) && (c.z == c.z);
+    return clamp(select(vec3<f32>(0.0), c, ok), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b,
+    );
+}
+
+fn ycocg_to_rgb(y: vec3<f32>) -> vec3<f32> {
+    return clamp(
+        vec3<f32>(
+            y.x + y.y - y.z,
+            y.x + y.z,
+            y.x - y.y - y.z,
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn reconstruct_world_pos(uv: vec2<f32>, depth: f32, inv_vp: mat4x4<f32>) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
+    let wp = inv_vp * ndc;
+    let inv_w = select(1.0, 1.0 / wp.w, abs(wp.w) > 1e-6);
+    return wp.xyz * inv_w;
+}
+
+@fragment
+fn fs_tsr_resolve(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let render_dim = max(u.dims.xy, vec2<f32>(1.0));
+    let render_texel = 1.0 / render_dim;
+    let jitter_uv = vec2<f32>(u.jitter_ndc.x * 0.5, -u.jitter_ndc.y * 0.5);
+    let curr_uv = clamp(in.uv - jitter_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let curr = sanitize(textureSampleLevel(t_curr, s_linear, curr_uv, 0.0).rgb);
+
+    // 3x3 YCoCg variance AABB around the unjittered current sample.
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let suv = clamp(curr_uv + vec2<f32>(f32(ox), f32(oy)) * render_texel, vec2<f32>(0.0), vec2<f32>(1.0));
+            let s = rgb_to_ycocg(sanitize(textureSampleLevel(t_curr, s_linear, suv, 0.0).rgb));
+            m1 = m1 + s;
+            m2 = m2 + s * s;
+        }
+    }
+    let mean = m1 / 9.0;
+    let var_v = max(m2 / 9.0 - mean * mean, vec3<f32>(0.0));
+    let sigma = sqrt(var_v);
+    let gamma = max(u.params.z, 0.5);
+    let box_min = mean - sigma * gamma;
+    let box_max = mean + sigma * gamma;
+
+    if (u.params.w < 0.5) {
+        return vec4<f32>(curr, 1.0);
+    }
+
+    let dim_i = vec2<i32>(render_dim);
+    let d_coord = clamp(vec2<i32>(in.uv * render_dim), vec2<i32>(0), dim_i - vec2<i32>(1));
+    let depth = textureLoad(t_depth, d_coord, 0);
+    let wp = reconstruct_world_pos(in.uv, min(depth, 0.9999), u.inv_view_proj);
+    let prev_clip = u.prev_view_proj * vec4<f32>(wp, 1.0);
+    if (prev_clip.w <= 1e-4) {
+        return vec4<f32>(curr, 1.0);
+    }
+    let prev_ndc = prev_clip.xyz / prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+        return vec4<f32>(curr, 1.0);
+    }
+
+    let hist_raw = sanitize(textureSampleLevel(t_history, s_linear, prev_uv, 0.0).rgb);
+    let hist_clamped = ycocg_to_rgb(clamp(rgb_to_ycocg(hist_raw), box_min, box_max));
+    let alpha = clamp(u.params.x, 0.0, 1.0);
+    let out_rgb = sanitize(mix(hist_clamped, curr, alpha));
+    return vec4<f32>(out_rgb, 1.0);
+}
+"#;
+
+const RCAS_SHADER_WGSL: &str = r#"
+struct TsrUniforms {
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    dims: vec4<f32>,
+    params: vec4<f32>,
+    jitter_ndc: vec4<f32>,
+}
+
+struct FullscreenOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> FullscreenOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let pos = positions[idx];
+    var out: FullscreenOut;
+    out.clip_pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = vec2<f32>(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
+    return out;
+}
+
+@group(0) @binding(0)
+var<uniform> u: TsrUniforms;
+
+@group(1) @binding(0)
+var t_resolved: texture_2d<f32>;
+@group(1) @binding(1)
+var s_linear: sampler;
+
+fn sample_clamped(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(t_resolved, s_linear, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let ok = (c.x == c.x) && (c.y == c.y) && (c.z == c.z);
+    return clamp(select(vec3<f32>(0.0), c, ok), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_rcas_present(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / max(u.dims.zw, vec2<f32>(1.0));
+    let c = sample_clamped(in.uv);
+    let n = sample_clamped(in.uv + vec2<f32>(0.0, -texel.y));
+    let s = sample_clamped(in.uv + vec2<f32>(0.0, texel.y));
+    let w = sample_clamped(in.uv + vec2<f32>(-texel.x, 0.0));
+    let e = sample_clamped(in.uv + vec2<f32>(texel.x, 0.0));
+
+    let mn4 = min(min(n, s), min(w, e));
+    let mx4 = max(max(n, s), max(w, e));
+    let hit_min = mn4 / max(4.0 * mx4, vec3<f32>(1e-4));
+    let hit_max = (vec3<f32>(1.0) - mx4) / min(4.0 * mn4 - vec3<f32>(4.0), vec3<f32>(-1e-4));
+    let lobe_rgb = max(-hit_min, hit_max);
+    let max_lobe = max(max(lobe_rgb.r, lobe_rgb.g), lobe_rgb.b);
+    let sharp = clamp(u.params.y, 0.0, 1.0);
+    let w_peak = -sharp * 0.1875;
+    let w_rcas = clamp(max(w_peak, max_lobe), -0.1875, 0.0);
+    let out_rgb = clamp((c + (n + s + w + e) * w_rcas) / (1.0 + 4.0 * w_rcas), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(out_rgb, 1.0);
+}
+"#;
+
+struct UpscalerTargets {
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+    depth_generation: u64,
+    _input_tex: wgpu::Texture,
+    input_view: wgpu::TextureView,
+    _history_a: wgpu::Texture,
+    history_a_view: wgpu::TextureView,
+    _history_b: wgpu::Texture,
+    history_b_view: wgpu::TextureView,
+    resolve_a_to_b_bg: wgpu::BindGroup,
+    resolve_b_to_a_bg: wgpu::BindGroup,
+    rcas_a_bg: wgpu::BindGroup,
+    rcas_b_bg: wgpu::BindGroup,
+}
+
+/// Manages TSR temporal accumulation buffers, YCoCg reprojection resolve, and RCAS presentation.
+pub struct TemporalUpscaler {
+    uniform_buf: wgpu::Buffer,
+    uniform_bg: wgpu::BindGroup,
+    resolve_bgl: wgpu::BindGroupLayout,
+    rcas_bgl: wgpu::BindGroupLayout,
+    resolve_pipeline: wgpu::RenderPipeline,
+    rcas_shader: wgpu::ShaderModule,
+    rcas_layout: wgpu::PipelineLayout,
+    rcas_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    sampler: wgpu::Sampler,
+    targets: Option<UpscalerTargets>,
+    ping: bool,
+    history_valid: bool,
+    prev_view_proj: Option<Mat4>,
+}
+
+impl TemporalUpscaler {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-tsr-ubo-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-tsr-resolve-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let rcas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-rcas-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let init = TsrUniforms::zeroed();
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("zulvox-tsr-ubo"),
+            contents: bytemuck::bytes_of(&init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-tsr-ubo-bg"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let tsr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-tsr-shader"),
+            source: wgpu::ShaderSource::Wgsl(TSR_SHADER_WGSL.into()),
+        });
+        let rcas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-rcas-shader"),
+            source: wgpu::ShaderSource::Wgsl(RCAS_SHADER_WGSL.into()),
+        });
+
+        let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-tsr-resolve-layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&resolve_bgl)],
+            immediate_size: 0,
+        });
+        let rcas_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-rcas-layout"),
+            bind_group_layouts: &[Some(&uniform_bgl), Some(&rcas_bgl)],
+            immediate_size: 0,
+        });
+
+        let resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("zulvox-tsr-resolve-pipe"),
+            layout: Some(&resolve_layout),
+            vertex: wgpu::VertexState {
+                module: &tsr_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &tsr_shader,
+                entry_point: Some("fs_tsr_resolve"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_COLOR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("zulvox-tsr-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..wgpu::SamplerDescriptor::default()
+        });
+
+        let _ = HDR_DEPTH_FORMAT;
+        Self {
+            uniform_buf,
+            uniform_bg,
+            resolve_bgl,
+            rcas_bgl,
+            resolve_pipeline,
+            rcas_shader,
+            rcas_layout,
+            rcas_pipelines: HashMap::new(),
+            sampler,
+            targets: None,
+            ping: false,
+            history_valid: false,
+            prev_view_proj: None,
+        }
+    }
+
+    pub fn reset_history(&mut self) {
+        self.history_valid = false;
+        self.prev_view_proj = None;
+    }
+
+    fn ensure_rcas_pipeline(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        if self.rcas_pipelines.contains_key(&target_format) {
+            return;
+        }
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("zulvox-rcas-pipe"),
+            layout: Some(&self.rcas_layout),
+            vertex: wgpu::VertexState {
+                module: &self.rcas_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.rcas_shader,
+                entry_point: Some("fs_rcas_present"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.rcas_pipelines.insert(target_format, pipe);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        render_w: u32,
+        render_h: u32,
+        out_w: u32,
+        out_h: u32,
+        depth_view: &wgpu::TextureView,
+        depth_generation: u64,
+    ) {
+        let rw = render_w.max(1);
+        let rh = render_h.max(1);
+        let ow = out_w.max(1);
+        let oh = out_h.max(1);
+        let dims_match = self.targets.as_ref().is_some_and(|t| {
+            t.render_w == rw
+                && t.render_h == rh
+                && t.out_w == ow
+                && t.out_h == oh
+                && t.depth_generation == depth_generation
+        });
+        if dims_match {
+            return;
+        }
+        let size_changed = self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.render_w != rw || t.render_h != rh || t.out_w != ow || t.out_h != oh);
+        if size_changed {
+            self.reset_history();
+        }
+
+        let make_tex = |label: &str, w: u32, h: u32| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let input_tex = make_tex("zulvox-tsr-input", rw, rh);
+        let history_a = make_tex("zulvox-tsr-hist-a", ow, oh);
+        let history_b = make_tex("zulvox-tsr-hist-b", ow, oh);
+        let input_view = input_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let history_a_view = history_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let history_b_view = history_b.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_resolve_bg = |label: &str, hist_view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.resolve_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&input_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(hist_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let make_rcas_bg = |label: &str, resolved_view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.rcas_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(resolved_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+
+        let resolve_a_to_b_bg = make_resolve_bg("zulvox-tsr-a2b-bg", &history_a_view);
+        let resolve_b_to_a_bg = make_resolve_bg("zulvox-tsr-b2a-bg", &history_b_view);
+        let rcas_a_bg = make_rcas_bg("zulvox-rcas-a-bg", &history_a_view);
+        let rcas_b_bg = make_rcas_bg("zulvox-rcas-b-bg", &history_b_view);
+
+        self.targets = Some(UpscalerTargets {
+            render_w: rw,
+            render_h: rh,
+            out_w: ow,
+            out_h: oh,
+            depth_generation,
+            _input_tex: input_tex,
+            input_view,
+            _history_a: history_a,
+            history_a_view,
+            _history_b: history_b,
+            history_b_view,
+            resolve_a_to_b_bg,
+            resolve_b_to_a_bg,
+            rcas_a_bg,
+            rcas_b_bg,
+        });
+    }
+
+    pub fn input_view(&self) -> &wgpu::TextureView {
+        &self
+            .targets
+            .as_ref()
+            .expect("ensure_targets must be called before input_view")
+            .input_view
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_resolve_and_present(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        unjittered_view_proj: Mat4,
+        jitter_ndc: [f32; 2],
+        temporal_enabled: bool,
+    ) {
+        self.ensure_rcas_pipeline(device, target_format);
+        let targets = self
+            .targets
+            .as_ref()
+            .expect("ensure_targets must be called before encode_resolve_and_present");
+
+        let use_history = temporal_enabled && self.history_valid && self.prev_view_proj.is_some();
+        let prev_vp = self.prev_view_proj.unwrap_or(unjittered_view_proj);
+        let alpha = if use_history { TSR_STEADY_ALPHA } else { 1.0 };
+
+        let uniforms = TsrUniforms {
+            inv_view_proj: unjittered_view_proj.inverse().to_cols_array_2d(),
+            prev_view_proj: prev_vp.to_cols_array_2d(),
+            dims: [
+                targets.render_w as f32,
+                targets.render_h as f32,
+                targets.out_w as f32,
+                targets.out_h as f32,
+            ],
+            params: [
+                alpha,
+                RCAS_SHARPNESS,
+                TSR_VARIANCE_GAMMA,
+                if use_history { 1.0 } else { 0.0 },
+            ],
+            jitter_ndc: [jitter_ndc[0], jitter_ndc[1], 0.0, 0.0],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let (dst_view, resolve_bg, rcas_bg) = if !self.ping {
+            (
+                &targets.history_b_view,
+                &targets.resolve_a_to_b_bg,
+                &targets.rcas_b_bg,
+            )
+        } else {
+            (
+                &targets.history_a_view,
+                &targets.resolve_b_to_a_bg,
+                &targets.rcas_a_bg,
+            )
+        };
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zulvox-tsr-resolve-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.resolve_pipeline);
+            pass.set_bind_group(0, &self.uniform_bg, &[]);
+            pass.set_bind_group(1, resolve_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        let rcas_pipe = &self.rcas_pipelines[&target_format];
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zulvox-rcas-present-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(rcas_pipe);
+            pass.set_bind_group(0, &self.uniform_bg, &[]);
+            pass.set_bind_group(1, rcas_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        self.ping = !self.ping;
+        self.history_valid = temporal_enabled;
+        self.prev_view_proj = Some(unjittered_view_proj);
+    }
+}

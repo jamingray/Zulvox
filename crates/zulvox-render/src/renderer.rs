@@ -11,9 +11,10 @@ use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
-    AssetKind, BUILTIN_ASSETS, Component, IblConfig, LightKind, OceanConfig, PostFxConfig,
-    RtGiConfig, SceneSpace, ShadowConfig, VirtualGeometryConfig, VolumetricCloudsConfig,
-    compose_custom_pbr_wgsl, pack_shader_params,
+    AssetKind, BUILTIN_ASSETS, Component, DxrConfig, GraphicsCapabilities, GraphicsSettings,
+    IblConfig, LightKind, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig, SceneSpace,
+    ShadowConfig, ShadowQuality, UiDocument, UpscalerMode, VirtualGeometryConfig,
+    VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -26,11 +27,13 @@ use crate::camera::{
 };
 use crate::clouds::VolumetricCloudsPass;
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
+use crate::dxr::{DxrMeshDraw, DxrPass};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
+use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
 use crate::ocean::OceanPass;
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::rtgi::{RtGiPass, VoxelMeshInput};
@@ -41,6 +44,7 @@ use crate::shadow::{
     compute_point_face_view_projs, compute_spot_view_proj,
 };
 use crate::ui_pass::UiPass;
+use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
 use crate::virtual_geo::{
     ClusterRange, VirtualGeoStats, VirtualMesh, build_virtual_mesh, extract_frustum_planes,
     select_visible_clusters,
@@ -123,9 +127,13 @@ struct FrameSetup {
     gi_cfg: Option<RtGiConfig>,
     clouds_cfg: Option<VolumetricCloudsConfig>,
     ocean_cfg: Option<OceanConfig>,
+    dxr_cfg: Option<DxrConfig>,
     ibl_cfg: Option<IblConfig>,
     draw_skybox: bool,
     sky_color: [f32; 3],
+    ambient_color: [f32; 3],
+    ambient_intensity: f32,
+    has_sun: bool,
     sun_dir_to_sun: Vec3,
     sun_color_intensity: [f32; 4],
     time_s: f32,
@@ -134,6 +142,11 @@ struct FrameSetup {
     camera_pos: [f32; 3],
     camera_fwd: Vec3,
     fov_rad: f32,
+    upscaler_active: bool,
+    apply_jitter: bool,
+    jitter_ndc: [f32; 2],
+    render_w: u32,
+    render_h: u32,
 }
 
 struct VirtualMeshGpu {
@@ -233,6 +246,37 @@ struct DrawItem {
     sort_key: (i32, i32, String),
 }
 
+#[cfg(target_os = "windows")]
+fn detect_dxc_path() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let dxc = dir.join("dxcompiler.dll");
+        let dxil = dir.join("dxil.dll");
+        if dxc.is_file() && dxil.is_file() {
+            return Some(dxc.to_string_lossy().into_owned());
+        }
+    }
+    let kits_bin = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = std::fs::read_dir(&kits_bin) {
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let x64 = dir.join("x64");
+            let dxc = x64.join("dxcompiler.dll");
+            let dxil = x64.join("dxil.dll");
+            if dxc.is_file() && dxil.is_file() {
+                return Some(dxc.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn create_wgpu_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
@@ -240,6 +284,13 @@ pub fn create_wgpu_instance() -> wgpu::Instance {
         // Prefer DX12 on Windows to avoid third-party Vulkan overlay loader errors and
         // mailbox swapchain flicker; explicit WGPU_BACKEND env var still overrides this.
         desc.backends = wgpu::Backends::DX12;
+        // Enable DXC automatically when dxcompiler.dll + dxil.dll are available so DX12 unlocks
+        // Shader Model 6.5+ and hardware DXR 1.1 inline ray queries (EXPERIMENTAL_RAY_QUERY).
+        if std::env::var_os("WGPU_DX12_COMPILER").is_none()
+            && let Some(dxc_path) = detect_dxc_path()
+        {
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };
+        }
     }
     wgpu::Instance::new(desc.with_env())
 }
@@ -253,6 +304,8 @@ pub struct WgpuRenderer {
     pub(crate) queue: wgpu::Queue,
     adapter_name: String,
     backend_name: String,
+    dxr_supported: bool,
+    nvidia_probe: NvidiaProbeReport,
     project_root: Option<PathBuf>,
     draws_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
@@ -284,10 +337,18 @@ pub struct WgpuRenderer {
     rtgi: RtGiPass,
     clouds: VolumetricCloudsPass,
     ocean: OceanPass,
+    dxr: DxrPass,
+    upscaler: TemporalUpscaler,
     ui_pass: UiPass,
     pub last_virtual_geo_stats: VirtualGeoStats,
     pub hovered_ui: Option<String>,
     pub pressed_ui: Option<String>,
+    pub graphics_override: Option<GraphicsSettings>,
+    pub overlay_doc: Option<UiDocument>,
+    pub overlay_hovered: Option<String>,
+    pub overlay_pressed: Option<String>,
+    last_scene_dxr_mode: Option<RayTracingMode>,
+    frame_counter: u64,
 }
 
 impl WgpuRenderer {
@@ -310,11 +371,48 @@ impl WgpuRenderer {
         project_root: Option<PathBuf>,
     ) -> Result<Self, RenderError> {
         let info = adapter.get_info();
+        let nvidia_probe = probe_nvidia(&info);
         let adapter_name = info.name;
         let backend_name = format!("{:?}", info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| RenderError::Device(e.to_string()))?;
+        let adapter_has_rq = adapter
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let (device, queue, dxr_supported) = if adapter_has_rq {
+            let desc = wgpu::DeviceDescriptor {
+                label: Some("zulvox-dxr-device"),
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_limits: wgpu::Limits::default()
+                    .using_minimum_supported_acceleration_structure_values(),
+                // SAFETY: `EXPERIMENTAL_RAY_QUERY` is only requested when reported by the adapter
+                // and falls back to a standard device on any failure.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..wgpu::DeviceDescriptor::default()
+            };
+            match pollster::block_on(adapter.request_device(&desc)) {
+                Ok((d, q)) => {
+                    let ok = d
+                        .features()
+                        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+                    (d, q, ok)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "EXPERIMENTAL_RAY_QUERY device request failed; falling back to standard device"
+                    );
+                    let (d, q) = pollster::block_on(
+                        adapter.request_device(&wgpu::DeviceDescriptor::default()),
+                    )
+                    .map_err(|e| RenderError::Device(e.to_string()))?;
+                    (d, q, false)
+                }
+            }
+        } else {
+            let (d, q) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                    .map_err(|e| RenderError::Device(e.to_string()))?;
+            (d, q, false)
+        };
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("zulvox-frame-bgl"),
@@ -400,6 +498,12 @@ impl WgpuRenderer {
         let rtgi = RtGiPass::new(&device, &queue);
         let clouds = VolumetricCloudsPass::new(&device);
         let ocean = OceanPass::new(&device, &shadow_resources.shadow_bgl);
+        let dxr = if dxr_supported {
+            DxrPass::new(&device)
+        } else {
+            DxrPass::stub()
+        };
+        let upscaler = TemporalUpscaler::new(&device);
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pbr-layout"),
@@ -516,6 +620,8 @@ impl WgpuRenderer {
             queue,
             adapter_name,
             backend_name,
+            dxr_supported,
+            nvidia_probe,
             project_root,
             draws_bgl,
             tex_bgl,
@@ -547,10 +653,18 @@ impl WgpuRenderer {
             rtgi,
             clouds,
             ocean,
+            dxr,
+            upscaler,
             ui_pass,
             last_virtual_geo_stats: VirtualGeoStats::default(),
             hovered_ui: None,
             pressed_ui: None,
+            graphics_override: None,
+            overlay_doc: None,
+            overlay_hovered: None,
+            overlay_pressed: None,
+            last_scene_dxr_mode: None,
+            frame_counter: 0,
         };
 
         // Upload 1x1 fallback PBR textures and all built-in primitives.
@@ -570,6 +684,76 @@ impl WgpuRenderer {
 
     pub fn adapter_info(&self) -> (String, String) {
         (self.adapter_name.clone(), self.backend_name.clone())
+    }
+
+    pub fn dxr_supported(&self) -> bool {
+        self.dxr_supported
+    }
+
+    pub fn nvidia_probe(&self) -> &NvidiaProbeReport {
+        &self.nvidia_probe
+    }
+
+    pub fn sync_scene_dxr_hint(&mut self, scene: &zulvox_contract::SceneDocument) {
+        self.last_scene_dxr_mode = scene
+            .meta
+            .environment
+            .as_ref()
+            .and_then(|e| e.dxr.as_ref())
+            .filter(|d| d.enabled)
+            .map(|d| d.mode);
+    }
+
+    pub fn graphics_capabilities(&self) -> GraphicsCapabilities {
+        resolve_capabilities(
+            &self.nvidia_probe,
+            self.dxr_supported,
+            self.graphics_override.as_ref(),
+            self.last_scene_dxr_mode,
+        )
+    }
+
+    pub fn set_graphics_settings(
+        &mut self,
+        settings: Option<GraphicsSettings>,
+    ) -> GraphicsCapabilities {
+        self.graphics_override = settings;
+        self.dxr.reset_path_tracing();
+        self.upscaler.reset_history();
+        self.graphics_capabilities()
+    }
+
+    fn resolve_render_dims(&self, out_w: u32, out_h: u32) -> (u32, u32, bool, bool) {
+        let Some(ref gfx) = self.graphics_override else {
+            return (out_w, out_h, false, false);
+        };
+        let scale = gfx.effective_render_scale().clamp(0.5, 1.0);
+        let rw = ((out_w as f32) * scale).round().max(16.0) as u32;
+        let rh = ((out_h as f32) * scale).round().max(16.0) as u32;
+        let rw = rw.min(out_w.max(16));
+        let rh = rh.min(out_h.max(16));
+        let use_temporal = gfx.upscaler != UpscalerMode::Off;
+        let scaled = rw != out_w || rh != out_h;
+        (rw, rh, use_temporal || scaled, use_temporal)
+    }
+
+    fn apply_jitter_to_cam(
+        &self,
+        cam: &mut ResolvedCamera,
+        w: u32,
+        h: u32,
+        apply: bool,
+    ) -> [f32; 2] {
+        if !apply {
+            return [0.0, 0.0];
+        }
+        let j = halton_jitter_ndc(self.frame_counter, w, h);
+        let mut jitter_mat = Mat4::IDENTITY;
+        jitter_mat.col_mut(3).x = j[0];
+        jitter_mat.col_mut(3).y = j[1];
+        cam.proj = jitter_mat * cam.proj;
+        cam.view_proj = cam.proj * cam.view;
+        j
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -1013,19 +1197,29 @@ impl WgpuRenderer {
             self.upload_texture_rgba(&tk, *w, *h, rgba, false);
             tk
         });
+        let vb_usage = if self.dxr_supported {
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::BLAS_INPUT
+        } else {
+            wgpu::BufferUsages::VERTEX
+        };
+        let ib_usage = if self.dxr_supported {
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::BLAS_INPUT
+        } else {
+            wgpu::BufferUsages::INDEX
+        };
         let vb = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents: bytemuck::cast_slice(&cpu.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: vb_usage,
             });
         let ib = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents: bytemuck::cast_slice(&cpu.indices),
-                usage: wgpu::BufferUsages::INDEX,
+                usage: ib_usage,
             });
         GpuMesh {
             vb,
@@ -1229,7 +1423,18 @@ impl WgpuRenderer {
         true
     }
 
-    fn build_frame_setup(&self, world: &World, cam: &ResolvedCamera) -> FrameSetup {
+    #[allow(clippy::too_many_arguments)]
+    fn build_frame_setup(
+        &self,
+        world: &World,
+        cam: &ResolvedCamera,
+        unjittered_vp: Mat4,
+        render_w: u32,
+        render_h: u32,
+        upscaler_active: bool,
+        apply_jitter: bool,
+        jitter_ndc: [f32; 2],
+    ) -> FrameSetup {
         let env = world.scene.meta.environment.as_ref();
         let ambient_rgb = env
             .and_then(|e| e.ambient_color.as_deref())
@@ -1242,8 +1447,8 @@ impl WgpuRenderer {
         };
 
         let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
-        let shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
-        let postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
+        let mut shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
+        let mut postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
         let deferred_cfg = if is_3d {
             env.and_then(|e| e.deferred.as_ref()).filter(|c| c.enabled)
         } else {
@@ -1259,36 +1464,162 @@ impl WgpuRenderer {
         } else {
             None
         };
-        let gi_cfg = if is_3d {
+        let mut gi_cfg = if is_3d {
             env.and_then(|e| e.gi.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let clouds_cfg = if is_3d {
+        let mut clouds_cfg = if is_3d {
             env.and_then(|e| e.clouds.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let ocean_cfg = if is_3d {
+        let mut ocean_cfg = if is_3d {
             env.and_then(|e| e.ocean.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let hd_any_active =
-            deferred_active || gi_cfg.is_some() || clouds_cfg.is_some() || ocean_cfg.is_some();
-        let shadows_allowed = is_3d
+        let mut dxr_cfg = if is_3d {
+            env.and_then(|e| e.dxr.clone())
+                .filter(|c| c.enabled && c.mode != RayTracingMode::Off)
+        } else {
+            None
+        };
+
+        let mut shadows_allowed = is_3d
             && env
                 .and_then(|e| e.shadows.as_ref())
                 .map(|s| s.enabled)
                 .unwrap_or(true);
+        let mut postfx_override_force = false;
+
+        if let Some(ref gfx) = self.graphics_override {
+            match gfx.shadow_quality {
+                ShadowQuality::Off => {
+                    shadow_cfg.enabled = false;
+                    shadows_allowed = false;
+                }
+                ShadowQuality::Low => {
+                    shadow_cfg.enabled = true;
+                    shadow_cfg.resolution = 512;
+                    shadow_cfg.cascades = 1;
+                    shadows_allowed = is_3d;
+                }
+                ShadowQuality::Medium => {
+                    shadow_cfg.enabled = true;
+                    shadow_cfg.resolution = 1024;
+                    shadow_cfg.cascades = 2;
+                    shadows_allowed = is_3d;
+                }
+                ShadowQuality::High => {
+                    shadow_cfg.enabled = true;
+                    shadow_cfg.resolution = 2048;
+                    shadow_cfg.cascades = 3;
+                    shadows_allowed = is_3d;
+                }
+                ShadowQuality::Ultra => {
+                    shadow_cfg.enabled = true;
+                    shadow_cfg.resolution = 2048;
+                    shadow_cfg.cascades = 3;
+                    shadow_cfg.softness = shadow_cfg.softness.max(2.0);
+                    shadows_allowed = is_3d;
+                }
+            }
+            if gfx.ssao {
+                postfx_cfg.ssao.get_or_insert_with(Default::default).enabled = true;
+            } else if let Some(ref mut s) = postfx_cfg.ssao {
+                s.enabled = false;
+            }
+            if gfx.ssr {
+                postfx_cfg.ssr.get_or_insert_with(Default::default).enabled = true;
+            } else if let Some(ref mut s) = postfx_cfg.ssr {
+                s.enabled = false;
+            }
+            if gfx.bloom {
+                postfx_cfg
+                    .bloom
+                    .get_or_insert_with(Default::default)
+                    .enabled = true;
+            } else if let Some(ref mut b) = postfx_cfg.bloom {
+                b.enabled = false;
+            }
+            if gfx.dof {
+                if let Some(ref mut d) = postfx_cfg.dof {
+                    d.enabled = true;
+                }
+            } else if let Some(ref mut d) = postfx_cfg.dof {
+                d.enabled = false;
+            }
+            if gfx.motion_blur {
+                if let Some(ref mut m) = postfx_cfg.motion_blur {
+                    m.enabled = true;
+                }
+            } else if let Some(ref mut m) = postfx_cfg.motion_blur {
+                m.enabled = false;
+            }
+            if !gfx.volumetric_clouds {
+                clouds_cfg = None;
+            }
+            if !gfx.ocean {
+                ocean_cfg = None;
+            }
+            if is_3d && gfx.ray_tracing != RayTracingMode::Off {
+                let mut cfg = env.and_then(|e| e.dxr.clone()).unwrap_or_default();
+                cfg.enabled = true;
+                cfg.mode = gfx.ray_tracing;
+                cfg.shadows = true;
+                cfg.reflections = matches!(
+                    gfx.ray_tracing,
+                    RayTracingMode::Reflections
+                        | RayTracingMode::RtxLighting
+                        | RayTracingMode::PathTracing
+                );
+                cfg.gi = matches!(
+                    gfx.ray_tracing,
+                    RayTracingMode::RtxLighting | RayTracingMode::PathTracing
+                );
+                dxr_cfg = Some(cfg);
+            } else {
+                dxr_cfg = None;
+            }
+            postfx_override_force =
+                is_3d && (gfx.ssao || gfx.ssr || gfx.bloom || gfx.dof || gfx.motion_blur);
+        }
+
+        let dxr_active = self.dxr_supported && dxr_cfg.is_some();
+        if dxr_active && let Some(ref cfg) = dxr_cfg {
+            // Avoid double-compositing SSR or voxel RT GI when hardware DXR replaces them.
+            if matches!(
+                cfg.mode,
+                RayTracingMode::Reflections
+                    | RayTracingMode::RtxLighting
+                    | RayTracingMode::PathTracing
+            ) && let Some(ref mut ssr) = postfx_cfg.ssr
+            {
+                ssr.enabled = false;
+            }
+            if matches!(
+                cfg.mode,
+                RayTracingMode::RtxLighting | RayTracingMode::PathTracing
+            ) {
+                gi_cfg = None;
+            }
+        }
+
+        let hd_any_active =
+            deferred_active || gi_cfg.is_some() || clouds_cfg.is_some() || ocean_cfg.is_some();
         let postfx_active = if is_3d {
             env.and_then(|e| e.post_fx.as_ref())
                 .map(|p| p.enabled)
                 .unwrap_or(true)
                 || hd_any_active
+                || dxr_active
+                || upscaler_active
+                || postfx_override_force
         } else {
             env.and_then(|e| e.post_fx.as_ref())
                 .is_some_and(|p| p.enabled)
+                || upscaler_active
         };
 
         let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
@@ -1538,17 +1869,26 @@ impl WgpuRenderer {
             gi_cfg,
             clouds_cfg,
             ocean_cfg,
+            dxr_cfg,
             ibl_cfg,
             draw_skybox,
             sky_color,
+            ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]],
+            ambient_intensity: ambient_i,
+            has_sun: first_dir_light.is_some(),
             sun_dir_to_sun,
             sun_color_intensity,
             time_s,
             fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
-            view_proj: cam.view_proj,
+            view_proj: unjittered_vp,
             camera_pos: cam.basis.eye,
             camera_fwd: cam.forward,
             fov_rad: cam.basis.fov_deg.to_radians(),
+            upscaler_active,
+            apply_jitter,
+            jitter_ndc,
+            render_w,
+            render_h,
         }
     }
 
@@ -2783,6 +3123,76 @@ impl WgpuRenderer {
         }
     }
 
+    fn encode_dxr_for_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        setup: &FrameSetup,
+        dxr_cfg: &DxrConfig,
+        items: &[DrawItem],
+        width: u32,
+        height: u32,
+    ) {
+        if !self.dxr_supported {
+            return;
+        }
+        let meshes = &self.meshes;
+        let draws: Vec<DxrMeshDraw<'_>> = items
+            .iter()
+            .filter_map(|item| {
+                if item.is_alpha_2d || item.is_unlit_2d {
+                    return None;
+                }
+                let DrawBuffer::Static(ref mesh_key) = item.buffer else {
+                    return None;
+                };
+                let gm = meshes.get(mesh_key)?;
+                Some(DxrMeshDraw {
+                    mesh_key: mesh_key.as_str(),
+                    vb: &gm.vb,
+                    ib: &gm.ib,
+                    positions: &gm.cpu_positions,
+                    normals: &gm.cpu_normals,
+                    colors: &gm.cpu_colors,
+                    indices: &gm.cpu_indices,
+                    model: Mat4::from_cols_array_2d(&item.uniform.model),
+                    normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
+                    base_color: item.uniform.base_color,
+                    emissive: [
+                        item.uniform.emissive_factor[0],
+                        item.uniform.emissive_factor[1],
+                        item.uniform.emissive_factor[2],
+                    ],
+                    metallic: item.uniform.pbr_flags[0],
+                    roughness: item.uniform.pbr_flags[1],
+                })
+            })
+            .collect();
+        let pfx_t = self.postfx.targets();
+        self.dxr.encode_trace_and_apply(
+            &self.device,
+            &self.queue,
+            encoder,
+            dxr_cfg,
+            &draws,
+            &setup.all_lights,
+            setup.view_proj,
+            setup.camera_pos,
+            setup.sun_dir_to_sun,
+            setup.sun_color_intensity,
+            setup.has_sun,
+            setup.sky_color,
+            setup.ambient_color,
+            setup.ambient_intensity,
+            &pfx_t.hdr_color,
+            &pfx_t.hdr_color_view,
+            &pfx_t.g_normal_rough_view,
+            &pfx_t.hdr_depth_view,
+            pfx_t.generation,
+            width,
+            height,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_frame_color_passes(
         &mut self,
@@ -2793,15 +3203,23 @@ impl WgpuRenderer {
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
+        out_w: u32,
+        out_h: u32,
         prev_view_proj: Mat4,
     ) {
+        let width = setup.render_w;
+        let height = setup.render_h;
         let cluster_selections = self.build_cluster_selections(items, setup, height);
         let hd_any_active = setup.deferred_active
             || setup.gi_cfg.is_some()
             || setup.clouds_cfg.is_some()
             || setup.ocean_cfg.is_some();
+        let dxr_active = self.dxr_supported && setup.dxr_cfg.is_some();
+        let is_path_tracing = dxr_active
+            && setup
+                .dxr_cfg
+                .as_ref()
+                .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
         let clear = Self::clear_color(world);
 
         if !setup.postfx_active {
@@ -2820,31 +3238,74 @@ impl WgpuRenderer {
         }
 
         self.postfx.ensure_targets(&self.device, width, height);
-        if !hd_any_active {
-            // 100% unchanged v1.3.0 forward HDR path.
-            let targets = self.postfx.targets();
-            self.encode_color_pass(
-                encoder,
-                &targets.hdr_color_view,
-                Some(&targets.g_normal_rough_view),
-                &targets.hdr_depth_view,
-                HDR_COLOR_FORMAT,
-                clear,
-                setup.draw_skybox,
-                items,
-                cluster_selections.as_deref(),
-            );
-            self.postfx.encode(
+        if setup.upscaler_active {
+            let pfx_t = self.postfx.targets();
+            self.upscaler.ensure_targets(
                 &self.device,
-                &self.queue,
-                encoder,
-                color_view,
-                format,
-                &setup.postfx_cfg,
-                setup.view_proj,
-                prev_view_proj,
-                setup.camera_pos,
+                width,
+                height,
+                out_w,
+                out_h,
+                &pfx_t.hdr_depth_view,
+                pfx_t.generation,
             );
+        }
+        if !hd_any_active {
+            // 100% unchanged v1.3.0/v1.4.0 forward HDR path when dxr_cfg is None.
+            {
+                let targets = self.postfx.targets();
+                self.encode_color_pass(
+                    encoder,
+                    &targets.hdr_color_view,
+                    Some(&targets.g_normal_rough_view),
+                    &targets.hdr_depth_view,
+                    HDR_COLOR_FORMAT,
+                    clear,
+                    setup.draw_skybox,
+                    items,
+                    cluster_selections.as_deref(),
+                );
+            }
+            if let Some(ref dxr_cfg) = setup.dxr_cfg
+                && self.dxr_supported
+            {
+                self.encode_dxr_for_frame(encoder, setup, dxr_cfg, items, width, height);
+            }
+            if setup.upscaler_active {
+                self.postfx.encode(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    self.upscaler.input_view(),
+                    HDR_COLOR_FORMAT,
+                    &setup.postfx_cfg,
+                    setup.view_proj,
+                    prev_view_proj,
+                    setup.camera_pos,
+                );
+                self.upscaler.encode_resolve_and_present(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    color_view,
+                    format,
+                    setup.view_proj,
+                    setup.jitter_ndc,
+                    setup.apply_jitter,
+                );
+            } else {
+                self.postfx.encode(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    color_view,
+                    format,
+                    &setup.postfx_cfg,
+                    setup.view_proj,
+                    prev_view_proj,
+                    setup.camera_pos,
+                );
+            }
             return;
         }
 
@@ -2972,7 +3433,13 @@ impl WgpuRenderer {
             }
         }
 
-        if setup.ocean_cfg.is_some() {
+        if let Some(ref dxr_cfg) = setup.dxr_cfg
+            && self.dxr_supported
+        {
+            self.encode_dxr_for_frame(encoder, setup, dxr_cfg, items, width, height);
+        }
+
+        if setup.ocean_cfg.is_some() && !is_path_tracing {
             let pfx_t = self.postfx.targets();
             let group3_bg = &self
                 .group3_cache
@@ -3009,17 +3476,41 @@ impl WgpuRenderer {
             );
         }
 
-        self.postfx.encode(
-            &self.device,
-            &self.queue,
-            encoder,
-            color_view,
-            format,
-            &setup.postfx_cfg,
-            setup.view_proj,
-            prev_view_proj,
-            setup.camera_pos,
-        );
+        if setup.upscaler_active {
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.upscaler.input_view(),
+                HDR_COLOR_FORMAT,
+                &setup.postfx_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+            self.upscaler.encode_resolve_and_present(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                setup.view_proj,
+                setup.jitter_ndc,
+                setup.apply_jitter,
+            );
+        } else {
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                &setup.postfx_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+        }
     }
 
     fn encode_id_depth_pass(
@@ -3179,8 +3670,29 @@ impl WgpuRenderer {
         alpha: f32,
         override_cam: Option<&CameraOverride>,
     ) {
-        let cam = resolve_camera(world, width, height, alpha, override_cam);
-        let setup = self.build_frame_setup(world, &cam);
+        self.last_scene_dxr_mode = world
+            .scene
+            .meta
+            .environment
+            .as_ref()
+            .and_then(|e| e.dxr.as_ref())
+            .filter(|c| c.enabled)
+            .map(|c| c.mode);
+        let (render_w, render_h, upscaler_active, apply_jitter) =
+            self.resolve_render_dims(width, height);
+        let mut cam = resolve_camera(world, render_w, render_h, alpha, override_cam);
+        let unjittered_vp = cam.view_proj;
+        let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
+        let setup = self.build_frame_setup(
+            world,
+            &cam,
+            unjittered_vp,
+            render_w,
+            render_h,
+            upscaler_active,
+            apply_jitter,
+            jitter_ndc,
+        );
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
 
@@ -3206,7 +3718,7 @@ impl WgpuRenderer {
                 label: Some("zulvox-surface-encoder"),
             });
         let prev_view_proj =
-            self.resolve_prev_view_proj(world, width, height, override_cam, setup.view_proj);
+            self.resolve_prev_view_proj(world, render_w, render_h, override_cam, setup.view_proj);
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
         self.encode_frame_color_passes(
@@ -3233,8 +3745,27 @@ impl WgpuRenderer {
             self.hovered_ui.as_deref(),
             self.pressed_ui.as_deref(),
         );
+        if let Some(ref overlay_doc) = self.overlay_doc {
+            let empty_map = BTreeMap::new();
+            self.ui_pass.encode_document_slot(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                color_view,
+                format,
+                width,
+                height,
+                overlay_doc,
+                &empty_map,
+                &empty_map,
+                self.overlay_hovered.as_deref(),
+                self.overlay_pressed.as_deref(),
+                1,
+            );
+        }
         self.queue.submit(std::iter::once(encoder.finish()));
         self.prev_view_proj = Some(setup.view_proj);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
     fn create_tex(
@@ -3344,8 +3875,28 @@ impl WgpuRenderer {
         let w = req.width.unwrap_or(640).clamp(16, 4096);
         let h = req.height.unwrap_or(360).clamp(16, 4096);
         let alpha = req.alpha.unwrap_or(1.0);
-        let cam = resolve_camera(world, w, h, alpha, req.camera.as_ref());
-        let setup = self.build_frame_setup(world, &cam);
+        self.last_scene_dxr_mode = world
+            .scene
+            .meta
+            .environment
+            .as_ref()
+            .and_then(|e| e.dxr.as_ref())
+            .filter(|c| c.enabled)
+            .map(|c| c.mode);
+        let (render_w, render_h, upscaler_active, apply_jitter) = self.resolve_render_dims(w, h);
+        let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
+        let unjittered_vp = cam.view_proj;
+        let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
+        let setup = self.build_frame_setup(
+            world,
+            &cam,
+            unjittered_vp,
+            render_w,
+            render_h,
+            upscaler_active,
+            apply_jitter,
+            jitter_ndc,
+        );
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
 
@@ -3387,8 +3938,13 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-offscreen-encoder"),
             });
-        let prev_view_proj =
-            self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
+        let prev_view_proj = self.resolve_prev_view_proj(
+            world,
+            render_w,
+            render_h,
+            req.camera.as_ref(),
+            setup.view_proj,
+        );
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
         self.encode_frame_color_passes(
@@ -3415,9 +3971,28 @@ impl WgpuRenderer {
             self.hovered_ui.as_deref(),
             self.pressed_ui.as_deref(),
         );
+        if let Some(ref overlay_doc) = self.overlay_doc {
+            let empty_map = BTreeMap::new();
+            self.ui_pass.encode_document_slot(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &color_view,
+                OFFSCREEN_COLOR_FORMAT,
+                w,
+                h,
+                overlay_doc,
+                &empty_map,
+                &empty_map,
+                self.overlay_hovered.as_deref(),
+                self.overlay_pressed.as_deref(),
+                1,
+            );
+        }
         let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
         self.prev_view_proj = Some(setup.view_proj);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)
             .ok_or_else(|| RenderError::Png("invalid RGBA buffer dimensions".to_string()))?;
@@ -3445,7 +4020,8 @@ impl WgpuRenderer {
         let h = req.height.unwrap_or(180).clamp(16, 1080);
         let alpha = req.alpha.unwrap_or(1.0);
         let cam = resolve_camera(world, w, h, alpha, req.camera.as_ref());
-        let setup = self.build_frame_setup(world, &cam);
+        let setup =
+            self.build_frame_setup(world, &cam, cam.view_proj, w, h, false, false, [0.0, 0.0]);
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
 
@@ -3838,5 +4414,24 @@ impl RenderBackend for SharedWgpuRenderer {
             .lock()
             .map(|r| r.adapter_info())
             .unwrap_or_else(|_| ("unknown".to_string(), "unknown".to_string()))
+    }
+
+    fn graphics_capabilities(&self) -> Option<GraphicsCapabilities> {
+        self.0.lock().ok().map(|r| r.graphics_capabilities())
+    }
+
+    fn graphics_settings(&self) -> Option<GraphicsSettings> {
+        self.0.lock().ok().and_then(|r| r.graphics_override.clone())
+    }
+
+    fn set_graphics_settings(
+        &self,
+        settings: Option<GraphicsSettings>,
+    ) -> Result<GraphicsCapabilities, String> {
+        let mut r = self
+            .0
+            .lock()
+            .map_err(|_| "renderer mutex poisoned".to_string())?;
+        Ok(r.set_graphics_settings(settings))
     }
 }

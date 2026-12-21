@@ -6,8 +6,11 @@
 pub mod camera;
 pub mod clouds;
 pub mod deferred;
+pub mod dxr;
 pub mod geometry;
+pub mod graphics_ui;
 pub mod ibl;
+pub mod nvidia;
 pub mod ocean;
 pub mod postfx;
 pub mod renderer;
@@ -15,12 +18,20 @@ pub mod rtgi;
 pub mod shaders;
 pub mod shadow;
 pub mod ui_pass;
+pub mod upscaler;
 pub mod virtual_geo;
 pub mod window;
 
 pub use camera::{ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera};
 pub use geometry::{CpuMesh, Vertex3D, parse_hex_color_linear};
+pub use graphics_ui::{
+    GraphicsOverlayState, OverlayKey, OverlayOutcome, apply_graphics_overlay_action,
+    apply_graphics_overlay_key, build_settings_overlay_doc, graphics_settings_from_scene,
+    load_project_settings, save_project_settings,
+};
+pub use nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
 pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer, create_wgpu_instance};
+pub use upscaler::halton_jitter_ndc;
 pub use virtual_geo::{
     ClusterLod, ClusterRange, MeshletCluster, VirtualGeoStats, VirtualMesh, build_virtual_mesh,
     extract_frustum_planes, select_visible_clusters,

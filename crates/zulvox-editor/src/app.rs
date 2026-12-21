@@ -11,7 +11,8 @@ use egui::{
 };
 use glam::{EulerRot, Quat, Vec3};
 use zulvox_contract::{
-    Component, EntityDoc, MeshComponent, RuleSeverity, SceneDocument, SceneSpace, TransformDoc,
+    Component, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    MeshComponent, RuleSeverity, SceneDocument, SceneSpace, TransformDoc,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 use zulvox_playtest::{PlaytestConfig, PlaytestReport, run_playtest};
@@ -100,6 +101,11 @@ pub struct EditorApp {
     pub mode: EditorMode,
     pub gizmo_mode: GizmoMode,
     pub snap_enabled: bool,
+    pub graphics_preset: Option<GraphicsQualityPreset>,
+    applied_graphics_preset: Option<GraphicsQualityPreset>,
+    dxr_supported: bool,
+    dxr_tooltip: String,
+    gpu_caps_cached: bool,
     pub supervisor_tab: SupervisorTab,
     pub selected_entity: Option<String>,
     pub search_query: String,
@@ -320,6 +326,15 @@ fn init_orbit_from_world(world: &World, is_2d: bool) -> (Vec3, f32, f32, f32, f3
     if is_2d {
         return (target, 0.0, 0.0, dist, basis.ortho_size.max(4.0));
     }
+    if offset.length() < 2.5 {
+        // Fixed scene cameras store their look target 1m forward; project the orbit pivot
+        // into the scene so Edit mode does not start behind behind-camera geometry.
+        let fwd = (target - eye).normalize_or(Vec3::NEG_Z);
+        let pivot = eye + fwd * 12.0;
+        let yaw = (-fwd.x).atan2(-fwd.z) + 0.14;
+        let pitch = (-fwd.y).clamp(-0.95, 0.95).asin().clamp(0.10, 0.45);
+        return (pivot, yaw, pitch, 12.0, basis.ortho_size.max(4.0));
+    }
     // Slight editorial 3/4 elevation offset when framing Edit mode so depth & gizmo read clearly.
     let yaw = offset.x.atan2(offset.z) + 0.28;
     let pitch = (offset.y / dist).clamp(-0.95, 0.95).asin().max(0.28);
@@ -355,6 +370,11 @@ impl EditorApp {
             mode: EditorMode::Edit,
             gizmo_mode: GizmoMode::Translate,
             snap_enabled: false,
+            graphics_preset: None,
+            applied_graphics_preset: None,
+            dxr_supported: false,
+            dxr_tooltip: "Initializing GPU adapter...".to_string(),
+            gpu_caps_cached: false,
             supervisor_tab: SupervisorTab::ActivityDiff,
             selected_entity,
             search_query: String::new(),
@@ -808,6 +828,20 @@ impl EditorApp {
         painter: &mut EguiWgpuPainter,
         pixels_per_point: f32,
     ) {
+        if self.applied_graphics_preset != self.graphics_preset {
+            let caps = renderer
+                .set_graphics_settings(self.graphics_preset.map(GraphicsSettings::from_preset));
+            self.applied_graphics_preset = self.graphics_preset;
+            self.dxr_supported = caps.dxr_inline_rt;
+            self.dxr_tooltip = format_dxr_tooltip(&caps);
+            self.gpu_caps_cached = true;
+        } else if !self.gpu_caps_cached {
+            let caps = renderer.graphics_capabilities();
+            self.dxr_supported = caps.dxr_inline_rt;
+            self.dxr_tooltip = format_dxr_tooltip(&caps);
+            self.gpu_caps_cached = true;
+        }
+
         let ppp = pixels_per_point.max(0.5);
         let vw = (self.last_viewport_rect.width() * ppp).round().max(64.0) as u32;
         let vh = (self.last_viewport_rect.height() * ppp).round().max(64.0) as u32;
@@ -1014,6 +1048,34 @@ impl EditorApp {
             if toolbar_toggle(ui, "Snap", self.snap_enabled, YELLOW) {
                 self.snap_enabled = !self.snap_enabled;
             }
+            ui.separator();
+
+            // Graphics preset selector + live DXR capability pill.
+            egui::ComboBox::from_id_salt("zulvox_graphics_preset")
+                .selected_text(
+                    RichText::new(graphics_preset_label(self.graphics_preset)).size(11.0),
+                )
+                .width(68.0)
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        (None, "Scene"),
+                        (Some(GraphicsQualityPreset::Low), "Low"),
+                        (Some(GraphicsQualityPreset::Medium), "Medium"),
+                        (Some(GraphicsQualityPreset::High), "High"),
+                        (Some(GraphicsQualityPreset::Ultra), "Ultra"),
+                    ] {
+                        ui.selectable_value(&mut self.graphics_preset, value, label);
+                    }
+                })
+                .response
+                .on_hover_text("Graphics quality preset (Scene default or override)");
+
+            let (dxr_text, dxr_bg, dxr_border, dxr_fg) = if self.dxr_supported {
+                ("DXR 1.1", GREEN_BG, GREEN, GREEN)
+            } else {
+                ("SW", BG_CARD, BORDER, TEXT_MUTED)
+            };
+            pill_with_tooltip(ui, dxr_text, dxr_bg, dxr_border, dxr_fg, &self.dxr_tooltip);
 
             // Right side status pills.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1959,6 +2021,36 @@ fn toolbar_toggle(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> bo
     .clicked()
 }
 
+fn graphics_preset_label(preset: Option<GraphicsQualityPreset>) -> &'static str {
+    match preset {
+        None => "Scene",
+        Some(GraphicsQualityPreset::Low) => "Low",
+        Some(GraphicsQualityPreset::Medium) => "Medium",
+        Some(GraphicsQualityPreset::High) => "High",
+        Some(GraphicsQualityPreset::Ultra) => "Ultra",
+        Some(GraphicsQualityPreset::Custom) => "Custom",
+    }
+}
+
+fn format_dxr_tooltip(caps: &GraphicsCapabilities) -> String {
+    let dxr = if caps.dxr_inline_rt {
+        "DXR 1.1 Inline RT"
+    } else {
+        "Software fallback (no DXR 1.1)"
+    };
+    let sl = if caps.streamline_interposer && caps.dlss_sr_available {
+        "Ready"
+    } else if caps.streamline_interposer {
+        "Interposer loaded (no DLSS SR)"
+    } else {
+        "Fallback (no DLL)"
+    };
+    format!(
+        "{} ({})\nRT: {dxr}\nStreamline: {sl}",
+        caps.adapter, caps.backend
+    )
+}
+
 fn pill(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) {
     Frame::new()
         .fill(bg)
@@ -1968,6 +2060,26 @@ fn pill(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg).monospace().size(9.5));
         });
+}
+
+fn pill_with_tooltip(
+    ui: &mut Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+    tooltip: &str,
+) {
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(fg).monospace().size(9.5));
+        })
+        .response
+        .on_hover_text(tooltip);
 }
 
 fn pill_button(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> bool {
