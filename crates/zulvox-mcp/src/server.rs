@@ -1,0 +1,848 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::process::Command;
+use std::sync::Arc;
+
+use rmcp::ErrorData as McpError;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use zulvox_contract::{
+    EntityDoc, component_meta, find_rule, render_for_ai_markdown, search_explain,
+};
+use zulvox_critic::validate_scene;
+use zulvox_sim::{ReplayFile, verify_replay};
+use zulvox_workspace::Workspace;
+
+use crate::tools::{TOOLSET_REPLAY, build_tool_list, toolset_for_tool};
+use crate::worker::ManagedWorker;
+
+struct ServerState {
+    workspace: Option<Workspace>,
+    workers: BTreeMap<String, ManagedWorker>,
+    active_worker: Option<String>,
+    enabled_toolsets: HashSet<String>,
+    actor: String,
+}
+
+#[derive(Clone)]
+pub struct ZulvoxMcpServer {
+    state: Arc<Mutex<ServerState>>,
+}
+
+impl Default for ZulvoxMcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZulvoxMcpServer {
+    pub fn new() -> Self {
+        let actor = std::env::var("ZULVOX_ACTOR").unwrap_or_else(|_| "mcp-agent".to_string());
+        Self {
+            state: Arc::new(Mutex::new(ServerState {
+                workspace: None,
+                workers: BTreeMap::new(),
+                active_worker: None,
+                enabled_toolsets: HashSet::new(),
+                actor,
+            })),
+        }
+    }
+
+    fn ok_json(value: Value) -> CallToolResponse {
+        let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        CallToolResult::success(vec![ContentBlock::text(text)]).into()
+    }
+
+    fn err_json(code: &str, message: impl Into<String>) -> CallToolResponse {
+        let val = json!({ "error": { "code": code, "message": message.into() } });
+        let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+        CallToolResult::error(vec![ContentBlock::text(text)]).into()
+    }
+
+    fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("missing required string argument '{key}'"))
+    }
+
+    fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+        args.get(key).and_then(|v| v.as_str())
+    }
+
+    async fn dispatch_tool(&self, name: &str, args: Value) -> Result<CallToolResponse, McpError> {
+        // Auto-enable toolset when calling one of its tools directly.
+        if let Some(ts) = toolset_for_tool(name) {
+            let mut st = self.state.lock().await;
+            st.enabled_toolsets.insert(ts.to_string());
+        }
+
+        match name {
+            "project.create" => {
+                let dir = match Self::arg_str(&args, "dir") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let template = match Self::arg_str(&args, "template") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let proj_name = Self::arg_opt_str(&args, "name");
+                match Workspace::create(dir, template, proj_name) {
+                    Ok(ws) => {
+                        let out = json!({
+                            "ok": true,
+                            "dir": ws.root().display().to_string(),
+                            "name": ws.manifest().name,
+                            "kind": ws.manifest().kind,
+                            "activeScene": ws.active_scene_path(),
+                            "revisionId": ws.head_revision(),
+                        });
+                        let mut st = self.state.lock().await;
+                        st.workspace = Some(ws);
+                        Ok(Self::ok_json(out))
+                    }
+                    Err(e) => Ok(Self::err_json("project_create_failed", e.to_string())),
+                }
+            }
+            "project.open" => {
+                let dir = match Self::arg_str(&args, "dir") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                match Workspace::open(dir) {
+                    Ok(ws) => {
+                        let out = json!({
+                            "ok": true,
+                            "dir": ws.root().display().to_string(),
+                            "name": ws.manifest().name,
+                            "kind": ws.manifest().kind,
+                            "activeScene": ws.active_scene_path(),
+                            "revisionId": ws.head_revision(),
+                        });
+                        let mut st = self.state.lock().await;
+                        st.workspace = Some(ws);
+                        Ok(Self::ok_json(out))
+                    }
+                    Err(e) => Ok(Self::err_json("project_open_failed", e.to_string())),
+                }
+            }
+            "scene.list" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.list_scenes() {
+                    Ok(scenes) => Ok(Self::ok_json(json!({
+                        "activeScene": ws.active_scene_path(),
+                        "scenes": scenes,
+                    }))),
+                    Err(e) => Ok(Self::err_json("scene_list_failed", e.to_string())),
+                }
+            }
+            "scene.open" => {
+                let scene = match Self::arg_str(&args, "scene") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let mut st = self.state.lock().await;
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.set_active_scene(scene) {
+                    Ok(doc) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "activeScene": ws.active_scene_path(),
+                        "entityCount": doc.entities.len(),
+                        "space": doc.meta.space,
+                    }))),
+                    Err(e) => Ok(Self::err_json("scene_open_failed", e.to_string())),
+                }
+            }
+            "scene.read" => {
+                let scene = Self::arg_opt_str(&args, "scene");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_scene(scene) {
+                    Ok(doc) => Ok(Self::ok_json(
+                        serde_json::to_value(doc).expect("scene serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("scene_read_failed", e.to_string())),
+                }
+            }
+            "scene.patch" => {
+                let ops = match args.get("ops") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'ops' array")),
+                };
+                let summary = match Self::arg_str(&args, "summary") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let scene = Self::arg_opt_str(&args, "scene");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.apply_scene_patch(&actor, scene, &ops, summary, false) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("outcome serializes"),
+                    )),
+                    Err(zulvox_workspace::WorkspaceError::ValidationRefused(rep)) => {
+                        Ok(Self::err_json(
+                            "validation_refused",
+                            serde_json::to_string(&rep).unwrap_or_default(),
+                        ))
+                    }
+                    Err(e) => Ok(Self::err_json("scene_patch_failed", e.to_string())),
+                }
+            }
+            "entity.add" => {
+                let ent_val = match args.get("entity") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'entity' object")),
+                };
+                let entity: EntityDoc = match serde_json::from_value(ent_val) {
+                    Ok(e) => e,
+                    Err(e) => return Ok(Self::err_json("schema_shape", e.to_string())),
+                };
+                let summary = Self::arg_opt_str(&args, "summary");
+                let scene = Self::arg_opt_str(&args, "scene");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.entity_add(&actor, scene, entity, summary) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("outcome serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("entity_add_failed", e.to_string())),
+                }
+            }
+            "entity.delete" => {
+                let id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let summary = Self::arg_opt_str(&args, "summary");
+                let scene = Self::arg_opt_str(&args, "scene");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.entity_delete(&actor, scene, id, summary) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("outcome serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("entity_delete_failed", e.to_string())),
+                }
+            }
+            "entity.set_component" => {
+                let id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let component = match Self::arg_str(&args, "component") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let value = match args.get("value") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'value' object")),
+                };
+                let summary = Self::arg_opt_str(&args, "summary");
+                let scene = Self::arg_opt_str(&args, "scene");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.entity_set_component(&actor, scene, id, component, value, summary) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("outcome serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("set_component_failed", e.to_string())),
+                }
+            }
+            "entity.reparent" => {
+                let id = match Self::arg_str(&args, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let parent = args.get("parent").and_then(|v| v.as_str());
+                let summary = Self::arg_opt_str(&args, "summary");
+                let scene = Self::arg_opt_str(&args, "scene");
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.entity_reparent(&actor, scene, id, parent, summary) {
+                    Ok(out) => Ok(Self::ok_json(
+                        serde_json::to_value(out).expect("outcome serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("reparent_failed", e.to_string())),
+                }
+            }
+            "critic.check" => {
+                let scene = Self::arg_opt_str(&args, "scene");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_scene(scene) {
+                    Ok(doc) => {
+                        let rep = validate_scene(&doc, Some(ws.root()), Some(ws.manifest()));
+                        Ok(Self::ok_json(
+                            serde_json::to_value(rep).expect("report serializes"),
+                        ))
+                    }
+                    Err(e) => Ok(Self::err_json("critic_check_failed", e.to_string())),
+                }
+            }
+            "critic.selftest" => {
+                let scenario = Self::arg_opt_str(&args, "scenario").unwrap_or("smoke");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let project_dir = {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    ws.root().to_path_buf()
+                };
+                let bin = match ManagedWorker::resolve_zulvox_bin() {
+                    Ok(b) => b,
+                    Err(e) => return Ok(Self::err_json("worker_missing", e)),
+                };
+                let out = Command::new(bin)
+                    .arg("run")
+                    .arg(&project_dir)
+                    .arg("--headless")
+                    .arg("--seed")
+                    .arg(seed.to_string())
+                    .arg("--self-test")
+                    .arg(scenario)
+                    .output();
+                match out {
+                    Ok(res) => {
+                        let stdout = String::from_utf8_lossy(&res.stdout);
+                        if let Some(line) = stdout
+                            .lines()
+                            .find_map(|l| l.strip_prefix("zulvox-self-test "))
+                        {
+                            let val: Value = serde_json::from_str(line)
+                                .unwrap_or_else(|_| json!({ "raw": line }));
+                            Ok(Self::ok_json(val))
+                        } else {
+                            let stderr = String::from_utf8_lossy(&res.stderr);
+                            Ok(Self::err_json(
+                                "selftest_failed",
+                                format!("{stdout} {stderr}"),
+                            ))
+                        }
+                    }
+                    Err(e) => Ok(Self::err_json("selftest_exec_failed", e.to_string())),
+                }
+            }
+            "activity" => {
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let actor = Self::arg_opt_str(&args, "actor");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.activity(limit, actor) {
+                    Ok(entries) => Ok(Self::ok_json(json!({ "entries": entries }))),
+                    Err(e) => Ok(Self::err_json("activity_failed", e.to_string())),
+                }
+            }
+            "revert" => {
+                let rev_id = match Self::arg_str(&args, "revisionId") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.revert(&actor, rev_id) {
+                    Ok(new_rev) => Ok(Self::ok_json(json!({
+                        "ok": true,
+                        "revertedRevision": rev_id,
+                        "newRevisionId": new_rev,
+                    }))),
+                    Err(e) => Ok(Self::err_json("revert_failed", e.to_string())),
+                }
+            }
+            "notes.read" => {
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.read_notes(limit) {
+                    Ok(notes) => Ok(Self::ok_json(json!({ "notes": notes }))),
+                    Err(e) => Ok(Self::err_json("notes_read_failed", e.to_string())),
+                }
+            }
+            "notes.append" => {
+                let note = match Self::arg_str(&args, "note") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.append_note(&actor, note) {
+                    Ok(entry) => Ok(Self::ok_json(
+                        serde_json::to_value(entry).expect("note serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("notes_append_failed", e.to_string())),
+                }
+            }
+            "play.start" => {
+                let scene = Self::arg_opt_str(&args, "scene");
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let target_path = {
+                    let st = self.state.lock().await;
+                    let Some(ref ws) = st.workspace else {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project.open or project.create first.",
+                        ));
+                    };
+                    match ws.snapshot_scene_path(scene) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
+                    }
+                };
+                let session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
+                match ManagedWorker::spawn(&target_path, session_id.clone(), seed) {
+                    Ok(worker) => {
+                        let out = json!({
+                            "ok": true,
+                            "sessionId": session_id,
+                            "apiVersion": worker.handshake.api_version,
+                            "pid": worker.handshake.pid,
+                            "httpUrl": worker.handshake.http_url,
+                        });
+                        let mut st = self.state.lock().await;
+                        st.active_worker = Some(session_id.clone());
+                        st.workers.insert(session_id, worker);
+                        Ok(Self::ok_json(out))
+                    }
+                    Err(e) => Ok(Self::err_json("play_start_failed", e)),
+                }
+            }
+            "play.stop" => {
+                let req_sid = Self::arg_opt_str(&args, "sessionId").map(ToOwned::to_owned);
+                let worker = {
+                    let mut st = self.state.lock().await;
+                    let sid = req_sid.or_else(|| st.active_worker.clone());
+                    let Some(sid) = sid else {
+                        return Ok(Self::err_json("no_session", "No active play session."));
+                    };
+                    if st.active_worker.as_deref() == Some(sid.as_str()) {
+                        st.active_worker = None;
+                    }
+                    st.workers.remove(&sid)
+                };
+                if let Some(w) = worker {
+                    let sid = w.session_id.clone();
+                    w.stop().await;
+                    Ok(Self::ok_json(json!({ "ok": true, "stopped": sid })))
+                } else {
+                    Ok(Self::err_json("session_not_found", "Session ID not found."))
+                }
+            }
+            "play.step" => {
+                let ticks = match args.get("ticks").and_then(|v| v.as_u64()) {
+                    Some(t) => t,
+                    None => return Ok(Self::err_json("invalid_args", "missing 'ticks' integer")),
+                };
+                let body = json!({
+                    "ticks": ticks,
+                    "inputs": args.get("inputs").cloned().unwrap_or_else(|| json!([])),
+                    "returnEntities": args.get("returnEntities").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/step",
+                    Some(body),
+                )
+                .await
+            }
+            "play.input" => {
+                let mut body = serde_json::Map::new();
+                for k in ["action", "pressed", "axis", "frames"] {
+                    if let Some(v) = args.get(k) {
+                        body.insert(k.to_string(), v.clone());
+                    }
+                }
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/input",
+                    Some(Value::Object(body)),
+                )
+                .await
+            }
+            "play.query" => {
+                let method = Self::arg_opt_str(&args, "method").unwrap_or("GET");
+                let path = match Self::arg_str(&args, "path") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let body = args.get("body").cloned();
+                self.proxy_worker(Self::arg_opt_str(&args, "sessionId"), method, path, body)
+                    .await
+            }
+            "play.wait_event" => {
+                let ev_name = match Self::arg_str(&args, "name") {
+                    Ok(v) => v.to_string(),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let max_ticks = args.get("maxTicks").and_then(|v| v.as_u64()).unwrap_or(600);
+                let sid_opt = Self::arg_opt_str(&args, "sessionId").map(ToOwned::to_owned);
+                let mut elapsed = 0u64;
+                let chunk = 10u64;
+                while elapsed < max_ticks {
+                    let step_n = chunk.min(max_ticks - elapsed);
+                    let resp = self
+                        .proxy_worker_raw(
+                            sid_opt.as_deref(),
+                            "POST",
+                            "/step",
+                            Some(json!({ "ticks": step_n })),
+                        )
+                        .await;
+                    let val = match resp {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Self::err_json("wait_event_failed", e)),
+                    };
+                    elapsed += step_n;
+                    if let Some(evs) = val.get("events").and_then(|e| e.as_array())
+                        && let Some(hit) = evs.iter().find(|e| {
+                            e.get("name").and_then(|n| n.as_str()) == Some(ev_name.as_str())
+                        })
+                    {
+                        return Ok(Self::ok_json(json!({
+                            "found": true,
+                            "ticksWaited": elapsed,
+                            "event": hit,
+                        })));
+                    }
+                }
+                Ok(Self::ok_json(json!({
+                    "found": false,
+                    "ticksWaited": elapsed,
+                    "eventName": ev_name,
+                })))
+            }
+            "play.snapshot" => {
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "GET",
+                    "/snapshot",
+                    None,
+                )
+                .await
+            }
+            "play.restore" => {
+                let snap = match args.get("snapshot") {
+                    Some(v) => v.clone(),
+                    None => return Ok(Self::err_json("invalid_args", "missing 'snapshot' object")),
+                };
+                self.proxy_worker(
+                    Self::arg_opt_str(&args, "sessionId"),
+                    "POST",
+                    "/snapshot",
+                    Some(snap),
+                )
+                .await
+            }
+            "tools.enable" => {
+                let list = match args.get("toolsets").and_then(|v| v.as_array()) {
+                    Some(a) => a,
+                    None => return Ok(Self::err_json("invalid_args", "missing 'toolsets' array")),
+                };
+                let mut st = self.state.lock().await;
+                let mut enabled = Vec::new();
+                for item in list {
+                    if let Some(ts) = item.as_str()
+                        && ts == TOOLSET_REPLAY
+                    {
+                        st.enabled_toolsets.insert(ts.to_string());
+                        enabled.push(ts.to_string());
+                    }
+                }
+                Ok(Self::ok_json(json!({
+                    "ok": true,
+                    "enabledToolsets": st.enabled_toolsets.iter().cloned().collect::<Vec<_>>(),
+                    "added": enabled,
+                })))
+            }
+            "explain.search" => {
+                let q = match Self::arg_str(&args, "query") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                Ok(Self::ok_json(json!({ "hits": search_explain(q) })))
+            }
+            "explain.component" => {
+                let comp = match Self::arg_str(&args, "component") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                match component_meta(comp) {
+                    Some(m) => Ok(Self::ok_json(
+                        serde_json::to_value(m).expect("meta serializes"),
+                    )),
+                    None => Ok(Self::err_json(
+                        "not_found",
+                        format!("unknown component '{comp}'"),
+                    )),
+                }
+            }
+            "explain.rule" => {
+                let code = match Self::arg_str(&args, "code") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                match find_rule(code) {
+                    Some(r) => Ok(Self::ok_json(
+                        serde_json::to_value(r).expect("rule serializes"),
+                    )),
+                    None => Ok(Self::err_json(
+                        "not_found",
+                        format!("unknown rule code '{code}'"),
+                    )),
+                }
+            }
+            "replay.verify" => {
+                let replay_path = match Self::arg_str(&args, "replayPath") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let scene_rel = Self::arg_opt_str(&args, "scene");
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let scene = match ws.read_scene(scene_rel) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
+                };
+                let raw = match fs::read_to_string(replay_path) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Self::err_json("replay_read_failed", e.to_string())),
+                };
+                let replay: ReplayFile = match serde_json::from_str(&raw) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Self::err_json("replay_invalid", e.to_string())),
+                };
+                let res = verify_replay(scene, Some(ws.manifest()), &replay);
+                Ok(Self::ok_json(
+                    serde_json::to_value(res).expect("replay result serializes"),
+                ))
+            }
+            _ => Err(McpError::invalid_params(
+                format!("unknown tool: {name}"),
+                None,
+            )),
+        }
+    }
+
+    async fn proxy_worker_raw(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let st = self.state.lock().await;
+        let sid = session_id
+            .or(st.active_worker.as_deref())
+            .ok_or_else(|| "no active play session; call play.start first".to_string())?;
+        let worker = st
+            .workers
+            .get(sid)
+            .ok_or_else(|| format!("session '{sid}' not found"))?;
+        worker.request(method, path, body).await
+    }
+
+    async fn proxy_worker(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<CallToolResponse, McpError> {
+        match self.proxy_worker_raw(session_id, method, path, body).await {
+            Ok(v) => Ok(Self::ok_json(v)),
+            Err(e) => Ok(Self::err_json("worker_error", e)),
+        }
+    }
+}
+
+impl ServerHandler for ZulvoxMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let caps = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        ServerConfig::new(caps).with_instructions(
+            "Zulvox AI-first 3D + 2D game engine MCP server. Start with project.create or project.open, \
+edit scenes with scene.patch / entity.*, validate with critic.check, and test headlessly with play.start / play.step / play.query / critic.selftest. \
+Use explain.search / explain.component / explain.rule or zulvox://docs/for-ai for schema details.",
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let st = self.state.lock().await;
+        Ok(ListToolsResult::with_all_items(build_tool_list(
+            &st.enabled_toolsets,
+        )))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+        self.dispatch_tool(&request.name, args).await
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let r1 = Resource::new("zulvox://docs/for-ai", "Zulvox for AI")
+            .with_description(
+                "Auto-generated single-file reference for all components, assets, and rules.",
+            )
+            .with_mime_type("text/markdown");
+        let r2 = Resource::new("zulvox://project/manifest", "Active Project Manifest")
+            .with_description("Currently open project's zulvox.project.json.")
+            .with_mime_type("application/json");
+        let r3 = Resource::new("zulvox://scene/active", "Active Scene JSON")
+            .with_description("Canonical JSON of the currently active scene.")
+            .with_mime_type("application/json");
+        Ok(ListResourcesResult::with_all_items(vec![r1, r2, r3]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        match request.uri.as_str() {
+            "zulvox://docs/for-ai" => {
+                let text = render_for_ai_markdown();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, request.uri).with_mime_type("text/markdown"),
+                ])
+                .into())
+            }
+            "zulvox://project/manifest" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Err(McpError::invalid_params("no project open", None));
+                };
+                let text = serde_json::to_string_pretty(ws.manifest()).unwrap_or_default();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, request.uri).with_mime_type("application/json"),
+                ])
+                .into())
+            }
+            "zulvox://scene/active" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Err(McpError::invalid_params("no project open", None));
+                };
+                let doc = ws
+                    .read_scene(None)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let text = doc.to_canonical_json().unwrap_or_default();
+                Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(text, request.uri).with_mime_type("application/json"),
+                ])
+                .into())
+            }
+            _ => Err(McpError::invalid_params(
+                format!("unknown resource URI: {}", request.uri),
+                None,
+            )),
+        }
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "selfTest": 1,
+  "description": "Drop 5 3D dynamic bodies, verify motion and trigger event with zero non-finite scrubs.",
+  "maxFrames": 600,
+  "steps": [
+    { "frames": 180 }
+  ],
+  "expect": {
+    "events": ["crate-landed"],
+    "maxNonfinite": 0,
+    "entityMoved": { "box_1": 1.5, "sphere_1": 3.0 }
+  }
+}

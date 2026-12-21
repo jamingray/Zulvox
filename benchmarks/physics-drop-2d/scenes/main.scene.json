@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Physics Drop 2D Main",
+    "space": "2d",
+    "bounds": { "min": [-50.0, -20.0, -10.0], "max": [50.0, 50.0, 10.0] },
+    "strings": { "goal.drop": "Box hits landing zone" }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 3.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": { "camera": { "kind": "ortho-2d", "projection": "orthographic", "orthoSize": 12.0, "pixelsPerUnit": 16.0, "pixelSnap": true, "primary": true, "near": 0.1, "far": 100.0 } }
+    },
+    {
+      "id": "player_spawn",
+      "name": "Player Spawn",
+      "transform": { "position": [-5.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": { "spawn": { "for": "player" } }
+    },
+    {
+      "id": "floor",
+      "name": "Floor",
+      "tags": ["ground"],
+      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#2b3a4a", "size": [40.0, 1.0] },
+        "rigidbody": { "kind": "static", "friction": 0.8 },
+        "collider": { "shape": "rect2d", "size": [40.0, 1.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "landing_pad",
+      "name": "Landing Trigger",
+      "transform": { "position": [0.0, 0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "collider": { "shape": "rect2d", "size": [6.0, 1.0, 1.0], "isTrigger": true },
+        "trigger": { "event": "crate-landed", "once": true }
+      }
+    },
+    {
+      "id": "rect_1",
+      "name": "Rect 1",
+      "transform": { "position": [0.0, 3.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#f4a261", "size": [1.0, 1.0] },
+        "rigidbody": { "kind": "dynamic", "mass": 1.0, "restitution": 0.1 },
+        "collider": { "shape": "rect2d", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "rect_2",
+      "name": "Rect 2",
+      "transform": { "position": [0.2, 5.2, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#e76f51", "size": [1.0, 1.0] },
+        "rigidbody": { "kind": "dynamic", "mass": 1.0, "restitution": 0.15 },
+        "collider": { "shape": "rect2d", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "circle_1",
+      "name": "Circle 1",
+      "transform": { "position": [-0.3, 7.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#4cc9f0", "size": [1.0, 1.0] },
+        "rigidbody": { "kind": "dynamic", "mass": 1.5, "restitution": 0.35 },
+        "collider": { "shape": "circle2d", "radius": 0.5 }
+      }
+    },
+    {
+      "id": "rect_3",
+      "name": "Rect 3",
+      "transform": { "position": [1.8, 4.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#a8dadc", "size": [1.0, 1.0] },
+        "rigidbody": { "kind": "dynamic", "mass": 1.2 },
+        "collider": { "shape": "rect2d", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "rect_4",
+      "name": "Rect 4",
+      "transform": { "position": [-1.8, 6.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#52b788", "size": [1.0, 1.0] },
+        "rigidbody": { "kind": "dynamic", "mass": 0.8 },
+        "collider": { "shape": "rect2d", "size": [1.0, 1.0, 1.0] }
+      }
+    }
+  ]
+}

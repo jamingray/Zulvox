@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v0.0.1 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v0.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 

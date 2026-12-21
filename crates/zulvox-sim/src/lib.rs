@@ -1,0 +1,20 @@
+//! Deterministic fixed-tick simulation core for Zulvox.
+//!
+//! Stores both `prev_transform` and `transform` on every entity so M3+ rendering
+//! can run at unlocked refresh rates (60/120/144/240+ FPS) via interpolation
+//! while simulation stays bit-exact at the configured `meta.tickRate` (1..=240 Hz).
+
+pub mod digest;
+pub mod replay;
+pub mod rng;
+pub mod world;
+
+pub use digest::{StateDigest, compute_digest};
+pub use replay::{
+    DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
+};
+pub use rng::DeterministicRng;
+pub use world::{
+    EntityState, InputCommand, InputState, SimClock, SimError, SimEvent, World, WorldSnapshot,
+    WorldSummary,
+};

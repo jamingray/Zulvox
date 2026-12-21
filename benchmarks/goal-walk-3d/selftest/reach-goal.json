@@ -1,0 +1,14 @@
+{
+  "selfTest": 1,
+  "description": "Walk 3D character forward along -Z until reaching goal_finish.",
+  "maxFrames": 600,
+  "steps": [
+    { "frames": 10 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 90 }
+  ],
+  "expect": {
+    "goals": 1,
+    "maxNonfinite": 0,
+    "entityMoved": { "player": 4.0 }
+  }
+}

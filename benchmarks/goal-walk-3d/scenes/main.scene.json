@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Goal Walk 3D Main",
+    "space": "3d",
+    "bounds": { "min": [-50.0, -20.0, -50.0], "max": [50.0, 50.0, 50.0] },
+    "strings": { "goal.finish": "Reach the Finish Zone" }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "sun",
+      "name": "Sun",
+      "transform": { "position": [0.0, 12.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": { "light": { "kind": "directional", "color": "#fff6e5", "intensity": 2.5, "castShadow": true } }
+    },
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 5.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": { "camera": { "kind": "follow", "projection": "perspective", "fov": 60.0, "primary": true, "target": "player", "distance": 10.0, "near": 0.1, "far": 500.0 } }
+    },
+    {
+      "id": "floor",
+      "name": "Floor",
+      "tags": ["ground"],
+      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#2b3a4a" },
+        "rigidbody": { "kind": "static", "friction": 0.8 },
+        "collider": { "shape": "box", "size": [40.0, 1.0, 40.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Player",
+      "tags": ["player"],
+      "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "spawn": { "for": "player" },
+        "mesh": { "asset": "builtin:capsule", "color": "#4cc9f0" },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.8 },
+        "controller": { "kind": "character3d", "speed": 6.0, "jump": 7.0, "stepHeight": 0.35, "slopeLimitDeg": 45.0 }
+      }
+    },
+    {
+      "id": "goal_finish",
+      "name": "Finish Goal",
+      "tags": ["goal"],
+      "transform": { "position": [0.0, 1.0, -5.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#52b788" },
+        "collider": { "shape": "cylinder", "radius": 1.2, "height": 2.0, "isTrigger": true },
+        "trigger": { "event": "goal-entered", "once": true },
+        "goal": { "id": "finish", "labelKey": "goal.finish", "order": 1 }
+      }
+    }
+  ]
+}

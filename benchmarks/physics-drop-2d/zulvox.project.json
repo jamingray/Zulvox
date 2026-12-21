@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "name": "Physics Drop 2D",
+  "kind": "2d",
+  "startupScene": "scenes/main.scene.json",
+  "engineVersion": "0.1.0",
+  "physics": {
+    "gravity": [0.0, -18.0, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.06, 0.08, 0.12, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Physics Drop 2D",
+    "presentMode": "vsync"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": { "kind": "axis2", "keys": ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], "gamepad": "left-stick" },
+        "jump": { "kind": "button", "keys": ["Space"], "gamepad": "south" }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.physics-drop-2d",
+    "displayName": "Physics Drop 2D",
+    "executableName": "physics-drop-2d"
+  }
+}

@@ -26,6 +26,7 @@ pub enum CameraKind {
     FirstPerson,
     ThirdPerson,
     Orbit,
+    #[serde(rename = "ortho-2d")]
     Ortho2d,
 }
 

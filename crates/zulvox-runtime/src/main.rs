@@ -1,13 +1,21 @@
+mod selftest;
+
 use std::fs;
+use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use tokio::sync::Mutex;
 use zulvox_contract::{
-    ProjectManifest, ProjectTemplate, generate_template, parse_manifest_json,
+    ProjectManifest, ProjectTemplate, generate_template, parse_manifest_json, parse_scene_json,
     render_for_ai_markdown,
 };
 use zulvox_critic::validate_scene_json;
+use zulvox_query::{QueryServerConfig, SessionKind, start_query_server};
+use zulvox_sim::{ReplayFile, World, verify_replay};
 
 #[derive(Parser)]
 #[command(
@@ -29,36 +37,79 @@ enum Commands {
     },
     /// Validate a project folder, manifest, or scene file against the canonical contract.
     Validate {
-        /// Project directory, zulvox.project.json, or *.scene.json path.
         path: PathBuf,
-        /// Output machine-readable JSON report.
         #[arg(long)]
         json: bool,
     },
     /// Generate docs/for-ai/zulvox-for-ai.md directly from zulvox-contract metadata.
     Docgen {
-        /// Output Markdown path.
         #[arg(long, default_value = "docs/for-ai/zulvox-for-ai.md")]
         out: PathBuf,
+    },
+    /// Run a project or scene headlessly, serve the loopback Query API, or execute a self-test.
+    Run {
+        /// Project directory, zulvox.project.json, or *.scene.json path.
+        path: PathBuf,
+        /// Run with no window/GPU (required in M1).
+        #[arg(long, default_value_t = true)]
+        headless: bool,
+        /// Start the loopback HTTP/WS Query API server.
+        #[arg(long)]
+        serve: bool,
+        /// Port for the Query API server (0 = ephemeral OS port).
+        #[arg(long, default_value_t = 7700)]
+        port: u16,
+        /// Deterministic world seed.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Optional fixed tick count to advance before exiting (when not --serve).
+        #[arg(long)]
+        frames: Option<u64>,
+        /// Optional output path for a deterministic `.zreplay.json` input & digest log.
+        #[arg(long)]
+        save_replay: Option<PathBuf>,
+        /// Managed session ID (used by zulvox-mcp workers).
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Managed session kind (`standalone` or `test`).
+        #[arg(long, default_value = "standalone")]
+        session_kind: String,
+        /// Exit cleanly when stdin reaches EOF (prevents orphan workers on Windows).
+        #[arg(long)]
+        parent_pipe: bool,
+        /// Run a deterministic self-test scenario (`smoke`, name under `selftest/`, or path).
+        #[arg(long)]
+        self_test: Option<String>,
+        /// Optional output JSON file path for `--self-test`.
+        #[arg(long)]
+        self_test_out: Option<PathBuf>,
+    },
+    /// Verify a `.zreplay.json` recording against a project or scene.
+    Replay {
+        #[command(subcommand)]
+        action: ReplayCommands,
     },
 }
 
 #[derive(Subcommand)]
 enum ProjectCommands {
-    /// Create a new Zulvox project from a starter template.
     Init {
-        /// Destination folder.
         dir: PathBuf,
-        /// Template name (3d-starter, 2d-starter, 3d-empty, 2d-empty).
         #[arg(long, default_value = "3d-starter")]
         template: String,
-        /// Optional display name (defaults to directory name).
         #[arg(long)]
         name: Option<String>,
     },
 }
 
+#[derive(Subcommand)]
+enum ReplayCommands {
+    /// Replay recorded inputs and verify every per-second StateDigest checkpoint.
+    Verify { target: PathBuf, replay: PathBuf },
+}
+
 fn main() -> ExitCode {
+    // Strictly send all logs to stderr so stdout remains clean for `zulvox-ready` handshakes.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -68,7 +119,18 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    match run(cli) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: failed to create async runtime: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match rt.block_on(dispatch(cli)) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -77,7 +139,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode, String> {
+async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Commands::Project {
             action:
@@ -89,6 +151,38 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         } => cmd_project_init(&dir, &template, name.as_deref()),
         Commands::Validate { path, json } => cmd_validate(&path, json),
         Commands::Docgen { out } => cmd_docgen(&out),
+        Commands::Run {
+            path,
+            headless: _,
+            serve,
+            port,
+            seed,
+            frames,
+            save_replay,
+            session_id,
+            session_kind,
+            parent_pipe,
+            self_test,
+            self_test_out,
+        } => {
+            cmd_run(
+                &path,
+                serve,
+                port,
+                seed,
+                frames,
+                save_replay.as_deref(),
+                session_id,
+                &session_kind,
+                parent_pipe,
+                self_test.as_deref(),
+                self_test_out.as_deref(),
+            )
+            .await
+        }
+        Commands::Replay {
+            action: ReplayCommands::Verify { target, replay },
+        } => cmd_replay_verify(&target, &replay),
     }
 }
 
@@ -138,7 +232,7 @@ fn cmd_project_init(dir: &Path, template: &str, name: Option<&str>) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_validate_target(
+fn resolve_target(
     path: &Path,
 ) -> Result<(Option<PathBuf>, Option<ProjectManifest>, PathBuf), String> {
     if path.is_dir() {
@@ -178,7 +272,7 @@ fn resolve_validate_target(
 }
 
 fn cmd_validate(path: &Path, json: bool) -> Result<ExitCode, String> {
-    let (project_root, manifest, scene_path) = resolve_validate_target(path)?;
+    let (project_root, manifest, scene_path) = resolve_target(path)?;
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let report = validate_scene_json(&raw, project_root.as_deref(), manifest.as_ref());
@@ -229,4 +323,163 @@ fn cmd_docgen(out: &Path) -> Result<ExitCode, String> {
     fs::write(out, md).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
     println!("Generated {}", out.display());
     Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_run(
+    path: &Path,
+    serve: bool,
+    port: u16,
+    seed: u64,
+    frames: Option<u64>,
+    save_replay: Option<&Path>,
+    session_id: Option<String>,
+    session_kind: &str,
+    parent_pipe: bool,
+    self_test: Option<&str>,
+    self_test_out: Option<&Path>,
+) -> Result<ExitCode, String> {
+    let (project_root, manifest, scene_path) = resolve_target(path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let scene_name = scene.meta.name.clone();
+
+    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    if save_replay.is_some() {
+        world.enable_recording(true);
+    }
+
+    // Mode 1: Deterministic self-test scenario runner
+    if let Some(scenario_arg) = self_test {
+        let (sc_name, scenario) = selftest::load_scenario(scenario_arg, project_root.as_deref())?;
+        let report = selftest::execute_self_test(&mut world, sc_name, &scenario);
+        let report_json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize self-test report: {e}"))?;
+        if let Some(out_path) = self_test_out {
+            if let Some(p) = out_path.parent()
+                && !p.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(p);
+            }
+            fs::write(out_path, format!("{report_json}\n"))
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        }
+        if let Some(rpath) = save_replay {
+            save_replay_file(&world, &scene_name, rpath)?;
+        }
+        println!(
+            "zulvox-self-test {}",
+            serde_json::to_string(&report).expect("self-test report serializes")
+        );
+        return if report.ok {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::from(1))
+        };
+    }
+
+    // Mode 2: Headless serving Query API worker
+    if serve {
+        let kind = match session_kind {
+            "test" => SessionKind::Test,
+            "standalone" => SessionKind::Standalone,
+            other => {
+                return Err(format!(
+                    "unknown --session-kind '{other}' (expected 'standalone' or 'test')"
+                ));
+            }
+        };
+        let cfg = QueryServerConfig {
+            bind_ip: IpAddr::from([127, 0, 0, 1]),
+            port,
+            session_id: session_id.unwrap_or_else(|| format!("ses_{}", seed)),
+            kind,
+            nonce: None,
+            print_ready_line: true,
+        };
+        let shared = Arc::new(Mutex::new(world));
+        let server = start_query_server(shared.clone(), cfg)
+            .await
+            .map_err(|e| format!("failed to start Query API: {e}"))?;
+
+        if parent_pipe {
+            let tx = server.state.shutdown_tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                let mut stdin = std::io::stdin();
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(true);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            });
+        }
+
+        server.wait().await;
+        if let Some(rpath) = save_replay {
+            let w = shared.lock().await;
+            save_replay_file(&w, &scene_name, rpath)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Mode 3: Batch headless ticks
+    let count = frames.unwrap_or(60);
+    world.step_n(count);
+    if let Some(rpath) = save_replay {
+        save_replay_file(&world, &scene_name, rpath)?;
+    }
+    let summary = serde_json::json!({
+        "summary": world.summary(),
+        "digest": world.digest(),
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("summary serializes")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn save_replay_file(world: &World, scene_name: &str, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let replay = world.export_replay(scene_name);
+    let json = serde_json::to_string_pretty(&replay)
+        .map_err(|e| format!("failed to serialize replay: {e}"))?;
+    fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, String> {
+    let (_root, manifest, scene_path) = resolve_target(target)?;
+    let raw_scene = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw_scene)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let raw_replay = fs::read_to_string(replay_path)
+        .map_err(|e| format!("failed to read replay {}: {e}", replay_path.display()))?;
+    let replay: ReplayFile = serde_json::from_str(&raw_replay)
+        .map_err(|e| format!("invalid replay {}: {e}", replay_path.display()))?;
+
+    let result = verify_replay(scene, manifest.as_ref(), &replay);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&result).expect("replay result serializes")
+    );
+    if result.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
 }

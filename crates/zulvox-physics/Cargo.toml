@@ -1,0 +1,14 @@
+[package]
+name = "zulvox-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified deterministic 3D + 2D physics wrapper (rapier3d + rapier2d with enhanced-determinism)."
+
+[dependencies]
+zulvox-contract.workspace = true
+rapier3d.workspace = true
+rapier2d.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

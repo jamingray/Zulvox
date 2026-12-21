@@ -1,0 +1,757 @@
+//! Loopback-only HTTP + WebSocket Query API v1 for Zulvox.
+//!
+//! Refuses non-loopback bind addresses, enforces `Host`/`Origin` loopback checks,
+//! authenticates managed worker mutations via `x-zulvox-session` + `x-zulvox-nonce`,
+//! and stamps every response with `x-zulvox-api`, `x-zulvox-frame`, and `x-zulvox-stamp`.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, broadcast, watch};
+use zulvox_contract::{QUERY_API_VERSION, SceneDocument};
+use zulvox_sim::{InputCommand, World, WorldSnapshot};
+
+#[derive(Debug, Error)]
+pub enum QueryError {
+    #[error("refusing to bind non-loopback address {0}; Query API is loopback-only")]
+    NonLoopbackBind(IpAddr),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionKind {
+    Standalone,
+    Test,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceFlags {
+    pub window: bool,
+    pub gamepads: bool,
+    pub audio_output: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHandshake {
+    pub api_version: String,
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub nonce: String,
+    pub http_url: String,
+    pub ws_url: String,
+    pub pid: u32,
+    pub devices: DeviceFlags,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryServerConfig {
+    pub bind_ip: IpAddr,
+    pub port: u16,
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub nonce: Option<String>,
+    pub print_ready_line: bool,
+}
+
+impl QueryServerConfig {
+    pub fn standalone(port: u16) -> Self {
+        Self {
+            bind_ip: IpAddr::from([127, 0, 0, 1]),
+            port,
+            session_id: format!("ses_{}", uuid::Uuid::new_v4().simple()),
+            kind: SessionKind::Standalone,
+            nonce: None,
+            print_ready_line: true,
+        }
+    }
+
+    pub fn test_worker(session_id: String, port: u16) -> Self {
+        Self {
+            bind_ip: IpAddr::from([127, 0, 0, 1]),
+            port,
+            session_id,
+            kind: SessionKind::Test,
+            nonce: None,
+            print_ready_line: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub world: Arc<Mutex<World>>,
+    pub session_id: String,
+    pub kind: SessionKind,
+    pub nonce: String,
+    pub http_url: String,
+    pub ws_url: String,
+    pub events_tx: broadcast::Sender<String>,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+pub struct RunningQueryServer {
+    pub handshake: SessionHandshake,
+    pub state: AppState,
+    pub shutdown_rx: watch::Receiver<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl RunningQueryServer {
+    pub async fn wait(self) {
+        let _ = self.handle.await;
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.state.shutdown_tx.send(true);
+    }
+
+    pub fn abort(self) {
+        self.handle.abort();
+    }
+}
+
+fn generate_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("ws://"))
+        .or_else(|| origin.strip_prefix("wss://"))
+        .unwrap_or(origin);
+    let host_port = rest.split('/').next().unwrap_or("");
+    is_loopback_host(host_port)
+}
+
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn stamp_headers(resp: &mut Response, tick: u64, stamp: &str) {
+    let h = resp.headers_mut();
+    h.insert("x-zulvox-api", HeaderValue::from_static(QUERY_API_VERSION));
+    if let Ok(v) = HeaderValue::from_str(&tick.to_string()) {
+        h.insert("x-zulvox-frame", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(stamp) {
+        h.insert("x-zulvox-stamp", v);
+    }
+}
+
+/// Checks loopback Host/Origin headers and managed-session identity (`x-zulvox-session` + `x-zulvox-nonce`).
+async fn guard_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "host_rejected",
+            "Host header must be loopback",
+        );
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok())
+        && !is_loopback_origin(origin)
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_rejected",
+            "Cross-origin requests are refused",
+        );
+    }
+
+    let provided_session = headers
+        .get("x-zulvox-session")
+        .and_then(|v| v.to_str().ok());
+    let provided_nonce = headers.get("x-zulvox-nonce").and_then(|v| v.to_str().ok());
+
+    // Any stale/wrong identity is rejected with 409 session_mismatch on every route.
+    if let Some(s) = provided_session
+        && s != state.session_id
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "session_mismatch",
+            "x-zulvox-session does not match this server instance",
+        );
+    }
+    if let Some(n) = provided_nonce
+        && n != state.nonce
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "session_mismatch",
+            "x-zulvox-nonce does not match this server instance",
+        );
+    }
+
+    let path = req.uri().path();
+    let method = req.method().as_str();
+    let is_mutation_or_private = method == "POST" || path == "/snapshot";
+
+    if state.kind == SessionKind::Test
+        && is_mutation_or_private
+        && (provided_nonce.is_none() || provided_session.is_none())
+    {
+        return json_error(
+            StatusCode::PRECONDITION_REQUIRED,
+            "session_required",
+            "Managed test workers require x-zulvox-session and x-zulvox-nonce headers",
+        );
+    }
+
+    let mut resp = next.run(req).await;
+    let (tick, stamp) = {
+        let w = state.world.lock().await;
+        (w.clock.tick, w.stamp())
+    };
+    stamp_headers(&mut resp, tick, &stamp);
+    resp
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(get_index))
+        .route("/session", get(get_session))
+        .route("/state", get(get_state))
+        .route("/frame", get(get_frame))
+        .route("/digest", get(get_digest))
+        .route("/entities", get(get_entities))
+        .route("/entity/{id}", get(get_entity))
+        .route("/entity/{id}/teleport", post(post_teleport))
+        .route("/contacts", get(get_contacts))
+        .route("/events", get(get_events))
+        .route("/input", get(get_input).post(post_input))
+        .route("/step", post(post_step))
+        .route("/time", post(post_time))
+        .route("/raycast", post(post_raycast))
+        .route("/snapshot", get(get_snapshot).post(post_snapshot))
+        .route("/live/patch", post(post_live_patch))
+        .route("/schema", get(get_schema_list))
+        .route("/schema/{name}", get(get_schema_by_name))
+        .route("/shutdown", post(post_shutdown))
+        .route("/stream", get(get_ws_stream))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_middleware,
+        ))
+        .with_state(state)
+}
+
+pub async fn start_query_server(
+    world: Arc<Mutex<World>>,
+    cfg: QueryServerConfig,
+) -> Result<RunningQueryServer, QueryError> {
+    if !cfg.bind_ip.is_loopback() {
+        return Err(QueryError::NonLoopbackBind(cfg.bind_ip));
+    }
+
+    let addr = SocketAddr::new(cfg.bind_ip, cfg.port);
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let host_disp = match local_addr.ip() {
+        IpAddr::V6(ip) => format!("[{ip}]:{}", local_addr.port()),
+        IpAddr::V4(ip) => format!("{ip}:{}", local_addr.port()),
+    };
+    let http_url = format!("http://{host_disp}");
+    let ws_url = format!("ws://{host_disp}/stream");
+    let nonce = cfg.nonce.unwrap_or_else(generate_nonce);
+
+    let (events_tx, _) = broadcast::channel::<String>(256);
+    let (shutdown_tx, mut shutdown_rx_task) = watch::channel(false);
+    let shutdown_rx = shutdown_tx.subscribe();
+
+    let handshake = SessionHandshake {
+        api_version: QUERY_API_VERSION.to_string(),
+        session_id: cfg.session_id.clone(),
+        kind: cfg.kind,
+        nonce: nonce.clone(),
+        http_url: http_url.clone(),
+        ws_url: ws_url.clone(),
+        pid: std::process::id(),
+        devices: DeviceFlags {
+            window: false,
+            gamepads: false,
+            audio_output: false,
+        },
+    };
+
+    let state = AppState {
+        world,
+        session_id: cfg.session_id,
+        kind: cfg.kind,
+        nonce,
+        http_url,
+        ws_url,
+        events_tx,
+        shutdown_tx,
+    };
+
+    let router = build_router(state.clone());
+
+    if cfg.print_ready_line {
+        let line = serde_json::to_string(&handshake).expect("handshake serializes");
+        println!("zulvox-ready {line}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx_task.borrow() {
+                    if shutdown_rx_task.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    Ok(RunningQueryServer {
+        handshake,
+        state,
+        shutdown_rx,
+        handle,
+    })
+}
+
+async fn get_index() -> Json<Value> {
+    Json(json!({
+        "name": "zulvox-query",
+        "apiVersion": QUERY_API_VERSION,
+        "endpoints": [
+            "GET /",
+            "GET /session",
+            "GET /state",
+            "GET /frame",
+            "GET /digest",
+            "GET /entities",
+            "GET /entity/{id}",
+            "POST /entity/{id}/teleport",
+            "GET /contacts",
+            "GET /events",
+            "GET /input",
+            "POST /input",
+            "POST /step",
+            "POST /time",
+            "POST /raycast",
+            "GET /snapshot",
+            "POST /snapshot",
+            "POST /live/patch",
+            "GET /schema",
+            "GET /schema/{name}",
+            "POST /shutdown",
+            "GET /stream"
+        ]
+    }))
+}
+
+async fn get_session(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let authed = headers
+        .get("x-zulvox-nonce")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|n| n == state.nonce);
+    let mut obj = json!({
+        "apiVersion": QUERY_API_VERSION,
+        "sessionId": state.session_id,
+        "kind": state.kind,
+        "httpUrl": state.http_url,
+        "wsUrl": state.ws_url,
+        "pid": std::process::id(),
+        "devices": { "window": false, "gamepads": false, "audioOutput": false }
+    });
+    if authed {
+        obj["nonce"] = Value::String(state.nonce.clone());
+    }
+    Json(obj)
+}
+
+async fn get_state(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.summary()).expect("summary serializes"))
+}
+
+async fn get_frame(State(state): State<AppState>) -> Json<u64> {
+    let w = state.world.lock().await;
+    Json(w.clock.tick)
+}
+
+async fn get_digest(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.digest()).expect("digest serializes"))
+}
+
+#[derive(Deserialize)]
+struct EntitiesQuery {
+    tag: Option<String>,
+    component: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<usize>,
+}
+
+async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQuery>) -> Response {
+    let w = state.world.lock().await;
+    let filtered: Vec<_> = w
+        .entities
+        .values()
+        .filter(|e| q.tag.as_ref().is_none_or(|t| e.tags.contains(t)))
+        .filter(|e| {
+            q.component
+                .as_ref()
+                .is_none_or(|c| e.components.contains_key(c))
+        })
+        .collect();
+    let total = filtered.len();
+    let start = q.cursor.unwrap_or(0).min(total);
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let end = (start + limit).min(total);
+    let page: Vec<_> = filtered[start..end].to_vec();
+
+    let mut resp = Json(page).into_response();
+    if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert("x-zulvox-total", v);
+    }
+    if end < total
+        && let Ok(v) = HeaderValue::from_str(&end.to_string())
+    {
+        resp.headers_mut().insert("x-zulvox-next-cursor", v);
+    }
+    resp
+}
+
+async fn get_entity(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let w = state.world.lock().await;
+    match w.entities.get(&id) {
+        Some(ent) => Json(ent).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("entity '{id}' not found"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct TeleportRequest {
+    position: [f32; 3],
+    rotation: Option<[f32; 4]>,
+}
+
+async fn post_teleport(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TeleportRequest>,
+) -> Response {
+    let mut w = state.world.lock().await;
+    match w.teleport(&id, req.position, req.rotation) {
+        Ok(()) => {
+            Json(json!({ "ok": true, "id": id, "position": w.entities[&id].transform.position }))
+                .into_response()
+        }
+        Err(e) => json_error(StatusCode::NOT_FOUND, "not_found", e.to_string()),
+    }
+}
+
+async fn get_contacts(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.physics.active_contacts()).expect("contacts serialize"))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    after_seq: Option<u64>,
+    name: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Json<Value> {
+    let w = state.world.lock().await;
+    let evs = w.events_since(
+        q.after_seq.unwrap_or(0),
+        q.name.as_deref(),
+        q.limit.unwrap_or(100).clamp(1, 512),
+    );
+    Json(json!({
+        "latestSeq": w.latest_event_seq(),
+        "events": evs,
+    }))
+}
+
+async fn get_input(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(&w.input).expect("input serializes"))
+}
+
+async fn post_input(State(state): State<AppState>, Json(cmd): Json<InputCommand>) -> Json<Value> {
+    let mut w = state.world.lock().await;
+    w.apply_input(cmd);
+    Json(json!({ "ok": true, "tick": w.clock.tick }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepRequest {
+    ticks: u64,
+    #[serde(default)]
+    inputs: Vec<InputCommand>,
+    #[serde(default)]
+    return_entities: bool,
+}
+
+async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) -> Json<Value> {
+    let ticks = req.ticks.min(10_000);
+    let mut w = state.world.lock().await;
+    let before_seq = w.latest_event_seq();
+    for cmd in req.inputs {
+        w.apply_input(cmd);
+    }
+    w.clock.paused = true;
+    w.step_n(ticks);
+    let new_events = w.events_since(before_seq, None, 256);
+    let digest = w.digest();
+    let mut out = json!({
+        "frame": w.clock.tick,
+        "simTime": w.clock.sim_time,
+        "goalsReached": w.goals_reached.iter().cloned().collect::<Vec<_>>(),
+        "digest": digest,
+        "events": new_events,
+    });
+    if req.return_entities {
+        let ents: Vec<_> = w
+            .entities
+            .values()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "position": e.transform.position,
+                    "rotation": e.transform.rotation,
+                    "velocity": e.linear_velocity,
+                    "grounded": e.grounded,
+                })
+            })
+            .collect();
+        out["entities"] = Value::Array(ents);
+    }
+    let _ = state.events_tx.send(
+        json!({ "type": "step", "frame": w.clock.tick, "events": out["events"] }).to_string(),
+    );
+    Json(out)
+}
+
+#[derive(Deserialize)]
+struct TimeRequest {
+    paused: Option<bool>,
+    scale: Option<f32>,
+}
+
+async fn post_time(State(state): State<AppState>, Json(req): Json<TimeRequest>) -> Response {
+    let mut w = state.world.lock().await;
+    if let Some(p) = req.paused {
+        w.clock.paused = p;
+    }
+    if let Some(s) = req.scale {
+        if !s.is_finite() || s < 0.0 || s > 16.0 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "time scale must be finite and in 0..=16",
+            );
+        }
+        w.clock.time_scale = s;
+    }
+    Json(serde_json::to_value(&w.clock).expect("clock serializes")).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RaycastRequest {
+    Batch { rays: Vec<SingleRay> },
+    Single(SingleRay),
+}
+
+#[derive(Deserialize)]
+struct SingleRay {
+    from: [f32; 3],
+    dir: [f32; 3],
+    #[serde(default = "default_ray_max")]
+    max: f32,
+    exclude: Option<String>,
+}
+
+fn default_ray_max() -> f32 {
+    100.0
+}
+
+async fn post_raycast(
+    State(state): State<AppState>,
+    Json(req): Json<RaycastRequest>,
+) -> Json<Value> {
+    let w = state.world.lock().await;
+    match req {
+        RaycastRequest::Single(r) => {
+            let hit = w.raycast(r.from, r.dir, r.max, r.exclude.as_deref());
+            Json(serde_json::to_value(hit).expect("raycast hit serializes"))
+        }
+        RaycastRequest::Batch { rays } => {
+            let hits: Vec<_> = rays
+                .into_iter()
+                .map(|r| w.raycast(r.from, r.dir, r.max, r.exclude.as_deref()))
+                .collect();
+            Json(json!({ "hits": hits }))
+        }
+    }
+}
+
+async fn get_snapshot(State(state): State<AppState>) -> Response {
+    let w = state.world.lock().await;
+    match w.snapshot() {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
+async fn post_snapshot(State(state): State<AppState>, Json(snap): Json<WorldSnapshot>) -> Response {
+    let mut w = state.world.lock().await;
+    match w.restore(&snap) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "frame": w.clock.tick,
+            "digest": w.digest(),
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+    }
+}
+
+async fn post_live_patch(State(state): State<AppState>, Json(ops): Json<Value>) -> Response {
+    let mut w = state.world.lock().await;
+    match w.apply_live_patch(&ops) {
+        Ok((inverse, validation)) => Json(json!({
+            "ok": true,
+            "inversePatch": inverse,
+            "validation": validation,
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+    }
+}
+
+async fn get_schema_list() -> Json<Value> {
+    Json(json!({ "schemas": ["manifest", "scene"] }))
+}
+
+async fn get_schema_by_name(Path(name): Path<String>) -> Response {
+    match name.as_str() {
+        "manifest" => {
+            let s = schemars::schema_for!(zulvox_contract::ProjectManifest);
+            Json(s).into_response()
+        }
+        "scene" => {
+            let s = schemars::schema_for!(SceneDocument);
+            Json(s).into_response()
+        }
+        _ => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown schema '{name}'"),
+        ),
+    }
+}
+
+async fn post_shutdown(State(state): State<AppState>) -> Json<Value> {
+    let _ = state.shutdown_tx.send(true);
+    Json(json!({ "ok": true }))
+}
+
+async fn get_ws_stream(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let hello = {
+        let w = state.world.lock().await;
+        json!({
+            "type": "hello",
+            "apiVersion": QUERY_API_VERSION,
+            "sessionId": state.session_id,
+            "frame": w.clock.tick,
+            "stamp": w.stamp(),
+        })
+    };
+    if socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut rx = state.events_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_rx_clone();
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(txt) => {
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                if incoming.is_none() || matches!(incoming, Some(Ok(Message::Close(_))) | Some(Err(_))) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl AppState {
+    fn shutdown_rx_clone(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+}

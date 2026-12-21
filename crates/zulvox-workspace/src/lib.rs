@@ -1,0 +1,661 @@
+//! Revisioned project workspace store (`.zulvox/`) for Zulvox.
+//!
+//! Provides content-addressed revision snapshots, atomic RFC 6902 scene edits,
+//! append-only JSONL activity journal, one-click `revert` (as a new revision),
+//! and persistent cross-session agent `notes`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use zulvox_contract::{
+    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, apply_scene_patch,
+    generate_template, parse_manifest_json, parse_scene_json,
+};
+use zulvox_critic::{ValidationReport, validate_scene};
+
+const META_DIR: &str = ".zulvox";
+const HEAD_FILE: &str = "head.json";
+const JOURNAL_FILE: &str = "journal.jsonl";
+const NOTES_FILE: &str = "notes.jsonl";
+const REVISIONS_DIR: &str = "revisions";
+
+#[derive(Debug, Error)]
+pub enum WorkspaceError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("patch error: {0}")]
+    Patch(#[from] zulvox_contract::PatchError),
+    #[error("project manifest not found at {0}")]
+    ManifestMissing(String),
+    #[error("scene not found: {0}")]
+    SceneMissing(String),
+    #[error("entity not found: {0}")]
+    EntityMissing(String),
+    #[error("entity already exists: {0}")]
+    EntityExists(String),
+    #[error("revision not found: {0}")]
+    RevisionMissing(String),
+    #[error("revision cannot be reverted: {0}")]
+    CannotRevert(String),
+    #[error("invalid path (must stay inside project): {0}")]
+    InvalidPath(String),
+    #[error("unknown template: {0}")]
+    UnknownTemplate(String),
+    #[error("scene patch failed validation")]
+    ValidationRefused(ValidationReport),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+    pub active_scene: String,
+    pub next_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionRecord {
+    pub revision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_revision: Option<String>,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub timestamp_unix_s: u64,
+    pub changed_files: Vec<String>,
+    /// Map of relative scene path -> inverse RFC 6902 patch restoring pre-revision contents.
+    #[serde(default)]
+    pub inverse_patches: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalEntry {
+    pub seq: u64,
+    pub revision_id: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_revision: Option<String>,
+    pub timestamp_unix_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteEntry {
+    pub seq: u64,
+    pub actor: String,
+    pub note: String,
+    pub timestamp_unix_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditOutcome {
+    pub revision_id: String,
+    pub scene_path: String,
+    pub inverse_patch: serde_json::Value,
+    pub validation: ValidationReport,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    root: PathBuf,
+    manifest: ProjectManifest,
+    head: HeadState,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize_rel_path(rel: &str) -> Result<String, WorkspaceError> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(WorkspaceError::InvalidPath(rel.to_string()));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(WorkspaceError::InvalidPath(rel.to_string()));
+    }
+    let clean = rel.replace('\\', "/");
+    if clean.split('/').any(|s| s == "..") {
+        return Err(WorkspaceError::InvalidPath(rel.to_string()));
+    }
+    Ok(clean)
+}
+
+fn write_atomic(target: &Path, contents: &[u8]) -> Result<(), WorkspaceError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, contents)?;
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+fn compute_rev_id(parent: Option<&str>, summary: &str, payload: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(parent.unwrap_or("root").as_bytes());
+    h.update(b":");
+    h.update(summary.as_bytes());
+    h.update(b":");
+    h.update(payload.as_bytes());
+    h.update(unix_now().to_le_bytes());
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    let hex_str = hex::encode(h.finalize());
+    format!("rev_{}", &hex_str[..12])
+}
+
+impl Workspace {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn manifest(&self) -> &ProjectManifest {
+        &self.manifest
+    }
+
+    pub fn active_scene_path(&self) -> &str {
+        &self.head.active_scene
+    }
+
+    pub fn head_revision(&self) -> Option<&str> {
+        self.head.revision_id.as_deref()
+    }
+
+    fn meta_dir(&self) -> PathBuf {
+        self.root.join(META_DIR)
+    }
+
+    pub fn create(
+        dir: impl AsRef<Path>,
+        template_name: &str,
+        name: Option<&str>,
+    ) -> Result<Self, WorkspaceError> {
+        let tpl = ProjectTemplate::parse(template_name)
+            .ok_or_else(|| WorkspaceError::UnknownTemplate(template_name.to_string()))?;
+        let dir = dir.as_ref().to_path_buf();
+        let display_name = name
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                dir.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "Zulvox Game".to_string());
+
+        let generated = generate_template(tpl, &display_name);
+        let scene_full = dir.join(&generated.scene_path);
+        let scene_json = generated.scene.to_canonical_json()?;
+        let manifest_json = serde_json::to_string_pretty(&generated.manifest)?;
+
+        write_atomic(&scene_full, format!("{scene_json}\n").as_bytes())?;
+        write_atomic(
+            &dir.join("zulvox.project.json"),
+            format!("{manifest_json}\n").as_bytes(),
+        )?;
+
+        let mut ws = Self {
+            root: dir,
+            manifest: generated.manifest,
+            head: HeadState {
+                revision_id: None,
+                active_scene: generated.scene_path.clone(),
+                next_seq: 1,
+            },
+        };
+        ws.ensure_meta_dirs()?;
+        ws.commit_revision(
+            "system",
+            "project.create",
+            format!("Created project from template '{template_name}'"),
+            vec!["zulvox.project.json".to_string(), generated.scene_path],
+            BTreeMap::new(),
+            None,
+        )?;
+        Ok(ws)
+    }
+
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, WorkspaceError> {
+        let dir = dir.as_ref().to_path_buf();
+        let manifest_path = dir.join("zulvox.project.json");
+        if !manifest_path.is_file() {
+            return Err(WorkspaceError::ManifestMissing(
+                manifest_path.display().to_string(),
+            ));
+        }
+        let raw = fs::read_to_string(&manifest_path)?;
+        let manifest = parse_manifest_json(&raw)?;
+        let head_path = dir.join(META_DIR).join(HEAD_FILE);
+        let head = if head_path.is_file() {
+            serde_json::from_str(&fs::read_to_string(&head_path)?)?
+        } else {
+            HeadState {
+                revision_id: None,
+                active_scene: manifest.startup_scene.clone(),
+                next_seq: 1,
+            }
+        };
+        let ws = Self {
+            root: dir,
+            manifest,
+            head,
+        };
+        ws.ensure_meta_dirs()?;
+        Ok(ws)
+    }
+
+    fn ensure_meta_dirs(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.meta_dir().join(REVISIONS_DIR))?;
+        Ok(())
+    }
+
+    fn save_head(&self) -> Result<(), WorkspaceError> {
+        let bytes = serde_json::to_vec_pretty(&self.head)?;
+        write_atomic(&self.meta_dir().join(HEAD_FILE), &bytes)
+    }
+
+    /// Lists all `*.scene.json` files inside the project (POSIX relative paths, sorted).
+    pub fn list_scenes(&self) -> Result<Vec<String>, WorkspaceError> {
+        let mut out = Vec::new();
+        self.walk_scenes(&self.root, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn walk_scenes(&self, dir: &Path, out: &mut Vec<String>) -> Result<(), WorkspaceError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == META_DIR || name == ".git" || name == "target" {
+                continue;
+            }
+            if path.is_dir() {
+                self.walk_scenes(&path, out)?;
+            } else if let Some(fname) = name.to_str()
+                && fname.ends_with(".scene.json")
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_active_scene(&mut self, scene_rel: &str) -> Result<SceneDocument, WorkspaceError> {
+        let clean = normalize_rel_path(scene_rel)?;
+        let doc = self.read_scene(Some(&clean))?;
+        self.head.active_scene = clean;
+        self.save_head()?;
+        Ok(doc)
+    }
+
+    pub fn read_scene(&self, scene_rel: Option<&str>) -> Result<SceneDocument, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let full = self.root.join(&rel);
+        if !full.is_file() {
+            return Err(WorkspaceError::SceneMissing(rel));
+        }
+        let raw = fs::read_to_string(&full)?;
+        Ok(parse_scene_json(&raw)?)
+    }
+
+    /// Reads an immutable copy of the active scene from the latest committed revision snapshot
+    /// if present (otherwise from disk). Used to isolate headless workers from half-written edits.
+    pub fn snapshot_scene_path(&self, scene_rel: Option<&str>) -> Result<PathBuf, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        if let Some(ref rev_id) = self.head.revision_id {
+            let snap = self
+                .meta_dir()
+                .join(REVISIONS_DIR)
+                .join(rev_id)
+                .join("files")
+                .join(&rel);
+            if snap.is_file() {
+                return Ok(snap);
+            }
+        }
+        let full = self.root.join(&rel);
+        if full.is_file() {
+            Ok(full)
+        } else {
+            Err(WorkspaceError::SceneMissing(rel))
+        }
+    }
+
+    pub fn apply_scene_patch(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        patch_ops: &serde_json::Value,
+        summary: &str,
+        allow_validation_errors: bool,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let original = self.read_scene(Some(&rel))?;
+        let outcome = apply_scene_patch(&original, patch_ops)?;
+        let report = validate_scene(&outcome.scene, Some(&self.root), Some(&self.manifest));
+        if !report.ok && !allow_validation_errors {
+            return Err(WorkspaceError::ValidationRefused(report));
+        }
+
+        let canonical = outcome.scene.to_canonical_json()?;
+        write_atomic(&self.root.join(&rel), format!("{canonical}\n").as_bytes())?;
+
+        let mut inv = BTreeMap::new();
+        inv.insert(rel.clone(), outcome.inverse_patch.clone());
+
+        let revision_id = self.commit_revision(
+            actor,
+            "scene.patch",
+            summary.to_string(),
+            vec![rel.clone()],
+            inv,
+            None,
+        )?;
+
+        Ok(EditOutcome {
+            revision_id,
+            scene_path: rel,
+            inverse_patch: outcome.inverse_patch,
+            validation: report,
+        })
+    }
+
+    pub fn entity_add(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        entity: EntityDoc,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        if doc.entity(&entity.id).is_some() {
+            return Err(WorkspaceError::EntityExists(entity.id));
+        }
+        let eid = entity.id.clone();
+        let ops = serde_json::json!([
+            { "op": "add", "path": "/entities/-", "value": entity }
+        ]);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Added entity '{eid}'"));
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    pub fn entity_delete(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        id: &str,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        let idx = doc
+            .entities
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| WorkspaceError::EntityMissing(id.to_string()))?;
+        let ops = serde_json::json!([
+            { "op": "remove", "path": format!("/entities/{idx}") }
+        ]);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Deleted entity '{id}'"));
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    pub fn entity_set_component(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        id: &str,
+        component_name: &str,
+        value: serde_json::Value,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        // Validate component schema immediately before building patch.
+        let parsed = Component::from_key_value(component_name, value).map_err(|e| {
+            WorkspaceError::InvalidPath(format!("component '{component_name}': {e}"))
+        })?;
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        let idx = doc
+            .entities
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| WorkspaceError::EntityMissing(id.to_string()))?;
+        let ops = serde_json::json!([
+            {
+                "op": "add",
+                "path": format!("/entities/{idx}/components/{component_name}"),
+                "value": parsed.inner_value()
+            }
+        ]);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Set component '{component_name}' on '{id}'"));
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    pub fn entity_reparent(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        id: &str,
+        parent: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        let idx = doc
+            .entities
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| WorkspaceError::EntityMissing(id.to_string()))?;
+        let ops = if let Some(p) = parent {
+            serde_json::json!([
+                { "op": "add", "path": format!("/entities/{idx}/parent"), "value": p }
+            ])
+        } else {
+            serde_json::json!([
+                { "op": "add", "path": format!("/entities/{idx}/parent"), "value": serde_json::Value::Null }
+            ])
+        };
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Reparented entity '{id}'"));
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    /// Reverts a previous revision by applying its stored inverse patches as a NEW revert revision.
+    pub fn revert(
+        &mut self,
+        actor: &str,
+        target_revision_id: &str,
+    ) -> Result<String, WorkspaceError> {
+        let rec_path = self
+            .meta_dir()
+            .join(REVISIONS_DIR)
+            .join(target_revision_id)
+            .join("revision.json");
+        if !rec_path.is_file() {
+            return Err(WorkspaceError::RevisionMissing(
+                target_revision_id.to_string(),
+            ));
+        }
+        let rec: RevisionRecord = serde_json::from_str(&fs::read_to_string(&rec_path)?)?;
+        if rec.inverse_patches.is_empty() {
+            return Err(WorkspaceError::CannotRevert(format!(
+                "revision '{target_revision_id}' has no inverse patches"
+            )));
+        }
+
+        let mut changed = Vec::new();
+        let mut new_inverses = BTreeMap::new();
+        for (rel, inv_ops) in &rec.inverse_patches {
+            let current = self.read_scene(Some(rel))?;
+            let reverted = apply_scene_patch(&current, inv_ops)?;
+            let canonical = reverted.scene.to_canonical_json()?;
+            write_atomic(&self.root.join(rel), format!("{canonical}\n").as_bytes())?;
+            new_inverses.insert(rel.clone(), reverted.inverse_patch);
+            changed.push(rel.clone());
+        }
+
+        self.commit_revision(
+            actor,
+            "revert",
+            format!("Reverted {target_revision_id} ({})", rec.summary),
+            changed,
+            new_inverses,
+            Some(target_revision_id.to_string()),
+        )
+    }
+
+    fn commit_revision(
+        &mut self,
+        actor: &str,
+        action: &str,
+        summary: String,
+        changed_files: Vec<String>,
+        inverse_patches: BTreeMap<String, serde_json::Value>,
+        reverted_revision: Option<String>,
+    ) -> Result<String, WorkspaceError> {
+        let payload = changed_files.join(",");
+        let revision_id = compute_rev_id(self.head.revision_id.as_deref(), &summary, &payload);
+        let rev_dir = self.meta_dir().join(REVISIONS_DIR).join(&revision_id);
+        let files_dir = rev_dir.join("files");
+        fs::create_dir_all(&files_dir)?;
+
+        // Snapshot every changed file into the immutable revision folder.
+        for rel in &changed_files {
+            let src = self.root.join(rel);
+            if src.is_file() {
+                let dst = files_dir.join(rel);
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(&src, &dst)?;
+            }
+        }
+
+        let now = unix_now();
+        let rec = RevisionRecord {
+            revision_id: revision_id.clone(),
+            parent_revision: self.head.revision_id.clone(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            summary: summary.clone(),
+            timestamp_unix_s: now,
+            changed_files: changed_files.clone(),
+            inverse_patches,
+            reverted_revision: reverted_revision.clone(),
+        };
+        write_atomic(
+            &rev_dir.join("revision.json"),
+            &serde_json::to_vec_pretty(&rec)?,
+        )?;
+
+        let seq = self.head.next_seq;
+        self.head.next_seq += 1;
+        self.head.revision_id = Some(revision_id.clone());
+        self.save_head()?;
+
+        let entry = JournalEntry {
+            seq,
+            revision_id: revision_id.clone(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            summary,
+            changed_files,
+            reverted_revision,
+            timestamp_unix_s: now,
+        };
+        let mut jf = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.meta_dir().join(JOURNAL_FILE))?;
+        writeln!(jf, "{}", serde_json::to_string(&entry)?)?;
+
+        Ok(revision_id)
+    }
+
+    pub fn activity(
+        &self,
+        limit: usize,
+        actor_filter: Option<&str>,
+    ) -> Result<Vec<JournalEntry>, WorkspaceError> {
+        let path = self.meta_dir().join(JOURNAL_FILE);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let mut entries: Vec<JournalEntry> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<JournalEntry>(l).ok())
+            .filter(|e| actor_filter.is_none_or(|a| e.actor == a))
+            .collect();
+        entries.reverse();
+        entries.truncate(limit);
+        Ok(entries)
+    }
+
+    pub fn append_note(&mut self, actor: &str, note: &str) -> Result<NoteEntry, WorkspaceError> {
+        let existing = self.read_notes(usize::MAX)?;
+        let seq = existing.last().map(|n| n.seq + 1).unwrap_or(1);
+        let entry = NoteEntry {
+            seq,
+            actor: actor.to_string(),
+            note: note.to_string(),
+            timestamp_unix_s: unix_now(),
+        };
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.meta_dir().join(NOTES_FILE))?;
+        writeln!(f, "{}", serde_json::to_string(&entry)?)?;
+        Ok(entry)
+    }
+
+    pub fn read_notes(&self, limit: usize) -> Result<Vec<NoteEntry>, WorkspaceError> {
+        let path = self.meta_dir().join(NOTES_FILE);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)?;
+        let mut notes: Vec<NoteEntry> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<NoteEntry>(l).ok())
+            .collect();
+        if notes.len() > limit {
+            notes = notes.split_off(notes.len() - limit);
+        }
+        Ok(notes)
+    }
+}

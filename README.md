@@ -9,14 +9,19 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (M0 CLI)
+## Quick Start (M0–M1 CLI & MCP)
 
 ```powershell
 cargo test --workspace
 cargo run -p zulvox-runtime -- project init .\my-game-3d --template 3d-starter
 cargo run -p zulvox-runtime -- validate .\my-game-3d --json
+cargo run -p zulvox-runtime -- run .\benchmarks\goal-walk-3d --headless --self-test reach-goal
+cargo run -p zulvox-runtime -- run .\benchmarks\physics-drop-3d --headless --frames 180 --save-replay .\run.zreplay.json
+cargo run -p zulvox-runtime -- replay verify .\benchmarks\physics-drop-3d .\run.zreplay.json
 cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
 ```
+
+To drive Zulvox from an MCP client over `stdio`, build the workspace (`cargo build --workspace`) and register `target/debug/zulvox-mcp.exe` (keep `target/debug/zulvox.exe` alongside it so ephemeral headless workers resolve automatically). All logs go to `stderr`.
 
 ## Documentation
 

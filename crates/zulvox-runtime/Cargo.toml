@@ -12,9 +12,14 @@ path = "src/main.rs"
 [dependencies]
 zulvox-contract.workspace = true
 zulvox-critic.workspace = true
+zulvox-sim.workspace = true
+zulvox-query.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+tokio.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+uuid.workspace = true

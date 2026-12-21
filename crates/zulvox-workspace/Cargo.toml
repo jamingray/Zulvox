@@ -1,0 +1,16 @@
+[package]
+name = "zulvox-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Revisioned project store, atomic edits, JSONL activity journal, revert, and notes."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-critic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Goal Walk 2D Main",
+    "space": "2d",
+    "bounds": { "min": [-50.0, -20.0, -10.0], "max": [50.0, 50.0, 10.0] },
+    "strings": { "goal.finish": "Reach the Flag" }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "main_camera",
+      "name": "Main Camera",
+      "transform": { "position": [0.0, 2.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": { "camera": { "kind": "ortho-2d", "projection": "orthographic", "orthoSize": 12.0, "pixelsPerUnit": 16.0, "pixelSnap": true, "primary": true, "target": "player", "near": 0.1, "far": 100.0 } }
+    },
+    {
+      "id": "floor",
+      "name": "Floor",
+      "tags": ["ground"],
+      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#2b3a4a", "size": [40.0, 1.0] },
+        "rigidbody": { "kind": "static", "friction": 0.8 },
+        "collider": { "shape": "rect2d", "size": [40.0, 1.0, 1.0], "isTrigger": false }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Player",
+      "tags": ["player"],
+      "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "spawn": { "for": "player" },
+        "sprite": { "color": "#4cc9f0", "size": [0.8, 1.6] },
+        "collider": { "shape": "capsule2d", "radius": 0.4, "height": 1.6 },
+        "controller": { "kind": "character2d", "speed": 6.0, "jump": 9.0, "stepHeight": 0.25, "slopeLimitDeg": 45.0 }
+      }
+    },
+    {
+      "id": "goal_finish",
+      "name": "Finish Flag",
+      "tags": ["goal"],
+      "transform": { "position": [5.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "components": {
+        "sprite": { "color": "#52b788", "size": [1.5, 2.0] },
+        "collider": { "shape": "rect2d", "size": [1.5, 2.0, 1.0], "isTrigger": true },
+        "trigger": { "event": "goal-entered", "once": true },
+        "goal": { "id": "finish", "labelKey": "goal.finish", "order": 1 }
+      }
+    }
+  ]
+}

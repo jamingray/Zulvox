@@ -1,0 +1,357 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use rmcp::model::{JsonObject, Tool};
+use serde_json::{Value, json};
+
+pub const TOOLSET_REPLAY: &str = "replay";
+
+fn obj_schema(val: Value) -> Arc<JsonObject> {
+    match val {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+fn tool(name: &'static str, desc: &'static str, schema: Value) -> Tool {
+    Tool::new(name, desc, obj_schema(schema))
+}
+
+/// Returns the toolset name owning `tool_name`, or `None` if it belongs to the default lean set.
+pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "replay.verify" => Some(TOOLSET_REPLAY),
+        _ => None,
+    }
+}
+
+/// Builds the active MCP tool list: 28 default core tools plus any enabled optional toolsets.
+pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
+    let mut tools = vec![
+        // Project & Scene (6)
+        tool(
+            "project.create",
+            "Create a new Zulvox project from a starter template (3d-starter, 2d-starter, 3d-empty, 2d-empty) and open it.",
+            json!({
+                "type": "object",
+                "required": ["dir", "template"],
+                "properties": {
+                    "dir": { "type": "string", "description": "Destination project directory." },
+                    "template": { "type": "string", "enum": ["3d-starter", "2d-starter", "3d-empty", "2d-empty"] },
+                    "name": { "type": "string", "description": "Optional display name." }
+                }
+            }),
+        ),
+        tool(
+            "project.open",
+            "Open an existing Zulvox project directory as the active session workspace.",
+            json!({
+                "type": "object",
+                "required": ["dir"],
+                "properties": {
+                    "dir": { "type": "string", "description": "Path to project folder containing zulvox.project.json." }
+                }
+            }),
+        ),
+        tool(
+            "scene.list",
+            "List all *.scene.json files in the open project and identify the active scene.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "scene.open",
+            "Switch the active scene for editing and headless play.",
+            json!({
+                "type": "object",
+                "required": ["scene"],
+                "properties": { "scene": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "scene.read",
+            "Read the canonical JSON of the active (or specified) scene.",
+            json!({
+                "type": "object",
+                "properties": { "scene": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "scene.patch",
+            "Apply an atomic RFC 6902 JSON Patch to a scene, validate via critic, commit a revision, and return its inverse patch.",
+            json!({
+                "type": "object",
+                "required": ["ops", "summary"],
+                "properties": {
+                    "ops": { "type": "array", "description": "RFC 6902 JSON Patch operations." },
+                    "summary": { "type": "string", "description": "Human-readable change summary." },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ),
+        // Entities (4)
+        tool(
+            "entity.add",
+            "Add a new entity to the scene as one validated, revertible revision.",
+            json!({
+                "type": "object",
+                "required": ["entity"],
+                "properties": {
+                    "entity": { "type": "object", "description": "EntityDoc JSON (id, name, transform, components, tags)." },
+                    "summary": { "type": "string" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "entity.delete",
+            "Remove an entity by stable string ID as one validated, revertible revision.",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "entity.set_component",
+            "Set or replace a typed component on an entity by ID.",
+            json!({
+                "type": "object",
+                "required": ["id", "component", "value"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "component": { "type": "string" },
+                    "value": { "type": "object" },
+                    "summary": { "type": "string" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "entity.reparent",
+            "Reparent an entity (set parent to null for root).",
+            json!({
+                "type": "object",
+                "required": ["id", "parent"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "parent": { "type": ["string", "null"] },
+                    "summary": { "type": "string" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ),
+        // Validation & Revision History (6)
+        tool(
+            "critic.check",
+            "Run deterministic static contract validation rules against the active (or specified) scene.",
+            json!({
+                "type": "object",
+                "properties": { "scene": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "critic.selftest",
+            "Run a deterministic headless self-test scenario (`smoke`, name in selftest/, or path) and return pass/fail + digest.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scenario": { "type": "string", "default": "smoke" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ),
+        tool(
+            "activity",
+            "Read the project's append-only revision journal (newest first).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "default": 20 },
+                    "actor": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "revert",
+            "Revert a prior revision cleanly by applying its inverse patch as a new revert revision.",
+            json!({
+                "type": "object",
+                "required": ["revisionId"],
+                "properties": { "revisionId": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "notes.read",
+            "Read persistent cross-session notes recorded for this project.",
+            json!({
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "default": 50 } }
+            }),
+        ),
+        tool(
+            "notes.append",
+            "Append a persistent note about this project for future agent sessions.",
+            json!({
+                "type": "object",
+                "required": ["note"],
+                "properties": { "note": { "type": "string" } }
+            }),
+        ),
+        // Headless Play & Testing (8)
+        tool(
+            "play.start",
+            "Spawn an isolated ephemeral headless engine worker on the latest committed scene revision.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string" },
+                    "seed": { "type": "integer", "default": 0 }
+                }
+            }),
+        ),
+        tool(
+            "play.stop",
+            "Gracefully stop a running headless worker session.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "play.step",
+            "Inject optional input commands and advance an exact number of deterministic fixed ticks.",
+            json!({
+                "type": "object",
+                "required": ["ticks"],
+                "properties": {
+                    "ticks": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                    "inputs": { "type": "array", "items": { "type": "object" } },
+                    "returnEntities": { "type": "boolean", "default": false },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "play.input",
+            "Queue an input action or 2D axis hold on a running headless worker.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string" },
+                    "pressed": { "type": "boolean" },
+                    "axis": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "frames": { "type": "integer" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "play.query",
+            "Call a Query API route directly on the running headless worker (e.g. GET /entities, GET /entity/player, POST /raycast, GET /digest).",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "method": { "type": "string", "default": "GET" },
+                    "path": { "type": "string" },
+                    "body": {},
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "play.wait_event",
+            "Advance simulation ticks in small chunks until a named event arrives or maxTicks is reached.",
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "maxTicks": { "type": "integer", "default": 600 },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "play.snapshot",
+            "Capture a complete deterministic WorldSnapshot JSON from the running worker.",
+            json!({
+                "type": "object",
+                "properties": { "sessionId": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "play.restore",
+            "Restore a previously captured WorldSnapshot into the running worker.",
+            json!({
+                "type": "object",
+                "required": ["snapshot"],
+                "properties": {
+                    "snapshot": { "type": "object" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
+        ),
+        // Toolset Discovery & Self-Docs (4)
+        tool(
+            "tools.enable",
+            "Enable one or more optional domain toolsets for this session (available in M1: `replay`).",
+            json!({
+                "type": "object",
+                "required": ["toolsets"],
+                "properties": {
+                    "toolsets": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        tool(
+            "explain.search",
+            "Search Zulvox components, validation rule codes, and built-in assets.",
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": { "query": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "explain.component",
+            "Inspect fields, defaults, allowed values, and JSON example for a scene component.",
+            json!({
+                "type": "object",
+                "required": ["component"],
+                "properties": { "component": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "explain.rule",
+            "Explain a validation rule code's severity, meaning, and remediation.",
+            json!({
+                "type": "object",
+                "required": ["code"],
+                "properties": { "code": { "type": "string" } }
+            }),
+        ),
+    ];
+
+    if enabled_toolsets.contains(TOOLSET_REPLAY) {
+        tools.push(tool(
+            "replay.verify",
+            "Verify a `.zreplay.json` input & digest recording against the active (or specified) scene.",
+            json!({
+                "type": "object",
+                "required": ["replayPath"],
+                "properties": {
+                    "replayPath": { "type": "string" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    tools
+}
