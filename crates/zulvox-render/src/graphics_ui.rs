@@ -99,11 +99,17 @@ fn upscaler_label(u: UpscalerMode, caps: &GraphicsCapabilities) -> String {
         UpscalerMode::Off => "Off".to_string(),
         UpscalerMode::Tsr => "TSR".to_string(),
         UpscalerMode::Dlss => {
-            if caps.streamline_bridge_compiled
+            if caps.active_upscaler.starts_with("NVIDIA DLSS-RR") {
+                "DLSS-RR (Active)".to_string()
+            } else if caps.active_upscaler.starts_with("NVIDIA DLSS SR")
+                && !caps.active_upscaler.contains("standby")
+            {
+                "DLSS SR (Active)".to_string()
+            } else if caps.streamline_bridge_compiled
                 && caps.streamline_interposer
                 && caps.dlss_sr_available
             {
-                "DLSS (SDK Ready; TSR)".to_string()
+                "DLSS (SDK Ready)".to_string()
             } else if caps.streamline_interposer && caps.dlss_sr_available {
                 "DLSS -> TSR (Stub Build)".to_string()
             } else {
@@ -225,8 +231,12 @@ fn row_label_and_value(
         12 => {
             let fg_avail = caps.streamline_interposer && caps.dlss_fg_available;
             let text = if settings.frame_gen {
-                if caps.streamline_bridge_compiled && fg_avail {
-                    "On (Swapchain hook req.)".to_string()
+                if caps.active_frame_gen.starts_with("NVIDIA DLSS-G 2x") {
+                    "On (DLSS-G 2x)".to_string()
+                } else if caps.active_frame_gen.starts_with("NVIDIA DLSS-G") {
+                    caps.active_frame_gen.clone()
+                } else if caps.streamline_bridge_compiled && fg_avail {
+                    "On (Window proxy req.)".to_string()
                 } else if fg_avail {
                     "On -> N/A (Stub Build)".to_string()
                 } else {

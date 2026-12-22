@@ -1215,6 +1215,10 @@ impl DxrPass {
         self.supported
     }
 
+    pub fn dlss_rr_guides(&self) -> Option<crate::pathtracer::PtDlssRrGuides<'_>> {
+        self.gpu.as_ref()?.pt_svgf.dlss_rr_guides()
+    }
+
     pub fn reset_path_tracing(&mut self) {
         if let Some(ref mut gpu) = self.gpu {
             gpu.acc_frames = 0;
@@ -1247,6 +1251,7 @@ impl DxrPass {
         normal_rough_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         pfx_generation: u64,
+        pack_dlss_rr: bool,
         width: u32,
         height: u32,
     ) {
@@ -1534,6 +1539,7 @@ impl DxrPass {
                 gpu.acc_frames,
                 gpu.frame_index,
                 scene_changed,
+                pack_dlss_rr,
                 w,
                 h,
             );

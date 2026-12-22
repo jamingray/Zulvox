@@ -4,17 +4,19 @@ use zulvox_contract::{
 };
 use zulvox_query::{CameraOverride, RenderFrameRequest};
 use zulvox_render::streamline::{
-    SL_REFLEX_MARKER_PRESENT_END, SL_REFLEX_MARKER_PRESENT_START,
-    SL_REFLEX_MARKER_RENDERSUBMIT_END, SL_REFLEX_MARKER_RENDERSUBMIT_START,
-    SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START, SlAdapterInfo,
-    SlBaseStructure, SlConstants, SlDlssOptimalSettings, SlDlssOptions, SlDlssState,
-    SlDlssdOptimalSettings, SlDlssdOptions, SlDlssgOptions, SlFeatureVersion, SlPclOptions,
-    SlPreferences, SlReflexOptions, SlResource, SlResourceTag, SlStructType, SlVersion,
-    SlViewportHandle, StreamlineBridge,
+    D3d12ResourceBarrier, DxgiSwapChainDesc1, SL_REFLEX_MARKER_PRESENT_END,
+    SL_REFLEX_MARKER_PRESENT_START, SL_REFLEX_MARKER_RENDERSUBMIT_END,
+    SL_REFLEX_MARKER_RENDERSUBMIT_START, SL_REFLEX_MARKER_SIMULATION_END,
+    SL_REFLEX_MARKER_SIMULATION_START, SlAdapterInfo, SlBaseStructure, SlConstants,
+    SlDlssOptimalSettings, SlDlssOptions, SlDlssState, SlDlssdOptimalSettings, SlDlssdOptions,
+    SlDlssgOptions, SlDlssgState, SlFeatureVersion, SlPclOptions, SlPreferences, SlReflexOptions,
+    SlResource, SlResourceTag, SlStructType, SlVersion, SlViewportHandle, StreamlineBridge,
 };
 use zulvox_render::window::apply_custom_ui_graphics_action;
 use zulvox_render::{GraphicsOverlayState, OverlayOutcome, SharedWgpuRenderer, WgpuRenderer};
 use zulvox_sim::{GraphicsCommand, World};
+
+static LIVE_SL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn pixel_luma(px: [u8; 4]) -> f32 {
     0.2126 * (px[0] as f32) + 0.7152 * (px[1] as f32) + 0.0722 * (px[2] as f32)
@@ -336,8 +338,12 @@ fn streamline_abi_and_graceful_absence_never_panic() {
         assert_eq!(std::mem::size_of::<SlReflexOptions>(), 48);
         assert_eq!(std::mem::size_of::<SlPclOptions>(), 40);
         assert_eq!(std::mem::size_of::<SlDlssgOptions>(), 120);
+        assert_eq!(std::mem::size_of::<SlDlssgState>(), 88);
+        assert_eq!(std::mem::size_of::<D3d12ResourceBarrier>(), 32);
+        assert_eq!(std::mem::size_of::<DxgiSwapChainDesc1>(), 48);
     }
 
+    let _sl_guard = LIVE_SL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
     let st = renderer.streamline_status().clone();
     println!("STREAMLINE_STATUS={st:?}");
@@ -373,6 +379,7 @@ fn streamline_abi_and_graceful_absence_never_panic() {
 
 #[test]
 fn streamline_live_sdk_when_present_initializes_and_queries_features() {
+    let _sl_guard = LIVE_SL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
     let st = renderer.streamline_status().clone();
     let caps = renderer.graphics_capabilities();
@@ -558,4 +565,201 @@ fn custom_ui_graphics_commands_and_overlay_modes_work() {
         .expect("shared accumulated png");
     assert_eq!((frame.width, frame.height), (160, 90));
     assert!(!frame.png_bytes.is_empty());
+}
+
+#[test]
+fn svgf_mirror_reflection_denoises_non_emissive_and_keeps_neon_sharp() {
+    let scene_json = serde_json::json!({
+        "schemaVersion": 1,
+        "meta": {
+            "name": "MirrorDenoiseTest",
+            "space": "3d",
+            "environment": {
+                "skyColor": "#04060d",
+                "ambientColor": "#101624",
+                "ambientIntensity": 0.16,
+                "shadows": { "enabled": false },
+                "dxr": {
+                    "enabled": true,
+                    "mode": "path_tracing",
+                    "shadows": true,
+                    "reflections": true,
+                    "gi": true,
+                    "pathTraceBounces": 3,
+                    "pathTraceSpp": 2,
+                    "svgfEnabled": true,
+                    "svgfPasses": 4,
+                    "misEmissiveSampling": true,
+                    "maxDistance": 60.0,
+                    "denoise": true
+                },
+                "postFx": {
+                    "enabled": true,
+                    "exposure": 1.1,
+                    "vignette": 0.0,
+                    "bloom": { "enabled": false },
+                    "ssao": { "enabled": false },
+                    "ssr": { "enabled": false }
+                }
+            }
+        },
+        "entities": [
+            {
+                "id": "cam",
+                "name": "Cam",
+                "transform": { "position": [0.0, 1.8, 5.2], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": { "camera": { "kind": "fixed", "projection": "perspective", "fov": 50.0, "primary": true, "near": 0.1, "far": 120.0 } }
+            },
+            {
+                "id": "key",
+                "name": "KeyLight",
+                "transform": { "position": [2.8, 4.6, 2.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                "components": { "light": { "kind": "point", "color": "#e0f2fe", "intensity": 4.2, "range": 24.0, "castShadow": false } }
+            },
+            {
+                "id": "floor",
+                "name": "Floor",
+                "transform": { "position": [0.0, -0.1, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [24.0, 0.2, 24.0] },
+                "components": { "mesh": { "asset": "builtin:box", "color": "#1e293b", "metallic": 0.65, "roughness": 0.05 } }
+            },
+            {
+                "id": "mirror",
+                "name": "Mirror",
+                "transform": { "position": [0.0, 2.0, -2.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [7.5, 4.2, 0.3] },
+                "components": { "mesh": { "asset": "builtin:box", "color": "#d8dce6", "metallic": 0.96, "roughness": 0.04 } }
+            },
+            {
+                "id": "refl_capsule",
+                "name": "ReflectedCapsule",
+                "transform": { "position": [-0.8, 1.35, 1.2], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.1, 1.1, 1.1] },
+                "components": { "mesh": { "asset": "builtin:capsule", "color": "#38bdf8", "metallic": 0.1, "roughness": 0.38 } }
+            },
+            {
+                "id": "behind_neon",
+                "name": "BehindNeon",
+                "transform": { "position": [2.2, 2.0, 6.2], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.8, 4.0, 0.4] },
+                "components": { "mesh": { "asset": "builtin:box", "color": "#ff00dd", "emissive": "#ff00dd", "emissiveStrength": 6.0, "metallic": 0.0, "roughness": 0.5 } }
+            }
+        ]
+    });
+    let mut doc_raw = parse_scene_json(&scene_json.to_string()).expect("parse mirror test");
+    doc_raw
+        .meta
+        .environment
+        .as_mut()
+        .unwrap()
+        .dxr
+        .as_mut()
+        .unwrap()
+        .svgf_enabled = false;
+    doc_raw
+        .meta
+        .environment
+        .as_mut()
+        .unwrap()
+        .dxr
+        .as_mut()
+        .unwrap()
+        .svgf_passes = 0;
+    let world_raw = World::from_scene(doc_raw, None, 1);
+    let doc_svgf = parse_scene_json(&scene_json.to_string()).expect("parse mirror test");
+    let world_svgf = World::from_scene(doc_svgf, None, 1);
+
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
+    if !renderer.dxr_supported() {
+        return;
+    }
+    let cam = CameraOverride {
+        eye: [1.4, 2.0, 4.2],
+        target: [-0.2, 1.6, -2.5],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    let raw_img = render_acc_checked(&mut renderer, &world_raw, 320, 180, cam.clone(), 1);
+    let svgf_img = render_acc_checked(&mut renderer, &world_svgf, 320, 180, cam, 1);
+
+    // Measure reflected capsule area inside mirror (left-center) and reflected neon bar (right).
+    let raw_cap_var = local_luma_variance_rect(&raw_img, 70, 50, 130, 135);
+    let svgf_cap_var = local_luma_variance_rect(&svgf_img, 70, 50, 130, 135);
+    let neon_raw = avg_rgb_rect(&raw_img, 175, 45, 225, 115);
+    let neon_svgf = avg_rgb_rect(&svgf_img, 175, 45, 225, 115);
+    println!(
+        "MIRROR_DENOISE raw_cap_var={raw_cap_var:.2} svgf_cap_var={svgf_cap_var:.2} neon_raw={neon_raw:?} neon_svgf={neon_svgf:?}"
+    );
+    assert!(
+        svgf_cap_var <= raw_cap_var * 0.95,
+        "expected reflected non-emissive object variance to drop: raw={raw_cap_var:.2} svgf={svgf_cap_var:.2}"
+    );
+    assert!(
+        neon_svgf[0] > neon_svgf[1] + 50.0
+            && neon_svgf[2] > neon_svgf[1] + 50.0
+            && (neon_svgf[0] - neon_raw[0]).abs() < 10.0
+            && (neon_svgf[2] - neon_raw[2]).abs() < 10.0,
+        "expected reflected neon bar to remain crisp and unchanged: raw={neon_raw:?} svgf={neon_svgf:?}"
+    );
+}
+
+#[cfg(all(target_os = "windows", feature = "nvidia-streamline"))]
+#[test]
+fn streamline_live_dlss_sr_and_rr_evaluate_when_available() {
+    let _sl_guard = LIVE_SL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
+    let st = renderer.streamline_status().clone();
+    if !st.interposer_loaded || !st.initialized || !st.d3d12_device_bound {
+        println!("Skipping live DLSS eval test (streamline inactive)");
+        return;
+    }
+
+    let world = build_svgf_showcase_world(true, 4, 2);
+    let mut gfx_sr = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
+    gfx_sr.ray_tracing = RayTracingMode::RtxLighting;
+    gfx_sr.upscaler = UpscalerMode::Dlss;
+    gfx_sr.upscaler_quality = UpscalerQuality::Quality;
+    let _ = renderer.set_graphics_settings(Some(gfx_sr));
+    let _ = renderer
+        .render_png_accumulated(
+            &world,
+            &RenderFrameRequest {
+                width: Some(640),
+                height: Some(360),
+                ..Default::default()
+            },
+            2,
+        )
+        .expect("render DLSS SR frame");
+    let caps_sr = renderer.graphics_capabilities();
+    println!("LIVE_DLSS_SR_CAPS={caps_sr:?}");
+    if st.dlss_sr_supported {
+        assert!(
+            caps_sr.active_upscaler.starts_with("NVIDIA DLSS SR"),
+            "expected live DLSS SR active upscaler, got {}",
+            caps_sr.active_upscaler
+        );
+    }
+
+    if st.dlss_rr_supported && renderer.dxr_supported() {
+        let mut gfx_rr = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
+        gfx_rr.ray_tracing = RayTracingMode::PathTracing;
+        gfx_rr.upscaler = UpscalerMode::Dlss;
+        gfx_rr.upscaler_quality = UpscalerQuality::Native;
+        let _ = renderer.set_graphics_settings(Some(gfx_rr));
+        let _ = renderer
+            .render_png_accumulated(
+                &world,
+                &RenderFrameRequest {
+                    width: Some(640),
+                    height: Some(360),
+                    ..Default::default()
+                },
+                2,
+            )
+            .expect("render DLSS RR frame");
+        let caps_rr = renderer.graphics_capabilities();
+        println!("LIVE_DLSS_RR_CAPS={caps_rr:?}");
+        assert!(
+            caps_rr.active_upscaler.starts_with("NVIDIA DLSS-RR"),
+            "expected live DLSS-RR active upscaler, got {}",
+            caps_rr.active_upscaler
+        );
+    }
 }

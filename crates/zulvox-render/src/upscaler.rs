@@ -238,6 +238,59 @@ fn fs_rcas_present(in: FullscreenOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const MVEC_SHADER_WGSL: &str = r#"
+struct TsrUniforms {
+    inv_view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    dims: vec4<f32>,
+    params: vec4<f32>,
+    jitter_ndc: vec4<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> u: TsrUniforms;
+
+@group(1) @binding(0)
+var t_depth: texture_depth_2d;
+@group(1) @binding(1)
+var out_mvec: texture_storage_2d<rgba16float, write>;
+
+fn reconstruct_world_pos(uv: vec2<f32>, depth: f32, inv_vp: mat4x4<f32>) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
+    let wp = inv_vp * ndc;
+    let inv_w = select(1.0, 1.0 / wp.w, abs(wp.w) > 1e-6);
+    return wp.xyz * inv_w;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_dlss_mvec(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let rw = u32(max(u.dims.x, 1.0));
+    let rh = u32(max(u.dims.y, 1.0));
+    if (gid.x >= rw || gid.y >= rh) {
+        return;
+    }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let fdim = vec2<f32>(f32(rw), f32(rh));
+    let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / fdim;
+    let depth = textureLoad(t_depth, coord, 0);
+    if (u.params.w < 0.5 || depth >= 0.99999) {
+        textureStore(out_mvec, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    let wp = reconstruct_world_pos(uv, depth, u.inv_view_proj);
+    let prev_clip = u.prev_view_proj * vec4<f32>(wp, 1.0);
+    if (prev_clip.w <= 1e-4) {
+        textureStore(out_mvec, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    let prev_ndc = prev_clip.xy / prev_clip.w;
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    // Streamline DLSS expects (prev_uv - curr_uv) with mvecScale = {1, 1}.
+    let mv = clamp(prev_uv - uv, vec2<f32>(-2.0), vec2<f32>(2.0));
+    textureStore(out_mvec, coord, vec4<f32>(mv, 0.0, 0.0));
+}
+"#;
+
 struct UpscalerTargets {
     render_w: u32,
     render_h: u32,
@@ -250,19 +303,29 @@ struct UpscalerTargets {
     history_a_view: wgpu::TextureView,
     _history_b: wgpu::Texture,
     history_b_view: wgpu::TextureView,
+    dlss_mvec_tex: wgpu::Texture,
+    dlss_out_tex: wgpu::Texture,
+    dlss_out_view: wgpu::TextureView,
+    dlss_out_was_sampled: bool,
+    mvec_io_bg: wgpu::BindGroup,
+    dlss_rcas_bg: wgpu::BindGroup,
     resolve_a_to_b_bg: wgpu::BindGroup,
     resolve_b_to_a_bg: wgpu::BindGroup,
     rcas_a_bg: wgpu::BindGroup,
     rcas_b_bg: wgpu::BindGroup,
 }
 
-/// Manages TSR temporal accumulation buffers, YCoCg reprojection resolve, and RCAS presentation.
+/// Manages TSR temporal accumulation buffers, YCoCg reprojection resolve, DLSS motion vectors
+/// + output UAV target, and RCAS presentation.
 pub struct TemporalUpscaler {
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
+    mvec_uniform_bg: wgpu::BindGroup,
     resolve_bgl: wgpu::BindGroupLayout,
     rcas_bgl: wgpu::BindGroupLayout,
+    mvec_io_bgl: wgpu::BindGroupLayout,
     resolve_pipeline: wgpu::RenderPipeline,
+    mvec_pipeline: wgpu::ComputePipeline,
     rcas_shader: wgpu::ShaderModule,
     rcas_layout: wgpu::PipelineLayout,
     rcas_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -350,6 +413,44 @@ impl TemporalUpscaler {
                 },
             ],
         });
+        let mvec_ubo_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-dlss-mvec-ubo-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mvec_io_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-dlss-mvec-io-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
 
         let init = TsrUniforms::zeroed();
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -365,6 +466,14 @@ impl TemporalUpscaler {
                 resource: uniform_buf.as_entire_binding(),
             }],
         });
+        let mvec_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-dlss-mvec-ubo-bg"),
+            layout: &mvec_ubo_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
 
         let tsr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zulvox-tsr-shader"),
@@ -373,6 +482,10 @@ impl TemporalUpscaler {
         let rcas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zulvox-rcas-shader"),
             source: wgpu::ShaderSource::Wgsl(RCAS_SHADER_WGSL.into()),
+        });
+        let mvec_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-dlss-mvec-shader"),
+            source: wgpu::ShaderSource::Wgsl(MVEC_SHADER_WGSL.into()),
         });
 
         let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -384,6 +497,19 @@ impl TemporalUpscaler {
             label: Some("zulvox-rcas-layout"),
             bind_group_layouts: &[Some(&uniform_bgl), Some(&rcas_bgl)],
             immediate_size: 0,
+        });
+        let mvec_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-dlss-mvec-layout"),
+            bind_group_layouts: &[Some(&mvec_ubo_bgl), Some(&mvec_io_bgl)],
+            immediate_size: 0,
+        });
+        let mvec_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("zulvox-dlss-mvec-pipe"),
+            layout: Some(&mvec_layout),
+            module: &mvec_shader,
+            entry_point: Some("cs_dlss_mvec"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
         });
 
         let resolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -426,9 +552,12 @@ impl TemporalUpscaler {
         Self {
             uniform_buf,
             uniform_bg,
+            mvec_uniform_bg,
             resolve_bgl,
             rcas_bgl,
+            mvec_io_bgl,
             resolve_pipeline,
+            mvec_pipeline,
             rcas_shader,
             rcas_layout,
             rcas_pipelines: HashMap::new(),
@@ -531,9 +660,44 @@ impl TemporalUpscaler {
         let input_tex = make_tex("zulvox-tsr-input", rw, rh);
         let history_a = make_tex("zulvox-tsr-hist-a", ow, oh);
         let history_b = make_tex("zulvox-tsr-hist-b", ow, oh);
+        let dlss_mvec_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-dlss-mvec"),
+            size: wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let dlss_out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-dlss-out"),
+            size: wgpu::Extent3d {
+                width: ow,
+                height: oh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
         let input_view = input_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let history_a_view = history_a.create_view(&wgpu::TextureViewDescriptor::default());
         let history_b_view = history_b.create_view(&wgpu::TextureViewDescriptor::default());
+        let dlss_mvec_view = dlss_mvec_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dlss_out_view = dlss_out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let make_resolve_bg = |label: &str, hist_view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -580,6 +744,21 @@ impl TemporalUpscaler {
         let resolve_b_to_a_bg = make_resolve_bg("zulvox-tsr-b2a-bg", &history_b_view);
         let rcas_a_bg = make_rcas_bg("zulvox-rcas-a-bg", &history_a_view);
         let rcas_b_bg = make_rcas_bg("zulvox-rcas-b-bg", &history_b_view);
+        let dlss_rcas_bg = make_rcas_bg("zulvox-dlss-rcas-bg", &dlss_out_view);
+        let mvec_io_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-dlss-mvec-io-bg"),
+            layout: &self.mvec_io_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dlss_mvec_view),
+                },
+            ],
+        });
 
         self.targets = Some(UpscalerTargets {
             render_w: rw,
@@ -593,11 +772,148 @@ impl TemporalUpscaler {
             history_a_view,
             _history_b: history_b,
             history_b_view,
+            dlss_mvec_tex,
+            dlss_out_tex,
+            dlss_out_view,
+            dlss_out_was_sampled: false,
+            mvec_io_bg,
+            dlss_rcas_bg,
             resolve_a_to_b_bg,
             resolve_b_to_a_bg,
             rcas_a_bg,
             rcas_b_bg,
         });
+    }
+
+    pub fn dlss_mvec_tex(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.dlss_mvec_tex)
+    }
+
+    pub fn dlss_out_tex(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.dlss_out_tex)
+    }
+
+    pub fn dlss_out_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.dlss_out_view)
+    }
+
+    pub fn dlss_out_was_sampled(&self) -> bool {
+        self.targets
+            .as_ref()
+            .is_some_and(|t| t.dlss_out_was_sampled)
+    }
+
+    pub fn mark_dlss_out_sampled(&mut self) {
+        if let Some(ref mut t) = self.targets {
+            t.dlss_out_was_sampled = true;
+        }
+    }
+
+    pub fn mark_dlss_frame_done(&mut self, unjittered_view_proj: Mat4) {
+        self.history_valid = true;
+        self.prev_view_proj = Some(unjittered_view_proj);
+    }
+
+    pub fn has_history(&self) -> bool {
+        self.history_valid && self.prev_view_proj.is_some()
+    }
+
+    pub fn encode_dlss_motion_vectors(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        unjittered_view_proj: Mat4,
+        prev_view_proj: Mat4,
+        jitter_ndc: [f32; 2],
+        history_valid: bool,
+    ) {
+        let Some(targets) = self.targets.as_ref() else {
+            return;
+        };
+        let uniforms = TsrUniforms {
+            inv_view_proj: unjittered_view_proj.inverse().to_cols_array_2d(),
+            prev_view_proj: prev_view_proj.to_cols_array_2d(),
+            dims: [
+                targets.render_w as f32,
+                targets.render_h as f32,
+                targets.out_w as f32,
+                targets.out_h as f32,
+            ],
+            params: [
+                TSR_STEADY_ALPHA,
+                RCAS_SHARPNESS,
+                TSR_VARIANCE_GAMMA,
+                if history_valid { 1.0 } else { 0.0 },
+            ],
+            jitter_ndc: [jitter_ndc[0], jitter_ndc[1], 0.0, 0.0],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("zulvox-dlss-mvec-pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.mvec_pipeline);
+        cpass.set_bind_group(0, &self.mvec_uniform_bg, &[]);
+        cpass.set_bind_group(1, &targets.mvec_io_bg, &[]);
+        cpass.dispatch_workgroups(
+            targets.render_w.div_ceil(8),
+            targets.render_h.div_ceil(8),
+            1,
+        );
+    }
+
+    pub fn encode_rcas_from_dlss(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        unjittered_view_proj: Mat4,
+    ) {
+        self.ensure_rcas_pipeline(device, target_format);
+        let Some(targets) = self.targets.as_mut() else {
+            return;
+        };
+        let uniforms = TsrUniforms {
+            inv_view_proj: unjittered_view_proj.inverse().to_cols_array_2d(),
+            prev_view_proj: unjittered_view_proj.to_cols_array_2d(),
+            dims: [
+                targets.render_w as f32,
+                targets.render_h as f32,
+                targets.out_w as f32,
+                targets.out_h as f32,
+            ],
+            params: [1.0, 0.0, TSR_VARIANCE_GAMMA, 0.0],
+            jitter_ndc: [0.0, 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let rcas_pipe = &self.rcas_pipelines[&target_format];
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zulvox-dlss-present-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(rcas_pipe);
+            pass.set_bind_group(0, &self.uniform_bg, &[]);
+            pass.set_bind_group(1, &targets.dlss_rcas_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        targets.dlss_out_was_sampled = true;
+        self.history_valid = true;
+        self.prev_view_proj = Some(unjittered_view_proj);
     }
 
     pub fn input_view(&self) -> &wgpu::TextureView {

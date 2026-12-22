@@ -1084,12 +1084,12 @@ impl UiPass {
         hovered_id: Option<&str>,
         pressed_id: Option<&str>,
         slot: usize,
-    ) {
+    ) -> bool {
         let (verts, indices) = build_ui_geometry(
             doc, width, height, strings, bindings, hovered_id, pressed_id,
         );
         if indices.is_empty() {
-            return;
+            return false;
         }
         self.ensure_pipeline(device, format);
         while self.layers.len() <= slot {
@@ -1136,6 +1136,7 @@ impl UiPass {
         pass.set_vertex_buffer(0, layer.vb.slice(..));
         pass.set_index_buffer(layer.ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1151,9 +1152,9 @@ impl UiPass {
         world: &World,
         hovered_id: Option<&str>,
         pressed_id: Option<&str>,
-    ) {
+    ) -> bool {
         let Some(ref doc) = world.scene.ui else {
-            return;
+            return false;
         };
         let bindings = world.ui_bindings();
         self.encode_document_slot(
@@ -1170,6 +1171,6 @@ impl UiPass {
             hovered_id,
             pressed_id,
             0,
-        );
+        )
     }
 }

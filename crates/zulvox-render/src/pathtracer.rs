@@ -20,6 +20,9 @@ const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const ILLUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MOTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const RR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const RR_SCALAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const RR_MVEC_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Emissive area-light entry extracted from opaque `DxrMeshDraw` items (64 B, `storage<read>`).
 #[repr(C)]
@@ -75,6 +78,28 @@ struct AtrousUniforms {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ModulateUniforms {
     dims: [u32; 4], // [width, height, 0, 0]
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RrPackUniforms {
+    inv_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    dims: [u32; 4],    // [width, height, 0, 0]
+    scalars: [f32; 4], // [max_dist, 0, 0, 0]
+}
+
+/// Read-only path-traced G-buffer and noisy HDR guide textures for native NVIDIA DLSS-RR.
+pub struct PtDlssRrGuides<'a> {
+    pub color: &'a wgpu::Texture,
+    pub diff_albedo: &'a wgpu::Texture,
+    pub spec_albedo: &'a wgpu::Texture,
+    pub normal_roughness: &'a wgpu::Texture,
+    pub linear_depth: &'a wgpu::Texture,
+    pub spec_hit_distance: &'a wgpu::Texture,
+    pub motion_vectors: &'a wgpu::Texture,
+    pub width: u32,
+    pub height: u32,
 }
 
 const PT_TRACE_WGSL: &str = r#"
@@ -137,6 +162,7 @@ struct DxrEmissiveEmitter {
 @group(1) @binding(2) var out_diff_raw: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(3) var out_spec_raw: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(4) var out_motion: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(5) var out_reflected_gbuf: texture_storage_2d<rgba32float, write>;
 
 const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
@@ -174,6 +200,16 @@ fn pcg_hash(v: u32) -> u32 {
 fn rand01(seed: ptr<function, u32>) -> f32 {
     *seed = pcg_hash(*seed);
     return f32(*seed) * (1.0 / 4294967296.0);
+}
+
+// Low-discrepancy Cranley-Patterson shifted R2 sequence for variance-reduced primary sampling.
+fn r2_sample(pix_hash: u32, idx: u32) -> vec2<f32> {
+    let shift = vec2<f32>(
+        f32(pix_hash & 0xFFFFu) * (1.0 / 65536.0),
+        f32(pix_hash >> 16u) * (1.0 / 65536.0),
+    );
+    let fi = f32(idx);
+    return fract(shift + vec2<f32>(fi * 0.7548776662466927, fi * 0.5698402909980532));
 }
 
 fn build_basis(n: vec3<f32>) -> mat3x3<f32> {
@@ -603,22 +639,32 @@ fn eval_emissive_nee_split(
     return out;
 }
 
+struct PathResult {
+    rad: vec3<f32>,
+    refl_gbuf: vec4<f32>,
+    spec_hit_dist: f32,
+}
+
 fn trace_continuation_path(
     start_ro: vec3<f32>,
     start_rd: vec3<f32>,
     start_throughput: vec3<f32>,
     start_bsdf_pdf: f32,
     start_was_mirror: bool,
+    primary_hit_t: f32,
     max_bounces: u32,
     seed: ptr<function, u32>,
-) -> vec3<f32> {
+) -> PathResult {
     var ro = start_ro;
     var rd = start_rd;
     var throughput = start_throughput;
     var prev_bsdf_pdf = start_bsdf_pdf;
     var prev_was_mirror = start_was_mirror;
+    var diffuse_depth = select(1u, 0u, start_was_mirror);
     let max_dist = max(u.pt_scalars.x, 4.0);
     var acc = vec3<f32>(0.0);
+    var refl_gbuf = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+    var spec_hit_dist = max_dist;
 
     for (var b = 1u; b <= 8u; b = b + 1u) {
         if (b > max_bounces) {
@@ -633,12 +679,34 @@ fn trace_continuation_path(
         while (rayQueryProceed(&rq)) {}
         let hit = rayQueryGetCommittedIntersection(&rq);
         if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
-            acc = acc + throughput * sky_radiance(rd);
+            let sky_cap = select(3.5, 16.0, diffuse_depth < 2u);
+            acc = acc + sanitize_vec3(throughput * sky_radiance(rd), sky_cap);
             break;
         }
 
-        let surf = decode_hit(ro, rd, hit.t, hit.instance_custom_data, hit.primitive_index, hit.barycentrics);
-        if (max(surf.emissive.r, max(surf.emissive.g, surf.emissive.b)) > 0.01) {
+        if (b == 1u) {
+            spec_hit_dist = hit.t;
+        }
+
+        let surf_raw = decode_hit(ro, rd, hit.t, hit.instance_custom_data, hit.primitive_index, hit.barycentrics);
+        // Roughness regularization after diffuse hits prevents glossy secondary caustic fireflies.
+        var surf = surf_raw;
+        if (!prev_was_mirror) {
+            surf.roughness = max(surf_raw.roughness, 0.25);
+        }
+        let max_em = max(surf.emissive.r, max(surf.emissive.g, surf.emissive.b));
+        if (b == 1u && start_was_mirror && max_em <= 0.05) {
+            refl_gbuf = vec4<f32>(oct_encode(surf_raw.normal), primary_hit_t + hit.t, surf_raw.roughness);
+        }
+
+        let is_direct_mirror_em = b == 1u && start_was_mirror && max_em > 0.01;
+        let bounce_cap = select(
+            select(6.0, 3.5, diffuse_depth >= 2u),
+            16.0,
+            is_direct_mirror_em,
+        );
+
+        if (max_em > 0.01) {
             var mis_w = 1.0;
             if (!prev_was_mirror && u.pt_extra.x != 0u) {
                 let pdf_nee = emitter_nee_pdf_for_hit(ro, rd, hit.t, surf.normal, surf.inst_id);
@@ -646,13 +714,14 @@ fn trace_continuation_path(
                     mis_w = power_heuristic(prev_bsdf_pdf, pdf_nee);
                 }
             }
-            acc = acc + throughput * surf.emissive * mis_w;
+            acc = acc + sanitize_vec3(throughput * surf.emissive * mis_w, bounce_cap);
         }
 
         let v = -rd;
         let eval_spec_direct = surf.roughness > MIRROR_ROUGHNESS;
         let direct = eval_direct_lights_split(surf, v, eval_spec_direct);
-        acc = acc + throughput * (direct.diff + direct.spec);
+        let non_em_cap = select(6.0, 3.5, diffuse_depth >= 2u);
+        acc = acc + sanitize_vec3(throughput * (direct.diff + direct.spec), non_em_cap);
 
         let ndv = max(dot(surf.normal, v), 1e-4);
         let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
@@ -660,9 +729,9 @@ fn trace_continuation_path(
         let f_max = max(fres.r, max(fres.g, fres.b));
         let is_mirror = surf.roughness <= MIRROR_ROUGHNESS;
         let spec_prob = clamp(
-            mix(f_max, 0.94, surf.metallic) * select(1.0 - surf.roughness * 0.35, 1.0, is_mirror),
-            0.08,
-            0.95,
+            mix(f_max, 0.90, surf.metallic) * select(1.0 - surf.roughness * 0.35, 1.0, is_mirror),
+            0.15,
+            0.85,
         );
 
         let em_nee = eval_emissive_nee_split(
@@ -674,7 +743,7 @@ fn trace_continuation_path(
             spec_prob,
             seed,
         );
-        acc = acc + throughput * (em_nee.diff + em_nee.spec);
+        acc = acc + sanitize_vec3(throughput * (em_nee.diff + em_nee.spec), non_em_cap);
 
         if (b == max_bounces) {
             let hemi_t = clamp(surf.normal.y * 0.5 + 0.5, 0.0, 1.0);
@@ -684,13 +753,13 @@ fn trace_continuation_path(
                 hemi_t,
             );
             let tail = surf.albedo * (1.0 - surf.metallic * 0.7) * hemi_col * max(u.ambient_sky.w, 0.14);
-            acc = acc + throughput * tail;
+            acc = acc + sanitize_vec3(throughput * tail, non_em_cap);
             break;
         }
 
-        // Russian Roulette after bounce 2.
-        if (b >= 2u) {
-            let rr_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.10, 0.95);
+        // Russian Roulette begins at diffuse_depth >= 2 with a 0.25 survival floor to suppress 10x spikes.
+        if (diffuse_depth >= 2u) {
+            let rr_survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.25, 0.95);
             if (rand01(seed) > rr_survive) {
                 break;
             }
@@ -709,7 +778,7 @@ fn trace_continuation_path(
                 if (dot(next_dir, surf.normal) <= 0.0) {
                     break;
                 }
-                throughput = throughput * clamp(fres / max(spec_prob, 0.08), vec3<f32>(0.0), vec3<f32>(2.5));
+                throughput = throughput * clamp(fres / max(spec_prob, 0.15), vec3<f32>(0.0), vec3<f32>(2.5));
                 next_pdf = 1e6;
                 next_is_mirror = true;
             } else {
@@ -727,7 +796,7 @@ fn trace_continuation_path(
                 let pdf_s = pdf_ggx_vndf(surf.normal, v, next_dir, alpha);
                 let pdf_d = ndl / PI;
                 next_pdf = spec_prob * pdf_s + (1.0 - spec_prob) * pdf_d;
-                throughput = throughput * clamp(f_h * g2_over_g1 / max(spec_prob, 0.08), vec3<f32>(0.0), vec3<f32>(2.5));
+                throughput = throughput * clamp(f_h * g2_over_g1 / max(spec_prob, 0.15), vec3<f32>(0.0), vec3<f32>(2.5));
             }
         } else {
             next_dir = cosine_hemisphere(surf.normal, rand01(seed), rand01(seed));
@@ -739,7 +808,8 @@ fn trace_continuation_path(
             let pdf_s = pdf_ggx_vndf(surf.normal, v, next_dir, alpha);
             let pdf_d = ndl / PI;
             next_pdf = spec_prob * pdf_s + (1.0 - spec_prob) * pdf_d;
-            throughput = throughput * clamp(diff_tint / max(1.0 - spec_prob, 0.08), vec3<f32>(0.0), vec3<f32>(2.0));
+            throughput = throughput * clamp(diff_tint / max(1.0 - spec_prob, 0.15), vec3<f32>(0.0), vec3<f32>(2.0));
+            diffuse_depth = diffuse_depth + 1u;
         }
 
         ro = surf.pos + surf.normal * 0.015;
@@ -751,7 +821,7 @@ fn trace_continuation_path(
             break;
         }
     }
-    return sanitize_vec3(acc, 16.0);
+    return PathResult(sanitize_vec3(acc, 16.0), refl_gbuf, spec_hit_dist);
 }
 
 fn primary_ray(uv: vec2<f32>) -> array<vec3<f32>, 2> {
@@ -777,7 +847,8 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_dist = max(u.pt_scalars.x, 4.0);
     let frame_idx = u.frame_dims.w;
 
-    var seed = pcg_hash(gid.x * 1973u + gid.y * 9277u + frame_idx * 26699u + 911u);
+    let pix_hash = pcg_hash(gid.x * 1973u + gid.y * 9277u + 911u);
+    var seed = pcg_hash(pix_hash ^ (frame_idx * 26699u));
 
     // Primary pixel-center ray gives razor-sharp G-buffer, albedo, motion vectors, and mirror reflections.
     let center_ray = primary_ray(center_uv);
@@ -796,6 +867,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out_diff_raw, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_spec_raw, coord, vec4<f32>(sky_radiance(center_ray[1]), 1.0));
         textureStore(out_motion, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(out_reflected_gbuf, coord, vec4<f32>(0.0, 0.0, -1.0, 1.0));
         return;
     }
 
@@ -819,12 +891,12 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         motion = center_uv - prev_uv;
     }
 
-    textureStore(out_albedo, coord, vec4<f32>(albedo_rgb, surf0.metallic));
-    textureStore(out_gbuf, coord, vec4<f32>(oct_encode(surf0.normal), cam_dist, surf0.roughness));
-    textureStore(out_motion, coord, vec4<f32>(motion, 0.0, 0.0));
-
     let is_mirror0 = surf0.roughness <= MIRROR_ROUGHNESS;
     let primary_em = surf0.emissive;
+    let is_prim_em = max(primary_em.r, max(primary_em.g, primary_em.b)) > 0.05;
+
+    textureStore(out_albedo, coord, vec4<f32>(albedo_rgb, surf0.metallic));
+    textureStore(out_gbuf, coord, vec4<f32>(oct_encode(surf0.normal), cam_dist, surf0.roughness));
 
     // Stratified jitter grid dimensions.
     let grid_x = u32(ceil(sqrt(f32(spp))));
@@ -832,6 +904,9 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var diff_sum = vec3<f32>(0.0);
     var spec_sum = vec3<f32>(0.0);
+    var refl_gbuf_out = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+    var spec_hit_sum = 0.0;
+    var spec_hit_cnt = 0.0;
 
     for (var s = 0u; s < 16u; s = s + 1u) {
         if (s >= spp) {
@@ -871,6 +946,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let origin = surf.pos + surf.normal * 0.015;
         let is_mirror = surf.roughness <= MIRROR_ROUGHNESS;
         let alpha = max(surf.roughness * surf.roughness, 0.0025);
+        let sample_seq = frame_idx * spp + s;
 
         // 1. Direct analytic lights (split diffuse & specular).
         let direct = eval_direct_lights_split(surf, v, !is_mirror);
@@ -890,27 +966,34 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         s_diff = s_diff + em_nee.diff;
         s_spec = s_spec + em_nee.spec;
 
-        // 3. Dedicated diffuse continuation branch (zero binary coin-flip noise between lobes).
+        // 3. Dedicated diffuse continuation branch with Cranley-Patterson R2 primary sampling.
         if (max(diff_tint.r, max(diff_tint.g, diff_tint.b)) > 0.005) {
-            let d_dir = cosine_hemisphere(surf.normal, rand01(&seed), rand01(&seed));
+            let d_u = r2_sample(pix_hash, sample_seq);
+            let d_dir = cosine_hemisphere(surf.normal, d_u.x, d_u.y);
             let d_ndl = max(dot(surf.normal, d_dir), 0.0);
             if (d_ndl > 1e-4) {
                 let d_pdf = d_ndl / PI;
-                let d_rad = trace_continuation_path(origin, d_dir, diff_tint, d_pdf, false, max_bounces, &seed);
-                s_diff = s_diff + d_rad;
+                let d_res = trace_continuation_path(origin, d_dir, diff_tint, d_pdf, false, surf.t, max_bounces, &seed);
+                s_diff = s_diff + d_res.rad;
             }
         }
 
-        // 4. Dedicated specular continuation branch (exact mirror ray for roughness <= 0.10, GGX VNDF otherwise).
+        // 4. Dedicated specular continuation branch (exact mirror ray for roughness <= 0.10, R2 GGX VNDF otherwise).
         if (max(fres.r, max(fres.g, fres.b)) > 0.005) {
             if (is_mirror) {
                 let m_dir = reflect(rd, surf.normal);
                 if (dot(m_dir, surf.normal) > 0.0) {
-                    let m_rad = trace_continuation_path(origin, m_dir, fres, 1e6, true, max_bounces, &seed);
-                    s_spec = s_spec + m_rad;
+                    let m_res = trace_continuation_path(origin, m_dir, fres, 1e6, true, surf.t, max_bounces, &seed);
+                    s_spec = s_spec + m_res.rad;
+                    if (s == 0u) {
+                        refl_gbuf_out = m_res.refl_gbuf;
+                    }
+                    spec_hit_sum = spec_hit_sum + m_res.spec_hit_dist;
+                    spec_hit_cnt = spec_hit_cnt + 1.0;
                 }
             } else {
-                let h = sample_ggx_vndf(surf.normal, v, alpha, rand01(&seed), rand01(&seed));
+                let s_u = r2_sample(pix_hash ^ 0x9E3779B9u, sample_seq);
+                let h = sample_ggx_vndf(surf.normal, v, alpha, s_u.x, s_u.y);
                 let l_dir = reflect(-v, h);
                 let l_ndl = dot(surf.normal, l_dir);
                 if (l_ndl > 1e-4) {
@@ -920,21 +1003,26 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let ll = smith_lambda(l_ndl, alpha);
                     let g2_over_g1 = (1.0 + lv) / max(1.0 + lv + ll, 1e-5);
                     let pdf_s = pdf_ggx_vndf(surf.normal, v, l_dir, alpha);
-                    let s_rad = trace_continuation_path(origin, l_dir, f_h * g2_over_g1, pdf_s, false, max_bounces, &seed);
-                    s_spec = s_spec + s_rad;
+                    let s_res = trace_continuation_path(origin, l_dir, f_h * g2_over_g1, pdf_s, false, surf.t, max_bounces, &seed);
+                    s_spec = s_spec + s_res.rad;
+                    spec_hit_sum = spec_hit_sum + s_res.spec_hit_dist;
+                    spec_hit_cnt = spec_hit_cnt + 1.0;
                 }
             }
         }
 
-        // Demodulate diffuse by albedo_factor and firefly-clamp indirect/sample illumination to <= 12.0.
+        // Demodulate diffuse by albedo_factor and firefly-clamp indirect/sample illumination.
         let demod_diff = sanitize_vec3(s_diff / albedo_factor, 12.0);
-        let prim_cap = select(12.0, 16.0, max(primary_em.r, max(primary_em.g, primary_em.b)) > 1.0);
+        let prim_cap = select(12.0, 16.0, is_prim_em || (is_mirror0 && refl_gbuf_out.z < 0.0));
         let clean_spec = sanitize_vec3(s_spec, prim_cap);
         diff_sum = diff_sum + demod_diff;
         spec_sum = spec_sum + clean_spec;
     }
 
     let inv_spp = 1.0 / f32(spp);
+    let avg_spec_hit = select(0.0, clamp(spec_hit_sum / spec_hit_cnt, 0.0, 65000.0), spec_hit_cnt > 0.0);
+    textureStore(out_motion, coord, vec4<f32>(motion, avg_spec_hit, select(0.0, 1.0, is_prim_em)));
+    textureStore(out_reflected_gbuf, coord, refl_gbuf_out);
     textureStore(out_diff_raw, coord, vec4<f32>(diff_sum * inv_spp, 1.0));
     textureStore(out_spec_raw, coord, vec4<f32>(spec_sum * inv_spp, 1.0));
 }
@@ -960,6 +1048,8 @@ struct TemporalUniforms {
 @group(1) @binding(9) var out_diff_hist: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(10) var out_spec_hist: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(11) var out_moments_hist: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(12) var t_refl_gbuf: texture_2d<f32>;
+@group(1) @binding(13) var t_prev_refl_gbuf: texture_2d<f32>;
 
 const MIRROR_ROUGHNESS: f32 = 0.10;
 
@@ -996,6 +1086,19 @@ fn tap_valid(curr_n: vec3<f32>, curr_z: f32, curr_rough: f32, prev_g: vec4<f32>)
     return n_ok && z_ok && r_ok;
 }
 
+fn refl_valid(curr_refl: vec4<f32>, prev_refl: vec4<f32>) -> bool {
+    if (curr_refl.z <= 0.0) {
+        return prev_refl.z <= 0.0;
+    }
+    if (prev_refl.z <= 0.0) {
+        return false;
+    }
+    let rn_c = oct_decode(curr_refl.xy);
+    let rn_p = oct_decode(prev_refl.xy);
+    return dot(rn_c, rn_p) > 0.85
+        && abs(curr_refl.z - prev_refl.z) / max(curr_refl.z, 0.1) < 0.12;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = u.dims_flags.xy;
@@ -1006,9 +1109,10 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dim_i = vec2<i32>(i32(dims.x), i32(dims.y));
     let fdims = vec2<f32>(max(f32(dims.x), 1.0), max(f32(dims.y), 1.0));
 
-    let curr_diff = sanitize(textureLoad(t_diff_raw, coord, 0).rgb);
-    let curr_spec = sanitize(textureLoad(t_spec_raw, coord, 0).rgb);
+    var curr_diff = sanitize(textureLoad(t_diff_raw, coord, 0).rgb);
+    var curr_spec = sanitize(textureLoad(t_spec_raw, coord, 0).rgb);
     let curr_g = textureLoad(t_gbuf, coord, 0);
+    let curr_refl = textureLoad(t_refl_gbuf, coord, 0);
     let curr_alb = textureLoad(t_albedo, coord, 0);
 
     // Sky pixels pass straight through without temporal blending or variance.
@@ -1022,14 +1126,73 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let curr_n = oct_decode(curr_g.xy);
     let curr_z = curr_g.z;
     let curr_rough = curr_g.w;
-    let motion = textureLoad(t_motion, coord, 0).xy;
+    let is_mirror = curr_rough <= MIRROR_ROUGHNESS;
+    let motion_raw = textureLoad(t_motion, coord, 0);
+    let motion = motion_raw.xy;
+    let is_prim_em = motion_raw.w > 0.5;
     let motion_len = length(motion);
     let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / fdims;
     let prev_uv = uv - motion;
     let reset_history = u.dims_flags.z != 0u;
     let svgf_enabled = u.dims_flags.w != 0u;
 
+    // Pre-temporal 3x3 surface-consistent firefly clamp prevents single-sample spikes from burning into 1/N history.
+    if (!is_prim_em) {
+        var nbr_d_max = vec3<f32>(0.0);
+        var nbr_d_sum = vec3<f32>(0.0);
+        var nbr_s_max = vec3<f32>(0.0);
+        var nbr_s_sum = vec3<f32>(0.0);
+        var nbr_cnt = 0.0;
+        let rn_c = select(vec3<f32>(0.0, 1.0, 0.0), oct_decode(curr_refl.xy), is_mirror && curr_refl.z > 0.0);
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                if (ox == 0 && oy == 0) {
+                    continue;
+                }
+                let sc = clamp(coord + vec2<i32>(ox, oy), vec2<i32>(0), dim_i - vec2<i32>(1));
+                let sg = textureLoad(t_gbuf, sc, 0);
+                if (sg.z < 0.0) {
+                    continue;
+                }
+                let sn = oct_decode(sg.xy);
+                if (dot(curr_n, sn) < 0.80 || abs(curr_z - sg.z) / max(curr_z, 0.05) > 0.12 || abs(curr_rough - sg.w) > 0.15) {
+                    continue;
+                }
+                if (is_mirror) {
+                    if (curr_refl.z <= 0.0) {
+                        continue;
+                    }
+                    let sr = textureLoad(t_refl_gbuf, sc, 0);
+                    if (sr.z <= 0.0) {
+                        continue;
+                    }
+                    let rn_s = oct_decode(sr.xy);
+                    if (dot(rn_c, rn_s) < 0.85 || abs(curr_refl.z - sr.z) / max(curr_refl.z, 0.1) > 0.12) {
+                        continue;
+                    }
+                }
+                let sd = sanitize(textureLoad(t_diff_raw, sc, 0).rgb);
+                let ss = sanitize(textureLoad(t_spec_raw, sc, 0).rgb);
+                nbr_d_max = max(nbr_d_max, sd);
+                nbr_d_sum = nbr_d_sum + sd;
+                nbr_s_max = max(nbr_s_max, ss);
+                nbr_s_sum = nbr_s_sum + ss;
+                nbr_cnt = nbr_cnt + 1.0;
+            }
+        }
+        if (nbr_cnt >= 3.0) {
+            let inv_nbr = 1.0 / nbr_cnt;
+            let d_cap = max(nbr_d_max * 1.5, nbr_d_sum * inv_nbr * 2.5 + vec3<f32>(0.18));
+            let s_cap = max(nbr_s_max * 1.5, nbr_s_sum * inv_nbr * 2.5 + vec3<f32>(0.18));
+            curr_diff = min(curr_diff, d_cap);
+            if (!is_mirror || curr_refl.z > 0.0) {
+                curr_spec = min(curr_spec, s_cap);
+            }
+        }
+    }
+
     var hist_valid = false;
+    var refl_hist_ok = false;
     var prev_diff = vec3<f32>(0.0);
     var prev_spec = vec3<f32>(0.0);
     var prev_mom = vec4<f32>(0.0);
@@ -1039,6 +1202,7 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let pg = textureLoad(t_prev_gbuf, coord, 0);
             if (tap_valid(curr_n, curr_z, curr_rough, pg)) {
                 hist_valid = true;
+                refl_hist_ok = !is_mirror || refl_valid(curr_refl, textureLoad(t_prev_refl_gbuf, coord, 0));
                 prev_diff = sanitize(textureLoad(t_diff_hist_prev, coord, 0).rgb);
                 prev_spec = sanitize(textureLoad(t_spec_hist_prev, coord, 0).rgb);
                 prev_mom = textureLoad(t_moments_hist_prev, coord, 0);
@@ -1061,6 +1225,7 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 vec2<i32>(1, 1),
             );
             var wsum = 0.0;
+            var spec_wsum = 0.0;
             for (var i = 0u; i < 4u; i = i + 1u) {
                 let sc = base + offsets[i];
                 if (sc.x < 0 || sc.y < 0 || sc.x >= dim_i.x || sc.y >= dim_i.y) {
@@ -1072,16 +1237,22 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 let w = bw[i];
                 prev_diff = prev_diff + sanitize(textureLoad(t_diff_hist_prev, sc, 0).rgb) * w;
-                prev_spec = prev_spec + sanitize(textureLoad(t_spec_hist_prev, sc, 0).rgb) * w;
                 prev_mom = prev_mom + textureLoad(t_moments_hist_prev, sc, 0) * w;
                 wsum = wsum + w;
+                if (!is_mirror || refl_valid(curr_refl, textureLoad(t_prev_refl_gbuf, sc, 0))) {
+                    prev_spec = prev_spec + sanitize(textureLoad(t_spec_hist_prev, sc, 0).rgb) * w;
+                    spec_wsum = spec_wsum + w;
+                }
             }
             if (wsum > 1e-4) {
                 let inv_w = 1.0 / wsum;
                 prev_diff = prev_diff * inv_w;
-                prev_spec = prev_spec * inv_w;
                 prev_mom = prev_mom * inv_w;
                 hist_valid = true;
+                if (spec_wsum > 1e-4) {
+                    prev_spec = prev_spec * (1.0 / spec_wsum);
+                    refl_hist_ok = true;
+                }
             }
         }
     }
@@ -1099,7 +1270,7 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (motion_len < 1e-4) {
             let alpha = 1.0 / hist_len;
             out_diff = mix(prev_diff, curr_diff, alpha);
-            out_spec = mix(prev_spec, curr_spec, alpha);
+            out_spec = select(curr_spec, mix(prev_spec, curr_spec, alpha), refl_hist_ok);
             m1 = mix(prev_mom.x, curr_l, alpha);
             m2 = mix(prev_mom.y, curr_l2, alpha);
         } else {
@@ -1138,9 +1309,13 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let clamped_prev_s = clamp(prev_spec, s_mean - s_std * 2.0, s_mean + s_std * 2.0);
             let alpha = max(1.0 / hist_len, u.params.x);
             out_diff = mix(clamped_prev_d, curr_diff, alpha);
-            // Keep mirror reflections crisp and lag-free during camera motion.
-            if (curr_rough <= MIRROR_ROUGHNESS) {
-                out_spec = curr_spec;
+            // Keep bright emissive/sky mirror reflections razor-sharp; gently blend validated non-emissive mirror hits.
+            if (is_mirror) {
+                if (curr_refl.z > 0.0 && refl_hist_ok) {
+                    out_spec = mix(clamped_prev_s, curr_spec, 0.45);
+                } else {
+                    out_spec = curr_spec;
+                }
             } else {
                 out_spec = mix(clamped_prev_s, curr_spec, alpha);
             }
@@ -1200,6 +1375,7 @@ struct AtrousUniforms {
 @group(1) @binding(3) var t_gbuf: texture_2d<f32>;
 @group(1) @binding(4) var out_diff: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(5) var out_spec: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(6) var t_refl_gbuf: texture_2d<f32>;
 
 const MIRROR_ROUGHNESS: f32 = 0.10;
 
@@ -1265,6 +1441,7 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let diff_c = sanitize(textureLoad(t_diff_in, coord, 0).rgb);
     let spec_c = sanitize(textureLoad(t_spec_in, coord, 0).rgb);
     let g_c = textureLoad(t_gbuf, coord, 0);
+    let refl_c = textureLoad(t_refl_gbuf, coord, 0);
 
     if (g_c.z < 0.0) {
         textureStore(out_diff, coord, vec4<f32>(diff_c, 1.0));
@@ -1275,23 +1452,30 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n_c = oct_decode(g_c.xy);
     let z_c = g_c.z;
     let rough_c = clamp(g_c.w, 0.04, 1.0);
+    let is_mirror_c = rough_c <= MIRROR_ROUGHNESS;
+    let has_refl_geom = is_mirror_c && refl_c.z > 0.0;
+    let rn_c = select(vec3<f32>(0.0, 1.0, 0.0), oct_decode(refl_c.xy), has_refl_geom);
     let mom_c = textureLoad(t_moments, coord, 0);
     let hist_len = max(mom_c.z, 1.0);
+    let conv_t = clamp((hist_len - 1.0) / 24.0, 0.0, 1.0);
     let var_c = filtered_variance(coord, dim_i);
     let std_l = sqrt(max(var_c, 0.0));
     let luma_c = luma(diff_c);
     let spec_luma_c = luma(spec_c);
 
     // Taper phi_luma cleanly as history accumulates: strong smooth denoise on frame 1/motion, crisp detail when converged.
-    let phi_l = mix(u.params.z, u.params.w, clamp((hist_len - 1.0) / 24.0, 0.0, 1.0));
+    let phi_l = mix(u.params.z, u.params.w, conv_t);
     let phi_n = u.params.x;
     let depth_denom = max(z_c * u.params.y, 0.04) * step_f;
     let diff_l_denom = phi_l * std_l + 0.025;
 
-    let filter_spec = rough_c > MIRROR_ROUGHNESS && (step_i <= 2 || rough_c > 0.28);
+    let filter_spec = rough_c > MIRROR_ROUGHNESS && (step_i <= 2 || rough_c > 0.15);
+    let filter_mirror_refl = has_refl_geom && step_i <= 4;
     let rough_t = clamp((rough_c - MIRROR_ROUGHNESS) / 0.45, 0.0, 1.0);
     let spec_phi_n = mix(64.0, 24.0, rough_t);
-    let spec_l_denom = mix(1.2, 3.0, rough_t) * max(spec_luma_c * 0.25, 0.15) + 0.05;
+    let spec_l_denom = mix(1.4, 3.2, rough_t) * max(spec_luma_c * 0.28, 0.16) + 0.05;
+    let mirror_z_denom = max(refl_c.z * 0.03 * step_f, 0.04);
+    let mirror_l_denom = mix(1.8, 0.75, conv_t) * max(spec_luma_c * 0.35, 0.22) + 0.06;
 
     var diff_sum = vec3<f32>(0.0);
     var diff_wsum = 0.0;
@@ -1325,13 +1509,31 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let w_s = k * pow(ndot, spec_phi_n) * w_z * w_r * w_sl;
                 spec_sum = spec_sum + spec_q * w_s;
                 spec_wsum = spec_wsum + w_s;
+            } else if (filter_mirror_refl && g_q.w <= MIRROR_ROUGHNESS) {
+                // Filter non-emissive objects reflected inside mirrors while keeping sky & bright neon untouched.
+                let refl_q = textureLoad(t_refl_gbuf, sc, 0);
+                if (refl_q.z > 0.0) {
+                    let rn_q = oct_decode(refl_q.xy);
+                    let w_rn = pow(max(dot(rn_c, rn_q), 0.0), 32.0);
+                    let w_rz = exp(-abs(refl_c.z - refl_q.z) / mirror_z_denom);
+                    let w_rr = exp(-abs(refl_c.w - refl_q.w) / 0.10);
+                    let spec_q = sanitize(textureLoad(t_spec_in, sc, 0).rgb);
+                    let w_sl = exp(-abs(spec_luma_c - luma(spec_q)) / mirror_l_denom);
+                    let w_ms = k * pow(ndot, 48.0) * w_z * w_rn * w_rz * w_rr * w_sl;
+                    spec_sum = spec_sum + spec_q * w_ms;
+                    spec_wsum = spec_wsum + w_ms;
+                }
             }
         }
     }
 
     let out_d = select(diff_c, diff_sum / max(diff_wsum, 1e-5), diff_wsum > 1e-5);
-    // CRITICAL: Keep flat chrome mirrors & obsidian mirror floor (roughness <= 0.10) 100% untouched.
-    let out_s = select(spec_c, spec_sum / max(spec_wsum, 1e-5), filter_spec && spec_wsum > 1e-5);
+    // Bright emissive neon bars and sky in mirrors (refl_c.z < 0.0) remain 100% untouched.
+    let out_s = select(
+        spec_c,
+        spec_sum / max(spec_wsum, 1e-5),
+        (filter_spec || filter_mirror_refl) && spec_wsum > 1e-5,
+    );
     textureStore(out_diff, coord, vec4<f32>(sanitize(out_d), 1.0));
     textureStore(out_spec, coord, vec4<f32>(sanitize(out_s), 1.0));
 }
@@ -1391,13 +1593,122 @@ fn fs_svgf_modulate(in: FullscreenOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const PT_DLSS_RR_PACK_WGSL: &str = r#"
+struct RrPackUniforms {
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    dims: vec4<u32>,
+    scalars: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: RrPackUniforms;
+
+@group(1) @binding(0) var t_albedo: texture_2d<f32>;
+@group(1) @binding(1) var t_gbuf: texture_2d<f32>;
+@group(1) @binding(2) var t_diff_raw: texture_2d<f32>;
+@group(1) @binding(3) var t_spec_raw: texture_2d<f32>;
+@group(1) @binding(4) var t_motion: texture_2d<f32>;
+@group(1) @binding(5) var out_rr_hdr: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(6) var out_rr_spec_albedo: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(7) var out_rr_normal_rough: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var out_rr_linear_depth: texture_storage_2d<r32float, write>;
+@group(1) @binding(9) var out_rr_spec_hit_dist: texture_storage_2d<r32float, write>;
+@group(1) @binding(10) var out_rr_mvec: texture_storage_2d<rgba16float, write>;
+
+fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
+    let ok = (c.x == c.x) && (c.y == c.y) && (c.z == c.z);
+    return clamp(select(vec3<f32>(0.0), c, ok), vec3<f32>(0.0), vec3<f32>(32.0));
+}
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        let ox = (1.0 - abs(v.y)) * sx;
+        let oy = (1.0 - abs(v.x)) * sy;
+        v.x = ox;
+        v.y = oy;
+    }
+    return normalize(v);
+}
+
+fn env_brdf_approx2(f0: vec3<f32>, roughness: f32, ndv: f32) -> vec3<f32> {
+    let r = clamp(roughness, 0.04, 1.0);
+    let n = clamp(ndv, 0.0, 1.0);
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r4 = r * c0 + c1;
+    let a004 = min(r4.x * r4.x, exp2(-9.28 * n)) * r4.x + r4.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r4.zw;
+    return clamp(f0 * ab.x + vec3<f32>(ab.y), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn view_dir_at_uv(uv: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+    let p_near_h = u.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
+    let p_far_h = u.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let ro = p_near_h.xyz / select(1.0, p_near_h.w, abs(p_near_h.w) > 1e-6);
+    let p_far = p_far_h.xyz / select(1.0, p_far_h.w, abs(p_far_h.w) > 1e-6);
+    return normalize(ro - p_far);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_pt_dlss_rr_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = u.dims.xy;
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let fdims = vec2<f32>(max(f32(dims.x), 1.0), max(f32(dims.y), 1.0));
+    let uv = (vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5)) / fdims;
+
+    let alb = textureLoad(t_albedo, coord, 0);
+    let g = textureLoad(t_gbuf, coord, 0);
+    let diff = sanitize_hdr(textureLoad(t_diff_raw, coord, 0).rgb);
+    let spec = sanitize_hdr(textureLoad(t_spec_raw, coord, 0).rgb);
+    let mot = textureLoad(t_motion, coord, 0);
+
+    if (alb.a < 0.0 || g.z < 0.0) {
+        textureStore(out_rr_hdr, coord, vec4<f32>(spec, 1.0));
+        textureStore(out_rr_spec_albedo, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_rr_normal_rough, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_rr_linear_depth, coord, vec4<f32>(max(u.scalars.x, 100.0), 0.0, 0.0, 0.0));
+        textureStore(out_rr_spec_hit_dist, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(out_rr_mvec, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    let hdr = sanitize_hdr(diff * max(alb.rgb, vec3<f32>(0.0)) + spec);
+    let n = oct_decode(g.xy);
+    let rough = clamp(g.w, 0.04, 1.0);
+    let metallic = clamp(alb.a, 0.0, 1.0);
+    // Recover raw surface albedo for metallic Fresnel F0.
+    let raw_alb = clamp(alb.rgb / max(1.0 - metallic * 0.85, 0.15), vec3<f32>(0.0), vec3<f32>(1.0));
+    let f0 = mix(vec3<f32>(0.04), raw_alb, metallic);
+    let v = view_dir_at_uv(uv);
+    let ndv = max(dot(n, v), 0.0);
+    let spec_alb = env_brdf_approx2(f0, rough, ndv);
+
+    // Streamline expects motion vectors as (prev_uv - curr_uv); SVGF stores (curr_uv - prev_uv).
+    textureStore(out_rr_hdr, coord, vec4<f32>(hdr, 1.0));
+    textureStore(out_rr_spec_albedo, coord, vec4<f32>(spec_alb, 1.0));
+    textureStore(out_rr_normal_rough, coord, vec4<f32>(n, rough));
+    textureStore(out_rr_linear_depth, coord, vec4<f32>(max(g.z, 0.01), 0.0, 0.0, 0.0));
+    textureStore(out_rr_spec_hit_dist, coord, vec4<f32>(max(mot.z, 0.0), 0.0, 0.0, 0.0));
+    textureStore(out_rr_mvec, coord, vec4<f32>(-mot.xy, 0.0, 0.0));
+}
+"#;
+
 struct PtTargets {
     width: u32,
     height: u32,
     pfx_generation: u64,
-    _albedo_tex: wgpu::Texture,
+    albedo_tex: wgpu::Texture,
     gbuf_tex: wgpu::Texture,
     prev_gbuf_tex: wgpu::Texture,
+    refl_gbuf_tex: wgpu::Texture,
+    prev_refl_gbuf_tex: wgpu::Texture,
     _diff_raw_tex: wgpu::Texture,
     _spec_raw_tex: wgpu::Texture,
     _motion_tex: wgpu::Texture,
@@ -1406,12 +1717,19 @@ struct PtTargets {
     _moments_hist: [wgpu::Texture; 2],
     _atrous_diff: [wgpu::Texture; 2],
     _atrous_spec: [wgpu::Texture; 2],
+    rr_hdr_tex: wgpu::Texture,
+    rr_spec_albedo_tex: wgpu::Texture,
+    rr_normal_rough_tex: wgpu::Texture,
+    rr_linear_depth_tex: wgpu::Texture,
+    rr_spec_hit_dist_tex: wgpu::Texture,
+    rr_mvec_tex: wgpu::Texture,
     trace_io_bg: wgpu::BindGroup,
     temporal_io_bgs: [wgpu::BindGroup; 2],
     atrous_start_bgs: [wgpu::BindGroup; 2],
     atrous_pp_bgs: [[wgpu::BindGroup; 2]; 2],
     modulate_raw_bgs: [wgpu::BindGroup; 2],
     modulate_filtered_bgs: [wgpu::BindGroup; 2],
+    rr_pack_io_bg: wgpu::BindGroup,
 }
 
 /// Hardware DXR 1.1 progressive path tracer paired with a multi-pass À-Trous SVGF denoiser.
@@ -1420,11 +1738,13 @@ pub struct PathTracerSvgfPass {
     temporal_pipeline: wgpu::ComputePipeline,
     atrous_pipeline: wgpu::ComputePipeline,
     modulate_pipeline: wgpu::RenderPipeline,
+    rr_pack_pipeline: wgpu::ComputePipeline,
     scene_bgl: wgpu::BindGroupLayout,
     trace_io_bgl: wgpu::BindGroupLayout,
     temporal_io_bgl: wgpu::BindGroupLayout,
     atrous_io_bgl: wgpu::BindGroupLayout,
     modulate_io_bgl: wgpu::BindGroupLayout,
+    rr_pack_io_bgl: wgpu::BindGroupLayout,
     pt_ubo: wgpu::Buffer,
     temporal_ubo: wgpu::Buffer,
     temporal_ubo_bg: wgpu::BindGroup,
@@ -1432,10 +1752,13 @@ pub struct PathTracerSvgfPass {
     atrous_ubo_bgs: [wgpu::BindGroup; MAX_ATROUS_PASSES],
     modulate_ubo: wgpu::Buffer,
     modulate_ubo_bg: wgpu::BindGroup,
+    rr_pack_ubo: wgpu::Buffer,
+    rr_pack_ubo_bg: wgpu::BindGroup,
     emissive_buf: wgpu::Buffer,
     scene_bg: Option<(u64, wgpu::BindGroup)>,
     targets: Option<PtTargets>,
     hist_write_idx: usize,
+    last_rr_valid: bool,
 }
 
 impl PathTracerSvgfPass {
@@ -1453,6 +1776,11 @@ impl PathTracerSvgfPass {
         let modulate_ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("zulvox-svgf-modulate-ubo"),
             contents: bytemuck::bytes_of(&ModulateUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let rr_pack_ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("zulvox-pt-rr-pack-ubo"),
+            contents: bytemuck::bytes_of(&RrPackUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let emissive_init = [DxrEmissiveEmitter::zeroed(); MAX_EMISSIVE_EMITTERS];
@@ -1530,6 +1858,7 @@ impl PathTracerSvgfPass {
                 storage_tex_wo(2, ILLUM_FORMAT),
                 storage_tex_wo(3, ILLUM_FORMAT),
                 storage_tex_wo(4, MOTION_FORMAT),
+                storage_tex_wo(5, GBUF_FORMAT),
             ],
         });
 
@@ -1552,6 +1881,8 @@ impl PathTracerSvgfPass {
                 storage_tex_wo(9, ILLUM_FORMAT),
                 storage_tex_wo(10, ILLUM_FORMAT),
                 storage_tex_wo(11, ILLUM_FORMAT),
+                tex_ro_entry(12, wgpu::ShaderStages::COMPUTE),
+                tex_ro_entry(13, wgpu::ShaderStages::COMPUTE),
             ],
         });
 
@@ -1568,6 +1899,7 @@ impl PathTracerSvgfPass {
                 tex_ro_entry(3, wgpu::ShaderStages::COMPUTE),
                 storage_tex_wo(4, ILLUM_FORMAT),
                 storage_tex_wo(5, ILLUM_FORMAT),
+                tex_ro_entry(6, wgpu::ShaderStages::COMPUTE),
             ],
         });
 
@@ -1585,6 +1917,27 @@ impl PathTracerSvgfPass {
             ],
         });
 
+        let rr_pack_ubo_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-pt-rr-pack-ubo-bgl"),
+            entries: &[ubo_entry(0, wgpu::ShaderStages::COMPUTE)],
+        });
+        let rr_pack_io_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-pt-rr-pack-io-bgl"),
+            entries: &[
+                tex_ro_entry(0, wgpu::ShaderStages::COMPUTE),
+                tex_ro_entry(1, wgpu::ShaderStages::COMPUTE),
+                tex_ro_entry(2, wgpu::ShaderStages::COMPUTE),
+                tex_ro_entry(3, wgpu::ShaderStages::COMPUTE),
+                tex_ro_entry(4, wgpu::ShaderStages::COMPUTE),
+                storage_tex_wo(5, RR_COLOR_FORMAT),
+                storage_tex_wo(6, RR_COLOR_FORMAT),
+                storage_tex_wo(7, RR_COLOR_FORMAT),
+                storage_tex_wo(8, RR_SCALAR_FORMAT),
+                storage_tex_wo(9, RR_SCALAR_FORMAT),
+                storage_tex_wo(10, RR_MVEC_FORMAT),
+            ],
+        });
+
         let temporal_ubo_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("zulvox-svgf-temporal-ubo-bg"),
             layout: &temporal_ubo_bgl,
@@ -1599,6 +1952,14 @@ impl PathTracerSvgfPass {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: modulate_ubo.as_entire_binding(),
+            }],
+        });
+        let rr_pack_ubo_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-pt-rr-pack-ubo-bg"),
+            layout: &rr_pack_ubo_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: rr_pack_ubo.as_entire_binding(),
             }],
         });
 
@@ -1636,6 +1997,10 @@ impl PathTracerSvgfPass {
             label: Some("zulvox-svgf-modulate-shader"),
             source: wgpu::ShaderSource::Wgsl(SVGF_MODULATE_WGSL.into()),
         });
+        let rr_pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-pt-rr-pack-shader"),
+            source: wgpu::ShaderSource::Wgsl(PT_DLSS_RR_PACK_WGSL.into()),
+        });
 
         let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pt-trace-layout"),
@@ -1655,6 +2020,11 @@ impl PathTracerSvgfPass {
         let modulate_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-svgf-modulate-layout"),
             bind_group_layouts: &[Some(&modulate_ubo_bgl), Some(&modulate_io_bgl)],
+            immediate_size: 0,
+        });
+        let rr_pack_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-pt-rr-pack-layout"),
+            bind_group_layouts: &[Some(&rr_pack_ubo_bgl), Some(&rr_pack_io_bgl)],
             immediate_size: 0,
         });
 
@@ -1707,17 +2077,27 @@ impl PathTracerSvgfPass {
             multiview_mask: None,
             cache: None,
         });
+        let rr_pack_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("zulvox-pt-rr-pack-pipeline"),
+            layout: Some(&rr_pack_layout),
+            module: &rr_pack_shader,
+            entry_point: Some("cs_pt_dlss_rr_pack"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
 
         Self {
             trace_pipeline,
             temporal_pipeline,
             atrous_pipeline,
             modulate_pipeline,
+            rr_pack_pipeline,
             scene_bgl,
             trace_io_bgl,
             temporal_io_bgl,
             atrous_io_bgl,
             modulate_io_bgl,
+            rr_pack_io_bgl,
             pt_ubo,
             temporal_ubo,
             temporal_ubo_bg,
@@ -1725,15 +2105,37 @@ impl PathTracerSvgfPass {
             atrous_ubo_bgs,
             modulate_ubo,
             modulate_ubo_bg,
+            rr_pack_ubo,
+            rr_pack_ubo_bg,
             emissive_buf,
             scene_bg: None,
             targets: None,
             hist_write_idx: 0,
+            last_rr_valid: false,
         }
     }
 
     pub fn reset_history(&mut self) {
         self.hist_write_idx = 0;
+        self.last_rr_valid = false;
+    }
+
+    pub fn dlss_rr_guides(&self) -> Option<PtDlssRrGuides<'_>> {
+        if !self.last_rr_valid {
+            return None;
+        }
+        let t = self.targets.as_ref()?;
+        Some(PtDlssRrGuides {
+            color: &t.rr_hdr_tex,
+            diff_albedo: &t.albedo_tex,
+            spec_albedo: &t.rr_spec_albedo_tex,
+            normal_roughness: &t.rr_normal_rough_tex,
+            linear_depth: &t.rr_linear_depth_tex,
+            spec_hit_distance: &t.rr_spec_hit_dist_tex,
+            motion_vectors: &t.rr_mvec_tex,
+            width: t.width,
+            height: t.height,
+        })
     }
 
     fn ensure_targets(
@@ -1778,9 +2180,21 @@ impl PathTracerSvgfPass {
             GBUF_FORMAT,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
+        let refl_gbuf_tex = make_tex("zulvox-pt-refl-gbuf", GBUF_FORMAT, gbuf_usage);
+        let prev_refl_gbuf_tex = make_tex(
+            "zulvox-pt-prev-refl-gbuf",
+            GBUF_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
         let diff_raw_tex = make_tex("zulvox-pt-diff-raw", ILLUM_FORMAT, rw_tex);
         let spec_raw_tex = make_tex("zulvox-pt-spec-raw", ILLUM_FORMAT, rw_tex);
         let motion_tex = make_tex("zulvox-pt-motion", MOTION_FORMAT, rw_tex);
+        let rr_hdr_tex = make_tex("zulvox-pt-rr-hdr", RR_COLOR_FORMAT, rw_tex);
+        let rr_spec_albedo_tex = make_tex("zulvox-pt-rr-spec-albedo", RR_COLOR_FORMAT, rw_tex);
+        let rr_normal_rough_tex = make_tex("zulvox-pt-rr-normal-rough", RR_COLOR_FORMAT, rw_tex);
+        let rr_linear_depth_tex = make_tex("zulvox-pt-rr-linear-depth", RR_SCALAR_FORMAT, rw_tex);
+        let rr_spec_hit_dist_tex = make_tex("zulvox-pt-rr-spec-hit-dist", RR_SCALAR_FORMAT, rw_tex);
+        let rr_mvec_tex = make_tex("zulvox-pt-rr-mvec", RR_MVEC_FORMAT, rw_tex);
 
         let diff_hist = [
             make_tex("zulvox-svgf-diff-hist-0", ILLUM_FORMAT, rw_tex),
@@ -1807,9 +2221,17 @@ impl PathTracerSvgfPass {
         let albedo_v = view(&albedo_tex);
         let gbuf_v = view(&gbuf_tex);
         let prev_gbuf_v = view(&prev_gbuf_tex);
+        let refl_gbuf_v = view(&refl_gbuf_tex);
+        let prev_refl_gbuf_v = view(&prev_refl_gbuf_tex);
         let diff_raw_v = view(&diff_raw_tex);
         let spec_raw_v = view(&spec_raw_tex);
         let motion_v = view(&motion_tex);
+        let rr_hdr_v = view(&rr_hdr_tex);
+        let rr_spec_albedo_v = view(&rr_spec_albedo_tex);
+        let rr_normal_rough_v = view(&rr_normal_rough_tex);
+        let rr_linear_depth_v = view(&rr_linear_depth_tex);
+        let rr_spec_hit_dist_v = view(&rr_spec_hit_dist_tex);
+        let rr_mvec_v = view(&rr_mvec_tex);
         let diff_hist_v = [view(&diff_hist[0]), view(&diff_hist[1])];
         let spec_hist_v = [view(&spec_hist[0]), view(&spec_hist[1])];
         let moments_v = [view(&moments_hist[0]), view(&moments_hist[1])];
@@ -1832,6 +2254,7 @@ impl PathTracerSvgfPass {
                 tv(2, &diff_raw_v),
                 tv(3, &spec_raw_v),
                 tv(4, &motion_v),
+                tv(5, &refl_gbuf_v),
             ],
         });
 
@@ -1853,6 +2276,8 @@ impl PathTracerSvgfPass {
                     tv(9, &diff_hist_v[write_i]),
                     tv(10, &spec_hist_v[write_i]),
                     tv(11, &moments_v[write_i]),
+                    tv(12, &refl_gbuf_v),
+                    tv(13, &prev_refl_gbuf_v),
                 ],
             })
         });
@@ -1868,6 +2293,7 @@ impl PathTracerSvgfPass {
                     tv(3, &gbuf_v),
                     tv(4, &atrous_diff_v[0]),
                     tv(5, &atrous_spec_v[0]),
+                    tv(6, &refl_gbuf_v),
                 ],
             })
         });
@@ -1885,6 +2311,7 @@ impl PathTracerSvgfPass {
                         tv(3, &gbuf_v),
                         tv(4, &atrous_diff_v[dst]),
                         tv(5, &atrous_spec_v[dst]),
+                        tv(6, &refl_gbuf_v),
                     ],
                 })
             })
@@ -1916,13 +2343,33 @@ impl PathTracerSvgfPass {
             })
         });
 
+        let rr_pack_io_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-pt-rr-pack-io-bg"),
+            layout: &self.rr_pack_io_bgl,
+            entries: &[
+                tv(0, &albedo_v),
+                tv(1, &gbuf_v),
+                tv(2, &diff_raw_v),
+                tv(3, &spec_raw_v),
+                tv(4, &motion_v),
+                tv(5, &rr_hdr_v),
+                tv(6, &rr_spec_albedo_v),
+                tv(7, &rr_normal_rough_v),
+                tv(8, &rr_linear_depth_v),
+                tv(9, &rr_spec_hit_dist_v),
+                tv(10, &rr_mvec_v),
+            ],
+        });
+
         self.targets = Some(PtTargets {
             width,
             height,
             pfx_generation: pfx_gen,
-            _albedo_tex: albedo_tex,
+            albedo_tex,
             gbuf_tex,
             prev_gbuf_tex,
+            refl_gbuf_tex,
+            prev_refl_gbuf_tex,
             _diff_raw_tex: diff_raw_tex,
             _spec_raw_tex: spec_raw_tex,
             _motion_tex: motion_tex,
@@ -1931,14 +2378,22 @@ impl PathTracerSvgfPass {
             _moments_hist: moments_hist,
             _atrous_diff: atrous_diff,
             _atrous_spec: atrous_spec,
+            rr_hdr_tex,
+            rr_spec_albedo_tex,
+            rr_normal_rough_tex,
+            rr_linear_depth_tex,
+            rr_spec_hit_dist_tex,
+            rr_mvec_tex,
             trace_io_bg,
             temporal_io_bgs,
             atrous_start_bgs,
             atrous_pp_bgs,
             modulate_raw_bgs,
             modulate_filtered_bgs,
+            rr_pack_io_bg,
         });
         self.hist_write_idx = 0;
+        self.last_rr_valid = false;
         true
     }
 
@@ -1970,6 +2425,7 @@ impl PathTracerSvgfPass {
         acc_frames: u32,
         frame_index: u32,
         scene_changed: bool,
+        pack_dlss_rr: bool,
         width: u32,
         height: u32,
     ) {
@@ -2167,7 +2623,29 @@ impl PathTracerSvgfPass {
             rpass.draw(0..3, 0..1);
         }
 
-        // Copy current G-buffer into prev_gbuf for next frame's temporal reprojection.
+        // Pass 5 (optional): Pack raw path-traced HDR + G-buffer guides for native NVIDIA DLSS-RR.
+        if pack_dlss_rr {
+            let rr_u = RrPackUniforms {
+                inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+                camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 1.0],
+                dims: [w, h, 0, 0],
+                scalars: [cfg.max_distance.max(4.0), 0.0, 0.0, 0.0],
+            };
+            queue.write_buffer(&self.rr_pack_ubo, 0, bytemuck::bytes_of(&rr_u));
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("zulvox-pt-dlss-rr-pack-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.rr_pack_pipeline);
+            cpass.set_bind_group(0, &self.rr_pack_ubo_bg, &[]);
+            cpass.set_bind_group(1, &targets.rr_pack_io_bg, &[]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            self.last_rr_valid = true;
+        } else {
+            self.last_rr_valid = false;
+        }
+
+        // Copy current G-buffer and reflected G-buffer into previous-frame textures for next reprojection.
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &targets.gbuf_tex,
@@ -2177,6 +2655,25 @@ impl PathTracerSvgfPass {
             },
             wgpu::TexelCopyTextureInfo {
                 texture: &targets.prev_gbuf_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &targets.refl_gbuf_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &targets.prev_refl_gbuf_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

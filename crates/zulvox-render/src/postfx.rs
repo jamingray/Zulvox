@@ -906,7 +906,8 @@ impl PostFxTargets {
 
         let hdr_usage =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let copyable_hdr_usage = hdr_usage | wgpu::TextureUsages::COPY_SRC;
+        let copyable_hdr_usage =
+            hdr_usage | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         let hdr_color = make_tex(
             "zulvox-hdr-color",
             width,

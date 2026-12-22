@@ -44,7 +44,9 @@ use crate::shadow::{
     compute_point_face_view_projs, compute_spot_view_proj,
 };
 use crate::streamline::{
-    SlDlssOptions, SlDlssdOptions, SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
+    D3D12_STATE_COMMON, D3D12_STATE_COPY_SOURCE, D3D12_STATE_NON_PIXEL_SRV,
+    D3D12_STATE_RENDER_TARGET, SlCameraFrameParams, SlDlssOptions, SlDlssRrInputs, SlDlssSrInputs,
+    SlDlssdOptions, SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
 };
 use crate::ui_pass::UiPass;
 use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
@@ -142,8 +144,15 @@ struct FrameSetup {
     time_s: f32,
     fog_color_density: [f32; 4],
     view_proj: Mat4,
+    camera_view: Mat4,
+    camera_proj: Mat4,
     camera_pos: [f32; 3],
+    camera_up: [f32; 3],
+    camera_right: [f32; 3],
     camera_fwd: Vec3,
+    camera_near: f32,
+    camera_far: f32,
+    camera_ortho: bool,
     fov_rad: f32,
     upscaler_active: bool,
     apply_jitter: bool,
@@ -336,6 +345,7 @@ pub struct WgpuRenderer {
     group3_cache: Option<((u64, u64), wgpu::BindGroup)>,
     prev_view_proj: Option<Mat4>,
     postfx: PostFxPass,
+    dlss_postfx: PostFxPass,
     deferred: DeferredPass,
     rtgi: RtGiPass,
     clouds: VolumetricCloudsPass,
@@ -353,6 +363,10 @@ pub struct WgpuRenderer {
     pub overlay_pressed: Option<String>,
     last_scene_dxr_mode: Option<RayTracingMode>,
     frame_counter: u64,
+    external_frame_id: Option<u64>,
+    last_sl_cam: Option<SlCameraFrameParams>,
+    last_sl_depth_state: u32,
+    mvec_for_fg: bool,
 }
 
 impl WgpuRenderer {
@@ -499,6 +513,7 @@ impl WgpuRenderer {
         let ibl = IblResources::new(&device, &queue);
         let skybox = SkyboxPass::new(&device);
         let postfx = PostFxPass::new(&device);
+        let dlss_postfx = PostFxPass::new(&device);
         let deferred = DeferredPass::new(
             &device,
             &frame_bgl,
@@ -663,6 +678,7 @@ impl WgpuRenderer {
             group3_cache: None,
             prev_view_proj: None,
             postfx,
+            dlss_postfx,
             deferred,
             rtgi,
             clouds,
@@ -680,6 +696,10 @@ impl WgpuRenderer {
             overlay_pressed: None,
             last_scene_dxr_mode: None,
             frame_counter: 0,
+            external_frame_id: None,
+            last_sl_cam: None,
+            last_sl_depth_state: D3D12_STATE_NON_PIXEL_SRV,
+            mvec_for_fg: false,
         };
 
         // Upload 1x1 fallback PBR textures and all built-in primitives.
@@ -725,6 +745,50 @@ impl WgpuRenderer {
 
     pub fn streamline_status(&self) -> &StreamlineBridgeStatus {
         self.streamline.status()
+    }
+
+    pub fn set_external_frame_id(&mut self, frame_id: Option<u64>) {
+        self.external_frame_id = frame_id;
+    }
+
+    pub fn set_frame_gen_mvec_enabled(&mut self, enabled: bool) {
+        self.mvec_for_fg = enabled;
+    }
+
+    pub fn set_dlss_fg_proxy_state(&mut self, active: bool, fg_status: u32) {
+        self.streamline.set_dlss_fg_proxy_state(active, fg_status);
+    }
+
+    pub fn last_frame_sl_guides(
+        &self,
+    ) -> Option<(
+        &wgpu::Texture,
+        &wgpu::Texture,
+        u32,
+        u32,
+        u32,
+        SlCameraFrameParams,
+    )> {
+        let cam = self.last_sl_cam?;
+        let depth = &self.postfx.targets().hdr_depth;
+        let mvec = self.upscaler.dlss_mvec_tex()?;
+        Some((
+            depth,
+            mvec,
+            cam.render_w,
+            cam.render_h,
+            self.last_sl_depth_state,
+            cam,
+        ))
+    }
+
+    pub fn ensure_reflex_for_fg(&self, min_mode: u32) {
+        if self.streamline.status().reflex_supported && min_mode >= 1 {
+            let _ = self.streamline.configure_reflex(&SlReflexOptions {
+                mode: min_mode,
+                ..SlReflexOptions::default()
+            });
+        }
     }
 
     pub fn query_dlss_optimal_settings(
@@ -777,24 +841,21 @@ impl WgpuRenderer {
     ) -> GraphicsCapabilities {
         if let Some(ref gfx) = settings {
             if self.streamline.status().reflex_supported {
-                let mode = match gfx.low_latency {
+                let mut mode = match gfx.low_latency {
                     LowLatencyMode::Off => 0,
                     LowLatencyMode::On => 1,
                     LowLatencyMode::Boost => 2,
                 };
+                if gfx.frame_gen && mode == 0 {
+                    mode = 1; // DLSS-G mandates Reflex >= eLowLatency
+                }
                 let _ = self.streamline.configure_reflex(&SlReflexOptions {
                     mode,
                     ..SlReflexOptions::default()
                 });
             }
             if self.streamline.status().dlss_sr_supported && gfx.upscaler == UpscalerMode::Dlss {
-                let mode = match gfx.upscaler_quality {
-                    UpscalerQuality::Performance => 1,
-                    UpscalerQuality::Balanced => 2,
-                    UpscalerQuality::Quality => 3,
-                    UpscalerQuality::UltraQuality => 5,
-                    UpscalerQuality::Native => 6,
-                };
+                let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
                 let _ = self.streamline.configure_dlss(&SlDlssOptions {
                     mode,
                     output_width: 1280,
@@ -803,26 +864,60 @@ impl WgpuRenderer {
                 });
             }
             if self.streamline.status().dlss_rr_supported
+                && gfx.upscaler == UpscalerMode::Dlss
                 && gfx.ray_tracing == RayTracingMode::PathTracing
             {
+                let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
                 let _ = self.streamline.configure_dlss_rr(&SlDlssdOptions {
-                    mode: 6,
+                    mode,
                     output_width: 1280,
                     output_height: 720,
+                    normal_roughness_mode: 1,
                     ..SlDlssdOptions::default()
                 });
             }
         }
         self.graphics_override = settings;
+        self.streamline.set_dlss_sr_active(false);
+        self.streamline.set_dlss_rr_active(false);
         self.dxr.reset_path_tracing();
         self.upscaler.reset_history();
         self.graphics_capabilities()
+    }
+
+    fn dlss_mode_for_quality(quality: UpscalerQuality) -> u32 {
+        match quality {
+            UpscalerQuality::Performance => 1,
+            UpscalerQuality::Balanced => 2,
+            UpscalerQuality::Quality => 3,
+            UpscalerQuality::UltraQuality => 5,
+            UpscalerQuality::Native => 6,
+        }
     }
 
     fn resolve_render_dims(&self, out_w: u32, out_h: u32) -> (u32, u32, bool, bool) {
         let Some(ref gfx) = self.graphics_override else {
             return (out_w, out_h, false, false);
         };
+        if gfx.upscaler == UpscalerMode::Dlss {
+            let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
+            let opt = if gfx.ray_tracing == RayTracingMode::PathTracing
+                && self.streamline.status().dlss_rr_supported
+            {
+                self.streamline
+                    .query_dlssd_optimal_settings(mode, out_w, out_h)
+            } else if self.streamline.status().dlss_sr_supported {
+                self.streamline
+                    .query_dlss_optimal_settings(mode, out_w, out_h)
+            } else {
+                None
+            };
+            if let Some((ow, oh)) = opt {
+                let rw = ow.clamp(16, out_w.max(16));
+                let rh = oh.clamp(16, out_h.max(16));
+                return (rw, rh, true, true);
+            }
+        }
         let scale = gfx.effective_render_scale().clamp(0.5, 1.0);
         let rw = ((out_w as f32) * scale).round().max(16.0) as u32;
         let rh = ((out_h as f32) * scale).round().max(16.0) as u32;
@@ -831,6 +926,33 @@ impl WgpuRenderer {
         let use_temporal = gfx.upscaler != UpscalerMode::Off;
         let scaled = rw != out_w || rh != out_h;
         (rw, rh, use_temporal || scaled, use_temporal)
+    }
+
+    fn build_sl_cam_params(
+        &self,
+        setup: &FrameSetup,
+        prev_vp: Mat4,
+        reset: bool,
+    ) -> SlCameraFrameParams {
+        SlCameraFrameParams {
+            view: setup.camera_view,
+            proj: setup.camera_proj,
+            view_proj: setup.view_proj,
+            prev_view_proj: prev_vp,
+            camera_pos: setup.camera_pos,
+            camera_up: setup.camera_up,
+            camera_right: setup.camera_right,
+            camera_fwd: setup.camera_fwd.to_array(),
+            near: setup.camera_near,
+            far: setup.camera_far,
+            fov_rad: setup.fov_rad,
+            aspect: (setup.render_w.max(1) as f32) / (setup.render_h.max(1) as f32),
+            jitter_ndc: setup.jitter_ndc,
+            render_w: setup.render_w,
+            render_h: setup.render_h,
+            reset,
+            orthographic: setup.camera_ortho,
+        }
     }
 
     fn apply_jitter_to_cam(
@@ -1977,8 +2099,19 @@ impl WgpuRenderer {
             time_s,
             fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_d],
             view_proj: unjittered_vp,
+            camera_view: cam.view,
+            camera_proj: cam.proj,
             camera_pos: cam.basis.eye,
+            camera_up: cam.basis.up,
+            camera_right: cam
+                .forward
+                .cross(Vec3::from_array(cam.basis.up))
+                .normalize_or(Vec3::X)
+                .to_array(),
             camera_fwd: cam.forward,
+            camera_near: cam.basis.near,
+            camera_far: cam.basis.far,
+            camera_ortho: cam.basis.projection == "orthographic",
             fov_rad: cam.basis.fov_deg.to_radians(),
             upscaler_active,
             apply_jitter,
@@ -3227,6 +3360,7 @@ impl WgpuRenderer {
         dxr_cfg: &DxrConfig,
         items: &[DrawItem],
         prev_view_proj: Mat4,
+        pack_dlss_rr: bool,
         width: u32,
         height: u32,
     ) {
@@ -3287,6 +3421,7 @@ impl WgpuRenderer {
             &pfx_t.g_normal_rough_view,
             &pfx_t.hdr_depth_view,
             pfx_t.generation,
+            pack_dlss_rr,
             width,
             height,
         );
@@ -3305,6 +3440,9 @@ impl WgpuRenderer {
         out_w: u32,
         out_h: u32,
         prev_view_proj: Mat4,
+        defer_postfx: bool,
+        pack_dlss_rr: bool,
+        compute_dlss_mvec: bool,
     ) {
         let width = setup.render_w;
         let height = setup.render_h;
@@ -3337,7 +3475,7 @@ impl WgpuRenderer {
         }
 
         self.postfx.ensure_targets(&self.device, width, height);
-        if setup.upscaler_active {
+        if setup.upscaler_active || compute_dlss_mvec {
             let pfx_t = self.postfx.targets();
             self.upscaler.ensure_targets(
                 &self.device,
@@ -3374,9 +3512,25 @@ impl WgpuRenderer {
                     dxr_cfg,
                     items,
                     prev_view_proj,
+                    pack_dlss_rr,
                     width,
                     height,
                 );
+            }
+            if compute_dlss_mvec {
+                let hist_ok = self.upscaler.has_history();
+                self.upscaler.encode_dlss_motion_vectors(
+                    &self.queue,
+                    encoder,
+                    setup.view_proj,
+                    prev_view_proj,
+                    setup.jitter_ndc,
+                    hist_ok,
+                );
+                self.last_sl_depth_state = D3D12_STATE_NON_PIXEL_SRV;
+            }
+            if defer_postfx {
+                return;
             }
             if setup.upscaler_active {
                 self.postfx.encode(
@@ -3549,6 +3703,7 @@ impl WgpuRenderer {
                 dxr_cfg,
                 items,
                 prev_view_proj,
+                pack_dlss_rr,
                 width,
                 height,
             );
@@ -3591,6 +3746,210 @@ impl WgpuRenderer {
             );
         }
 
+        if compute_dlss_mvec {
+            let hist_ok = self.upscaler.has_history();
+            self.upscaler.encode_dlss_motion_vectors(
+                &self.queue,
+                encoder,
+                setup.view_proj,
+                prev_view_proj,
+                setup.jitter_ndc,
+                hist_ok,
+            );
+            self.last_sl_depth_state = D3D12_STATE_NON_PIXEL_SRV;
+        }
+        if defer_postfx {
+            return;
+        }
+
+        if setup.upscaler_active {
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                self.upscaler.input_view(),
+                HDR_COLOR_FORMAT,
+                &setup.postfx_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+            self.upscaler.encode_resolve_and_present(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                setup.view_proj,
+                setup.jitter_ndc,
+                setup.apply_jitter,
+            );
+        } else {
+            self.postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                &setup.postfx_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_eval_native_dlss(
+        &mut self,
+        setup: &FrameSetup,
+        prev_view_proj: Mat4,
+        out_w: u32,
+        out_h: u32,
+        want_rr: bool,
+        want_sr: bool,
+    ) -> bool {
+        let Some(ref gfx) = self.graphics_override else {
+            self.streamline.set_dlss_sr_active(false);
+            self.streamline.set_dlss_rr_active(false);
+            return false;
+        };
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
+        let reset = !self.upscaler.has_history();
+        let cam_params = self.build_sl_cam_params(setup, prev_view_proj, reset);
+        self.last_sl_cam = Some(cam_params);
+        let state_before = if self.upscaler.dlss_out_was_sampled() {
+            D3D12_STATE_COPY_SOURCE
+        } else {
+            D3D12_STATE_COMMON
+        };
+        let state_after = D3D12_STATE_COPY_SOURCE;
+
+        if want_rr
+            && let (Some(guides), Some(color_out)) =
+                (self.dxr.dlss_rr_guides(), self.upscaler.dlss_out_tex())
+        {
+            let inputs = SlDlssRrInputs {
+                frame_id,
+                mode,
+                render_w: setup.render_w,
+                render_h: setup.render_h,
+                out_w,
+                out_h,
+                sharpness: 0.0,
+                color_in: guides.color,
+                color_out,
+                color_out_state_before: state_before,
+                color_out_state_after: state_after,
+                diff_albedo: guides.diff_albedo,
+                spec_albedo: guides.spec_albedo,
+                normal_roughness: guides.normal_roughness,
+                linear_depth: guides.linear_depth,
+                spec_hit_distance: guides.spec_hit_distance,
+                mvec: guides.motion_vectors,
+                cam: cam_params,
+            };
+            if self
+                .streamline
+                .evaluate_dlss_rr(&self.device, &self.queue, &inputs)
+            {
+                self.streamline.set_dlss_sr_active(false);
+                return true;
+            }
+        } else {
+            self.streamline.set_dlss_rr_active(false);
+        }
+
+        if want_sr
+            && let (Some(mvec), Some(color_out)) =
+                (self.upscaler.dlss_mvec_tex(), self.upscaler.dlss_out_tex())
+        {
+            let pfx_t = self.postfx.targets();
+            let inputs = SlDlssSrInputs {
+                frame_id,
+                mode,
+                render_w: setup.render_w,
+                render_h: setup.render_h,
+                out_w,
+                out_h,
+                sharpness: 0.0,
+                color_in: &pfx_t.hdr_color,
+                color_in_state: D3D12_STATE_RENDER_TARGET,
+                color_out,
+                color_out_state_before: state_before,
+                color_out_state_after: state_after,
+                depth: &pfx_t.hdr_depth,
+                depth_state: D3D12_STATE_NON_PIXEL_SRV,
+                mvec,
+                mvec_state: crate::streamline::D3D12_STATE_UAV,
+                cam: cam_params,
+            };
+            if self
+                .streamline
+                .evaluate_dlss_sr(&self.device, &self.queue, &inputs)
+            {
+                return true;
+            }
+        } else {
+            self.streamline.set_dlss_sr_active(false);
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_post_dlss_or_fallback(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        setup: &FrameSetup,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        out_w: u32,
+        out_h: u32,
+        prev_view_proj: Mat4,
+        dlss_ok: bool,
+    ) {
+        if dlss_ok && let Some(dlss_out) = self.upscaler.dlss_out_tex() {
+            self.dlss_postfx.ensure_targets(&self.device, out_w, out_h);
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: dlss_out,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.dlss_postfx.targets().hdr_color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: out_w,
+                    height: out_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let mut full_cfg = setup.postfx_cfg.clone();
+            full_cfg.ssao = None;
+            full_cfg.ssr = None;
+            full_cfg.dof = None;
+            full_cfg.motion_blur = None;
+            self.dlss_postfx.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                color_view,
+                format,
+                &full_cfg,
+                setup.view_proj,
+                prev_view_proj,
+                setup.camera_pos,
+            );
+            self.upscaler.mark_dlss_out_sampled();
+            self.upscaler.mark_dlss_frame_done(setup.view_proj);
+            return;
+        }
         if setup.upscaler_active {
             self.postfx.encode(
                 &self.device,
@@ -3834,6 +4193,24 @@ impl WgpuRenderer {
             });
         let prev_view_proj =
             self.resolve_prev_view_proj(world, render_w, render_h, override_cam, setup.view_proj);
+        let req_dlss = self
+            .graphics_override
+            .as_ref()
+            .is_some_and(|g| g.upscaler == UpscalerMode::Dlss);
+        let is_pt = self.dxr_supported
+            && setup
+                .dxr_cfg
+                .as_ref()
+                .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
+        let want_rr =
+            setup.postfx_active && req_dlss && is_pt && self.streamline.status().dlss_rr_supported;
+        let want_sr = setup.postfx_active
+            && req_dlss
+            && !want_rr
+            && self.streamline.status().dlss_sr_supported;
+        let try_dlss = want_rr || want_sr;
+        let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
+
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
         self.encode_frame_color_passes(
@@ -3847,7 +4224,39 @@ impl WgpuRenderer {
             width,
             height,
             prev_view_proj,
+            try_dlss,
+            want_rr,
+            compute_mvec,
         );
+        if try_dlss {
+            self.queue.submit(std::iter::once(encoder.finish()));
+            let dlss_ok =
+                self.try_eval_native_dlss(&setup, prev_view_proj, width, height, want_rr, want_sr);
+            let mut post_enc =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("zulvox-surface-post-dlss"),
+                    });
+            self.encode_post_dlss_or_fallback(
+                &mut post_enc,
+                &setup,
+                color_view,
+                format,
+                width,
+                height,
+                prev_view_proj,
+                dlss_ok,
+            );
+            encoder = post_enc;
+        } else {
+            self.streamline.set_dlss_sr_active(false);
+            self.streamline.set_dlss_rr_active(false);
+            self.last_sl_cam = Some(self.build_sl_cam_params(
+                &setup,
+                prev_view_proj,
+                !self.upscaler.has_history(),
+            ));
+        }
         self.ui_pass.encode(
             &self.device,
             &self.queue,
@@ -3881,6 +4290,189 @@ impl WgpuRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.prev_view_proj = Some(setup.view_proj);
         self.frame_counter = self.frame_counter.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_hudless_and_final(
+        &mut self,
+        world: &World,
+        final_tex: &wgpu::Texture,
+        final_view: &wgpu::TextureView,
+        hudless_tex: &wgpu::Texture,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) -> u32 {
+        self.last_scene_dxr_mode = world
+            .scene
+            .meta
+            .environment
+            .as_ref()
+            .and_then(|e| e.dxr.as_ref())
+            .filter(|c| c.enabled)
+            .map(|c| c.mode);
+        let (render_w, render_h, upscaler_active, apply_jitter) =
+            self.resolve_render_dims(width, height);
+        let mut cam = resolve_camera(world, render_w, render_h, alpha, None);
+        let unjittered_vp = cam.view_proj;
+        let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
+        let setup = self.build_frame_setup(
+            world,
+            &cam,
+            unjittered_vp,
+            render_w,
+            render_h,
+            upscaler_active,
+            apply_jitter,
+            jitter_ndc,
+        );
+        self.queue
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+        let color_format = if setup.postfx_active {
+            HDR_COLOR_FORMAT
+        } else {
+            format
+        };
+        self.ensure_color_pipelines(color_format);
+        let (items, _) = self.prepare_draws(world, alpha, &cam);
+        self.ensure_custom_pipelines(world, &items, color_format);
+        if !items.is_empty() {
+            self.ensure_draws_capacity(items.len());
+            let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+            self.queue
+                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("zulvox-sl-swapchain-encoder"),
+            });
+        let prev_view_proj =
+            self.resolve_prev_view_proj(world, render_w, render_h, None, setup.view_proj);
+        let req_dlss = self
+            .graphics_override
+            .as_ref()
+            .is_some_and(|g| g.upscaler == UpscalerMode::Dlss);
+        let is_pt = self.dxr_supported
+            && setup
+                .dxr_cfg
+                .as_ref()
+                .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
+        let want_rr =
+            setup.postfx_active && req_dlss && is_pt && self.streamline.status().dlss_rr_supported;
+        let want_sr = setup.postfx_active
+            && req_dlss
+            && !want_rr
+            && self.streamline.status().dlss_sr_supported;
+        let try_dlss = want_rr || want_sr;
+        let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
+
+        self.encode_shadow_for_items(&mut encoder, &setup, &items);
+        self.prepare_ibl_and_group3(world, &setup, color_format);
+        self.encode_frame_color_passes(
+            &mut encoder,
+            world,
+            &setup,
+            &items,
+            final_view,
+            depth_view,
+            format,
+            width,
+            height,
+            prev_view_proj,
+            try_dlss,
+            want_rr,
+            compute_mvec,
+        );
+        if try_dlss {
+            self.queue.submit(std::iter::once(encoder.finish()));
+            let dlss_ok =
+                self.try_eval_native_dlss(&setup, prev_view_proj, width, height, want_rr, want_sr);
+            let mut post_enc =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("zulvox-sl-post-dlss"),
+                    });
+            self.encode_post_dlss_or_fallback(
+                &mut post_enc,
+                &setup,
+                final_view,
+                format,
+                width,
+                height,
+                prev_view_proj,
+                dlss_ok,
+            );
+            encoder = post_enc;
+        } else {
+            self.streamline.set_dlss_sr_active(false);
+            self.streamline.set_dlss_rr_active(false);
+            self.last_sl_cam = Some(self.build_sl_cam_params(
+                &setup,
+                prev_view_proj,
+                !self.upscaler.has_history(),
+            ));
+        }
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: final_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: hudless_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut final_drawn_ui = self.ui_pass.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            final_view,
+            format,
+            width,
+            height,
+            world,
+            self.hovered_ui.as_deref(),
+            self.pressed_ui.as_deref(),
+        );
+        if let Some(ref overlay_doc) = self.overlay_doc {
+            let empty_map = BTreeMap::new();
+            final_drawn_ui |= self.ui_pass.encode_document_slot(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                final_view,
+                format,
+                width,
+                height,
+                overlay_doc,
+                &empty_map,
+                &empty_map,
+                self.overlay_hovered.as_deref(),
+                self.overlay_pressed.as_deref(),
+                1,
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.prev_view_proj = Some(setup.view_proj);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if final_drawn_ui {
+            D3D12_STATE_RENDER_TARGET
+        } else {
+            D3D12_STATE_COPY_SOURCE
+        }
     }
 
     fn create_tex(
@@ -4087,6 +4679,26 @@ impl WgpuRenderer {
                 req.camera.as_ref(),
                 setup.view_proj,
             );
+            let req_dlss = self
+                .graphics_override
+                .as_ref()
+                .is_some_and(|g| g.upscaler == UpscalerMode::Dlss);
+            let is_pt = self.dxr_supported
+                && setup
+                    .dxr_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
+            let want_rr = setup.postfx_active
+                && req_dlss
+                && is_pt
+                && self.streamline.status().dlss_rr_supported;
+            let want_sr = setup.postfx_active
+                && req_dlss
+                && !want_rr
+                && self.streamline.status().dlss_sr_supported;
+            let try_dlss = want_rr || want_sr;
+            let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
+
             self.encode_shadow_for_items(&mut encoder, &setup, &items);
             self.prepare_ibl_and_group3(world, &setup, color_format);
             self.encode_frame_color_passes(
@@ -4100,7 +4712,34 @@ impl WgpuRenderer {
                 w,
                 h,
                 prev_view_proj,
+                try_dlss,
+                want_rr,
+                compute_mvec,
             );
+            if try_dlss {
+                self.queue.submit(std::iter::once(encoder.finish()));
+                let dlss_ok =
+                    self.try_eval_native_dlss(&setup, prev_view_proj, w, h, want_rr, want_sr);
+                let mut post_enc =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("zulvox-offscreen-post-dlss"),
+                        });
+                self.encode_post_dlss_or_fallback(
+                    &mut post_enc,
+                    &setup,
+                    &color_view,
+                    OFFSCREEN_COLOR_FORMAT,
+                    w,
+                    h,
+                    prev_view_proj,
+                    dlss_ok,
+                );
+                encoder = post_enc;
+            } else {
+                self.streamline.set_dlss_sr_active(false);
+                self.streamline.set_dlss_rr_active(false);
+            }
             if is_last {
                 self.ui_pass.encode(
                     &self.device,
@@ -4241,6 +4880,9 @@ impl WgpuRenderer {
             w,
             h,
             prev_view_proj,
+            false,
+            false,
+            false,
         );
         let buf_c = self.schedule_copy(&mut enc_c, &color_tex, w, h, 4);
         let rgba = self.readback_bytes(enc_c, &buf_c, w, h, 4)?;

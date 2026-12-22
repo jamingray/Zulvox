@@ -65,6 +65,7 @@ fn probe_streamline_dlls() -> (bool, bool, bool, bool, bool) {
         fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
     }
 
+    let _silence = crate::streamline::stdout_guard::StdoutSilencer::enter();
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(custom) = std::env::var("ZULVOX_STREAMLINE_DIR")
         && !custom.trim().is_empty()
@@ -187,16 +188,23 @@ pub fn resolve_capabilities_with_bridge(
     let req_upscaler = active_settings
         .map(|s| s.upscaler)
         .unwrap_or(UpscalerMode::Off);
+    let dlss_sr_active = bridge.is_some_and(|b| b.dlss_sr_active);
+    let dlss_rr_active = bridge.is_some_and(|b| b.dlss_rr_active);
+    let dlss_fg_active = bridge.is_some_and(|b| b.dlss_fg_proxy_active && b.dlss_fg_status == 0);
     let active_upscaler = match req_upscaler {
         UpscalerMode::Off => "Off".to_string(),
         UpscalerMode::Tsr => "TSR (Built-in Temporal + RCAS)".to_string(),
         UpscalerMode::Dlss => {
-            if dlss_sr_live {
+            if dlss_rr_active {
+                "NVIDIA DLSS-RR (Streamline 2.x)".to_string()
+            } else if dlss_sr_active {
+                "NVIDIA DLSS SR (Streamline 2.x)".to_string()
+            } else if dlss_sr_live {
                 notes.push(
-                    "DLSS SR is initialized & configured via Streamline 2.x; active render pass currently uses TSR pending native D3D12 motion-vector slEvaluateFeature dispatch."
+                    "DLSS SR is supported via Streamline 2.x; active frame fell back to TSR."
                         .to_string(),
                 );
-                "DLSS SR Ready (Streamline 2.x; TSR active pass)".to_string()
+                "NVIDIA DLSS SR (Streamline 2.x; standby)".to_string()
             } else if sl_loaded && probe.dlss_sr {
                 notes.push(
                     "Streamline DLSS SR DLLs detected, using built-in TSR because the live Streamline bridge is not initialized."
@@ -230,7 +238,10 @@ pub fn resolve_capabilities_with_bridge(
         (RayTracingMode::Reflections, true) => "DXR 1.1 Reflections".to_string(),
         (RayTracingMode::RtxLighting, true) => "DXR 1.1 RTX Lighting".to_string(),
         (RayTracingMode::PathTracing, true) => {
-            if active_settings.is_some_and(|s| s.ray_tracing == RayTracingMode::PathTracing) {
+            if dlss_rr_active || (req_upscaler == UpscalerMode::Dlss && dlss_rr_live) {
+                "DXR 1.1 Path Tracing (DLSS-RR)".to_string()
+            } else if active_settings.is_some_and(|s| s.ray_tracing == RayTracingMode::PathTracing)
+            {
                 "DXR 1.1 Path Tracing (SVGF)".to_string()
             } else {
                 "DXR 1.1 Path Tracing".to_string()
@@ -282,12 +293,20 @@ pub fn resolve_capabilities_with_bridge(
     let req_fg = active_settings.is_some_and(|s| s.frame_gen);
     let active_frame_gen = if !req_fg {
         "Off".to_string()
+    } else if dlss_fg_active {
+        "NVIDIA DLSS-G 2x (Streamline 2.x)".to_string()
+    } else if dlss_fg_live && bridge.is_some_and(|b| b.dlss_fg_proxy_active) {
+        let code = bridge.map_or(0, |b| b.dlss_fg_status);
+        notes.push(format!(
+            "DLSS-G swapchain proxy active, waiting/status flags = {code:#x}."
+        ));
+        format!("NVIDIA DLSS-G (standby {code:#x})")
     } else if dlss_fg_live {
         notes.push(
-            "DLSS-G is supported by the loaded Streamline 2.x SDK; frame generation remains Off because wgpu owns the DXGI swapchain proxy."
+            "DLSS-G is supported by Streamline 2.x; requires an active native DXGI swapchain proxy window (suspended in offscreen/editor mode)."
                 .to_string(),
         );
-        "Off (DLSS-G SDK Ready; requires DXGI swapchain proxy)".to_string()
+        "Off (DLSS-G ready; window proxy required)".to_string()
     } else if sl_loaded && probe.dlss_fg {
         notes.push(
             "Streamline DLSS-G DLLs detected; frame generation remains Off while Streamline bridge is inactive."

@@ -72,12 +72,12 @@ Without `--features nvidia-streamline`, `StreamlineBridge` compiles to a zero-co
 
 ## 4. Feature Matrix: Streamline SDK vs Built-in Fallbacks
 
-| Capability | Streamline SDK Present (Bridge Initialized) | Built-in Zulvox Fallback |
+| Feature | Streamline SDK Present (Bridge Initialized) | Built-in Zulvox Fallback |
 | --- | --- | --- |
-| **Upscaling (DLSS SR)** | Initialized & configured via `slDLSSSetOptions` / `slDLSSGetOptimalSettings` (`SL 2.14.16 / NGX 310.9.16`); active pass currently runs `TSR` pending native D3D12 motion-vector `slEvaluateFeature` dispatch | `TSR` — built-in Temporal Super Resolution + RCAS sharpening |
-| **Ray Reconstruction / Denoising** | Initialized & configured via `slDLSSDSetOptions` (`SL 2.14.16 / NGX 310.9.16`) | Built-in À-Trous **SVGF** spatiotemporal variance-guided denoiser (`dxr.svgfEnabled`, `dxr.svgfPasses`) |
+| **Upscaling (DLSS SR)** | `NVIDIA DLSS SR (Streamline 2.x)` — live D3D12 `slEvaluateFeature` dispatch via `SlDx12Executor`, `slDLSSSetOptions`, `slDLSSGetOptimalSettings`, and `Rgba16Float` motion vectors (`prev_uv - curr_uv`) | `TSR` — built-in Temporal Super Resolution + RCAS sharpening |
+| **Ray Reconstruction / Denoising** | `NVIDIA DLSS-RR (Streamline 2.x)` / `DXR 1.1 Path Tracing (DLSS-RR)` — live D3D12 `slEvaluateFeature` dispatch fed by `cs_pt_dlss_rr_pack` (HDR, diffuse/specular albedo via `env_brdf_approx2`, world normal+roughness, linear depth, specular hit distance, `Rgba16Float` motion vectors) | Built-in À-Trous **SVGF** spatiotemporal variance-guided denoiser (`dxr.svgfEnabled`, `dxr.svgfPasses`) with reflected-GBuffer mirror denoising (`v1.7.1`) |
 | **Low Latency** | `NVIDIA Reflex (On / Boost; Streamline 2.x)` via `slReflexSetOptions`, `slReflexSleep(frameToken)` + `slPCLSetMarker(marker, frameToken)` (`kFeaturePCL`) | Engine `Queue-Depth-1` pacer (`On`) / `Wait-Idle` pacer (`Boost`) |
-| **Frame Generation (DLSS-G)** | `DLSS-G` SDK supported & verified (`SL 2.14.16 / NGX 310.9.16`); remains `Off` because `wgpu` owns the DXGI swapchain proxy | `Off` (frame generation is never faked) |
+| **Frame Generation (DLSS-G)** | `NVIDIA DLSS-G 2x (Streamline 2.x)` via `StreamlineSwapchain` DXGI proxy (`slUpgradeInterface` on `IDXGIFactory4`, `CreateSwapChainForHwnd`, `GetCurrentBackBufferIndex` every frame, `slDLSSGGetState`), automatically suspended while the graphics settings overlay is open | `Off` (frame generation is never faked) |
 
 If Streamline DLLs are present on disk **without** an initialized live bridge (for example, built without `--features nvidia-streamline` or running on a non-DX12 backend), Zulvox explicitly notes that the DLLs were detected while keeping active execution on the built-in fallback path.
 
@@ -131,24 +131,35 @@ Example output on an NVIDIA RTX 5080 **without** `--features nvidia-streamline` 
 
 ---
 
-## 6. Verified Live Results (RTX 5080 + Streamline `v2.14.16`)
+## 6. Verified Live Results (RTX 5080 + Streamline `v2.14.16`, `v1.7.1`)
 
 Verified on **NVIDIA GeForce RTX 5080** (`Dx12`, `vendorId: 4318`) with official **Streamline SDK `v2.14.16`** production x64 DLLs staged in `target/release/streamline/` (16 DLLs from `streamline-sdk-v2.14.16.zip`):
 
 - `zulvox.exe graphics-info --json` (no env var needed; auto-discovers `target/release/streamline/`):
+  - **`exit 0`, `0 B` stderr, `688 B` stdout, `0 B` before `{`** — clean JSON parse with zero signature-verifier stdout pollution.
   - `dxrInlineRt: true`, `streamlineBridgeCompiled: true`, `streamlineInterposer: true`
   - `dlssSrAvailable: true`, `dlssRrAvailable: true`, `dlssFgAvailable: true`, `reflexSdkAvailable: true`
   - Versions reported by `slGetFeatureVersion`: `DLSS SR: SL 2.14.16 / NGX 310.9.16`, `DLSS RR: SL 2.14.16 / NGX 310.9.16`, `DLSS-G: SL 2.14.16 / NGX 310.9.16`, `Reflex: SL 2.14.16`
-- `v16_svgf_streamline_tests` (`--features nvidia-streamline`):
+- `v16_svgf_streamline_tests` (`--features nvidia-streamline`): **7/7 passed** (`37.63s`):
   - `initialized: true`, `d3d12_device_bound: true`, `pcl_supported: true`, `feature_diagnostics: []`, `last_error: None`
   - `slDLSSGetOptimalSettings(Quality, 1280, 720)` → `Some((853, 480))`
   - `slDLSSSetOptions` → `true`, `slDLSSDSetOptions` → `true`
   - `slReflexSetOptions` (`On` / `Boost` / `Off`) → `true`, `slReflexSleep(frameToken)` → `true`
   - `slPCLSetMarker` (all 6 markers: `SIMULATION_START/END`, `RENDERSUBMIT_START/END`, `PRESENT_START/END`) → all `true`
-- Full `zulvox-render` suite (`--features nvidia-streamline`): **53/53 passed** cleanly across parallel test binaries.
-- Note: `sl.interposer.dll`'s own built-in signature verifier prints `"File '...' is signed by NVIDIA and the signature was verified."` (`3,447 B`) directly to stdout during `slInit`.
+  - Live `slEvaluateFeature` passes report `"NVIDIA DLSS SR (Streamline 2.x)"` / `"DXR 1.1 RTX Lighting"` and `"NVIDIA DLSS-RR (Streamline 2.x)"` / `"DXR 1.1 Path Tracing (DLSS-RR)"`.
+- Live DX12 release window smokes (`--window --max-render-frames 30` on temp copies of `dxr-rtx-showcase-3d` with `settings.json`):
+  - **DLSS-RR (`native`) + Reflex (`on`):** exit `0`, `0 B` stdout / `0 B` stderr.
+  - **DLSS-SR (`quality`) + DLSS-G 2x + Reflex (`on`):** exit `0`, `0 B` stdout / `0 B` stderr.
+  - With `RUST_LOG=zulvox_render::streamline=debug`: exit `0`, Streamline loaded all requested plugins and executed `dlfgPresent` (creating `mvec.cs:main` kernel) with zero `slUpgradeInterface` or `CreateSwapChainForHwnd` errors. One harmless debug-level warning notes `dlfgPresent.cpp:421[sanitizeResourceExtent]` resetting an omitted backbuffer extent to the full backbuffer size (`1920 x 1080`).
+
+### Implementation Notes (`v1.7.1`)
+
+- **Silent stdout guard (`stdout_guard::StdoutSilencer`):** `sl.interposer.dll`'s built-in signature verifier writes `"File '...' is signed by NVIDIA and the signature was verified."` (`3,447 B`) directly to UCRT stdout during `slInit`. `StdoutSilencer` redirects UCRT fd `1` (`ucrtbase.dll` `_dup` / `_dup2` / `_open("NUL", 1, 0)` / `_close`, flushing with `fflush(null)` before redirecting and restoring), falling back to Win32 `SetStdHandle(STD_OUTPUT_HANDLE, NUL)` only when UCRT `_dup2` did not run (since `_dup2` updates `STD_OUTPUT_HANDLE` and closes the previous handle itself). Held around `LoadLibraryW`, `slInit`, `evaluate_dlss_sr`, `evaluate_dlss_rr`, `StreamlineSwapchain::create`, and `probe_streamline_dlls()`.
+- **Native D3D12 `SlDx12Executor`:** Uses a 3-slot command allocator ring + command list + fence + event for `slEvaluateFeature` (DLSS SR and DLSS RR), guarded by `bound_device`, using `sl::Extent = { top: 0, left: 0, width, height }` and verified Windows Kits COM vtable slots (notably `ID3D12Device::CreateFence` = slot **`36`**).
+- **Motion vector format:** Base WebGPU rejects `Rg16Float` as a `WriteOnly` storage texture, so both `pathtracer.rs` (`cs_pt_dlss_rr_pack`) and `upscaler.rs` (`cs_dlss_mvec`) emit `Rgba16Float` (`DXGI_FORMAT_R16G16B16A16_FLOAT = 10`) storing negated `prev_uv - curr_uv` in `.xy`.
+- **DXGI Swapchain Proxy (`StreamlineSwapchain`):** Creates the swapchain via `slUpgradeInterface(IDXGIFactory4)` + `IDXGIFactory2::CreateSwapChainForHwnd` **before** any `wgpu` surface touches the `HWND` (`compatible_surface: None`), calls `IDXGISwapChain3::GetCurrentBackBufferIndex` every frame, uses `DXGI_FORMAT_B8G8R8A8_UNORM` (`87`), suspends DLSS-G while the settings overlay is open, and forces Reflex >= `1` while DLSS-G is active.
 
 ## 7. Licensing Boundaries & Current Implementation Status
 
-- **Redistribution & Licensing:** Zulvox contains only clean-room `#[repr(C)]` ABI definitions and dynamic `LoadLibraryW` bindings matching **Streamline SDK `v2.14.16`** (`kSDKVersionMagic = 0xfedc`, exact `sl::BaseStructure` headers, `std::mem::size_of` and `offset_of!` compile-time verified). Users and studios packaging standalone games must review and comply with NVIDIA's Streamline / NGX license terms before shipping any NVIDIA DLLs alongside an exported build.
-- **Current Status:** Live Streamline initialization, D3D12 device binding, DXGI adapter LUID capability queries, `slDLSSGetOptimalSettings`, `slDLSSSetOptions`, `slDLSSDSetOptions`, `slReflexSetOptions`, `slReflexSleep`, and `slPCLSetMarker` are all **verified live** on RTX 5080. Native D3D12 `slEvaluateFeature` render-pass dispatch for DLSS SR/RR and DXGI swapchain proxy hooking for DLSS-G remain future renderer work; until then, active upscaling and denoising honestly run through Zulvox's built-in `TSR` and À-Trous `SVGF` passes, and Frame Generation stays `Off`.
+- **Redistribution & Licensing:** Zulvox contains only clean-room `#[repr(C)]` ABI definitions and dynamic `LoadLibraryW` bindings matching **Streamline SDK `v2.14.16`** (`kSDKVersionMagic = 0xfedc`, exact `sl::BaseStructure` headers, `std::mem::size_of` and `offset_of!` compile-time verified for `SlDlssgState`, `D3d12ResourceBarrier`, and `DxgiSwapChainDesc1`). Users and studios packaging standalone games must review and comply with NVIDIA's Streamline / NGX license terms before shipping any NVIDIA DLLs alongside an exported build.
+- **Current Status:** Live Streamline initialization, silent stdout guarding, D3D12 device binding, DXGI adapter LUID capability queries, `slDLSSGetOptimalSettings`, `slDLSSSetOptions`, `slDLSSDSetOptions`, `slReflexSetOptions`, `slReflexSleep`, `slPCLSetMarker`, **native D3D12 `slEvaluateFeature` dispatch for DLSS SR & DLSS RR**, and **DXGI swapchain proxy execution for DLSS-G 2x** are all **verified live** on RTX 5080. Builds without `--features nvidia-streamline` or without Streamline DLLs continue to run Zulvox's built-in `TSR`, À-Trous `SVGF`, `Queue-Depth-1`/`Wait-Idle` pacing, and `Off` frame generation honestly.

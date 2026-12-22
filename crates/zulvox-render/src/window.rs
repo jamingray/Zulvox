@@ -34,7 +34,7 @@ use crate::renderer::{RenderError, WgpuRenderer};
 use crate::streamline::{
     SL_REFLEX_MARKER_PRESENT_END, SL_REFLEX_MARKER_PRESENT_START,
     SL_REFLEX_MARKER_RENDERSUBMIT_END, SL_REFLEX_MARKER_RENDERSUBMIT_START,
-    SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START,
+    SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START, StreamlineSwapchain,
 };
 
 #[derive(Debug, Clone)]
@@ -170,24 +170,103 @@ fn pick_present_mode(
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+enum WindowSurfaceBackend {
+    Wgpu {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
+    Streamline {
+        swapchain: StreamlineSwapchain,
+        final_tex: wgpu::Texture,
+        final_view: wgpu::TextureView,
+        hudless_tex: wgpu::Texture,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    },
+}
+
 struct WindowGpu {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    backend: WindowSurfaceBackend,
     depth_view: wgpu::TextureView,
     renderer: WgpuRenderer,
 }
 
 impl WindowGpu {
+    fn dims(&self) -> (u32, u32) {
+        match &self.backend {
+            WindowSurfaceBackend::Wgpu { config, .. } => {
+                (config.width.max(1), config.height.max(1))
+            }
+            WindowSurfaceBackend::Streamline { width, height, .. } => {
+                ((*width).max(1), (*height).max(1))
+            }
+        }
+    }
+
+    fn format(&self) -> wgpu::TextureFormat {
+        match &self.backend {
+            WindowSurfaceBackend::Wgpu { config, .. } => config.format,
+            WindowSurfaceBackend::Streamline { format, .. } => *format,
+        }
+    }
+
+    fn make_sl_offscreen(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let final_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-sl-final"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let final_view = final_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hudless_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-sl-hudless"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        (final_tex, final_view, hudless_tex)
+    }
+
     fn recreate_depth(&mut self) {
+        let (w, h) = self.dims();
         let tex = self
             .renderer
             .device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("zulvox-window-depth"),
                 size: wgpu::Extent3d {
-                    width: self.config.width.max(1),
-                    height: self.config.height.max(1),
+                    width: w,
+                    height: h,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -339,6 +418,18 @@ impl PlayApp {
             return;
         };
         let gfx = self.overlay_state.settings.clone();
+        let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
+        gpu.renderer
+            .set_frame_gen_mvec_enabled(is_sl_proxy && gfx.frame_gen);
+        if is_sl_proxy {
+            gpu.renderer.set_dlss_fg_proxy_state(
+                gfx.frame_gen && !self.overlay_state.open,
+                match &gpu.backend {
+                    WindowSurfaceBackend::Streamline { swapchain, .. } => swapchain.last_fg_status,
+                    WindowSurfaceBackend::Wgpu { .. } => 0,
+                },
+            );
+        }
         let caps = gpu.renderer.set_graphics_settings(Some(gfx.clone()));
         self.caps_cache = Some(caps.clone());
         let doc = self.build_overlay_doc_for_mode(&caps);
@@ -349,6 +440,7 @@ impl PlayApp {
         if reconfigure_surface
             && let Some(ref mut gpu) = self.gpu
             && let Some(ref scaps) = self.surface_caps
+            && let WindowSurfaceBackend::Wgpu { surface, config } = &mut gpu.backend
         {
             let new_pm = pick_present_mode(gfx.present_mode, scaps);
             let new_latency = if gfx.low_latency == LowLatencyMode::Off {
@@ -356,12 +448,11 @@ impl PlayApp {
             } else {
                 1
             };
-            if gpu.config.present_mode != new_pm
-                || gpu.config.desired_maximum_frame_latency != new_latency
+            if config.present_mode != new_pm || config.desired_maximum_frame_latency != new_latency
             {
-                gpu.config.present_mode = new_pm;
-                gpu.config.desired_maximum_frame_latency = new_latency;
-                gpu.surface.configure(&gpu.renderer.device, &gpu.config);
+                config.present_mode = new_pm;
+                config.desired_maximum_frame_latency = new_latency;
+                surface.configure(&gpu.renderer.device, config);
                 gpu.recreate_depth();
             }
         }
@@ -492,8 +583,9 @@ impl PlayApp {
     fn hit_test_overlay(&self) -> Option<(String, Option<String>)> {
         let gpu = self.gpu.as_ref()?;
         let doc = gpu.renderer.overlay_doc.as_ref()?;
-        let vw = gpu.config.width.max(1) as f32;
-        let vh = gpu.config.height.max(1) as f32;
+        let (w, h) = gpu.dims();
+        let vw = w as f32;
+        let vh = h as f32;
         let (cx, cy) = self.cursor_pos;
         let empty = BTreeMap::new();
         let layout = layout_ui(doc, vw, vh, &empty, &empty).ok()?;
@@ -507,8 +599,9 @@ impl PlayApp {
             self.overlay_hovered = None;
             return;
         };
-        let vw = gpu.config.width.max(1) as f32;
-        let vh = gpu.config.height.max(1) as f32;
+        let (w, h) = gpu.dims();
+        let vw = w as f32;
+        let vh = h as f32;
         let (cx, cy) = self.cursor_pos;
         self.overlay_hovered = gpu.renderer.overlay_doc.as_ref().and_then(|doc| {
             let empty = BTreeMap::new();
@@ -529,8 +622,9 @@ impl PlayApp {
 
     fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
         let gpu = self.gpu.as_ref()?;
-        let vw = gpu.config.width.max(1) as f32;
-        let vh = gpu.config.height.max(1) as f32;
+        let (w, h) = gpu.dims();
+        let vw = w as f32;
+        let vh = h as f32;
         let (cx, cy) = self.cursor_pos;
         let w = self.world.blocking_lock();
         let doc = w.scene.ui.as_ref()?;
@@ -670,7 +764,7 @@ impl PlayApp {
             }
             let alpha = (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
             let (vw, vh) = match self.gpu {
-                Some(ref gpu) => (gpu.config.width.max(1), gpu.config.height.max(1)),
+                Some(ref gpu) => gpu.dims(),
                 None => (self.opts.width.max(1), self.opts.height.max(1)),
             };
             let cam = resolve_camera(&w, vw, vh, alpha, None);
@@ -738,7 +832,21 @@ impl PlayApp {
             return;
         };
         let frame_id = self.total_rendered;
-        if self.overlay_state.settings.low_latency != LowLatencyMode::Off {
+        gpu.renderer.set_external_frame_id(Some(frame_id));
+        let want_fg = self.overlay_state.settings.frame_gen && !self.overlay_state.open;
+        let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
+        gpu.renderer
+            .set_frame_gen_mvec_enabled(is_sl_proxy && want_fg);
+        if is_sl_proxy && want_fg {
+            let min_mode = match self.overlay_state.settings.low_latency {
+                LowLatencyMode::Boost => 2,
+                _ => 1,
+            };
+            gpu.renderer.ensure_reflex_for_fg(min_mode);
+        }
+        if self.overlay_state.settings.low_latency != LowLatencyMode::Off
+            || (is_sl_proxy && want_fg)
+        {
             let _ = gpu.renderer.reflex_sleep(frame_id);
         }
         let _ = gpu
@@ -755,57 +863,129 @@ impl PlayApp {
                 .device
                 .poll(wgpu::PollType::wait_indefinitely());
         }
-        let mut need_reconfigure = false;
-        let frame_tex = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                need_reconfigure = true;
-                t
+        let (surf_w, surf_h) = gpu.dims();
+        let surf_fmt = gpu.format();
+        match &mut gpu.backend {
+            WindowSurfaceBackend::Streamline {
+                swapchain,
+                final_tex,
+                final_view,
+                hudless_tex,
+                format,
+                width,
+                height,
+            } => {
+                gpu.renderer.hovered_ui = self.hovered_ui.clone();
+                gpu.renderer.pressed_ui = self.active_ui.clone();
+                gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
+                gpu.renderer.overlay_pressed = self.overlay_active.clone();
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
+                let final_state = {
+                    let w = self.world.blocking_lock();
+                    gpu.renderer.render_to_hudless_and_final(
+                        &w,
+                        final_tex,
+                        final_view,
+                        hudless_tex,
+                        &gpu.depth_view,
+                        *format,
+                        *width,
+                        *height,
+                        alpha,
+                    )
+                };
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_END, frame_id);
+                let guides = gpu.renderer.last_frame_sl_guides();
+                let (depth_opt, mvec_opt, mw, mh, d_state, cam_opt) = match guides {
+                    Some((d, m, rw, rh, ds, c)) => (Some(d), Some(m), rw, rh, ds, Some(c)),
+                    None => (None, None, surf_w, surf_h, 0, None),
+                };
+                let vsync = self.overlay_state.settings.present_mode == PresentMode::Vsync;
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, frame_id);
+                let _ = swapchain.present_frame(
+                    &gpu.renderer.queue,
+                    frame_id,
+                    want_fg,
+                    vsync,
+                    final_tex,
+                    final_state,
+                    Some(hudless_tex),
+                    None,
+                    depth_opt,
+                    d_state,
+                    mvec_opt,
+                    mw,
+                    mh,
+                    cam_opt.as_ref(),
+                );
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, frame_id);
+                gpu.renderer
+                    .set_dlss_fg_proxy_state(swapchain.fg_enabled, swapchain.last_fg_status);
+                let caps = gpu.renderer.graphics_capabilities();
+                self.caps_cache = Some(caps);
             }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                gpu.surface.configure(&gpu.renderer.device, &gpu.config);
-                gpu.recreate_depth();
-                return;
+            WindowSurfaceBackend::Wgpu { surface, config } => {
+                let mut need_reconfigure = false;
+                let frame_tex = match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t) => t,
+                    wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                        need_reconfigure = true;
+                        t
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.configure(&gpu.renderer.device, config);
+                        gpu.recreate_depth();
+                        return;
+                    }
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded
+                    | wgpu::CurrentSurfaceTexture::Validation => return,
+                };
+                let view = frame_tex
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                {
+                    gpu.renderer.hovered_ui = self.hovered_ui.clone();
+                    gpu.renderer.pressed_ui = self.active_ui.clone();
+                    gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
+                    gpu.renderer.overlay_pressed = self.overlay_active.clone();
+                    let _ = gpu
+                        .renderer
+                        .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
+                    let w = self.world.blocking_lock();
+                    gpu.renderer.render_to_surface(
+                        &w,
+                        &view,
+                        &gpu.depth_view,
+                        surf_fmt,
+                        surf_w,
+                        surf_h,
+                        alpha,
+                    );
+                    let _ = gpu
+                        .renderer
+                        .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_END, frame_id);
+                }
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, frame_id);
+                gpu.renderer.queue.present(frame_tex);
+                let _ = gpu
+                    .renderer
+                    .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, frame_id);
+                if need_reconfigure {
+                    surface.configure(&gpu.renderer.device, config);
+                    gpu.recreate_depth();
+                }
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
-        };
-        let view = frame_tex
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        {
-            gpu.renderer.hovered_ui = self.hovered_ui.clone();
-            gpu.renderer.pressed_ui = self.active_ui.clone();
-            gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
-            gpu.renderer.overlay_pressed = self.overlay_active.clone();
-            let _ = gpu
-                .renderer
-                .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
-            let w = self.world.blocking_lock();
-            gpu.renderer.render_to_surface(
-                &w,
-                &view,
-                &gpu.depth_view,
-                gpu.config.format,
-                gpu.config.width,
-                gpu.config.height,
-                alpha,
-            );
-            let _ = gpu
-                .renderer
-                .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_END, frame_id);
-        }
-        let _ = gpu
-            .renderer
-            .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, frame_id);
-        gpu.renderer.queue.present(frame_tex);
-        let _ = gpu
-            .renderer
-            .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, frame_id);
-        if need_reconfigure {
-            gpu.surface.configure(&gpu.renderer.device, &gpu.config);
-            gpu.recreate_depth();
         }
         self.total_rendered += 1;
         self.fps_frames += 1;
@@ -813,6 +993,7 @@ impl PlayApp {
         if now.duration_since(self.fps_timer) >= Duration::from_millis(500) {
             let fps = (self.fps_frames as f64) / now.duration_since(self.fps_timer).as_secs_f64();
             let s = &self.overlay_state.settings;
+            let st = gpu.renderer.streamline_status();
             let preset = match s.quality_preset {
                 GraphicsQualityPreset::Low => "Low",
                 GraphicsQualityPreset::Medium => "Medium",
@@ -825,22 +1006,37 @@ impl PlayApp {
                 RayTracingMode::Shadows => "DXR:Shad",
                 RayTracingMode::Reflections => "DXR:Refl",
                 RayTracingMode::RtxLighting => "DXR:RTX",
-                RayTracingMode::PathTracing => "DXR:PT",
+                RayTracingMode::PathTracing => {
+                    if st.dlss_rr_active {
+                        "DXR:PT(DLSS-RR)"
+                    } else {
+                        "DXR:PT(SVGF)"
+                    }
+                }
             };
             let up_tag = match s.upscaler {
                 UpscalerMode::Off => format!("{:.0}%", s.effective_render_scale() * 100.0),
                 UpscalerMode::Tsr => format!("TSR {:.0}%", s.effective_render_scale() * 100.0),
                 UpscalerMode::Dlss => {
-                    if gpu.renderer.streamline_status().dlss_sr_supported {
+                    if st.dlss_rr_active {
+                        format!("DLSS-RR {:.0}%", s.effective_render_scale() * 100.0)
+                    } else if st.dlss_sr_active {
+                        format!("DLSS {:.0}%", s.effective_render_scale() * 100.0)
+                    } else if st.dlss_sr_supported {
                         format!("DLSS(SDK)/TSR {:.0}%", s.effective_render_scale() * 100.0)
                     } else {
                         format!("DLSS->TSR {:.0}%", s.effective_render_scale() * 100.0)
                     }
                 }
             };
+            let fg_tag = if st.dlss_fg_proxy_active && st.dlss_fg_status == 0 {
+                " | DLSS-G 2x"
+            } else {
+                ""
+            };
             let title = format!(
-                "{} — {:.0} FPS | {} | {} | {} | sim {} Hz (tick {})",
-                self.opts.title, fps, preset, dxr_tag, up_tag, tick_rate, tick
+                "{} — {:.0} FPS | {} | {} | {}{} | sim {} Hz (tick {})",
+                self.opts.title, fps, preset, dxr_tag, up_tag, fg_tag, tick_rate, tick
             );
             gpu.window.set_title(&title);
             self.fps_timer = now;
@@ -872,99 +1068,152 @@ impl ApplicationHandler for PlayApp {
             }
         };
 
+        // Request adapter + initialize WgpuRenderer (and Streamline slInit/slSetD3DDevice)
+        // BEFORE creating any swapchain on HWND so StreamlineSwapchain can proxy DXGI cleanly.
         let instance = crate::renderer::create_wgpu_instance();
-        let (surface, adapter) = match instance.create_surface(window.clone()) {
-            Ok(s) => {
-                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: Some(&s),
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                })) {
-                    Ok(a) => (s, a),
-                    Err(_) => {
-                        let fb_instance = wgpu::Instance::default();
-                        let fb_surface = match fb_instance.create_surface(window.clone()) {
-                            Ok(fs) => fs,
-                            Err(e) => {
-                                self.init_error = Some(RenderError::Surface(e.to_string()));
-                                event_loop.exit();
-                                return;
-                            }
-                        };
-                        match pollster::block_on(fb_instance.request_adapter(
-                            &wgpu::RequestAdapterOptions {
-                                power_preference: wgpu::PowerPreference::HighPerformance,
-                                compatible_surface: Some(&fb_surface),
-                                force_fallback_adapter: false,
-                                apply_limit_buckets: false,
-                            },
-                        )) {
-                            Ok(a) => (fb_surface, a),
-                            Err(_) => {
-                                self.init_error = Some(RenderError::NoAdapter);
-                                event_loop.exit();
-                                return;
-                            }
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })) {
+                Ok(a) => a,
+                Err(_) => {
+                    let fb_instance = wgpu::Instance::default();
+                    match pollster::block_on(fb_instance.request_adapter(
+                        &wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::HighPerformance,
+                            compatible_surface: None,
+                            force_fallback_adapter: false,
+                            apply_limit_buckets: false,
+                        },
+                    )) {
+                        Ok(a) => a,
+                        Err(_) => {
+                            self.init_error = Some(RenderError::NoAdapter);
+                            event_loop.exit();
+                            return;
                         }
                     }
                 }
-            }
-            Err(e) => {
-                self.init_error = Some(RenderError::Surface(e.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
-        let renderer = match WgpuRenderer::from_adapter(adapter.clone(), self.project_root.clone())
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.init_error = Some(e);
-                event_loop.exit();
-                return;
-            }
-        };
+            };
+        let mut renderer =
+            match WgpuRenderer::from_adapter(adapter.clone(), self.project_root.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.init_error = Some(e);
+                    event_loop.exit();
+                    return;
+                }
+            };
 
         let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.has_srgb_suffix())
-            .unwrap_or(caps.formats[0]);
-        let present_mode = pick_present_mode(self.overlay_state.settings.present_mode, &caps);
-        let desired_latency = if self.overlay_state.settings.low_latency == LowLatencyMode::Off {
-            2
+        let win_w = size.width.max(1);
+        let win_h = size.height.max(1);
+
+        let sl_swapchain = if cfg!(all(target_os = "windows", feature = "nvidia-streamline"))
+            && renderer.streamline_status().dlss_fg_supported
+        {
+            #[cfg(target_os = "windows")]
+            {
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(wh) = window.window_handle()
+                    && let RawWindowHandle::Win32(h) = wh.as_raw()
+                {
+                    let hwnd = h.hwnd.get() as *mut core::ffi::c_void;
+                    // SAFETY: `window` stays alive in `WindowGpu` for the swapchain's lifetime.
+                    unsafe {
+                        StreamlineSwapchain::create(
+                            &instance,
+                            &renderer.device,
+                            &renderer.queue,
+                            hwnd,
+                            win_w,
+                            win_h,
+                        )
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
         } else {
-            1
+            None
         };
-        let alpha_mode = caps
-            .alpha_modes
-            .iter()
-            .copied()
-            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
-            .unwrap_or(caps.alpha_modes[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: desired_latency,
+
+        let (backend, depth_w, depth_h) = if let Some(swapchain) = sl_swapchain {
+            let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+            let (final_tex, final_view, hudless_tex) =
+                WindowGpu::make_sl_offscreen(&renderer.device, win_w, win_h, format);
+            self.surface_caps = None;
+            renderer.set_dlss_fg_proxy_state(self.overlay_state.settings.frame_gen, 0);
+            (
+                WindowSurfaceBackend::Streamline {
+                    swapchain,
+                    final_tex,
+                    final_view,
+                    hudless_tex,
+                    format,
+                    width: win_w,
+                    height: win_h,
+                },
+                win_w,
+                win_h,
+            )
+        } else {
+            let surface = match instance.create_surface(window.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.init_error = Some(RenderError::Surface(e.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            let caps = surface.get_capabilities(&adapter);
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.has_srgb_suffix())
+                .unwrap_or(caps.formats[0]);
+            let present_mode = pick_present_mode(self.overlay_state.settings.present_mode, &caps);
+            let desired_latency = if self.overlay_state.settings.low_latency == LowLatencyMode::Off
+            {
+                2
+            } else {
+                1
+            };
+            let alpha_mode = caps
+                .alpha_modes
+                .iter()
+                .copied()
+                .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+                .unwrap_or(caps.alpha_modes[0]);
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                color_space: wgpu::SurfaceColorSpace::Srgb,
+                width: win_w,
+                height: win_h,
+                present_mode,
+                alpha_mode,
+                view_formats: vec![],
+                desired_maximum_frame_latency: desired_latency,
+            };
+            surface.configure(&renderer.device, &config);
+            self.surface_caps = Some(caps);
+            (WindowSurfaceBackend::Wgpu { surface, config }, win_w, win_h)
         };
-        surface.configure(&renderer.device, &config);
-        self.surface_caps = Some(caps);
 
         let depth_tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("zulvox-window-depth"),
             size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
+                width: depth_w,
+                height: depth_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -981,8 +1230,7 @@ impl ApplicationHandler for PlayApp {
         self.fps_timer = Instant::now();
         self.gpu = Some(WindowGpu {
             window,
-            surface,
-            config,
+            backend,
             depth_view,
             renderer,
         });
@@ -1009,9 +1257,36 @@ impl ApplicationHandler for PlayApp {
                     && new_size.width > 0
                     && new_size.height > 0
                 {
-                    gpu.config.width = new_size.width;
-                    gpu.config.height = new_size.height;
-                    gpu.surface.configure(&gpu.renderer.device, &gpu.config);
+                    match &mut gpu.backend {
+                        WindowSurfaceBackend::Wgpu { surface, config } => {
+                            config.width = new_size.width;
+                            config.height = new_size.height;
+                            surface.configure(&gpu.renderer.device, config);
+                        }
+                        WindowSurfaceBackend::Streamline {
+                            swapchain,
+                            final_tex,
+                            final_view,
+                            hudless_tex,
+                            format,
+                            width,
+                            height,
+                        } => {
+                            if swapchain.resize(new_size.width, new_size.height) {
+                                let (ft, fv, ht) = WindowGpu::make_sl_offscreen(
+                                    &gpu.renderer.device,
+                                    new_size.width,
+                                    new_size.height,
+                                    *format,
+                                );
+                                *final_tex = ft;
+                                *final_view = fv;
+                                *hudless_tex = ht;
+                                *width = new_size.width;
+                                *height = new_size.height;
+                            }
+                        }
+                    }
                     gpu.recreate_depth();
                 }
                 self.update_hover_ui();
@@ -1019,13 +1294,14 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref gpu) = self.gpu {
                     let size = gpu.window.inner_size();
+                    let (gw, gh) = gpu.dims();
                     let sx = if size.width > 0 {
-                        gpu.config.width as f32 / size.width as f32
+                        gw as f32 / size.width as f32
                     } else {
                         1.0
                     };
                     let sy = if size.height > 0 {
-                        gpu.config.height as f32 / size.height as f32
+                        gh as f32 / size.height as f32
                     } else {
                         1.0
                     };
