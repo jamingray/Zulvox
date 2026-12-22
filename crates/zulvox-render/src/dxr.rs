@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 use zulvox_contract::{DxrConfig, RayTracingMode};
 
 use crate::geometry::Vertex3D;
+use crate::pathtracer::PathTracerSvgfPass;
 use crate::postfx::{HDR_COLOR_FORMAT, HDR_DEPTH_FORMAT};
 use crate::renderer::GpuLight;
 
@@ -916,10 +917,13 @@ struct DxrGpuState {
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
     scene_bg: wgpu::BindGroup,
+    scene_rev: u64,
+    pt_svgf: PathTracerSvgfPass,
     targets: Option<DxrTargets>,
     frame_index: u32,
     acc_frames: u32,
-    last_pt_hash: u64,
+    last_pt_scene_hash: u64,
+    last_pt_cam_hash: u64,
 }
 
 /// Hardware DXR 1.1 inline ray tracing pass (zero-cost stub when unsupported).
@@ -1171,6 +1175,7 @@ impl DxrPass {
         });
 
         let _ = HDR_DEPTH_FORMAT;
+        let pt_svgf = PathTracerSvgfPass::new(device);
         Self {
             supported: true,
             gpu: Some(DxrGpuState {
@@ -1195,10 +1200,13 @@ impl DxrPass {
                 instance_buf,
                 instance_cap,
                 scene_bg,
+                scene_rev: 1,
+                pt_svgf,
                 targets: None,
                 frame_index: 0,
                 acc_frames: 0,
-                last_pt_hash: 0,
+                last_pt_scene_hash: 0,
+                last_pt_cam_hash: 0,
             }),
         }
     }
@@ -1210,7 +1218,9 @@ impl DxrPass {
     pub fn reset_path_tracing(&mut self) {
         if let Some(ref mut gpu) = self.gpu {
             gpu.acc_frames = 0;
-            gpu.last_pt_hash = 0;
+            gpu.last_pt_scene_hash = 0;
+            gpu.last_pt_cam_hash = 0;
+            gpu.pt_svgf.reset_history();
         }
     }
 
@@ -1224,6 +1234,7 @@ impl DxrPass {
         draws: &[DxrMeshDraw<'_>],
         lights: &[GpuLight],
         view_proj: Mat4,
+        prev_view_proj: Mat4,
         camera_pos: [f32; 3],
         sun_dir_to_sun: Vec3,
         sun_color_intensity: [f32; 4],
@@ -1376,16 +1387,27 @@ impl DxrPass {
                 &gpu.vertex_buf,
                 &gpu.index_buf,
             );
+            gpu.scene_rev = gpu.scene_rev.wrapping_add(1).max(1);
         }
 
-        // Populate TLAS instances + DxrInstanceMeta buffer and hash for PT accumulation.
-        let mut hasher = DefaultHasher::new();
-        w.hash(&mut hasher);
-        h.hash(&mut hasher);
-        mode_id.hash(&mut hasher);
-        cfg.path_trace_bounces.hash(&mut hasher);
+        // Hash scene state separately from camera matrix so camera motion preserves SVGF reprojection.
+        let mut scene_hasher = DefaultHasher::new();
+        w.hash(&mut scene_hasher);
+        h.hash(&mut scene_hasher);
+        mode_id.hash(&mut scene_hasher);
+        cfg.path_trace_bounces.hash(&mut scene_hasher);
+        cfg.path_trace_spp.hash(&mut scene_hasher);
+        cfg.svgf_enabled.hash(&mut scene_hasher);
+        cfg.svgf_passes.hash(&mut scene_hasher);
+        cfg.mis_emissive_sampling.hash(&mut scene_hasher);
+        for l in lights {
+            for &b in bytemuck::bytes_of(l) {
+                b.hash(&mut scene_hasher);
+            }
+        }
+        let mut cam_hasher = DefaultHasher::new();
         for f in view_proj.to_cols_array() {
-            f.to_bits().hash(&mut hasher);
+            f.to_bits().hash(&mut cam_hasher);
         }
 
         let mut inst_meta = Vec::with_capacity(valid_draws.len());
@@ -1414,10 +1436,10 @@ impl DxrPass {
                 mesh_info: [entry.vertex_offset, entry.index_offset, entry.tri_count, 0],
             };
             for &b in bytemuck::bytes_of(&xform) {
-                b.hash(&mut hasher);
+                b.hash(&mut scene_hasher);
             }
             for &b in bytemuck::bytes_of(&meta) {
-                b.hash(&mut hasher);
+                b.hash(&mut scene_hasher);
             }
             inst_meta.push(meta);
             gpu.tlas[i] = Some(wgpu::TlasInstance::new(
@@ -1470,15 +1492,53 @@ impl DxrPass {
         }
         let _ = gpu.blas_cache.values().all(|c| c.built);
 
-        // Update path-tracing accumulation state.
-        let pt_hash = hasher.finish();
-        if mode_id == 4 && pt_hash == gpu.last_pt_hash && gpu.acc_frames > 0 {
+        // Update path-tracing accumulation state (distinguish scene edits from camera motion).
+        let pt_scene_hash = scene_hasher.finish();
+        let pt_cam_hash = cam_hasher.finish();
+        let scene_changed = gpu.acc_frames == 0 || pt_scene_hash != gpu.last_pt_scene_hash;
+        if mode_id == 4 && !scene_changed && pt_cam_hash == gpu.last_pt_cam_hash {
             gpu.acc_frames = gpu.acc_frames.saturating_add(1).min(256);
         } else {
             gpu.acc_frames = 1;
-            gpu.last_pt_hash = pt_hash;
         }
+        gpu.last_pt_scene_hash = pt_scene_hash;
+        gpu.last_pt_cam_hash = pt_cam_hash;
         gpu.frame_index = gpu.frame_index.wrapping_add(1);
+
+        // Mode 4 delegates to the dedicated Rgba32Float progressive path tracer + À-Trous SVGF denoiser,
+        // reusing this pass's exact BLAS/TLAS and geometry/instance buffers.
+        if mode_id == 4 {
+            gpu.pt_svgf.encode(
+                device,
+                queue,
+                encoder,
+                &gpu.tlas,
+                &gpu.instance_buf,
+                &gpu.vertex_buf,
+                &gpu.index_buf,
+                gpu.scene_rev,
+                cfg,
+                &valid_draws,
+                lights,
+                view_proj,
+                prev_view_proj,
+                camera_pos,
+                sun_dir_to_sun,
+                sun_color_intensity,
+                has_sun,
+                sky_color,
+                ambient_color,
+                ambient_intensity,
+                hdr_color_view,
+                pfx_generation,
+                gpu.acc_frames,
+                gpu.frame_index,
+                scene_changed,
+                w,
+                h,
+            );
+            return;
+        }
 
         // Ensure per-viewport targets & bind groups match current HDR target generation.
         let need_targets = gpu

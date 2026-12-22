@@ -1,0 +1,16 @@
+{
+  "selfTest": 1,
+  "description": "Walk forward onto the calibration pad with custom TSX/CSS graphics UI active and built-in F10 overlay disabled.",
+  "maxFrames": 360,
+  "steps": [
+    { "frames": 10 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 60 },
+    { "frames": 20 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["goal-reached"],
+    "maxNonfinite": 0,
+    "entityMoved": { "player": 1.0 }
+  }
+}

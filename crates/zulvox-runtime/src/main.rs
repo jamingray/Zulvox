@@ -644,6 +644,9 @@ struct RunArgs {
     /// Open the in-game Graphics Settings modal overlay in --window or --offscreen/--screenshot mode.
     #[arg(long)]
     settings_overlay: bool,
+    /// Number of progressive path-tracing frames to accumulate for offscreen screenshots (1..=64).
+    #[arg(long, default_value_t = 1)]
+    pt_frames: u32,
 }
 
 #[derive(Subcommand)]
@@ -910,6 +913,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 upscaler,
                 upscaler_quality,
                 settings_overlay,
+                pt_frames,
             } = *args;
             cmd_run(
                 &path,
@@ -937,6 +941,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 upscaler.as_deref(),
                 upscaler_quality.as_deref(),
                 settings_overlay,
+                pt_frames,
             )
             .await
         }
@@ -1238,6 +1243,7 @@ fn write_screenshot(
     world: &World,
     width: u32,
     height: u32,
+    pt_frames: u32,
     out_path: &Path,
 ) -> Result<(), String> {
     let req = RenderFrameRequest {
@@ -1245,7 +1251,12 @@ fn write_screenshot(
         height: Some(height.max(64)),
         ..Default::default()
     };
-    let frame = renderer.render_png(world, &req)?;
+    let clamped_pt_frames = pt_frames.clamp(1, 64);
+    let frame = if clamped_pt_frames > 1 {
+        renderer.render_png_accumulated(world, &req, clamped_pt_frames)?
+    } else {
+        renderer.render_png(world, &req)?
+    };
     if let Some(p) = out_path.parent()
         && !p.as_os_str().is_empty()
     {
@@ -1282,6 +1293,7 @@ async fn cmd_run(
     upscaler_arg: Option<&str>,
     upscaler_quality_arg: Option<&str>,
     settings_overlay: bool,
+    pt_frames: u32,
 ) -> Result<DispatchOutcome, String> {
     let present_mode_override = present_mode_arg.map(parse_present_mode).transpose()?;
     let graphics_preset = graphics_preset_arg.map(parse_graphics_preset).transpose()?;
@@ -1327,7 +1339,7 @@ async fn cmd_run(
     let offscreen_renderer: Option<Arc<SharedWgpuRenderer>> = if need_offscreen {
         let shared = SharedWgpuRenderer::new_offscreen(project_root.clone())
             .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?;
-        if graphics_override.is_some() || settings_overlay {
+        {
             let mut renderer = shared
                 .0
                 .lock()
@@ -1335,13 +1347,14 @@ async fn cmd_run(
             if let Some(ref gfx) = graphics_override {
                 renderer.set_graphics_settings(Some(gfx.clone()));
             }
+            renderer.sync_scene_dxr_hint(&world.scene);
+            let active_settings = graphics_override
+                .clone()
+                .or_else(|| saved_graphics.clone())
+                .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
+            let caps = renderer.graphics_capabilities();
+            world.sync_graphics_presentation(active_settings.clone(), Some(caps.clone()));
             if settings_overlay {
-                renderer.sync_scene_dxr_hint(&world.scene);
-                let active_settings = graphics_override
-                    .clone()
-                    .or_else(|| saved_graphics.clone())
-                    .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
-                let caps = renderer.graphics_capabilities();
                 renderer.overlay_doc = Some(build_settings_overlay_doc(
                     &GraphicsOverlayState {
                         open: true,
@@ -1378,7 +1391,7 @@ async fn cmd_run(
         if let Some(spath) = screenshot
             && let Some(ref r) = offscreen_renderer
         {
-            write_screenshot(r, &world, width, height, spath)?;
+            write_screenshot(r, &world, width, height, pt_frames, spath)?;
         }
         println!(
             "zulvox-self-test {}",
@@ -1451,6 +1464,10 @@ async fn cmd_run(
                 graphics_preset,
                 initial_graphics: graphics_override,
                 open_settings_overlay: settings_overlay,
+                builtin_graphics_overlay: manifest
+                    .as_ref()
+                    .and_then(|m| m.window.builtin_graphics_overlay)
+                    .unwrap_or_default(),
             },
             save_replay: save_replay.map(ToOwned::to_owned),
             scene_name,
@@ -1519,7 +1536,7 @@ async fn cmd_run(
     if let Some(spath) = screenshot
         && let Some(ref r) = offscreen_renderer
     {
-        write_screenshot(r, &world, width, height, spath)?;
+        write_screenshot(r, &world, width, height, pt_frames, spath)?;
     }
     let summary = serde_json::json!({
         "summary": world.summary(),

@@ -7,6 +7,8 @@ use zulvox_contract::{
     GraphicsCapabilities, GraphicsSettings, LowLatencyMode, RayTracingMode, UpscalerMode,
 };
 
+use crate::streamline::StreamlineBridgeStatus;
+
 /// Result of probing the GPU adapter and optional NVIDIA Streamline/NGX runtime DLLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NvidiaProbeReport {
@@ -124,7 +126,26 @@ pub fn resolve_capabilities(
     active_settings: Option<&GraphicsSettings>,
     scene_dxr_mode: Option<RayTracingMode>,
 ) -> GraphicsCapabilities {
+    resolve_capabilities_with_bridge(probe, dxr_inline_rt, active_settings, scene_dxr_mode, None)
+}
+
+/// Computes an honest [`GraphicsCapabilities`] summary including optional live Streamline bridge status.
+pub fn resolve_capabilities_with_bridge(
+    probe: &NvidiaProbeReport,
+    dxr_inline_rt: bool,
+    active_settings: Option<&GraphicsSettings>,
+    scene_dxr_mode: Option<RayTracingMode>,
+    bridge: Option<&StreamlineBridgeStatus>,
+) -> GraphicsCapabilities {
     let mut notes = Vec::new();
+    let sl_compiled = bridge
+        .map(|b| b.bridge_compiled)
+        .unwrap_or(cfg!(feature = "nvidia-streamline"));
+    let sl_loaded = bridge.is_some_and(|b| b.interposer_loaded) || probe.streamline_interposer;
+    let dlss_sr_live = bridge.is_some_and(|b| b.dlss_sr_supported);
+    let dlss_rr_live = bridge.is_some_and(|b| b.dlss_rr_supported);
+    let dlss_fg_live = bridge.is_some_and(|b| b.dlss_fg_supported);
+    let reflex_live = bridge.is_some_and(|b| b.reflex_supported);
 
     if !dxr_inline_rt {
         notes.push(
@@ -132,11 +153,17 @@ pub fn resolve_capabilities(
                 .to_string(),
         );
     }
-    if probe.is_nvidia && !probe.streamline_interposer {
+    if probe.is_nvidia && !sl_loaded {
         notes.push(
             "Streamline interposer (sl.interposer.dll) not found; DLSS/Reflex/DLSS-G use built-in engine fallbacks."
                 .to_string(),
         );
+    }
+    if let Some(b) = bridge
+        && let Some(ref err) = b.last_error
+        && !b.initialized
+    {
+        notes.push(format!("Streamline bridge inactive: {err}"));
     }
 
     let req_upscaler = active_settings
@@ -146,12 +173,14 @@ pub fn resolve_capabilities(
         UpscalerMode::Off => "Off".to_string(),
         UpscalerMode::Tsr => "TSR (Built-in Temporal + RCAS)".to_string(),
         UpscalerMode::Dlss => {
-            if probe.streamline_interposer && probe.dlss_sr {
+            if dlss_sr_live {
+                "DLSS SR (Streamline 2.x)".to_string()
+            } else if sl_loaded && probe.dlss_sr {
                 notes.push(
-                    "Streamline DLSS SR DLLs detected, using built-in TSR until v1.6 native NGX hook lands."
+                    "Streamline DLSS SR DLLs detected, using built-in TSR because the live Streamline bridge is not initialized."
                         .to_string(),
                 );
-                "TSR (Streamline DLSS DLLs found; v1.6 hook pending)".to_string()
+                "TSR (Streamline DLSS DLLs found; bridge inactive)".to_string()
             } else {
                 notes.push(
                     "DLSS requested without sl.interposer.dll + sl.dlss.dll/nvngx_dlss.dll; falling back to built-in TSR."
@@ -178,7 +207,13 @@ pub fn resolve_capabilities(
         (RayTracingMode::Shadows, true) => "DXR 1.1 Shadows".to_string(),
         (RayTracingMode::Reflections, true) => "DXR 1.1 Reflections".to_string(),
         (RayTracingMode::RtxLighting, true) => "DXR 1.1 RTX Lighting".to_string(),
-        (RayTracingMode::PathTracing, true) => "DXR 1.1 Path Tracing".to_string(),
+        (RayTracingMode::PathTracing, true) => {
+            if active_settings.is_some_and(|s| s.ray_tracing == RayTracingMode::PathTracing) {
+                "DXR 1.1 Path Tracing (SVGF)".to_string()
+            } else {
+                "DXR 1.1 Path Tracing".to_string()
+            }
+        }
     };
 
     let req_ll = active_settings
@@ -187,9 +222,11 @@ pub fn resolve_capabilities(
     let active_low_latency = match req_ll {
         LowLatencyMode::Off => "Off".to_string(),
         LowLatencyMode::On => {
-            if probe.reflex_sdk {
+            if reflex_live {
+                "NVIDIA Reflex (On; Streamline 2.x)".to_string()
+            } else if probe.reflex_sdk {
                 notes.push(
-                    "sl.reflex.dll detected; active frame pacer uses engine queue-depth-1 until v1.6 Reflex SDK hook."
+                    "sl.reflex.dll detected; active frame pacer uses engine queue-depth-1 because Streamline Reflex bridge is inactive."
                         .to_string(),
                 );
                 "Engine Queue-Depth-1 Pacer (On; Reflex DLL detected)".to_string()
@@ -202,9 +239,11 @@ pub fn resolve_capabilities(
             }
         }
         LowLatencyMode::Boost => {
-            if probe.reflex_sdk {
+            if reflex_live {
+                "NVIDIA Reflex (Boost; Streamline 2.x)".to_string()
+            } else if probe.reflex_sdk {
                 notes.push(
-                    "sl.reflex.dll detected; active frame pacer uses engine wait-idle until v1.6 Reflex SDK hook."
+                    "sl.reflex.dll detected; active frame pacer uses engine wait-idle because Streamline Reflex bridge is inactive."
                         .to_string(),
                 );
                 "Engine Wait-Idle Pacer (Boost; Reflex DLL detected)".to_string()
@@ -221,15 +260,17 @@ pub fn resolve_capabilities(
     let req_fg = active_settings.is_some_and(|s| s.frame_gen);
     let active_frame_gen = if !req_fg {
         "Off".to_string()
-    } else if probe.streamline_interposer && probe.dlss_fg {
+    } else if dlss_fg_live {
+        "DLSS-G (Streamline 2.x)".to_string()
+    } else if sl_loaded && probe.dlss_fg {
         notes.push(
-            "Streamline DLSS-G DLLs detected; frame generation swapchain hook lands in v1.6."
+            "Streamline DLSS-G DLLs detected; frame generation remains Off while Streamline bridge is inactive."
                 .to_string(),
         );
-        "Off (Streamline DLLs detected; v1.6 hook pending)".to_string()
+        "Off (Streamline DLLs detected; bridge inactive)".to_string()
     } else {
         notes.push(
-            "Frame Generation requires Streamline sl.interposer.dll + sl.dlss_g.dll/nvngx_dlssg.dll and v1.6 swapchain hook."
+            "Frame Generation requires Streamline sl.interposer.dll + sl.dlss_g.dll/nvngx_dlssg.dll and active Streamline bridge."
                 .to_string(),
         );
         "Off (requires Streamline sl.dlss_g.dll + v1.6 hook)".to_string()
@@ -242,12 +283,12 @@ pub fn resolve_capabilities(
         vendor_name: probe.vendor_name.clone(),
         is_nvidia: probe.is_nvidia,
         dxr_inline_rt,
-        streamline_interposer: probe.streamline_interposer,
-        streamline_bridge_compiled: cfg!(feature = "nvidia-streamline"),
-        dlss_sr_available: probe.dlss_sr,
-        dlss_rr_available: probe.dlss_rr,
-        dlss_fg_available: probe.dlss_fg,
-        reflex_sdk_available: probe.reflex_sdk,
+        streamline_interposer: sl_loaded,
+        streamline_bridge_compiled: sl_compiled,
+        dlss_sr_available: probe.dlss_sr || dlss_sr_live,
+        dlss_rr_available: probe.dlss_rr || dlss_rr_live,
+        dlss_fg_available: probe.dlss_fg || dlss_fg_live,
+        reflex_sdk_available: probe.reflex_sdk || reflex_live,
         active_upscaler,
         active_ray_tracing,
         active_low_latency,

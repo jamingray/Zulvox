@@ -9,6 +9,9 @@ description = "Zulvox CLI and engine runtime host (project init, validate, docge
 name = "zulvox"
 path = "src/main.rs"
 
+[features]
+nvidia-streamline = ["zulvox-render/nvidia-streamline"]
+
 [dependencies]
 zulvox-contract.workspace = true
 zulvox-critic.workspace = true

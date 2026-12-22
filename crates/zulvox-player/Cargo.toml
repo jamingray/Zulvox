@@ -12,6 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["window"]
 window = ["dep:zulvox-render", "dep:zulvox-query", "dep:tokio"]
+nvidia-streamline = ["window", "zulvox-render/nvidia-streamline"]
 
 [dependencies]
 zulvox-contract.workspace = true

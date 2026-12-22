@@ -56,7 +56,11 @@
         "reflectionIntensity": 1.0,
         "maxDistance": 60.0,
         "denoise": true,
-        "pathTraceBounces": 2
+        "pathTraceBounces": 4,
+        "svgfEnabled": true,
+        "svgfPasses": 4,
+        "misEmissiveSampling": true,
+        "pathTraceSpp": 2
       },
       "postFx": {
         "enabled": true,

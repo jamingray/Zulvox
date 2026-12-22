@@ -21,7 +21,10 @@ use zulvox_contract::{
 #[cfg(feature = "window")]
 use zulvox_query::{RenderBackend, RenderFrameRequest};
 #[cfg(feature = "window")]
-use zulvox_render::{SharedWgpuRenderer, WindowRunOptions, load_project_settings, run_play_window};
+use zulvox_render::{
+    SharedWgpuRenderer, WindowRunOptions, graphics_settings_from_scene, load_project_settings,
+    run_play_window,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -176,8 +179,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .map(parse_present_mode)
         .transpose()?;
     #[cfg(feature = "window")]
+    let saved_graphics = load_project_settings(Some(&project_root)).graphics;
+    #[cfg(feature = "window")]
     let graphics_override = resolve_graphics_override(
-        load_project_settings(Some(&project_root)).graphics,
+        saved_graphics.clone(),
         graphics_preset,
         ray_tracing,
         present_mode_override,
@@ -191,12 +196,21 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     let offscreen_renderer = if need_offscreen {
         let shared = SharedWgpuRenderer::new_offscreen(Some(project_root.clone()))
             .map_err(|e| format!("failed to initialize offscreen wgpu renderer: {e}"))?;
-        if let Some(ref gfx) = graphics_override {
+        {
             let mut renderer = shared
                 .0
                 .lock()
                 .map_err(|_| "renderer mutex poisoned".to_string())?;
-            renderer.set_graphics_settings(Some(gfx.clone()));
+            if let Some(ref gfx) = graphics_override {
+                renderer.set_graphics_settings(Some(gfx.clone()));
+            }
+            renderer.sync_scene_dxr_hint(&world.scene);
+            let active_settings = graphics_override
+                .clone()
+                .or_else(|| saved_graphics.clone())
+                .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
+            let caps = renderer.graphics_capabilities();
+            world.sync_graphics_presentation(active_settings, Some(caps));
         }
         Some(shared)
     } else {
@@ -281,6 +295,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 graphics_preset,
                 initial_graphics: graphics_override,
                 open_settings_overlay: false,
+                builtin_graphics_overlay: manifest
+                    .window
+                    .builtin_graphics_overlay
+                    .unwrap_or_default(),
             };
             let shared = Arc::new(tokio::sync::Mutex::new(world));
             run_play_window(shared, Some(project_root), input_map, opts)

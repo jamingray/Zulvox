@@ -33,7 +33,7 @@ use crate::geometry::{
     collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
 };
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
-use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
+use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities_with_bridge};
 use crate::ocean::OceanPass;
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::rtgi::{RtGiPass, VoxelMeshInput};
@@ -43,6 +43,7 @@ use crate::shadow::{
     ShadowDraw, ShadowPassSlice, ShadowResources, ShadowUniforms, compute_csm_cascades,
     compute_point_face_view_projs, compute_spot_view_proj,
 };
+use crate::streamline::{StreamlineBridge, StreamlineBridgeStatus};
 use crate::ui_pass::UiPass;
 use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
 use crate::virtual_geo::{
@@ -339,6 +340,7 @@ pub struct WgpuRenderer {
     ocean: OceanPass,
     dxr: DxrPass,
     upscaler: TemporalUpscaler,
+    streamline: StreamlineBridge,
     ui_pass: UiPass,
     pub last_virtual_geo_stats: VirtualGeoStats,
     pub hovered_ui: Option<String>,
@@ -378,11 +380,19 @@ impl WgpuRenderer {
             .features()
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         let (device, queue, dxr_supported) = if adapter_has_rq {
+            let mut required_limits =
+                wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
+            required_limits.max_storage_textures_per_shader_stage =
+                required_limits.max_storage_textures_per_shader_stage.max(
+                    adapter
+                        .limits()
+                        .max_storage_textures_per_shader_stage
+                        .min(8),
+                );
             let desc = wgpu::DeviceDescriptor {
                 label: Some("zulvox-dxr-device"),
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-                required_limits: wgpu::Limits::default()
-                    .using_minimum_supported_acceleration_structure_values(),
+                required_limits,
                 // SAFETY: `EXPERIMENTAL_RAY_QUERY` is only requested when reported by the adapter
                 // and falls back to a standard device on any failure.
                 experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
@@ -504,6 +514,7 @@ impl WgpuRenderer {
             DxrPass::stub()
         };
         let upscaler = TemporalUpscaler::new(&device);
+        let streamline = StreamlineBridge::try_init(&device, &nvidia_probe);
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pbr-layout"),
@@ -655,6 +666,7 @@ impl WgpuRenderer {
             ocean,
             dxr,
             upscaler,
+            streamline,
             ui_pass,
             last_virtual_geo_stats: VirtualGeoStats::default(),
             hovered_ui: None,
@@ -704,12 +716,25 @@ impl WgpuRenderer {
             .map(|d| d.mode);
     }
 
+    pub fn streamline_status(&self) -> &StreamlineBridgeStatus {
+        self.streamline.status()
+    }
+
+    pub fn reflex_sleep(&self) -> bool {
+        self.streamline.reflex_sleep()
+    }
+
+    pub fn set_reflex_marker(&self, marker: u32, frame_id: u64) -> bool {
+        self.streamline.set_reflex_marker(marker, frame_id)
+    }
+
     pub fn graphics_capabilities(&self) -> GraphicsCapabilities {
-        resolve_capabilities(
+        resolve_capabilities_with_bridge(
             &self.nvidia_probe,
             self.dxr_supported,
             self.graphics_override.as_ref(),
             self.last_scene_dxr_mode,
+            Some(self.streamline.status()),
         )
     }
 
@@ -3123,12 +3148,14 @@ impl WgpuRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_dxr_for_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         setup: &FrameSetup,
         dxr_cfg: &DxrConfig,
         items: &[DrawItem],
+        prev_view_proj: Mat4,
         width: u32,
         height: u32,
     ) {
@@ -3176,6 +3203,7 @@ impl WgpuRenderer {
             &draws,
             &setup.all_lights,
             setup.view_proj,
+            prev_view_proj,
             setup.camera_pos,
             setup.sun_dir_to_sun,
             setup.sun_color_intensity,
@@ -3269,7 +3297,15 @@ impl WgpuRenderer {
             if let Some(ref dxr_cfg) = setup.dxr_cfg
                 && self.dxr_supported
             {
-                self.encode_dxr_for_frame(encoder, setup, dxr_cfg, items, width, height);
+                self.encode_dxr_for_frame(
+                    encoder,
+                    setup,
+                    dxr_cfg,
+                    items,
+                    prev_view_proj,
+                    width,
+                    height,
+                );
             }
             if setup.upscaler_active {
                 self.postfx.encode(
@@ -3436,7 +3472,15 @@ impl WgpuRenderer {
         if let Some(ref dxr_cfg) = setup.dxr_cfg
             && self.dxr_supported
         {
-            self.encode_dxr_for_frame(encoder, setup, dxr_cfg, items, width, height);
+            self.encode_dxr_for_frame(
+                encoder,
+                setup,
+                dxr_cfg,
+                items,
+                prev_view_proj,
+                width,
+                height,
+            );
         }
 
         if setup.ocean_cfg.is_some() && !is_path_tracing {
@@ -3872,49 +3916,31 @@ impl WgpuRenderer {
         world: &World,
         req: &RenderFrameRequest,
     ) -> Result<RenderedFrame, RenderError> {
+        self.render_png_internal(world, req, 1)
+    }
+
+    /// Renders `pt_frames.clamp(1, 64)` progressive frames (e.g., for DXR path tracing + SVGF
+    /// temporal convergence) before encoding the final PNG readback.
+    pub fn render_png_accumulated(
+        &mut self,
+        world: &World,
+        req: &RenderFrameRequest,
+        pt_frames: u32,
+    ) -> Result<RenderedFrame, String> {
+        self.render_png_internal(world, req, pt_frames.clamp(1, 64))
+            .map_err(|e| e.to_string())
+    }
+
+    fn render_png_internal(
+        &mut self,
+        world: &World,
+        req: &RenderFrameRequest,
+        frame_count: u32,
+    ) -> Result<RenderedFrame, RenderError> {
         let w = req.width.unwrap_or(640).clamp(16, 4096);
         let h = req.height.unwrap_or(360).clamp(16, 4096);
         let alpha = req.alpha.unwrap_or(1.0);
-        self.last_scene_dxr_mode = world
-            .scene
-            .meta
-            .environment
-            .as_ref()
-            .and_then(|e| e.dxr.as_ref())
-            .filter(|c| c.enabled)
-            .map(|c| c.mode);
-        let (render_w, render_h, upscaler_active, apply_jitter) = self.resolve_render_dims(w, h);
-        let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
-        let unjittered_vp = cam.view_proj;
-        let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
-        let setup = self.build_frame_setup(
-            world,
-            &cam,
-            unjittered_vp,
-            render_w,
-            render_h,
-            upscaler_active,
-            apply_jitter,
-            jitter_ndc,
-        );
-        self.queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-
-        let color_format = if setup.postfx_active {
-            HDR_COLOR_FORMAT
-        } else {
-            OFFSCREEN_COLOR_FORMAT
-        };
-        self.ensure_color_pipelines(color_format);
-
-        let (items, _) = self.prepare_draws(world, alpha, &cam);
-        self.ensure_custom_pipelines(world, &items, color_format);
-        if !items.is_empty() {
-            self.ensure_draws_capacity(items.len());
-            let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-            self.queue
-                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-        }
+        let total_frames = frame_count.clamp(1, 64);
 
         let color_tex = self.create_tex(
             "zulvox-offscreen-color",
@@ -3933,68 +3959,118 @@ impl WgpuRenderer {
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("zulvox-offscreen-encoder"),
-            });
-        let prev_view_proj = self.resolve_prev_view_proj(
-            world,
-            render_w,
-            render_h,
-            req.camera.as_ref(),
-            setup.view_proj,
-        );
-        self.encode_shadow_for_items(&mut encoder, &setup, &items);
-        self.prepare_ibl_and_group3(world, &setup, color_format);
-        self.encode_frame_color_passes(
-            &mut encoder,
-            world,
-            &setup,
-            &items,
-            &color_view,
-            &depth_view,
-            OFFSCREEN_COLOR_FORMAT,
-            w,
-            h,
-            prev_view_proj,
-        );
-        self.ui_pass.encode(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &color_view,
-            OFFSCREEN_COLOR_FORMAT,
-            w,
-            h,
-            world,
-            self.hovered_ui.as_deref(),
-            self.pressed_ui.as_deref(),
-        );
-        if let Some(ref overlay_doc) = self.overlay_doc {
-            let empty_map = BTreeMap::new();
-            self.ui_pass.encode_document_slot(
-                &self.device,
-                &self.queue,
+        let mut final_rgba = Vec::new();
+        for frame_i in 0..total_frames {
+            let is_last = frame_i + 1 == total_frames;
+            self.last_scene_dxr_mode = world
+                .scene
+                .meta
+                .environment
+                .as_ref()
+                .and_then(|e| e.dxr.as_ref())
+                .filter(|c| c.enabled)
+                .map(|c| c.mode);
+            let (render_w, render_h, upscaler_active, apply_jitter) =
+                self.resolve_render_dims(w, h);
+            let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
+            let unjittered_vp = cam.view_proj;
+            let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
+            let setup = self.build_frame_setup(
+                world,
+                &cam,
+                unjittered_vp,
+                render_w,
+                render_h,
+                upscaler_active,
+                apply_jitter,
+                jitter_ndc,
+            );
+            self.queue
+                .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+
+            let color_format = if setup.postfx_active {
+                HDR_COLOR_FORMAT
+            } else {
+                OFFSCREEN_COLOR_FORMAT
+            };
+            self.ensure_color_pipelines(color_format);
+
+            let (items, _) = self.prepare_draws(world, alpha, &cam);
+            self.ensure_custom_pipelines(world, &items, color_format);
+            if !items.is_empty() {
+                self.ensure_draws_capacity(items.len());
+                let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+                self.queue
+                    .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+            }
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zulvox-offscreen-encoder"),
+                });
+            let prev_view_proj = self.resolve_prev_view_proj(
+                world,
+                render_w,
+                render_h,
+                req.camera.as_ref(),
+                setup.view_proj,
+            );
+            self.encode_shadow_for_items(&mut encoder, &setup, &items);
+            self.prepare_ibl_and_group3(world, &setup, color_format);
+            self.encode_frame_color_passes(
                 &mut encoder,
+                world,
+                &setup,
+                &items,
                 &color_view,
+                &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 w,
                 h,
-                overlay_doc,
-                &empty_map,
-                &empty_map,
-                self.overlay_hovered.as_deref(),
-                self.overlay_pressed.as_deref(),
-                1,
+                prev_view_proj,
             );
+            if is_last {
+                self.ui_pass.encode(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &color_view,
+                    OFFSCREEN_COLOR_FORMAT,
+                    w,
+                    h,
+                    world,
+                    self.hovered_ui.as_deref(),
+                    self.pressed_ui.as_deref(),
+                );
+                if let Some(ref overlay_doc) = self.overlay_doc {
+                    let empty_map = BTreeMap::new();
+                    self.ui_pass.encode_document_slot(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        &color_view,
+                        OFFSCREEN_COLOR_FORMAT,
+                        w,
+                        h,
+                        overlay_doc,
+                        &empty_map,
+                        &empty_map,
+                        self.overlay_hovered.as_deref(),
+                        self.overlay_pressed.as_deref(),
+                        1,
+                    );
+                }
+                let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
+                final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+            } else {
+                self.queue.submit(std::iter::once(encoder.finish()));
+            }
+            self.prev_view_proj = Some(setup.view_proj);
+            self.frame_counter = self.frame_counter.wrapping_add(1);
         }
-        let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
-        let rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
-        self.prev_view_proj = Some(setup.view_proj);
-        self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)
+        let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, final_rgba)
             .ok_or_else(|| RenderError::Png("invalid RGBA buffer dimensions".to_string()))?;
         let mut png_bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
@@ -4389,6 +4465,19 @@ pub struct SharedWgpuRenderer(pub Mutex<WgpuRenderer>);
 impl SharedWgpuRenderer {
     pub fn new_offscreen(project_root: Option<PathBuf>) -> Result<Self, RenderError> {
         Ok(Self(Mutex::new(WgpuRenderer::new_offscreen(project_root)?)))
+    }
+
+    pub fn render_png_accumulated(
+        &self,
+        world: &World,
+        req: &RenderFrameRequest,
+        pt_frames: u32,
+    ) -> Result<RenderedFrame, String> {
+        let mut r = self
+            .0
+            .lock()
+            .map_err(|_| "renderer mutex poisoned".to_string())?;
+        r.render_png_accumulated(world, req, pt_frames)
     }
 }
 

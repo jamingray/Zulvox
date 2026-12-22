@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "zulvox-editor"
 path = "src/main.rs"
 
+[features]
+nvidia-streamline = ["zulvox-render/nvidia-streamline"]
+
 [dependencies]
 zulvox-contract.workspace = true
 zulvox-critic.workspace = true

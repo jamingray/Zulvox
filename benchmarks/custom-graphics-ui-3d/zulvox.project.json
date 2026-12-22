@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "name": "Custom Graphics UI 3D",
+  "kind": "3d",
+  "startupScene": "scenes/custom_ui.scene.json",
+  "engineVersion": "1.6.0",
+  "physics": {
+    "gravity": [
+      0.0,
+      -9.81,
+      0.0
+    ],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "hd",
+    "clearColor": [
+      0.039,
+      0.055,
+      0.094,
+      1.0
+    ],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Custom Options Studio - Zulvox UI & DXR",
+    "presentMode": "vsync",
+    "builtinGraphicsOverlay": "disabled"
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": {
+          "kind": "axis2",
+          "keys": [
+            "KeyW",
+            "KeyS",
+            "KeyA",
+            "KeyD"
+          ],
+          "gamepad": "left-stick"
+        },
+        "jump": {
+          "kind": "button",
+          "keys": [
+            "Space"
+          ],
+          "gamepad": "south"
+        }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.custom-graphics-ui-3d",
+    "displayName": "Custom Options Studio",
+    "executableName": "custom-graphics-ui-3d"
+  }
+}
