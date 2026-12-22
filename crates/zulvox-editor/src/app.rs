@@ -1590,7 +1590,7 @@ impl EditorApp {
         let status_txt = if let Some(ref sel) = self.selected_entity {
             if let Some(ent) = self.world.entities.get(sel) {
                 format!(
-                    "{mode_str} | {} | {sel} [{:.2}, {:.2}, {:.2}] | t:{} | RMB Orbit",
+                    "{mode_str} | {} | {sel} ({:.1},{:.1},{:.1}) | t:{}",
                     self.gizmo_mode.label(),
                     ent.transform.position[0],
                     ent.transform.position[1],

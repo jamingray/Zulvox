@@ -626,18 +626,18 @@ fn cs_dxr_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         refl_w = clamp(eff_fresnel * rough_fade, 0.0, 0.95);
     }
 
-    // 3. Hardware DXR Multi-Ray Golden-Angle Cosine Hemisphere GI (mode 3).
+    // 3. Hardware DXR Multi-Ray Stratified Jittered Cosine Hemisphere GI (mode 3).
     var gi_rgb = vec3<f32>(0.0);
     if (mode == 3u && gi_on) {
-        let gi_rays = clamp(u.frame_dims.z * 4u, 4u, 12u);
+        let ign2 = fract(52.9829189 * fract(dot(vec2<f32>(f32(gid.x) + 17.0, f32(gid.y) + 31.0), vec2<f32>(0.06711056, 0.00583715))));
+        let gi_rays = clamp(u.frame_dims.z * 6u, 8u, 16u);
         var gi_acc = vec3<f32>(0.0);
-        for (var r = 0u; r < 12u; r = r + 1u) {
+        for (var r = 0u; r < 16u; r = r + 1u) {
             if (r >= gi_rays) {
                 break;
             }
-            let u1 = clamp((f32(r) + 0.5) / f32(gi_rays), 0.0, 1.0);
-            let phi = (f32(r) + ign) * 2.39996323;
-            let u2 = fract(phi * (1.0 / 6.283185307));
+            let u1 = clamp((f32(r) + fract(ign + f32(r) * 0.75487767)) / f32(gi_rays), 0.001, 0.999);
+            let u2 = fract(ign2 + f32(r) * 0.61803398875);
             let g_dir = cosine_hemisphere(n, u1, u2);
             var rq_g: ray_query;
             rayQueryInitialize(
@@ -790,26 +790,24 @@ fn fs_dxr_apply(in: FullscreenOut) -> @location(0) vec4<f32> {
     var refl_rgb = sanitize(c_refl.rgb);
     var gi_rgb = sanitize(c_gi.rgb);
 
-    // 7x7 stride-2 (13x13 px) edge-aware bilateral denoise on GI for smooth color bleeding.
+    // Vertical dense stride-1 bilateral pass (21-tap) following cs_dxr_gi_blur_h (full 21x21 support, zero lattice).
     if (denoise && mode == 3u && u.dxr_flags.w != 0u) {
         var gi_acc = vec3<f32>(0.0);
         var wsum = 0.0;
-        for (var oy = -3; oy <= 3; oy = oy + 1) {
-            for (var ox = -3; ox <= 3; ox = ox + 1) {
-                let sc = clamp(coord + vec2<i32>(ox * 2, oy * 2), vec2<i32>(0), dim_i - vec2<i32>(1));
-                let snr = textureLoad(t_normal_rough, sc, 0);
-                if (snr.b < 0.0) {
-                    continue;
-                }
-                let sd = textureLoad(t_depth, sc, 0);
-                let sn = oct_decode(snr.xy);
-                let nw = pow(max(dot(c_n, sn), 0.0), 4.0);
-                let dw = exp(-abs(sd - c_depth) * 90.0);
-                let sw = exp(-f32(ox * ox + oy * oy) * 0.14);
-                let w = nw * dw * sw;
-                gi_acc = gi_acc + sanitize(textureLoad(t_gi_shadow, sc, 0).rgb) * w;
-                wsum = wsum + w;
+        for (var oy = -10; oy <= 10; oy = oy + 1) {
+            let sc = clamp(coord + vec2<i32>(0, oy), vec2<i32>(0), dim_i - vec2<i32>(1));
+            let snr = textureLoad(t_normal_rough, sc, 0);
+            if (snr.b < 0.0) {
+                continue;
             }
+            let sd = textureLoad(t_depth, sc, 0);
+            let sn = oct_decode(snr.xy);
+            let nw = pow(max(dot(c_n, sn), 0.0), 8.0);
+            let dw = exp(-abs(sd - c_depth) * 120.0);
+            let sw = exp(-f32(oy * oy) * 0.025);
+            let w = nw * dw * sw;
+            gi_acc = gi_acc + sanitize(textureLoad(t_gi_shadow, sc, 0).rgb) * w;
+            wsum = wsum + w;
         }
         if (wsum > 1e-4) {
             gi_rgb = gi_acc / wsum;
@@ -883,23 +881,93 @@ struct CachedBlas {
     built: bool,
 }
 
+const DXR_GI_BLUR_H_WGSL: &str = r#"
+@group(0) @binding(0)
+var t_gi_shadow: texture_2d<f32>;
+@group(0) @binding(1)
+var t_normal_rough: texture_2d<f32>;
+@group(0) @binding(2)
+var t_depth: texture_depth_2d;
+@group(0) @binding(3)
+var out_gi_h: texture_storage_2d<rgba16float, write>;
+
+fn sanitize(c: vec3<f32>) -> vec3<f32> {
+    let ok = (c.x == c.x) && (c.y == c.y) && (c.z == c.z);
+    return clamp(select(vec3<f32>(0.0), c, ok), vec3<f32>(0.0), vec3<f32>(32.0));
+}
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        let sx = select(-1.0, 1.0, v.x >= 0.0);
+        let sy = select(-1.0, 1.0, v.y >= 0.0);
+        let ox = (1.0 - abs(v.y)) * sx;
+        let oy = (1.0 - abs(v.x)) * sy;
+        v.x = ox;
+        v.y = oy;
+    }
+    return normalize(v);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_dxr_gi_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(t_gi_shadow);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+    let dim_i = vec2<i32>(i32(dims.x), i32(dims.y));
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let c_gi = textureLoad(t_gi_shadow, coord, 0);
+    let c_nr = textureLoad(t_normal_rough, coord, 0);
+    let c_d = textureLoad(t_depth, coord, 0);
+    if (c_nr.b < 0.0 || c_d >= 0.99999) {
+        textureStore(out_gi_h, coord, c_gi);
+        return;
+    }
+    let c_n = oct_decode(c_nr.xy);
+    var gi_acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var ox = -10; ox <= 10; ox = ox + 1) {
+        let sc = clamp(coord + vec2<i32>(ox, 0), vec2<i32>(0), dim_i - vec2<i32>(1));
+        let snr = textureLoad(t_normal_rough, sc, 0);
+        if (snr.b < 0.0) {
+            continue;
+        }
+        let sd = textureLoad(t_depth, sc, 0);
+        let sn = oct_decode(snr.xy);
+        let nw = pow(max(dot(c_n, sn), 0.0), 8.0);
+        let dw = exp(-abs(sd - c_d) * 120.0);
+        let sw = exp(-f32(ox * ox) * 0.025);
+        let w = nw * dw * sw;
+        gi_acc = gi_acc + sanitize(textureLoad(t_gi_shadow, sc, 0).rgb) * w;
+        wsum = wsum + w;
+    }
+    let out_rgb = select(sanitize(c_gi.rgb), gi_acc / wsum, wsum > 1e-4);
+    textureStore(out_gi_h, coord, vec4<f32>(out_rgb, c_gi.a));
+}
+"#;
+
 struct DxrTargets {
     width: u32,
     height: u32,
     pfx_generation: u64,
     hdr_copy_tex: wgpu::Texture,
     _refl_shadow_tex: wgpu::Texture,
-    _gi_shadow_tex: wgpu::Texture,
+    gi_shadow_tex: wgpu::Texture,
+    gi_blur_h_tex: wgpu::Texture,
     pt_history_tex: wgpu::Texture,
     trace_bg: wgpu::BindGroup,
+    gi_blur_h_bg: wgpu::BindGroup,
     apply_bg: wgpu::BindGroup,
 }
 
 struct DxrGpuState {
     trace_pipeline: wgpu::ComputePipeline,
+    gi_blur_h_pipeline: wgpu::ComputePipeline,
     apply_pipeline: wgpu::RenderPipeline,
     scene_bgl: wgpu::BindGroupLayout,
     trace_io_bgl: wgpu::BindGroupLayout,
+    gi_blur_h_bgl: wgpu::BindGroupLayout,
     apply_io_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     apply_ubo: wgpu::Buffer,
@@ -1175,14 +1243,78 @@ impl DxrPass {
         });
 
         let _ = HDR_DEPTH_FORMAT;
+        let gi_blur_h_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-dxr-gi-blur-h-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: HDR_COLOR_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let gi_blur_h_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-dxr-gi-blur-h-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DXR_GI_BLUR_H_WGSL.into()),
+        });
+        let gi_blur_h_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-dxr-gi-blur-h-layout"),
+            bind_group_layouts: &[Some(&gi_blur_h_bgl)],
+            immediate_size: 0,
+        });
+        let gi_blur_h_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("zulvox-dxr-gi-blur-h-pipeline"),
+            layout: Some(&gi_blur_h_layout),
+            module: &gi_blur_h_shader,
+            entry_point: Some("cs_dxr_gi_blur_h"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         let pt_svgf = PathTracerSvgfPass::new(device);
         Self {
             supported: true,
             gpu: Some(DxrGpuState {
                 trace_pipeline,
+                gi_blur_h_pipeline,
                 apply_pipeline,
                 scene_bgl,
                 trace_io_bgl,
+                gi_blur_h_bgl,
                 apply_io_bgl,
                 uniform_buf,
                 apply_ubo,
@@ -1587,6 +1719,10 @@ impl DxrPass {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
             );
+            let gi_blur_h_tex = make_tex(
+                "zulvox-dxr-gi-blur-h",
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            );
             let pt_history_tex = make_tex(
                 "zulvox-dxr-pt-history",
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
@@ -1596,6 +1732,7 @@ impl DxrPass {
             let refl_shadow_view =
                 refl_shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let gi_shadow_view = gi_shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let gi_blur_h_view = gi_blur_h_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let pt_history_view =
                 pt_history_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1626,6 +1763,28 @@ impl DxrPass {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(&pt_history_view),
+                    },
+                ],
+            });
+            let gi_blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zulvox-dxr-gi-blur-h-bg"),
+                layout: &gpu.gi_blur_h_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&gi_shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(normal_rough_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&gi_blur_h_view),
                     },
                 ],
             });
@@ -1661,9 +1820,11 @@ impl DxrPass {
                 pfx_generation,
                 hdr_copy_tex,
                 _refl_shadow_tex: refl_shadow_tex,
-                _gi_shadow_tex: gi_shadow_tex,
+                gi_shadow_tex,
+                gi_blur_h_tex,
                 pt_history_tex,
                 trace_bg,
+                gi_blur_h_bg,
                 apply_bg,
             });
             gpu.acc_frames = 1;
@@ -1754,6 +1915,33 @@ impl DxrPass {
             cpass.set_bind_group(0, &gpu.scene_bg, &[]);
             cpass.set_bind_group(1, &targets.trace_bg, &[]);
             cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+
+        if mode_id == 3 && cfg.gi && cfg.denoise {
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("zulvox-dxr-gi-blur-h-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&gpu.gi_blur_h_pipeline);
+                cpass.set_bind_group(0, &targets.gi_blur_h_bg, &[]);
+                cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets.gi_blur_h_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets.gi_shadow_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                copy_extent,
+            );
         }
 
         {
