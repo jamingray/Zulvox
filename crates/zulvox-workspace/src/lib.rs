@@ -357,6 +357,90 @@ impl Workspace {
         Ok(())
     }
 
+    /// Lists all `.shader.wgsl` and `.wgsl` shader files inside the project (POSIX relative paths, sorted).
+    pub fn list_shaders(&self) -> Result<Vec<String>, WorkspaceError> {
+        let mut out = Vec::new();
+        self.walk_shaders(&self.root, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn walk_shaders(&self, dir: &Path, out: &mut Vec<String>) -> Result<(), WorkspaceError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == META_DIR || name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                self.walk_shaders(&path, out)?;
+            } else if let Some(fname) = name.to_str()
+                && (fname.ends_with(".shader.wgsl") || fname.ends_with(".wgsl"))
+                && let Ok(rel) = path.strip_prefix(&self.root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads any UTF-8 text file inside the project root, refusing `.zulvox/` and path traversal.
+    pub fn read_text_file(&self, rel_path: &str) -> Result<String, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        if clean == META_DIR || clean.starts_with(&format!("{META_DIR}/")) {
+            return Err(WorkspaceError::InvalidPath(rel_path.to_string()));
+        }
+        let full = self.root.join(&clean);
+        if !full.is_file() {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "file not found: {clean}"
+            )));
+        }
+        Ok(fs::read_to_string(&full)?)
+    }
+
+    /// Writes a WGSL shader source file atomically inside the project root as a revertible
+    /// `"shader.write"` revision (refuses `.zulvox/` and traversal).
+    pub fn write_shader(
+        &mut self,
+        actor: &str,
+        rel_path: &str,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<ScriptWriteOutcome, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        if clean == META_DIR || clean.starts_with(&format!("{META_DIR}/")) {
+            return Err(WorkspaceError::InvalidPath(rel_path.to_string()));
+        }
+        let full = self.root.join(&clean);
+        let prev = if full.is_file() {
+            Some(fs::read_to_string(&full)?)
+        } else {
+            None
+        };
+        write_atomic(&full, content.as_bytes())?;
+
+        let mut prev_files = BTreeMap::new();
+        prev_files.insert(clean.clone(), prev);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Wrote shader '{clean}'"));
+        let revision_id = self.commit_revision(
+            actor,
+            "shader.write",
+            msg,
+            vec![clean.clone()],
+            BTreeMap::new(),
+            prev_files,
+            None,
+        )?;
+        Ok(ScriptWriteOutcome {
+            revision_id,
+            path: clean,
+        })
+    }
+
     /// Lists all `.ts` and `.js` script files inside the project (POSIX relative paths, sorted).
     pub fn list_scripts(&self) -> Result<Vec<String>, WorkspaceError> {
         let mut out = Vec::new();
@@ -698,6 +782,62 @@ impl Workspace {
         let msg = summary
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("Set component '{component_name}' on '{id}'"));
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    /// Sets or replaces `/meta/environment` atomically with critic validation and inverse-patch revision.
+    pub fn set_scene_environment(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        env: zulvox_contract::EnvironmentConfig,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let original = self.read_scene(Some(&rel))?;
+        let op = if original.meta.environment.is_some() {
+            "replace"
+        } else {
+            "add"
+        };
+        let ops = serde_json::json!([
+            {
+                "op": op,
+                "path": "/meta/environment",
+                "value": env
+            }
+        ]);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Updated scene environment".to_string());
+        self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
+    }
+
+    /// Removes a component from an entity atomically with critic validation and inverse-patch revision.
+    pub fn entity_remove_component(
+        &mut self,
+        actor: &str,
+        scene_rel: Option<&str>,
+        id: &str,
+        component_name: &str,
+        summary: Option<&str>,
+    ) -> Result<EditOutcome, WorkspaceError> {
+        let rel = normalize_rel_path(scene_rel.unwrap_or(&self.head.active_scene))?;
+        let doc = self.read_scene(Some(&rel))?;
+        let idx = doc
+            .entities
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| WorkspaceError::EntityMissing(id.to_string()))?;
+        let ops = serde_json::json!([
+            {
+                "op": "remove",
+                "path": format!("/entities/{idx}/components/{component_name}")
+            }
+        ]);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Removed component '{component_name}' from '{id}'"));
         self.apply_scene_patch(actor, Some(&rel), &ops, &msg, false)
     }
 

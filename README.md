@@ -9,7 +9,7 @@
 - **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
 - **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
 
-## Quick Start (`v1.6.0` CLI, Editor, Exporter & MCP)
+## Quick Start (`v1.7.0` CLI, Editor, Exporter & MCP)
 
 ```powershell
 cargo test --workspace
@@ -39,6 +39,10 @@ cargo run -p zulvox-runtime -- ui compile .\benchmarks\dungeon-hud-3d\ui\hud.tsx
 cargo run -p zulvox-runtime -- workspace serve .\benchmarks\highland-quest-3d --port 0
 cargo run -p zulvox-runtime -- edit .\benchmarks\highland-quest-3d --width 1280 --height 720
 .\target\debug\zulvox-editor.exe .\benchmarks\patrol-maze-2d --width 1280 --height 720
+.\target\debug\zulvox-editor.exe .\benchmarks\pbr-shadows-gallery-3d --select far_fill --inspector-tab entity --bottom-tab assets
+.\target\debug\zulvox-editor.exe .\benchmarks\hd-coastal-sanctuary-3d --inspector-tab environment
+.\target\debug\zulvox-editor.exe .\benchmarks\shader-sanctum-3d --bottom-tab code --open-file assets/shaders/crystal_pulse.shader.wgsl
+.\target\debug\zulvox-editor.exe .\benchmarks\dxr-rtx-showcase-3d --inspector-tab graphics
 cargo run -p zulvox-runtime -- profile .\benchmarks\shader-sanctum-3d --frames 120 --why --trace .\trace.json
 cargo run -p zulvox-runtime -- profile-diff .\before.json .\after.json --json
 cargo run -p zulvox-runtime -- shader check .\benchmarks\shader-sanctum-3d\assets\shaders\crystal_pulse.shader.wgsl

@@ -520,3 +520,132 @@ fn strings_set_audit_fix_and_revert() {
         ));
     }
 }
+
+#[test]
+fn v17_shader_environment_and_remove_component_revisions_revert_cleanly() {
+    let mut proj = TempProject::create("v17_editor_hooks");
+    assert!(proj.ws.list_shaders().expect("empty shaders").is_empty());
+
+    // Shader write / read / list / revert.
+    let shader_path = "assets/shaders/test_glow.shader.wgsl";
+    let src_v1 = "// v1 shader\n";
+    let src_v2 = "// v2 shader\n";
+    let r1 = proj
+        .ws
+        .write_shader("human", shader_path, src_v1, Some("create shader"))
+        .expect("write shader v1");
+    assert_eq!(
+        proj.ws.list_shaders().expect("list shaders"),
+        vec![shader_path.to_string()]
+    );
+    assert_eq!(
+        proj.ws.read_text_file(shader_path).expect("read shader v1"),
+        src_v1
+    );
+    let r2 = proj
+        .ws
+        .write_shader("human", shader_path, src_v2, Some("update shader"))
+        .expect("write shader v2");
+    assert_eq!(
+        proj.ws.read_text_file(shader_path).expect("read shader v2"),
+        src_v2
+    );
+    assert!(matches!(
+        proj.ws.read_text_file(".zulvox/head.json"),
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        proj.ws.write_shader("human", ".zulvox/bad.wgsl", "x", None),
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+    proj.ws.revert("human", &r2.revision_id).expect("revert v2");
+    assert_eq!(
+        proj.ws
+            .read_text_file(shader_path)
+            .expect("read reverted v1"),
+        src_v1
+    );
+    proj.ws.revert("human", &r1.revision_id).expect("revert v1");
+    assert!(
+        proj.ws
+            .list_shaders()
+            .expect("list shaders after revert")
+            .is_empty()
+    );
+
+    // Environment update + revert.
+    let env = zulvox_contract::EnvironmentConfig {
+        sky_color: Some("#112233".to_string()),
+        ambient_intensity: Some(0.45),
+        ..Default::default()
+    };
+    let prev_env = proj.ws.read_scene(None).expect("scene").meta.environment;
+    let env_out = proj
+        .ws
+        .set_scene_environment("human", None, env.clone(), Some("set env"))
+        .expect("set environment");
+    assert_eq!(
+        proj.ws
+            .read_scene(None)
+            .expect("scene after env")
+            .meta
+            .environment,
+        Some(env)
+    );
+    proj.ws
+        .revert("human", &env_out.revision_id)
+        .expect("revert env");
+    assert_eq!(
+        proj.ws
+            .read_scene(None)
+            .expect("scene after env revert")
+            .meta
+            .environment,
+        prev_env
+    );
+
+    // Add and remove component + revert.
+    let ent = EntityDoc::new("temp_prop", "Temp Prop");
+    proj.ws
+        .entity_add("human", None, ent, Some("add temp prop"))
+        .expect("add temp prop");
+    let mesh_val = json!({ "asset": "builtin:box", "color": "#38bdf8" });
+    proj.ws
+        .entity_set_component("human", None, "temp_prop", "mesh", mesh_val, None)
+        .expect("add mesh component");
+    assert!(
+        proj.ws
+            .read_scene(None)
+            .expect("scene with mesh")
+            .entity("temp_prop")
+            .expect("temp_prop")
+            .components
+            .contains_key("mesh")
+    );
+    let rem_out = proj
+        .ws
+        .entity_remove_component("human", None, "temp_prop", "mesh", Some("remove mesh"))
+        .expect("remove mesh component");
+    assert!(
+        !proj
+            .ws
+            .read_scene(None)
+            .expect("scene without mesh")
+            .entity("temp_prop")
+            .expect("temp_prop")
+            .components
+            .contains_key("mesh")
+    );
+    proj.ws
+        .revert("human", &rem_out.revision_id)
+        .expect("revert remove mesh");
+    assert!(
+        proj.ws
+            .read_scene(None)
+            .expect("scene mesh restored")
+            .entity("temp_prop")
+            .expect("temp_prop")
+            .components
+            .contains_key("mesh")
+    );
+}

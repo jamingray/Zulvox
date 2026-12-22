@@ -11,8 +11,8 @@ use egui::{
 };
 use glam::{EulerRot, Quat, Vec3};
 use zulvox_contract::{
-    Component, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
-    MeshComponent, RuleSeverity, SceneDocument, SceneSpace, TransformDoc,
+    Component, EntityDoc, EnvironmentConfig, GraphicsCapabilities, GraphicsQualityPreset,
+    GraphicsSettings, MeshComponent, SceneDocument, SceneSpace, TransformDoc,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 use zulvox_playtest::{PlaytestConfig, PlaytestReport, run_playtest};
@@ -25,10 +25,21 @@ use zulvox_workspace::{
     Workspace, WorkspaceServiceClient, WorkspaceServiceHandle, start_workspace_service,
 };
 
+use crate::browser::{
+    AssetCatalogEntry, AssetCategory, BrowserDragPayload, viewport_uv_to_world_pos,
+};
+use crate::code_editor::CodeEditorState;
 use crate::egui_wgpu::EguiWgpuPainter;
 use crate::gizmo::{
     GizmoAxis, GizmoGeometry, GizmoMode, apply_gizmo_drag, draw_gizmo, pick_gizmo_axis,
     project_gizmo,
+};
+pub use crate::theme::apply_studio_theme;
+use crate::theme::{
+    ACCENT, ACCENT_DIM, AMBER, BG_CARD, BG_CARD_ALT, BG_INPUT, BG_PANEL, BG_WINDOW, BORDER,
+    BORDER_SUBTLE, GREEN, GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW,
+    actor_style, card_frame, component_badge, finding_row, pill, pill_button, pill_with_tooltip,
+    toolbar_toggle,
 };
 
 pub const VIEWPORT_TEX_ID: TextureId = TextureId::User(1);
@@ -39,29 +50,6 @@ pub const EDITOR_BG_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-// Palette (sRGB exact studio theme).
-const BG_WINDOW: Color32 = Color32::from_rgb(0x0b, 0x11, 0x20); // #0b1120
-const BG_PANEL: Color32 = Color32::from_rgb(0x0f, 0x17, 0x2a); // #0f172a
-const BG_CARD: Color32 = Color32::from_rgb(0x1e, 0x29, 0x3b); // #1e293b
-const BG_CARD_ALT: Color32 = Color32::from_rgb(0x15, 0x1f, 0x32);
-const BG_INPUT: Color32 = Color32::from_rgb(0x09, 0x0f, 0x1d);
-const BORDER: Color32 = Color32::from_rgb(0x33, 0x41, 0x55); // #334155
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x30, 0x44);
-const ACCENT: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8); // #38bdf8
-const ACCENT_DIM: Color32 = Color32::from_rgb(0x0c, 0x4a, 0x6e);
-const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b); // #f59e0b
-const GREEN: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e); // #22c55e
-const GREEN_BG: Color32 = Color32::from_rgb(0x05, 0x2e, 0x16);
-const RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44); // #ef4444
-const RED_BG: Color32 = Color32::from_rgb(0x45, 0x0a, 0x0a);
-const YELLOW: Color32 = Color32::from_rgb(0xfa, 0xcc, 0x15); // #facc15
-const BLUE: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6); // #3b82f6
-const PURPLE: Color32 = Color32::from_rgb(0xa8, 0x55, 0xf7);
-const TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xe2, 0xe8, 0xf0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
-const TEXT_DIM: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorMode {
     Edit,
@@ -70,10 +58,19 @@ pub enum EditorMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Entity,
+    Environment,
+    Graphics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorTab {
     ActivityDiff,
     PresenceNotes,
     Diagnostics,
+    AssetsPrefabs,
+    CodeEditor,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +79,9 @@ pub struct EditorConfig {
     pub initial_selection: Option<String>,
     pub width: u32,
     pub height: u32,
+    pub initial_inspector_tab: Option<InspectorTab>,
+    pub initial_supervisor_tab: Option<SupervisorTab>,
+    pub initial_code_file: Option<String>,
 }
 
 struct ViewportTarget {
@@ -103,19 +103,36 @@ pub struct EditorApp {
     pub snap_enabled: bool,
     pub graphics_preset: Option<GraphicsQualityPreset>,
     applied_graphics_preset: Option<GraphicsQualityPreset>,
+    pub(crate) graphics_override: Option<GraphicsSettings>,
+    pub(crate) graphics_dirty: bool,
+    pub(crate) cached_caps: Option<GraphicsCapabilities>,
     dxr_supported: bool,
     dxr_tooltip: String,
     gpu_caps_cached: bool,
+    pub inspector_tab: InspectorTab,
     pub supervisor_tab: SupervisorTab,
+    pub bottom_panel_expanded: bool,
     pub selected_entity: Option<String>,
     pub search_query: String,
 
+    // v1.7.0 rich inspector, browser & code editor state.
+    pub(crate) env_draft: EnvironmentConfig,
+    pub(crate) env_dirty: bool,
+    pub(crate) dirty_shader_reload: bool,
+    pub(crate) dirty_temporal_reset: bool,
+    pub(crate) add_component_key: String,
+    pub(crate) asset_category: AssetCategory,
+    pub(crate) asset_search: String,
+    pub(crate) asset_catalog: Vec<AssetCatalogEntry>,
+    pub(crate) active_drag: Option<BrowserDragPayload>,
+    pub code_editor: CodeEditorState,
+
     // Orbit camera (Edit mode).
-    orbit_target: Vec3,
+    pub(crate) orbit_target: Vec3,
     orbit_yaw: f32,
     orbit_pitch: f32,
     orbit_distance: f32,
-    is_2d: bool,
+    pub(crate) is_2d: bool,
     ortho_size: f32,
 
     // Viewport state & pending GPU pick.
@@ -131,25 +148,25 @@ pub struct EditorApp {
     drag_accum: Vec2,
 
     // Inspector editing draft.
-    draft_entity_id: Option<String>,
-    pos_draft: [f32; 3],
-    rot_deg_draft: [f32; 3],
-    scale_draft: [f32; 3],
+    pub(crate) draft_entity_id: Option<String>,
+    pub(crate) pos_draft: [f32; 3],
+    pub(crate) rot_deg_draft: [f32; 3],
+    pub(crate) scale_draft: [f32; 3],
 
     // Supervisor state & optional live Workspace Service connection.
-    activity_cache: Vec<JournalEntry>,
-    selected_revision: Option<String>,
-    revision_cache: Option<RevisionRecord>,
-    notes_cache: Vec<NoteEntry>,
-    note_draft: String,
-    presence_entries: Vec<PresenceEntry>,
-    presence_label: String,
-    client_id: String,
-    service_rt: Option<tokio::runtime::Runtime>,
-    service_client: Option<WorkspaceServiceClient>,
-    service_handle: Option<WorkspaceServiceHandle>,
-    last_service_sync: Instant,
-    status_toast: Option<(String, bool)>,
+    pub(crate) activity_cache: Vec<JournalEntry>,
+    pub(crate) selected_revision: Option<String>,
+    pub(crate) revision_cache: Option<RevisionRecord>,
+    pub(crate) notes_cache: Vec<NoteEntry>,
+    pub(crate) note_draft: String,
+    pub(crate) presence_entries: Vec<PresenceEntry>,
+    pub(crate) presence_label: String,
+    pub(crate) client_id: String,
+    pub(crate) service_rt: Option<tokio::runtime::Runtime>,
+    pub(crate) service_client: Option<WorkspaceServiceClient>,
+    pub(crate) service_handle: Option<WorkspaceServiceHandle>,
+    pub(crate) last_service_sync: Instant,
+    pub(crate) status_toast: Option<(String, bool)>,
 
     // Validation & playtest.
     pub validation_report: ValidationReport,
@@ -157,51 +174,8 @@ pub struct EditorApp {
 
     // Timing readout.
     pub fps_display: f32,
-    sim_accum_s: f64,
-    prop_counter: u32,
-}
-
-pub fn apply_studio_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_WINDOW;
-    visuals.panel_fill = BG_PANEL;
-    visuals.extreme_bg_color = BG_INPUT;
-    visuals.faint_bg_color = BG_CARD_ALT;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = ACCENT_DIM;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(6);
-
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
-
-    visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.weak_bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x27, 0x35, 0x4d);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x27, 0x35, 0x4d);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-
-    visuals.widgets.active.bg_fill = ACCENT_DIM;
-    visuals.widgets.active.weak_bg_fill = ACCENT_DIM;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
-
-    ctx.set_visuals(visuals);
-    ctx.global_style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = 22.0;
-    });
+    pub(crate) sim_accum_s: f64,
+    pub(crate) prop_counter: u32,
 }
 
 fn build_world(workspace: &Workspace, scene_doc: &SceneDocument) -> World {
@@ -249,7 +223,7 @@ fn clean_zero_f32(v: f32) -> f32 {
     }
 }
 
-fn quat_to_euler_deg(q: [f32; 4]) -> [f32; 3] {
+pub(crate) fn quat_to_euler_deg(q: [f32; 4]) -> [f32; 3] {
     let quat = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
     let (y, x, z) = quat.to_euler(EulerRot::YXZ);
     [
@@ -259,7 +233,7 @@ fn quat_to_euler_deg(q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
-fn euler_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
+pub(crate) fn euler_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
     let q = Quat::from_euler(
         EulerRot::YXZ,
         deg[1].to_radians(),
@@ -268,30 +242,6 @@ fn euler_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
     )
     .normalize();
     [q.x, q.y, q.z, q.w]
-}
-
-fn component_badge(key: &str) -> (&'static str, Color32) {
-    match key {
-        "camera" => ("CAM", Color32::from_rgb(0x60, 0xa5, 0xfa)),
-        "light" => ("LGT", YELLOW),
-        "terrain" => ("TER", GREEN),
-        "animator" => ("ANM", PURPLE),
-        "navAgent" => ("NAV", TEAL),
-        "vfx" => ("VFX", Color32::from_rgb(0xfb, 0x92, 0x3c)),
-        "script" => ("SCR", Color32::from_rgb(0xf4, 0x72, 0xb6)),
-        "hud" => ("UI", ACCENT),
-        "mesh" => ("MSH", Color32::from_rgb(0x94, 0xa3, 0xb8)),
-        "sprite" => ("SPR", Color32::from_rgb(0x94, 0xa3, 0xb8)),
-        "tilemap" => ("MAP", GREEN),
-        "collider" => ("COL", Color32::from_rgb(0x34, 0xd3, 0x99)),
-        "rigidbody" => ("RB", Color32::from_rgb(0x81, 0x8c, 0xf8)),
-        "controller" => ("CTL", ACCENT),
-        "audio" => ("AUD", Color32::from_rgb(0xc0, 0x84, 0xfc)),
-        "goal" => ("GOL", AMBER),
-        "spawn" => ("SPN", Color32::from_rgb(0x4a, 0xde, 0x80)),
-        "trigger" => ("TRG", Color32::from_rgb(0xfb, 0xbf, 0x24)),
-        _ => ("CMP", TEXT_MUTED),
-    }
 }
 
 fn pick_default_selection(doc: &SceneDocument, requested: Option<&str>) -> Option<String> {
@@ -362,6 +312,17 @@ impl EditorApp {
         let (orbit_target, orbit_yaw, orbit_pitch, orbit_distance, ortho_size) =
             init_orbit_from_world(&world, is_2d);
 
+        let env_draft = scene_doc.meta.environment.clone().unwrap_or_default();
+        let initial_inspector_tab = config.initial_inspector_tab.unwrap_or(InspectorTab::Entity);
+        let initial_supervisor_tab = config
+            .initial_supervisor_tab
+            .unwrap_or(SupervisorTab::ActivityDiff);
+        let initial_code_file = config.initial_code_file.clone();
+        let expand_bottom = matches!(
+            initial_supervisor_tab,
+            SupervisorTab::AssetsPrefabs | SupervisorTab::CodeEditor
+        ) || initial_code_file.is_some();
+
         let mut app = Self {
             workspace,
             scene_doc,
@@ -372,12 +333,27 @@ impl EditorApp {
             snap_enabled: false,
             graphics_preset: None,
             applied_graphics_preset: None,
+            graphics_override: None,
+            graphics_dirty: false,
+            cached_caps: None,
             dxr_supported: false,
             dxr_tooltip: "Initializing GPU adapter...".to_string(),
             gpu_caps_cached: false,
-            supervisor_tab: SupervisorTab::ActivityDiff,
+            inspector_tab: initial_inspector_tab,
+            supervisor_tab: initial_supervisor_tab,
+            bottom_panel_expanded: expand_bottom,
             selected_entity,
             search_query: String::new(),
+            env_draft,
+            env_dirty: false,
+            dirty_shader_reload: false,
+            dirty_temporal_reset: false,
+            add_component_key: "light".to_string(),
+            asset_category: AssetCategory::All,
+            asset_search: String::new(),
+            asset_catalog: Vec::new(),
+            active_drag: None,
+            code_editor: CodeEditorState::default(),
             orbit_target,
             orbit_yaw,
             orbit_pitch,
@@ -386,9 +362,9 @@ impl EditorApp {
             ortho_size,
             viewport_target: None,
             last_viewport_rect: Rect::from_min_size(
-                Pos2::new(234.0, 40.0),
+                Pos2::new(232.0, 40.0),
                 Vec2::new(
-                    (config.width as f32 - 512.0).max(200.0),
+                    (config.width as f32 - 540.0).max(200.0),
                     (config.height as f32 - 212.0).max(160.0),
                 ),
             ),
@@ -422,7 +398,11 @@ impl EditorApp {
             prop_counter: 1,
         };
         app.refresh_supervisor_caches();
+        app.refresh_asset_browser();
         app.sync_inspector_draft();
+        if let Some(ref code_path) = initial_code_file {
+            let _ = app.open_code_file(code_path);
+        }
         Ok(app)
     }
 
@@ -580,9 +560,11 @@ impl EditorApp {
         });
     }
 
-    fn reload_scene_from_disk(&mut self) {
+    pub(crate) fn reload_scene_from_disk(&mut self) {
         if let Ok(doc) = self.workspace.read_scene(None) {
             self.scene_doc = doc;
+            self.env_draft = self.scene_doc.meta.environment.clone().unwrap_or_default();
+            self.env_dirty = false;
             self.world = build_world(&self.workspace, &self.scene_doc);
             self.edit_snapshot = None;
             self.mode = EditorMode::Edit;
@@ -594,8 +576,103 @@ impl EditorApp {
                 self.selected_entity = pick_default_selection(&self.scene_doc, None);
             }
             self.sync_inspector_draft();
+            self.dirty_temporal_reset = true;
         }
         self.refresh_supervisor_caches();
+        self.refresh_asset_browser();
+    }
+
+    pub(crate) fn reload_script_engine(&mut self) {
+        let mut new_world = build_world(&self.workspace, &self.scene_doc);
+        new_world.entities = self.world.entities.clone();
+        self.world = new_world;
+        self.validation_report = compute_validation(&self.scene_doc, &self.workspace, &self.world);
+    }
+
+    pub fn commit_entity_component(
+        &mut self,
+        entity_id: &str,
+        key: &str,
+        comp: Component,
+    ) -> Result<String, String> {
+        let val = comp.inner_value();
+        let summary = format!("Updated component '{key}' on '{entity_id}'");
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.entity_set_component(
+                None,
+                entity_id,
+                key,
+                val,
+                "human",
+                Some(&summary),
+            ))
+        } else {
+            self.workspace
+                .entity_set_component("human", None, entity_id, key, val, Some(&summary))
+        };
+        match res {
+            Ok(outcome) => {
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.reload_scene_from_disk();
+                self.set_status(format!("Committed {key} ({})", outcome.revision_id), false);
+                Ok(outcome.revision_id)
+            }
+            Err(e) => {
+                let msg = format!("Commit {key} failed: {e}");
+                self.set_status(msg.clone(), true);
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn remove_entity_component(
+        &mut self,
+        entity_id: &str,
+        key: &str,
+    ) -> Result<String, String> {
+        let summary = format!("Removed component '{key}' from '{entity_id}'");
+        let res =
+            self.workspace
+                .entity_remove_component("human", None, entity_id, key, Some(&summary));
+        match res {
+            Ok(outcome) => {
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.reload_scene_from_disk();
+                self.set_status(format!("Removed {key} ({})", outcome.revision_id), false);
+                Ok(outcome.revision_id)
+            }
+            Err(e) => {
+                let msg = format!("Remove {key} failed: {e}");
+                self.set_status(msg.clone(), true);
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn commit_environment(&mut self, env: EnvironmentConfig) -> Result<String, String> {
+        let res = self.workspace.set_scene_environment(
+            "human",
+            None,
+            env,
+            Some("Updated scene environment"),
+        );
+        match res {
+            Ok(outcome) => {
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.env_dirty = false;
+                self.reload_scene_from_disk();
+                self.dirty_temporal_reset = true;
+                self.set_status(format!("Committed env ({})", outcome.revision_id), false);
+                Ok(outcome.revision_id)
+            }
+            Err(e) => {
+                let msg = format!("Environment commit failed: {e}");
+                self.set_status(msg.clone(), true);
+                Err(msg)
+            }
+        }
     }
 
     fn sync_inspector_draft(&mut self) {
@@ -670,7 +747,12 @@ impl EditorApp {
         self.force_sync_draft_from_world();
     }
 
-    fn commit_entity_transform(&mut self, entity_id: &str, transform: TransformDoc, summary: &str) {
+    pub(crate) fn commit_entity_transform(
+        &mut self,
+        entity_id: &str,
+        transform: TransformDoc,
+        summary: &str,
+    ) {
         let Some(idx) = self
             .scene_doc
             .entities
@@ -828,18 +910,36 @@ impl EditorApp {
         painter: &mut EguiWgpuPainter,
         pixels_per_point: f32,
     ) {
-        if self.applied_graphics_preset != self.graphics_preset {
-            let caps = renderer
-                .set_graphics_settings(self.graphics_preset.map(GraphicsSettings::from_preset));
+        if self.dirty_shader_reload {
+            renderer.invalidate_custom_shaders();
+            self.dirty_shader_reload = false;
+            self.dirty_temporal_reset = true;
+        }
+        if self.graphics_dirty || self.applied_graphics_preset != self.graphics_preset {
+            let next_override = if self.graphics_dirty {
+                self.graphics_override.clone()
+            } else {
+                let ov = self.graphics_preset.map(GraphicsSettings::from_preset);
+                self.graphics_override = ov.clone();
+                ov
+            };
+            let caps = renderer.set_graphics_settings(next_override);
             self.applied_graphics_preset = self.graphics_preset;
+            self.graphics_dirty = false;
             self.dxr_supported = caps.dxr_inline_rt;
             self.dxr_tooltip = format_dxr_tooltip(&caps);
+            self.cached_caps = Some(caps);
             self.gpu_caps_cached = true;
         } else if !self.gpu_caps_cached {
             let caps = renderer.graphics_capabilities();
             self.dxr_supported = caps.dxr_inline_rt;
             self.dxr_tooltip = format_dxr_tooltip(&caps);
+            self.cached_caps = Some(caps);
             self.gpu_caps_cached = true;
+        }
+        if self.dirty_temporal_reset {
+            renderer.reset_temporal_caches();
+            self.dirty_temporal_reset = false;
         }
 
         let ppp = pixels_per_point.max(0.5);
@@ -949,11 +1049,14 @@ impl EditorApp {
             .show(ui, |ui| self.draw_top_toolbar(ui));
 
         // Bottom Supervisor Panel.
+        let bottom_default = if self.bottom_panel_expanded {
+            296.0
+        } else {
+            172.0
+        };
         egui::Panel::bottom("zulvox_supervisor_panel")
             .resizable(true)
-            .default_size(172.0)
-            .min_size(120.0)
-            .max_size(320.0)
+            .exact_size(bottom_default)
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
@@ -979,9 +1082,9 @@ impl EditorApp {
         // Right Inspector Panel.
         egui::Panel::right("zulvox_inspector_panel")
             .resizable(true)
-            .default_size(278.0)
-            .min_size(220.0)
-            .max_size(400.0)
+            .default_size(308.0)
+            .min_size(250.0)
+            .max_size(420.0)
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
@@ -1218,10 +1321,16 @@ impl EditorApp {
         ui.separator();
         ui.horizontal(|ui| {
             if ui
-                .button(RichText::new("+ Add Prop").color(ACCENT).size(11.0))
+                .button(RichText::new("+ Prop").color(ACCENT).size(11.0))
                 .clicked()
             {
                 self.add_prop_entity();
+            }
+            if ui
+                .button(RichText::new("+ Light").color(YELLOW).size(11.0))
+                .clicked()
+            {
+                self.add_light_entity();
             }
             let can_del = self.selected_entity.is_some();
             if ui
@@ -1396,6 +1505,74 @@ impl EditorApp {
             );
         }
 
+        // Viewport drag-and-drop ghost crosshair + drop dispatch.
+        if let Some(payload) = self.active_drag.clone() {
+            let ptr_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+            let released = ui.input(|i| i.pointer.any_released());
+            if let Some(pos) = ptr_pos
+                && rect.contains(pos)
+                && rect.width() > 1.0
+                && rect.height() > 1.0
+            {
+                let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                let drop_world = viewport_uv_to_world_pos(
+                    &cam_basis,
+                    [nx, ny],
+                    self.is_2d,
+                    0.0,
+                    self.snap_enabled,
+                );
+                vp_painter.line_segment(
+                    [
+                        Pos2::new(pos.x - 14.0, pos.y),
+                        Pos2::new(pos.x + 14.0, pos.y),
+                    ],
+                    Stroke::new(1.5, ACCENT),
+                );
+                vp_painter.line_segment(
+                    [
+                        Pos2::new(pos.x, pos.y - 14.0),
+                        Pos2::new(pos.x, pos.y + 14.0),
+                    ],
+                    Stroke::new(1.5, ACCENT),
+                );
+                let drop_txt = format!(
+                    "Drop {} at [{:.1}, {:.1}, {:.1}]",
+                    payload.label(),
+                    drop_world[0],
+                    drop_world[1],
+                    drop_world[2]
+                );
+                let galley =
+                    vp_painter.layout_no_wrap(drop_txt, FontId::monospace(10.0), Color32::WHITE);
+                let badge_rect = Rect::from_min_size(
+                    Pos2::new(pos.x + 14.0, pos.y - 24.0),
+                    galley.size() + Vec2::new(12.0, 6.0),
+                );
+                vp_painter.rect_filled(badge_rect, 4.0, ACCENT_DIM);
+                vp_painter.rect_stroke(
+                    badge_rect,
+                    4.0,
+                    Stroke::new(1.0, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                vp_painter.galley(
+                    badge_rect.center() - galley.size() * 0.5,
+                    galley,
+                    Color32::WHITE,
+                );
+                if released {
+                    self.active_drag = None;
+                    if let Err(e) = self.drop_asset_at_viewport_uv(payload, [nx, ny]) {
+                        self.set_status(e, true);
+                    }
+                }
+            } else if released {
+                self.active_drag = None;
+            }
+        }
+
         // Single sleek bottom-right viewport HUD strip sized dynamically (avoids game HUD corners).
         let mode_str = match self.mode {
             EditorMode::Edit => "EDIT",
@@ -1462,146 +1639,6 @@ impl EditorApp {
         );
     }
 
-    fn draw_inspector_panel(&mut self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("INSPECTOR")
-                .color(TEXT_MUTED)
-                .strong()
-                .size(10.5),
-        );
-        ui.add_space(4.0);
-
-        let Some(sel_id) = self.selected_entity.clone() else {
-            ui.label(
-                RichText::new("Select an entity in the hierarchy or viewport.").color(TEXT_MUTED),
-            );
-            return;
-        };
-        let Some(ent_snapshot) = self.world.entities.get(&sel_id).cloned() else {
-            ui.label(RichText::new("Selected entity no longer exists.").color(TEXT_MUTED));
-            return;
-        };
-
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // Header card.
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&ent_snapshot.name)
-                                .color(Color32::WHITE)
-                                .strong()
-                                .size(13.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let mut vis = ent_snapshot.visible;
-                            if ui.checkbox(&mut vis, "Visible").changed()
-                                && let Some(e) = self.world.entities.get_mut(&sel_id)
-                            {
-                                e.visible = vis;
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new(format!("id: {}", ent_snapshot.id))
-                            .monospace()
-                            .color(ACCENT)
-                            .size(10.5),
-                    );
-                    if !ent_snapshot.tags.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for tag in &ent_snapshot.tags {
-                                pill(ui, tag, BG_INPUT, BORDER, TEXT_MUTED);
-                            }
-                        });
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Transform card.
-                let mut transform_changed = false;
-                let mut commit_now = false;
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("TRANSFORM").color(ACCENT).strong().size(10.5));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button(
-                                    RichText::new("Commit").color(Color32::WHITE).size(10.5),
-                                )
-                                .clicked()
-                            {
-                                commit_now = true;
-                            }
-                        });
-                    });
-                    ui.add_space(2.0);
-                    egui::Grid::new("zulvox_transform_grid")
-                        .num_columns(4)
-                        .spacing(Vec2::new(4.0, 4.0))
-                        .show(ui, |ui| {
-                            transform_changed |=
-                                vec3_grid_row(ui, "Position", &mut self.pos_draft, 0.05);
-                            transform_changed |=
-                                vec3_grid_row(ui, "Rotation", &mut self.rot_deg_draft, 1.0);
-                            transform_changed |=
-                                vec3_grid_row(ui, "Scale", &mut self.scale_draft, 0.05);
-                        });
-                });
-
-                if transform_changed {
-                    let next = TransformDoc {
-                        position: self.pos_draft,
-                        rotation: euler_deg_to_quat(self.rot_deg_draft),
-                        scale: [
-                            self.scale_draft[0].max(0.05),
-                            self.scale_draft[1].max(0.05),
-                            self.scale_draft[2].max(0.05),
-                        ],
-                    };
-                    if let Some(ent) = self.world.entities.get_mut(&sel_id) {
-                        ent.prev_transform = next;
-                        ent.transform = next;
-                    }
-                }
-                if commit_now {
-                    let next = TransformDoc {
-                        position: self.pos_draft,
-                        rotation: euler_deg_to_quat(self.rot_deg_draft),
-                        scale: [
-                            self.scale_draft[0].max(0.05),
-                            self.scale_draft[1].max(0.05),
-                            self.scale_draft[2].max(0.05),
-                        ],
-                    };
-                    self.commit_entity_transform(
-                        &sel_id,
-                        next,
-                        &format!("Updated transform for '{sel_id}'"),
-                    );
-                }
-
-                ui.add_space(6.0);
-
-                // Component summary cards.
-                for (key, comp) in &ent_snapshot.components {
-                    let (badge, col) = component_badge(key);
-                    card_frame(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36);
-                            pill(ui, badge, bg, col, col);
-                            ui.label(RichText::new(key).color(TEXT_PRIMARY).strong().size(11.0));
-                        });
-                        ui.add_space(2.0);
-                        render_component_summary(ui, comp);
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-    }
-
     fn draw_supervisor_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(
@@ -1646,17 +1683,46 @@ impl EditorApp {
             ) {
                 self.supervisor_tab = SupervisorTab::Diagnostics;
             }
+            if toolbar_toggle(
+                ui,
+                "Assets & Prefabs",
+                self.supervisor_tab == SupervisorTab::AssetsPrefabs,
+                AMBER,
+            ) {
+                self.supervisor_tab = SupervisorTab::AssetsPrefabs;
+                self.bottom_panel_expanded = true;
+            }
+            if toolbar_toggle(
+                ui,
+                "Code & Shaders",
+                self.supervisor_tab == SupervisorTab::CodeEditor,
+                ACCENT,
+            ) {
+                self.supervisor_tab = SupervisorTab::CodeEditor;
+                self.bottom_panel_expanded = true;
+            }
 
-            if let Some((ref msg, is_err)) = self.status_toast {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sz_lbl = if self.bottom_panel_expanded {
+                    "Compact"
+                } else {
+                    "Expand"
+                };
+                if ui
+                    .small_button(RichText::new(sz_lbl).color(TEXT_MUTED).size(9.5))
+                    .clicked()
+                {
+                    self.bottom_panel_expanded = !self.bottom_panel_expanded;
+                }
+                if let Some((ref msg, is_err)) = self.status_toast {
                     ui.label(
                         RichText::new(msg)
                             .color(if is_err { RED } else { GREEN })
                             .monospace()
-                            .size(10.5),
+                            .size(10.0),
                     );
-                });
-            }
+                }
+            });
         });
         ui.add_space(4.0);
         ui.separator();
@@ -1665,6 +1731,8 @@ impl EditorApp {
             SupervisorTab::ActivityDiff => self.draw_activity_diff_tab(ui),
             SupervisorTab::PresenceNotes => self.draw_presence_notes_tab(ui),
             SupervisorTab::Diagnostics => self.draw_diagnostics_tab(ui),
+            SupervisorTab::AssetsPrefabs => self.draw_assets_prefabs_tab(ui),
+            SupervisorTab::CodeEditor => self.draw_code_editor_tab(ui),
         }
     }
 
@@ -1995,32 +2063,6 @@ impl EditorApp {
     }
 }
 
-fn actor_style(actor: &str) -> (Color32, Color32) {
-    if actor.contains("human") || actor.contains("editor") {
-        (Color32::from_rgb(0x45, 0x1a, 0x03), AMBER)
-    } else if actor.contains("agent") || actor.contains("mcp") {
-        (ACCENT_DIM, ACCENT)
-    } else {
-        (BG_INPUT, TEXT_MUTED)
-    }
-}
-
-fn toolbar_toggle(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> bool {
-    let bg = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
-    } else {
-        BG_CARD
-    };
-    let stroke = Stroke::new(1.0, if active { accent } else { BORDER });
-    let fg = if active { Color32::WHITE } else { TEXT_MUTED };
-    ui.add(
-        egui::Button::new(RichText::new(label).color(fg).size(11.5))
-            .fill(bg)
-            .stroke(stroke),
-    )
-    .clicked()
-}
-
 fn graphics_preset_label(preset: Option<GraphicsQualityPreset>) -> &'static str {
     match preset {
         None => "Scene",
@@ -2049,217 +2091,6 @@ fn format_dxr_tooltip(caps: &GraphicsCapabilities) -> String {
         "{} ({})\nRT: {dxr}\nStreamline: {sl}",
         caps.adapter, caps.backend
     )
-}
-
-fn pill(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) {
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).monospace().size(9.5));
-        });
-}
-
-fn pill_with_tooltip(
-    ui: &mut Ui,
-    text: &str,
-    bg: Color32,
-    border: Color32,
-    fg: Color32,
-    tooltip: &str,
-) {
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).monospace().size(9.5));
-        })
-        .response
-        .on_hover_text(tooltip);
-}
-
-fn pill_button(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(fg).monospace().size(10.5))
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border)),
-    )
-    .clicked()
-}
-
-fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(BG_CARD_ALT)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            add_contents(ui);
-        });
-}
-
-fn vec3_grid_row(ui: &mut Ui, label: &str, vals: &mut [f32; 3], speed: f64) -> bool {
-    let mut changed = false;
-    ui.label(RichText::new(label).color(TEXT_MUTED).size(10.5));
-    let axis_colors = [RED, GREEN, BLUE];
-    let axis_names = ["X", "Y", "Z"];
-    for i in 0..3 {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label(
-                RichText::new(axis_names[i])
-                    .color(axis_colors[i])
-                    .strong()
-                    .size(10.0),
-            );
-            if vals[i] == 0.0 {
-                vals[i] = 0.0;
-            }
-            let resp = ui.add_sized(
-                Vec2::new(44.0, 19.0),
-                egui::DragValue::new(&mut vals[i])
-                    .speed(speed)
-                    .max_decimals(2),
-            );
-            changed |= resp.changed();
-        });
-    }
-    ui.end_row();
-    changed
-}
-
-fn finding_row(ui: &mut Ui, code: &str, severity: RuleSeverity, msg: &str) {
-    let (tag, bg, col) = match severity {
-        RuleSeverity::Error => ("ERR", RED_BG, RED),
-        RuleSeverity::Warning => ("WRN", Color32::from_rgb(0x42, 0x20, 0x06), YELLOW),
-        RuleSeverity::Info => ("INF", ACCENT_DIM, ACCENT),
-    };
-    ui.horizontal_wrapped(|ui| {
-        pill(ui, tag, bg, col, col);
-        ui.label(RichText::new(code).monospace().color(col).size(10.5));
-        ui.label(RichText::new(msg).color(TEXT_PRIMARY).size(10.5));
-    });
-}
-
-fn render_component_summary(ui: &mut Ui, comp: &Component) {
-    let lines: Vec<String> = match comp {
-        Component::Mesh(m) => {
-            let mut lines = vec![format!("asset: {}", m.asset)];
-            if let Some(ref s) = m.shader {
-                lines.push(format!("shader: {s}"));
-            }
-            let mut maps = Vec::new();
-            if m.albedo_map.is_some() {
-                maps.push("albedo");
-            }
-            if m.normal_map.is_some() {
-                maps.push("normal");
-            }
-            if m.metallic_roughness_map.is_some() {
-                maps.push("mr");
-            }
-            if m.emissive_map.is_some() {
-                maps.push("emissive");
-            }
-            if m.ao_map.is_some() {
-                maps.push("ao");
-            }
-            if !maps.is_empty() {
-                lines.push(format!("maps: {}", maps.join(", ")));
-            }
-            if m.metallic.is_some() || m.roughness.is_some() || m.normal_scale.is_some() {
-                let mut pbr = Vec::new();
-                if let Some(met) = m.metallic {
-                    pbr.push(format!("M:{met:.2}"));
-                }
-                if let Some(rough) = m.roughness {
-                    pbr.push(format!("R:{rough:.2}"));
-                }
-                if let Some(ns) = m.normal_scale {
-                    pbr.push(format!("N:{ns:.2}"));
-                }
-                lines.push(format!("pbr: {}", pbr.join(" ")));
-            }
-            if m.emissive.is_some() || m.emissive_strength.is_some() {
-                lines.push(format!(
-                    "emissive: {} x{:.2}",
-                    m.emissive.as_deref().unwrap_or("#ffffff"),
-                    m.emissive_strength.unwrap_or(1.0)
-                ));
-            }
-            lines.push(format!(
-                "shadow cast/recv: {}/{}",
-                m.cast_shadow, m.receive_shadow
-            ));
-            lines
-        }
-        Component::Sprite(s) => vec![
-            format!(
-                "size: [{:.2}, {:.2}]  layer: {}",
-                s.size[0], s.size[1], s.sort_layer
-            ),
-            format!("asset: {}", s.asset.as_deref().unwrap_or("(color)")),
-        ],
-        Component::Tilemap(t) => vec![format!(
-            "layers: {}  cell: [{:.2}, {:.2}]",
-            t.layers.len(),
-            t.cell_size[0],
-            t.cell_size[1]
-        )],
-        Component::Terrain(t) => vec![
-            format!(
-                "grid: {}x{}  size: [{:.1}, {:.1}]",
-                t.width, t.depth, t.size[0], t.size[1]
-            ),
-            format!("ops: {}  seed: {}", t.ops.len(), t.seed),
-        ],
-        Component::Animator(a) => vec![
-            format!("clip: {}  speed: {:.2}x", a.clip, a.speed),
-            format!("loop: {}  autoLocomotion: {}", a.looped, a.auto_locomotion),
-        ],
-        Component::NavAgent(n) => vec![
-            format!("mode: {:?}  speed: {:.2} m/s", n.mode, n.speed),
-            format!("radius: {:.2}m  waypoints: {}", n.radius, n.waypoints.len()),
-        ],
-        Component::Vfx(v) => vec![
-            format!("preset: {:?}  rate: {:.1}/s", v.preset, v.rate),
-            format!("max: {}  seed: {}", v.max_particles, v.seed),
-        ],
-        Component::Collider(c) => vec![format!("shape: {:?}  trigger: {}", c.shape, c.is_trigger)],
-        Component::RigidBody(r) => vec![format!("kind: {:?}  mass: {:?}", r.kind, r.mass)],
-        Component::Controller(c) => vec![
-            format!("kind: {:?}  speed: {:.2} m/s", c.kind, c.speed),
-            format!("jump: {:?}  stepHeight: {:?}", c.jump, c.step_height),
-        ],
-        Component::Light(l) => vec![
-            format!("kind: {:?}  color: {}", l.kind, l.color),
-            format!("intensity: {:.2}  range: {:?}", l.intensity, l.range),
-        ],
-        Component::Camera(c) => vec![
-            format!("kind: {:?}  primary: {}", c.kind, c.primary),
-            format!("proj: {:?}  fov: {:?}", c.projection, c.fov),
-        ],
-        Component::Script(s) => vec![format!("module: {}", s.module)],
-        Component::Audio(a) => vec![
-            format!("asset: {}", a.asset),
-            format!(
-                "vol: {:.2}  spatial: {}  loop: {}",
-                a.volume, a.spatial, a.looped
-            ),
-        ],
-        Component::Goal(g) => vec![format!("id: {}  order: {:?}", g.id, g.order)],
-        Component::Spawn(s) => vec![format!("for: {}", s.for_kind)],
-        Component::Trigger(t) => vec![format!("event: {}  once: {}", t.event, t.once)],
-        Component::Hud(h) => vec![format!("element: {}  textKey: {:?}", h.element, h.text_key)],
-    };
-    for line in lines {
-        ui.label(RichText::new(line).monospace().color(TEXT_MUTED).size(10.0));
-    }
 }
 
 /// Captures a deterministic offscreen PNG of the full Supervisor Editor chrome + viewport + gizmo.

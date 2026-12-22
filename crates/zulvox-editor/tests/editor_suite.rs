@@ -1,13 +1,20 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Pos2, Rect, Vec2};
-use zulvox_contract::TransformDoc;
-use zulvox_editor::app::{EditorConfig, capture_editor_screenshot};
+use zulvox_contract::{
+    Component, DxrConfig, EnvironmentConfig, LightComponent, LightKind, MeshComponent,
+    RayTracingMode, TransformDoc,
+};
+use zulvox_editor::app::{
+    EditorApp, EditorConfig, InspectorTab, SupervisorTab, capture_editor_screenshot,
+};
+use zulvox_editor::browser::{BrowserDragPayload, viewport_uv_to_world_pos};
 use zulvox_editor::gizmo::{
     GizmoAxis, GizmoMode, apply_gizmo_drag, pick_gizmo_axis, project_gizmo,
 };
 use zulvox_query::CameraBasisInfo;
+use zulvox_workspace::Workspace;
 
 fn test_camera() -> CameraBasisInfo {
     CameraBasisInfo {
@@ -151,6 +158,9 @@ fn offscreen_editor_screenshot_renders_highland_quest() {
             initial_selection: Some("player".to_string()),
             width: 960,
             height: 540,
+            initial_inspector_tab: None,
+            initial_supervisor_tab: None,
+            initial_code_file: None,
         },
         &out_png,
     )
@@ -191,4 +201,255 @@ fn offscreen_editor_screenshot_renders_highland_quest() {
         "center viewport looks flat/blank ({} color buckets)",
         vp_colors.len()
     );
+}
+
+struct TempEditorProject {
+    dir: PathBuf,
+}
+
+impl TempEditorProject {
+    fn create(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox_editor_v17_{tag}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        Workspace::create(&dir, "3d-starter", Some("V17EditorTest")).expect("create starter");
+        Self { dir }
+    }
+}
+
+impl Drop for TempEditorProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn default_cfg(dir: PathBuf) -> EditorConfig {
+    EditorConfig {
+        project_dir: dir,
+        initial_selection: None,
+        width: 960,
+        height: 540,
+        initial_inspector_tab: None,
+        initial_supervisor_tab: None,
+        initial_code_file: None,
+    }
+}
+
+#[test]
+fn component_editors_commit_mesh_light_and_environment_with_revert() {
+    let proj = TempEditorProject::create("components");
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+
+    // Add a light entity and verify commit + update.
+    app.add_light_entity();
+    let light_id = app.selected_entity.clone().expect("light selected");
+    assert!(app.scene_doc.entity(&light_id).is_some());
+    let updated_light = Component::Light(LightComponent {
+        kind: LightKind::Point,
+        color: "#38bdf8".to_string(),
+        intensity: 9.5,
+        range: Some(24.0),
+        angle_deg: None,
+        cast_shadow: true,
+    });
+    let rev_l = app
+        .commit_entity_component(&light_id, "light", updated_light)
+        .expect("commit light");
+    let saved_l = app
+        .workspace
+        .read_scene(None)
+        .expect("read scene")
+        .entity(&light_id)
+        .expect("light entity")
+        .components
+        .get("light")
+        .cloned();
+    assert!(matches!(
+        saved_l,
+        Some(Component::Light(l)) if (l.intensity - 9.5).abs() < 1e-4 && l.cast_shadow
+    ));
+
+    // Commit a PBR mesh component and remove it.
+    let mesh = Component::Mesh(MeshComponent {
+        asset: "builtin:sphere".to_string(),
+        material: None,
+        color: Some("#f59e0b".to_string()),
+        cast_shadow: true,
+        receive_shadow: true,
+        shader: None,
+        shader_params: BTreeMap::new(),
+        albedo_map: None,
+        normal_map: None,
+        metallic_roughness_map: None,
+        emissive_map: None,
+        ao_map: None,
+        metallic: Some(0.9),
+        roughness: Some(0.15),
+        normal_scale: None,
+        emissive: None,
+        emissive_strength: None,
+    });
+    app.commit_entity_component(&light_id, "mesh", mesh)
+        .expect("commit mesh");
+    assert!(
+        app.scene_doc
+            .entity(&light_id)
+            .expect("ent")
+            .components
+            .contains_key("mesh")
+    );
+    app.remove_entity_component(&light_id, "mesh")
+        .expect("remove mesh");
+    assert!(
+        !app.scene_doc
+            .entity(&light_id)
+            .expect("ent")
+            .components
+            .contains_key("mesh")
+    );
+
+    // Commit environment config with DXR/SVGF settings and revert.
+    let env = EnvironmentConfig {
+        sky_color: Some("#0a1020".to_string()),
+        ambient_intensity: Some(0.32),
+        dxr: Some(DxrConfig {
+            enabled: true,
+            mode: RayTracingMode::PathTracing,
+            svgf_enabled: true,
+            svgf_passes: 4,
+            path_trace_bounces: 4,
+            ..DxrConfig::default()
+        }),
+        ..EnvironmentConfig::default()
+    };
+    let rev_env = app.commit_environment(env.clone()).expect("commit env");
+    assert_eq!(app.scene_doc.meta.environment, Some(env));
+    app.workspace.revert("human", &rev_env).expect("revert env");
+    app.workspace.revert("human", &rev_l).expect("revert light");
+}
+
+#[test]
+fn asset_browser_drop_prefab_and_mesh_spawns_entities_at_ray_hit() {
+    let cam = test_camera();
+    let hit = viewport_uv_to_world_pos(&cam, [0.5, 0.5], false, 0.0, true);
+    assert!(hit[0].abs() < 0.01 && hit[1].abs() < 0.01);
+
+    let proj = TempEditorProject::create("drop");
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+    let before = app.scene_doc.entities.len();
+
+    // Drop a built-in mesh at viewport center.
+    let spawned_mesh = app
+        .drop_asset_at_viewport_uv(
+            BrowserDragPayload::Mesh {
+                asset_spec: "builtin:capsule".to_string(),
+                rel_path: None,
+                label: "capsule".to_string(),
+            },
+            [0.5, 0.5],
+        )
+        .expect("drop mesh");
+    assert_eq!(app.scene_doc.entities.len(), before + 1);
+    assert_eq!(app.selected_entity.as_deref(), Some(spawned_mesh.as_str()));
+
+    // Save selected as prefab, then drop the prefab back into the scene.
+    app.save_selected_as_prefab();
+    let prefabs = app.workspace.list_prefabs().expect("list prefabs");
+    assert_eq!(prefabs.len(), 1);
+    let spawned_prefab = app
+        .drop_asset_at_viewport_uv(
+            BrowserDragPayload::Prefab {
+                rel_path: prefabs[0].clone(),
+                label: "capsule_prefab".to_string(),
+            },
+            [0.65, 0.55],
+        )
+        .expect("drop prefab");
+    assert_eq!(app.scene_doc.entities.len(), before + 2);
+    assert!(app.scene_doc.entity(&spawned_prefab).is_some());
+}
+
+#[test]
+fn embedded_code_editor_validates_and_saves_wgsl_and_ts() {
+    let proj = TempEditorProject::create("code");
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+
+    // Create WGSL shader from template, verify OK, break it, verify blocked save, fix & save.
+    let sh_path = app
+        .create_shader_from_template("Editor Glow", "crystal_pulse")
+        .expect("create shader");
+    assert!(sh_path.ends_with(".shader.wgsl"));
+    assert_eq!(app.code_editor.last_check_ok, Some(true));
+
+    let valid_src = app.code_editor.buffer.clone();
+    app.code_editor.buffer = "fn broken( { not valid wgsl".to_string();
+    assert!(!app.check_open_code());
+    assert!(app.save_and_reload_open_code().is_err());
+
+    app.code_editor.buffer = format!("{valid_src}\n// edited ok\n");
+    assert!(app.save_and_reload_open_code().is_ok());
+    assert!(
+        app.workspace
+            .read_text_file(&sh_path)
+            .expect("read saved shader")
+            .contains("// edited ok")
+    );
+
+    // Create TS script, check OK, break syntax, verify blocked save, restore & save.
+    let ts_path = app.create_new_script("spin helper").expect("create script");
+    assert!(ts_path.ends_with(".ts"));
+    assert_eq!(app.code_editor.last_check_ok, Some(true));
+
+    let valid_ts = app.code_editor.buffer.clone();
+    app.code_editor.buffer = "export function oops( { ".to_string();
+    assert!(!app.check_open_code());
+    assert!(app.save_and_reload_open_code().is_err());
+
+    app.code_editor.buffer = format!("{valid_ts}\n// ts ok\n");
+    assert!(app.save_and_reload_open_code().is_ok());
+}
+
+#[test]
+fn offscreen_editor_screenshots_cover_all_v17_views() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.join("..").join("..");
+    let cases = [
+        (
+            root.join("benchmarks").join("dxr-rtx-showcase-3d"),
+            None,
+            Some(InspectorTab::Graphics),
+            Some(SupervisorTab::AssetsPrefabs),
+            None,
+        ),
+        (
+            root.join("benchmarks").join("shader-sanctum-3d"),
+            None,
+            Some(InspectorTab::Environment),
+            Some(SupervisorTab::CodeEditor),
+            Some("assets/shaders/crystal_pulse.shader.wgsl".to_string()),
+        ),
+    ];
+    for (idx, (dir, sel, insp, sup, code_file)) in cases.into_iter().enumerate() {
+        let out_png = std::env::temp_dir().join(format!(
+            "zulvox_v17_view_{idx}_{}.png",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let png = capture_editor_screenshot(
+            EditorConfig {
+                project_dir: dir,
+                initial_selection: sel,
+                width: 960,
+                height: 540,
+                initial_inspector_tab: insp,
+                initial_supervisor_tab: sup,
+                initial_code_file: code_file,
+            },
+            &out_png,
+        )
+        .expect("capture v17 editor screenshot");
+        let _ = std::fs::remove_file(&out_png);
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(png.len() > 15_000, "unexpectedly tiny png: {}", png.len());
+    }
 }

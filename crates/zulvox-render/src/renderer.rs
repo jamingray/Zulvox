@@ -762,6 +762,15 @@ impl WgpuRenderer {
         )
     }
 
+    pub fn invalidate_custom_shaders(&mut self) {
+        self.custom_pipelines.clear();
+    }
+
+    pub fn reset_temporal_caches(&mut self) {
+        self.dxr.reset_path_tracing();
+        self.upscaler.reset_history();
+    }
+
     pub fn set_graphics_settings(
         &mut self,
         settings: Option<GraphicsSettings>,

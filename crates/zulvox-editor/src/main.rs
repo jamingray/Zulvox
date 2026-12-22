@@ -10,7 +10,8 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 use zulvox_editor::app::{
-    EDITOR_BG_COLOR, EditorApp, EditorConfig, apply_studio_theme, capture_editor_screenshot,
+    EDITOR_BG_COLOR, EditorApp, EditorConfig, InspectorTab, SupervisorTab, apply_studio_theme,
+    capture_editor_screenshot,
 };
 use zulvox_editor::egui_wgpu::EguiWgpuPainter;
 use zulvox_render::{WgpuRenderer, create_wgpu_instance};
@@ -39,6 +40,15 @@ struct Cli {
     /// Initial selected entity ID.
     #[arg(long)]
     select: Option<String>,
+    /// Initial right inspector tab (`entity`, `environment`, `graphics`).
+    #[arg(long)]
+    inspector_tab: Option<String>,
+    /// Initial bottom supervisor tab (`activity`, `presence`, `diagnostics`, `assets`, `code`).
+    #[arg(long)]
+    bottom_tab: Option<String>,
+    /// Initial script or shader file to open in the embedded Code & Shaders tab.
+    #[arg(long)]
+    open_file: Option<String>,
 }
 
 struct EditorGpu {
@@ -319,11 +329,40 @@ fn main() -> ExitCode {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let cli = Cli::parse();
+    let initial_inspector_tab = match cli.inspector_tab.as_deref() {
+        Some("entity") => Some(InspectorTab::Entity),
+        Some("environment") | Some("env") => Some(InspectorTab::Environment),
+        Some("graphics") | Some("gfx") => Some(InspectorTab::Graphics),
+        Some(other) => {
+            eprintln!(
+                "error: unknown --inspector-tab '{other}' (expected entity|environment|graphics)"
+            );
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+    let initial_supervisor_tab = match cli.bottom_tab.as_deref() {
+        Some("activity") => Some(SupervisorTab::ActivityDiff),
+        Some("presence") => Some(SupervisorTab::PresenceNotes),
+        Some("diagnostics") => Some(SupervisorTab::Diagnostics),
+        Some("assets") | Some("prefabs") => Some(SupervisorTab::AssetsPrefabs),
+        Some("code") | Some("shaders") => Some(SupervisorTab::CodeEditor),
+        Some(other) => {
+            eprintln!(
+                "error: unknown --bottom-tab '{other}' (expected activity|presence|diagnostics|assets|code)"
+            );
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
     let cfg = EditorConfig {
         project_dir: cli.project_dir,
         initial_selection: cli.select,
         width: cli.width,
         height: cli.height,
+        initial_inspector_tab,
+        initial_supervisor_tab,
+        initial_code_file: cli.open_file,
     };
 
     if let Some(out_path) = cli.screenshot {
