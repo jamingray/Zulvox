@@ -160,6 +160,24 @@ pub fn resolve_capabilities_with_bridge(
         );
     }
     if let Some(b) = bridge
+        && b.initialized
+    {
+        if let Some(ref v) = b.dlss_sr_version {
+            notes.push(format!("Streamline DLSS SR version: {v}"));
+        }
+        if let Some(ref v) = b.dlss_rr_version {
+            notes.push(format!("Streamline DLSS RR version: {v}"));
+        }
+        if let Some(ref v) = b.dlss_fg_version {
+            notes.push(format!("Streamline DLSS-G version: {v}"));
+        }
+        if let Some(ref v) = b.reflex_version {
+            notes.push(format!("Streamline Reflex version: {v}"));
+        }
+        for diag in &b.feature_diagnostics {
+            notes.push(format!("Streamline feature note: {diag}"));
+        }
+    } else if let Some(b) = bridge
         && let Some(ref err) = b.last_error
         && !b.initialized
     {
@@ -174,7 +192,11 @@ pub fn resolve_capabilities_with_bridge(
         UpscalerMode::Tsr => "TSR (Built-in Temporal + RCAS)".to_string(),
         UpscalerMode::Dlss => {
             if dlss_sr_live {
-                "DLSS SR (Streamline 2.x)".to_string()
+                notes.push(
+                    "DLSS SR is initialized & configured via Streamline 2.x; active render pass currently uses TSR pending native D3D12 motion-vector slEvaluateFeature dispatch."
+                        .to_string(),
+                );
+                "DLSS SR Ready (Streamline 2.x; TSR active pass)".to_string()
             } else if sl_loaded && probe.dlss_sr {
                 notes.push(
                     "Streamline DLSS SR DLLs detected, using built-in TSR because the live Streamline bridge is not initialized."
@@ -261,7 +283,11 @@ pub fn resolve_capabilities_with_bridge(
     let active_frame_gen = if !req_fg {
         "Off".to_string()
     } else if dlss_fg_live {
-        "DLSS-G (Streamline 2.x)".to_string()
+        notes.push(
+            "DLSS-G is supported by the loaded Streamline 2.x SDK; frame generation remains Off because wgpu owns the DXGI swapchain proxy."
+                .to_string(),
+        );
+        "Off (DLSS-G SDK Ready; requires DXGI swapchain proxy)".to_string()
     } else if sl_loaded && probe.dlss_fg {
         notes.push(
             "Streamline DLSS-G DLLs detected; frame generation remains Off while Streamline bridge is inactive."

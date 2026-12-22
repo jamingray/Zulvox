@@ -1,11 +1,16 @@
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, GraphicsQualityPreset, GraphicsSettings, RayTracingMode,
-    UpscalerMode, parse_scene_json,
+    UpscalerMode, UpscalerQuality, parse_scene_json,
 };
 use zulvox_query::{CameraOverride, RenderFrameRequest};
 use zulvox_render::streamline::{
-    SL_REFLEX_MARKER_SIMULATION_START, SlConstants, SlDlssOptions, SlDlssdOptions, SlDlssgOptions,
-    SlPreferences, SlReflexOptions, SlResource, SlResourceTag, SlVersion, StreamlineBridge,
+    SL_REFLEX_MARKER_PRESENT_END, SL_REFLEX_MARKER_PRESENT_START,
+    SL_REFLEX_MARKER_RENDERSUBMIT_END, SL_REFLEX_MARKER_RENDERSUBMIT_START,
+    SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START, SlAdapterInfo,
+    SlBaseStructure, SlConstants, SlDlssOptimalSettings, SlDlssOptions, SlDlssState,
+    SlDlssdOptimalSettings, SlDlssdOptions, SlDlssgOptions, SlFeatureVersion, SlPclOptions,
+    SlPreferences, SlReflexOptions, SlResource, SlResourceTag, SlStructType, SlVersion,
+    SlViewportHandle, StreamlineBridge,
 };
 use zulvox_render::window::apply_custom_ui_graphics_action;
 use zulvox_render::{GraphicsOverlayState, OverlayOutcome, SharedWgpuRenderer, WgpuRenderer};
@@ -310,18 +315,27 @@ fn svgf_path_tracing_handles_camera_motion_cleanly() {
 
 #[test]
 fn streamline_abi_and_graceful_absence_never_panic() {
+    assert_eq!(std::mem::size_of::<SlStructType>(), 16);
     assert_eq!(std::mem::size_of::<SlVersion>(), 12);
     assert_eq!(std::mem::align_of::<SlVersion>(), 4);
-    assert_eq!(std::mem::size_of::<SlConstants>(), 376);
-    assert_eq!(std::mem::size_of::<SlDlssOptions>(), 48);
-    assert_eq!(std::mem::size_of::<SlDlssdOptions>(), 176);
-    assert_eq!(std::mem::size_of::<SlReflexOptions>(), 20);
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<SlPreferences>(), 56);
-        assert_eq!(std::mem::size_of::<SlResource>(), 72);
-        assert_eq!(std::mem::size_of::<SlResourceTag>(), 32);
-        assert_eq!(std::mem::size_of::<SlDlssgOptions>(), 72);
+        assert_eq!(std::mem::size_of::<SlBaseStructure>(), 32);
+        assert_eq!(std::mem::size_of::<SlAdapterInfo>(), 56);
+        assert_eq!(std::mem::size_of::<SlViewportHandle>(), 40);
+        assert_eq!(std::mem::size_of::<SlFeatureVersion>(), 56);
+        assert_eq!(std::mem::size_of::<SlPreferences>(), 144);
+        assert_eq!(std::mem::size_of::<SlConstants>(), 456);
+        assert_eq!(std::mem::size_of::<SlResource>(), 112);
+        assert_eq!(std::mem::size_of::<SlResourceTag>(), 64);
+        assert_eq!(std::mem::size_of::<SlDlssOptions>(), 88);
+        assert_eq!(std::mem::size_of::<SlDlssOptimalSettings>(), 64);
+        assert_eq!(std::mem::size_of::<SlDlssState>(), 40);
+        assert_eq!(std::mem::size_of::<SlDlssdOptions>(), 224);
+        assert_eq!(std::mem::size_of::<SlDlssdOptimalSettings>(), 64);
+        assert_eq!(std::mem::size_of::<SlReflexOptions>(), 48);
+        assert_eq!(std::mem::size_of::<SlPclOptions>(), 40);
+        assert_eq!(std::mem::size_of::<SlDlssgOptions>(), 120);
     }
 
     let renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
@@ -338,7 +352,7 @@ fn streamline_abi_and_graceful_absence_never_panic() {
         assert!(!st.dlss_rr_supported);
         assert!(!st.dlss_fg_supported);
         assert!(!st.reflex_supported);
-        assert!(!renderer.reflex_sleep());
+        assert!(!renderer.reflex_sleep(0));
         assert!(!renderer.set_reflex_marker(SL_REFLEX_MARKER_SIMULATION_START, 0));
     }
 
@@ -351,28 +365,99 @@ fn streamline_abi_and_graceful_absence_never_panic() {
         !bridge.configure_reflex(&SlReflexOptions::default()) || bridge.status().reflex_supported
     );
     assert!(
-        !bridge.configure_dlssg(&SlDlssgOptions {
-            mode: 0,
-            num_frames_to_generate: 1,
-            flags: 0,
-            dynamic_res_width: 0,
-            dynamic_res_height: 0,
-            num_back_buffers: 2,
-            mvec_depth_width: 0,
-            mvec_depth_height: 0,
-            color_width: 0,
-            color_height: 0,
-            color_buffer_format: 0,
-            mvec_buffer_format: 0,
-            depth_buffer_format: 0,
-            hud_less_buffer_format: 0,
-            ui_buffer_format: 0,
-            _pad: 0,
-            on_error_callback: core::ptr::null_mut(),
-        }) || bridge.status().dlss_fg_supported
+        !bridge.configure_dlssg(&SlDlssgOptions::default()) || bridge.status().dlss_fg_supported
     );
     bridge.shutdown();
     assert!(!bridge.status().initialized);
+}
+
+#[test]
+fn streamline_live_sdk_when_present_initializes_and_queries_features() {
+    let renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
+    let st = renderer.streamline_status().clone();
+    let caps = renderer.graphics_capabilities();
+    println!("STREAMLINE_LIVE_STATUS={st:?}");
+    println!("STREAMLINE_LIVE_CAPS={caps:?}");
+
+    if !cfg!(feature = "nvidia-streamline") || !st.interposer_loaded {
+        println!(
+            "Skipping live Streamline assertions (compiled={}, interposer_loaded={})",
+            cfg!(feature = "nvidia-streamline"),
+            st.interposer_loaded
+        );
+        return;
+    }
+
+    assert!(st.bridge_compiled, "expected bridge_compiled=true");
+    assert!(
+        st.initialized,
+        "expected Streamline slInit to succeed: {:?}",
+        st.last_error
+    );
+    assert!(
+        st.d3d12_device_bound,
+        "expected slSetD3DDevice to succeed: {:?}",
+        st.last_error
+    );
+    assert!(
+        st.reflex_supported,
+        "expected Reflex supported on RTX GPU; diagnostics={:?}",
+        st.feature_diagnostics
+    );
+    assert!(
+        st.dlss_sr_supported,
+        "expected DLSS SR supported on RTX GPU; diagnostics={:?}",
+        st.feature_diagnostics
+    );
+
+    let bridge = renderer.streamline_bridge();
+    let opt = renderer.query_dlss_optimal_settings(UpscalerQuality::Quality, 1280, 720);
+    println!("DLSS_OPTIMAL_QUALITY_1280x720={opt:?}");
+    let (rw, rh) = opt.expect("expected valid slDLSSGetOptimalSettings result");
+    assert!(rw > 0 && rw <= 1280 && rh > 0 && rh <= 720);
+
+    let dlss_cfg = bridge.configure_dlss(&SlDlssOptions {
+        mode: 3, // eMaxQuality
+        output_width: 1280,
+        output_height: 720,
+        ..SlDlssOptions::default()
+    });
+    println!("DLSS_SET_OPTIONS_OK={dlss_cfg}");
+
+    if st.dlss_rr_supported {
+        let rr_cfg = bridge.configure_dlss_rr(&SlDlssdOptions {
+            mode: 6, // eDLAA
+            output_width: 1280,
+            output_height: 720,
+            ..SlDlssdOptions::default()
+        });
+        println!("DLSS_RR_SET_OPTIONS_OK={rr_cfg}");
+    }
+
+    let r_on = bridge.configure_reflex(&SlReflexOptions {
+        mode: 1,
+        ..SlReflexOptions::default()
+    });
+    let r_boost = bridge.configure_reflex(&SlReflexOptions {
+        mode: 2,
+        ..SlReflexOptions::default()
+    });
+    let r_sleep = renderer.reflex_sleep(1);
+    let m_sim_s = renderer.set_reflex_marker(SL_REFLEX_MARKER_SIMULATION_START, 1);
+    let m_sim_e = renderer.set_reflex_marker(SL_REFLEX_MARKER_SIMULATION_END, 1);
+    let m_ren_s = renderer.set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, 1);
+    let m_ren_e = renderer.set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_END, 1);
+    let m_pre_s = renderer.set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, 1);
+    let m_pre_e = renderer.set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, 1);
+    let r_off = bridge.configure_reflex(&SlReflexOptions {
+        mode: 0,
+        ..SlReflexOptions::default()
+    });
+    println!(
+        "REFLEX_RESULTS on={r_on} boost={r_boost} sleep={r_sleep} off={r_off} \
+         markers=({m_sim_s},{m_sim_e},{m_ren_s},{m_ren_e},{m_pre_s},{m_pre_e})"
+    );
+    assert!(r_on && r_boost && r_off, "Reflex SetOptions should succeed");
 }
 
 #[test]

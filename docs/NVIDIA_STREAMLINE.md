@@ -31,12 +31,16 @@ Place the redistributable DLLs from the Streamline SDK `bin/x64/` folder into on
 | Feature | Required / Probed DLLs |
 | --- | --- |
 | Core Interposer | `sl.interposer.dll` |
-| DLSS Super Resolution (SR) | `sl.dlss.dll` or `nvngx_dlss.dll` |
-| DLSS Ray Reconstruction (RR) | `sl.dlss_d.dll` or `nvngx_dlssd.dll` |
-| DLSS Frame Generation (DLSS-G) | `sl.dlss_g.dll` or `nvngx_dlssg.dll` |
+| Common Runtime | `sl.common.dll` |
+| DLSS Super Resolution (SR) | `sl.dlss.dll` + `nvngx_dlss.dll` |
+| DLSS Ray Reconstruction (RR) | `sl.dlss_d.dll` + `nvngx_dlssd.dll` |
+| DLSS Frame Generation (DLSS-G) | `sl.dlss_g.dll` + `nvngx_dlssg.dll` |
 | NVIDIA Reflex | `sl.reflex.dll` |
+| PC Latency (PCL markers) | `sl.pcl.dll` |
 
-> **Note:** Zulvox uses `LoadLibraryW` / `FreeLibrary` directly during probing so no DLL locks are held when the bridge is inactive. The live bridge loads `sl.interposer.dll` only on Windows x64 when built with `--features nvidia-streamline` and running on an NVIDIA adapter (`PCI vendorId == 0x10DE`).
+> **Local SDK staging (gitignored):** Store downloaded SDK archives under `vendor/nvidia-streamline/` (`/vendor/` is gitignored so NVIDIA binaries are never committed). Copy production x64 DLLs from `vendor/nvidia-streamline/bin/x64/*.dll` into `target/release/streamline/` so release builds (`zulvox.exe`, `zulvox-player.exe`, `zulvox-editor.exe`) auto-load Streamline without needing `ZULVOX_STREAMLINE_DIR`.
+
+> **Note:** Zulvox uses `LoadLibraryW` / `FreeLibrary` directly during probing so no DLL locks are held when the bridge is inactive. The live bridge loads `sl.interposer.dll` only on Windows x64 when built with `--features nvidia-streamline` and running on an NVIDIA adapter (`PCI vendorId == 0x10DE`), passing `pathsToPlugins` to the interposer directory, `PreferenceFlags::eDisableCLStateTracking | eUseManualHooking | eUseFrameBasedResourceTagging`, `RenderAPI::eD3D12 (1)`, and `AdapterInfo` with the adapter's real DXGI `LUID`. Streamline lifecycle calls are serialized through a process-global mutex + refcount so concurrent renderer instances never race `slInit`/`slShutdown`.
 
 Example PowerShell session pointing to a local SDK checkout without copying DLLs:
 
@@ -70,10 +74,10 @@ Without `--features nvidia-streamline`, `StreamlineBridge` compiles to a zero-co
 
 | Capability | Streamline SDK Present (Bridge Initialized) | Built-in Zulvox Fallback |
 | --- | --- | --- |
-| **Upscaling (DLSS SR)** | `DLSS SR (Streamline 2.x)` via `sl.interposer.dll` + `sl.dlss.dll` / `nvngx_dlss.dll` | `TSR` — built-in Temporal Super Resolution + RCAS sharpening |
-| **Ray Reconstruction / Denoising** | `sl.dlss_d.dll` / `nvngx_dlssd.dll` (`configure_dlss_rr`) | Built-in À-Trous **SVGF** spatiotemporal variance-guided denoiser (`dxr.svgfEnabled`, `dxr.svgfPasses`) |
-| **Low Latency** | `NVIDIA Reflex (On / Boost; Streamline 2.x)` via `sl.reflex.dll` (`slReflexSetOptions`, `slReflexSleep`, `slReflexSetMarker`) | Engine `Queue-Depth-1` pacer (`On`) / `Wait-Idle` pacer (`Boost`) |
-| **Frame Generation (DLSS-G)** | `DLSS-G (Streamline 2.x)` via `sl.dlss_g.dll` / `nvngx_dlssg.dll` | `Off` (frame generation is never faked) |
+| **Upscaling (DLSS SR)** | Initialized & configured via `slDLSSSetOptions` / `slDLSSGetOptimalSettings` (`SL 2.14.16 / NGX 310.9.16`); active pass currently runs `TSR` pending native D3D12 motion-vector `slEvaluateFeature` dispatch | `TSR` — built-in Temporal Super Resolution + RCAS sharpening |
+| **Ray Reconstruction / Denoising** | Initialized & configured via `slDLSSDSetOptions` (`SL 2.14.16 / NGX 310.9.16`) | Built-in À-Trous **SVGF** spatiotemporal variance-guided denoiser (`dxr.svgfEnabled`, `dxr.svgfPasses`) |
+| **Low Latency** | `NVIDIA Reflex (On / Boost; Streamline 2.x)` via `slReflexSetOptions`, `slReflexSleep(frameToken)` + `slPCLSetMarker(marker, frameToken)` (`kFeaturePCL`) | Engine `Queue-Depth-1` pacer (`On`) / `Wait-Idle` pacer (`Boost`) |
+| **Frame Generation (DLSS-G)** | `DLSS-G` SDK supported & verified (`SL 2.14.16 / NGX 310.9.16`); remains `Off` because `wgpu` owns the DXGI swapchain proxy | `Off` (frame generation is never faked) |
 
 If Streamline DLLs are present on disk **without** an initialized live bridge (for example, built without `--features nvidia-streamline` or running on a non-DX12 backend), Zulvox explicitly notes that the DLLs were detected while keeping active execution on the built-in fallback path.
 
@@ -127,7 +131,24 @@ Example output on an NVIDIA RTX 5080 **without** `--features nvidia-streamline` 
 
 ---
 
-## 6. Licensing Boundaries & Current Implementation Status
+## 6. Verified Live Results (RTX 5080 + Streamline `v2.14.16`)
 
-- **Redistribution & Licensing:** Zulvox contains only clean-room `#[repr(C)]` ABI definitions and dynamic `LoadLibraryW` bindings matching Streamline 2.x (`SL_SDK_VERSION_2_4`). Users and studios packaging standalone games must review and comply with NVIDIA's Streamline / NGX license terms before shipping any NVIDIA DLLs alongside an exported build.
-- **Current Status:** The raw Direct3D 12 COM interposer bridge in `crates/zulvox-render/src/streamline.rs` (extracting device, queue, texture, and swapchain pointers from `wgpu::hal::api::Dx12` and binding `slInit`, `slSetD3DDevice`, `slIsFeatureSupported`, and `slGetFeatureFunction`) compiles cleanly under `--features nvidia-streamline`. **Live DLSS SR, Ray Reconstruction, Reflex, and DLSS-G runtime validation requires placing official NVIDIA Streamline DLLs on an RTX GPU** and executing the bridge against the real `sl.interposer.dll` runtime.
+Verified on **NVIDIA GeForce RTX 5080** (`Dx12`, `vendorId: 4318`) with official **Streamline SDK `v2.14.16`** production x64 DLLs staged in `target/release/streamline/` (16 DLLs from `streamline-sdk-v2.14.16.zip`):
+
+- `zulvox.exe graphics-info --json` (no env var needed; auto-discovers `target/release/streamline/`):
+  - `dxrInlineRt: true`, `streamlineBridgeCompiled: true`, `streamlineInterposer: true`
+  - `dlssSrAvailable: true`, `dlssRrAvailable: true`, `dlssFgAvailable: true`, `reflexSdkAvailable: true`
+  - Versions reported by `slGetFeatureVersion`: `DLSS SR: SL 2.14.16 / NGX 310.9.16`, `DLSS RR: SL 2.14.16 / NGX 310.9.16`, `DLSS-G: SL 2.14.16 / NGX 310.9.16`, `Reflex: SL 2.14.16`
+- `v16_svgf_streamline_tests` (`--features nvidia-streamline`):
+  - `initialized: true`, `d3d12_device_bound: true`, `pcl_supported: true`, `feature_diagnostics: []`, `last_error: None`
+  - `slDLSSGetOptimalSettings(Quality, 1280, 720)` → `Some((853, 480))`
+  - `slDLSSSetOptions` → `true`, `slDLSSDSetOptions` → `true`
+  - `slReflexSetOptions` (`On` / `Boost` / `Off`) → `true`, `slReflexSleep(frameToken)` → `true`
+  - `slPCLSetMarker` (all 6 markers: `SIMULATION_START/END`, `RENDERSUBMIT_START/END`, `PRESENT_START/END`) → all `true`
+- Full `zulvox-render` suite (`--features nvidia-streamline`): **53/53 passed** cleanly across parallel test binaries.
+- Note: `sl.interposer.dll`'s own built-in signature verifier prints `"File '...' is signed by NVIDIA and the signature was verified."` (`3,447 B`) directly to stdout during `slInit`.
+
+## 7. Licensing Boundaries & Current Implementation Status
+
+- **Redistribution & Licensing:** Zulvox contains only clean-room `#[repr(C)]` ABI definitions and dynamic `LoadLibraryW` bindings matching **Streamline SDK `v2.14.16`** (`kSDKVersionMagic = 0xfedc`, exact `sl::BaseStructure` headers, `std::mem::size_of` and `offset_of!` compile-time verified). Users and studios packaging standalone games must review and comply with NVIDIA's Streamline / NGX license terms before shipping any NVIDIA DLLs alongside an exported build.
+- **Current Status:** Live Streamline initialization, D3D12 device binding, DXGI adapter LUID capability queries, `slDLSSGetOptimalSettings`, `slDLSSSetOptions`, `slDLSSDSetOptions`, `slReflexSetOptions`, `slReflexSleep`, and `slPCLSetMarker` are all **verified live** on RTX 5080. Native D3D12 `slEvaluateFeature` render-pass dispatch for DLSS SR/RR and DXGI swapchain proxy hooking for DLSS-G remain future renderer work; until then, active upscaling and denoising honestly run through Zulvox's built-in `TSR` and À-Trous `SVGF` passes, and Frame Generation stays `Off`.

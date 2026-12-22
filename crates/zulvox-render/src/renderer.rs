@@ -12,9 +12,9 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
     AssetKind, BUILTIN_ASSETS, Component, DxrConfig, GraphicsCapabilities, GraphicsSettings,
-    IblConfig, LightKind, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig, SceneSpace,
-    ShadowConfig, ShadowQuality, UiDocument, UpscalerMode, VirtualGeometryConfig,
-    VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
+    IblConfig, LightKind, LowLatencyMode, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig,
+    SceneSpace, ShadowConfig, ShadowQuality, UiDocument, UpscalerMode, UpscalerQuality,
+    VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -43,7 +43,9 @@ use crate::shadow::{
     ShadowDraw, ShadowPassSlice, ShadowResources, ShadowUniforms, compute_csm_cascades,
     compute_point_face_view_projs, compute_spot_view_proj,
 };
-use crate::streamline::{StreamlineBridge, StreamlineBridgeStatus};
+use crate::streamline::{
+    SlDlssOptions, SlDlssdOptions, SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
+};
 use crate::ui_pass::UiPass;
 use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
 use crate::virtual_geo::{
@@ -514,7 +516,8 @@ impl WgpuRenderer {
             DxrPass::stub()
         };
         let upscaler = TemporalUpscaler::new(&device);
-        let streamline = StreamlineBridge::try_init(&device, &nvidia_probe);
+        let streamline =
+            StreamlineBridge::try_init_with_adapter(Some(&adapter), &device, &nvidia_probe);
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pbr-layout"),
@@ -716,12 +719,33 @@ impl WgpuRenderer {
             .map(|d| d.mode);
     }
 
+    pub fn streamline_bridge(&self) -> &StreamlineBridge {
+        &self.streamline
+    }
+
     pub fn streamline_status(&self) -> &StreamlineBridgeStatus {
         self.streamline.status()
     }
 
-    pub fn reflex_sleep(&self) -> bool {
-        self.streamline.reflex_sleep()
+    pub fn query_dlss_optimal_settings(
+        &self,
+        quality: UpscalerQuality,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<(u32, u32)> {
+        let mode = match quality {
+            UpscalerQuality::Performance => 1,
+            UpscalerQuality::Balanced => 2,
+            UpscalerQuality::Quality => 3,
+            UpscalerQuality::UltraQuality => 5,
+            UpscalerQuality::Native => 6,
+        };
+        self.streamline
+            .query_dlss_optimal_settings(mode, out_w, out_h)
+    }
+
+    pub fn reflex_sleep(&self, frame_id: u64) -> bool {
+        self.streamline.reflex_sleep(frame_id)
     }
 
     pub fn set_reflex_marker(&self, marker: u32, frame_id: u64) -> bool {
@@ -742,6 +766,44 @@ impl WgpuRenderer {
         &mut self,
         settings: Option<GraphicsSettings>,
     ) -> GraphicsCapabilities {
+        if let Some(ref gfx) = settings {
+            if self.streamline.status().reflex_supported {
+                let mode = match gfx.low_latency {
+                    LowLatencyMode::Off => 0,
+                    LowLatencyMode::On => 1,
+                    LowLatencyMode::Boost => 2,
+                };
+                let _ = self.streamline.configure_reflex(&SlReflexOptions {
+                    mode,
+                    ..SlReflexOptions::default()
+                });
+            }
+            if self.streamline.status().dlss_sr_supported && gfx.upscaler == UpscalerMode::Dlss {
+                let mode = match gfx.upscaler_quality {
+                    UpscalerQuality::Performance => 1,
+                    UpscalerQuality::Balanced => 2,
+                    UpscalerQuality::Quality => 3,
+                    UpscalerQuality::UltraQuality => 5,
+                    UpscalerQuality::Native => 6,
+                };
+                let _ = self.streamline.configure_dlss(&SlDlssOptions {
+                    mode,
+                    output_width: 1280,
+                    output_height: 720,
+                    ..SlDlssOptions::default()
+                });
+            }
+            if self.streamline.status().dlss_rr_supported
+                && gfx.ray_tracing == RayTracingMode::PathTracing
+            {
+                let _ = self.streamline.configure_dlss_rr(&SlDlssdOptions {
+                    mode: 6,
+                    output_width: 1280,
+                    output_height: 720,
+                    ..SlDlssdOptions::default()
+                });
+            }
+        }
         self.graphics_override = settings;
         self.dxr.reset_path_tracing();
         self.upscaler.reset_history();

@@ -739,7 +739,7 @@ impl PlayApp {
         };
         let frame_id = self.total_rendered;
         if self.overlay_state.settings.low_latency != LowLatencyMode::Off {
-            let _ = gpu.renderer.reflex_sleep();
+            let _ = gpu.renderer.reflex_sleep(frame_id);
         }
         let _ = gpu
             .renderer
@@ -747,7 +747,9 @@ impl PlayApp {
         let _ = gpu
             .renderer
             .set_reflex_marker(SL_REFLEX_MARKER_SIMULATION_END, frame_id);
-        if self.overlay_state.settings.low_latency == LowLatencyMode::Boost {
+        if self.overlay_state.settings.low_latency == LowLatencyMode::Boost
+            && !gpu.renderer.streamline_status().reflex_supported
+        {
             let _ = gpu
                 .renderer
                 .device
@@ -829,7 +831,11 @@ impl PlayApp {
                 UpscalerMode::Off => format!("{:.0}%", s.effective_render_scale() * 100.0),
                 UpscalerMode::Tsr => format!("TSR {:.0}%", s.effective_render_scale() * 100.0),
                 UpscalerMode::Dlss => {
-                    format!("DLSS->TSR {:.0}%", s.effective_render_scale() * 100.0)
+                    if gpu.renderer.streamline_status().dlss_sr_supported {
+                        format!("DLSS(SDK)/TSR {:.0}%", s.effective_render_scale() * 100.0)
+                    } else {
+                        format!("DLSS->TSR {:.0}%", s.effective_render_scale() * 100.0)
+                    }
                 }
             };
             let title = format!(

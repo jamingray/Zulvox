@@ -99,8 +99,13 @@ fn upscaler_label(u: UpscalerMode, caps: &GraphicsCapabilities) -> String {
         UpscalerMode::Off => "Off".to_string(),
         UpscalerMode::Tsr => "TSR".to_string(),
         UpscalerMode::Dlss => {
-            if caps.streamline_interposer && caps.dlss_sr_available {
-                "DLSS (v1.6 hook pending)".to_string()
+            if caps.streamline_bridge_compiled
+                && caps.streamline_interposer
+                && caps.dlss_sr_available
+            {
+                "DLSS (SDK Ready; TSR)".to_string()
+            } else if caps.streamline_interposer && caps.dlss_sr_available {
+                "DLSS -> TSR (Stub Build)".to_string()
             } else {
                 "DLSS -> TSR Fallback".to_string()
             }
@@ -147,14 +152,24 @@ fn low_latency_label(m: LowLatencyMode, caps: &GraphicsCapabilities) -> String {
     match m {
         LowLatencyMode::Off => "Off".to_string(),
         LowLatencyMode::On => {
-            if caps.reflex_sdk_available {
+            if caps.streamline_bridge_compiled
+                && caps.streamline_interposer
+                && caps.reflex_sdk_available
+            {
+                "On (NVIDIA Reflex)".to_string()
+            } else if caps.reflex_sdk_available {
                 "On (Queue-1; Reflex DLL)".to_string()
             } else {
                 "On (Engine Queue-1)".to_string()
             }
         }
         LowLatencyMode::Boost => {
-            if caps.reflex_sdk_available {
+            if caps.streamline_bridge_compiled
+                && caps.streamline_interposer
+                && caps.reflex_sdk_available
+            {
+                "Boost (NVIDIA Reflex)".to_string()
+            } else if caps.reflex_sdk_available {
                 "Boost (Wait-Idle; Reflex DLL)".to_string()
             } else {
                 "Boost (Engine Wait-Idle)".to_string()
@@ -210,13 +225,17 @@ fn row_label_and_value(
         12 => {
             let fg_avail = caps.streamline_interposer && caps.dlss_fg_available;
             let text = if settings.frame_gen {
-                if fg_avail {
-                    "On (v1.6 hook pending)".to_string()
+                if caps.streamline_bridge_compiled && fg_avail {
+                    "On (Swapchain hook req.)".to_string()
+                } else if fg_avail {
+                    "On -> N/A (Stub Build)".to_string()
                 } else {
                     "On -> N/A (no DLL)".to_string()
                 }
+            } else if caps.streamline_bridge_compiled && fg_avail {
+                "Off (DLSS-G Ready)".to_string()
             } else if fg_avail {
-                "Off".to_string()
+                "Off (Stub Build)".to_string()
             } else {
                 "Off (N/A no DLL)".to_string()
             };
