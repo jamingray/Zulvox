@@ -13,7 +13,7 @@ Follow this loop in order so context stays lean and every change is validated an
 
 1. **Create or open the project:** Call `project.create` (`dir`, `template`: `3d-starter` | `2d-starter` | `3d-empty` | `2d-empty`) or `project.open` (`dir`).
 2. **Load authoritative docs:** Read the MCP resource `zulvox://docs/for-ai` before authoring scenes or scripts (and use `explain.search`, `explain.component`, `explain.rule` for quick lookups).
-3. **Keep toolsets lean:** Zulvox starts with **32 core tools** out of **84 total** across progressive toolsets. Call `tools.enable` with *only* the optional toolsets your task needs:
+3. **Keep toolsets lean:** Zulvox starts with **32 core tools** out of **86 total** across progressive toolsets. Call `tools.enable` with *only* the optional toolsets your task needs:
    - `view` (`view.render`, `view.inspect`, `view.cameras`, `view.project`)
    - `critic` (`critic.play`, `critic.check_ui`)
    - `ui` (`ui.read`, `ui.write`, `ui.check`, `ui.compile_tsx`)
@@ -23,7 +23,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - `persistence` (`save.list`, `save.read`, `save.write`, `settings.read`, `settings.write`, `strings.audit`, `strings.set`)
    - `profile` (`profile.summary`, `profile.why`, `profile.diff`, `profile.trace`)
    - `export` (`export.targets`, `export.build`, `export.verify`)
-   - Domain helpers: `replay`, `audio`, `procgen`, `anim`, `nav`, `terrain`, `vfx`, `workspace`
+   - Domain helpers: `replay`, `audio`, `procgen`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `import` (`assets.import_probe`, `assets.import`)
 4. **Author scene, scripts, UI, shaders, prefabs, and strings:**
    - Edit scenes via atomic RFC 6902 patches (`scene.patch`) or entity helpers (`entity.add`, `entity.set_component`, `entity.reparent`, `entity.delete`). Every mutation returns a revertible revision (`activity` / `revert`).
    - Author strict ES2020 TypeScript gameplay scripts with `script.write` / `script.check` (QuickJS sandbox; zero DOM/Node globals).
@@ -61,9 +61,9 @@ Read these resources on demand instead of guessing APIs or schemas:
 
 All non-builtin assets live under the project directory and are referenced via clean project-relative POSIX paths in `scene.assets` (no absolute paths or `..`):
 
-- **3D Meshes (`.glb` / `.gltf`):** Static or rigged/skinned glTF 2.0 assets. Attach an `animator` component for skeletal clip playback and auto-locomotion blending. Right-handed coordinates (`+X` right, `+Y` up, `-Z` forward), metres, unit quaternions `[x, y, z, w]`.
-- **Textures (`.png` / `.jpeg`):** Sprites, tilesets, and material textures.
-- **Audio (`.wav`):** Sound effects and music cues referenced by `audio` components or `audio-play` events (kept outside `StateDigest`).
+- **3D Meshes (`.glb` / `.gltf` / `.obj` / `.fbx` / `.blend`):** Static or rigged/skinned glTF 2.0 assets including **`KHR_materials_emissive_strength`**. Convert `.obj`+`.mtl` natively and `.fbx`/`.blend` via optional Blender/Assimp/FBX2glTF using `zulvox assets import` or MCP `assets.import` (`import` toolset). Attach an `animator` component for skeletal clip playback and auto-locomotion blending. Right-handed coordinates (`+X` right, `+Y` up, `-Z` forward), metres, unit quaternions `[x, y, z, w]`.
+- **Textures (`.png` / `.jpeg` / `.hdr`):** Sprites, tilesets, equirectangular IBLs, and material textures.
+- **Audio (`.wav` / `.ogg` / `.oga` / `.mp3`):** Sound effects and music cues decoded via pure-Rust `symphonia` (kept outside `StateDigest`). Inspect with `zulvox assets audio-info`.
 - **Custom Surface Shaders (`*.shader.wgsl`):** Referenced via `mesh.shader` with optional `mesh.shaderParams` (`p0`..`p3` vec4 slots). Must implement:
   ```wgsl
   fn shade_surface(in: SurfaceInput) -> vec4<f32>

@@ -1576,3 +1576,105 @@ fn mcp_stdio_e2e_m9_asset_gen() {
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn mcp_stdio_e2e_v18_import_toolset() {
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-v18", "version": "1.8.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    let list0 = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        list0["result"]["tools"].as_array().unwrap().len(),
+        32,
+        "expected 32 lean core default tools"
+    );
+
+    // Enable import alone -> 34 tools.
+    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["import"] }));
+    assert_eq!(en["ok"], true, "enable import failed: {en}");
+    let list_imp = mcp.call("tools/list", json!({}));
+    assert_eq!(list_imp["result"]["tools"].as_array().unwrap().len(), 34);
+
+    // Enable all 19 toolsets -> 86 tools.
+    let en_all = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export", "asset_gen", "import"
+            ]
+        }),
+    );
+    assert_eq!(en_all["ok"], true, "enable all failed: {en_all}");
+    let list_all = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        list_all["result"]["tools"].as_array().unwrap().len(),
+        86,
+        "expected 86 total tools across 19 toolsets"
+    );
+
+    let probe = mcp.call_tool("assets.import_probe", json!({}));
+    assert!(
+        probe["nativeMeshFormats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "obj")
+    );
+    assert!(
+        probe["nativeAudioFormats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ogg")
+    );
+
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-v18-{}", uuid::Uuid::new_v4().simple()));
+    let proj_dir = tmp_root.join("game");
+    let created = mcp.call_tool(
+        "project.create",
+        json!({
+            "dir": proj_dir,
+            "template": "3d-starter",
+            "name": "ImportMcpGame"
+        }),
+    );
+    assert_eq!(created["ok"], true, "project.create failed: {created}");
+
+    let obj_path = tmp_root.join("shard.obj");
+    let mtl_path = tmp_root.join("shard.mtl");
+    std::fs::write(&mtl_path, "newmtl glow\nKd 0.2 0.8 1.0\nKe 0.4 2.0 4.0\n").unwrap();
+    std::fs::write(
+        &obj_path,
+        "mtllib shard.mtl\nv -0.5 0 0\nv 0.5 0 0\nv 0 1 0\nusemtl glow\nf 1 2 3\n",
+    )
+    .unwrap();
+
+    let imported = mcp.call_tool(
+        "assets.import",
+        json!({
+            "sourcePath": obj_path.display().to_string(),
+            "groundY": true,
+            "registerAssetKey": "shard_mesh"
+        }),
+    );
+    assert_eq!(imported["ok"], true, "assets.import failed: {imported}");
+    assert_eq!(imported["backendUsed"], "native-obj");
+    assert_eq!(imported["registeredKey"], "shard_mesh");
+    assert_eq!(imported["details"]["hasEmissiveStrength"], true);
+    assert!(proj_dir.join("assets/shard.glb").is_file());
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

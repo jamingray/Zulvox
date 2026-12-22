@@ -1,0 +1,771 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "External Assets Showcase 3D",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -20.0,
+        -4.0,
+        -20.0
+      ],
+      "max": [
+        20.0,
+        16.0,
+        20.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#070b16",
+      "ambientColor": "#6a8ec4",
+      "ambientIntensity": 0.24,
+      "fog": {
+        "color": "#090f1e",
+        "density": 0.012
+      },
+      "shadows": {
+        "enabled": true,
+        "resolution": 2048,
+        "orthoExtent": 24.0,
+        "bias": 0.0015,
+        "normalBias": 0.03,
+        "softness": 1.25,
+        "strength": 0.85,
+        "cascades": 3,
+        "cascadeLambda": 0.65,
+        "maxDistance": 60.0
+      },
+      "postFx": {
+        "enabled": true,
+        "exposure": 1.0,
+        "bloom": {
+          "enabled": true,
+          "threshold": 0.95,
+          "knee": 0.45,
+          "intensity": 0.48,
+          "radius": 1.45
+        },
+        "vignette": 0.16,
+        "saturation": 1.08,
+        "contrast": 1.04,
+        "chromaticAberration": 0.0,
+        "ssao": {
+          "enabled": true,
+          "radius": 0.8,
+          "bias": 0.025,
+          "intensity": 0.95,
+          "samples": 16
+        },
+        "ssr": {
+          "enabled": true,
+          "maxSteps": 40,
+          "maxDistance": 22.0,
+          "thickness": 0.35,
+          "maxRoughness": 0.45,
+          "intensity": 0.72
+        }
+      },
+      "ibl": {
+        "enabled": true,
+        "preset": "night",
+        "intensity": 0.65,
+        "skybox": true,
+        "rotationDeg": 20.0,
+        "resolution": 128
+      },
+      "dxr": {
+        "enabled": true,
+        "mode": "rtx_lighting",
+        "shadows": true,
+        "reflections": true,
+        "gi": true,
+        "giRaysPerPixel": 2,
+        "giIntensity": 1.25,
+        "reflectionMaxRoughness": 0.45,
+        "reflectionIntensity": 1.0,
+        "maxDistance": 50.0,
+        "denoise": true,
+        "pathTraceBounces": 4,
+        "svgfEnabled": true,
+        "svgfPasses": 4,
+        "misEmissiveSampling": true,
+        "pathTraceSpp": 2
+      }
+    },
+    "strings": {
+      "hud.controls": "WASD Move  |  Reach the Beacon Dais  |  F10 Graphics",
+      "hud.objective": "Reach the Beacon Dais",
+      "hud.subtitle": ".blend KHR Emissive | .fbx Dais | .obj Lanterns | .ogg/.mp3/.wav",
+      "hud.title": "EXTERNAL ASSETS SHOWCASE"
+    }
+  },
+  "assets": {
+    "beacon_blend": {
+      "kind": "mesh",
+      "path": "assets/beacon_blend.glb"
+    },
+    "bgm_ogg": {
+      "kind": "audio",
+      "path": "assets/ambient_sanctum.ogg"
+    },
+    "lantern_obj": {
+      "kind": "mesh",
+      "path": "assets/lantern_obj.glb"
+    },
+    "pedestal_fbx": {
+      "kind": "mesh",
+      "path": "assets/pedestal_fbx.glb"
+    },
+    "sfx_goal_mp3": {
+      "kind": "audio",
+      "path": "assets/chime_goal.mp3"
+    },
+    "sfx_pickup_wav": {
+      "kind": "audio",
+      "path": "assets/pickup.wav"
+    }
+  },
+  "entities": [
+    {
+      "id": "sun_key",
+      "name": "Cool Moonlight Key",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          8.0,
+          12.0,
+          7.0
+        ],
+        "rotation": [
+          -0.32,
+          0.36,
+          0.12,
+          0.867
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": true,
+          "color": "#a8c7fa",
+          "intensity": 1.850000023841858,
+          "kind": "directional"
+        }
+      }
+    },
+    {
+      "id": "fill_left",
+      "name": "Warm Amber Lantern Fill",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          -3.2,
+          1.8,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#ffaa44",
+          "intensity": 7.0,
+          "kind": "point",
+          "range": 14.0
+        }
+      }
+    },
+    {
+      "id": "fill_right",
+      "name": "Warm Amber Lantern Fill Right",
+      "tags": [
+        "light"
+      ],
+      "transform": {
+        "position": [
+          3.2,
+          1.8,
+          -1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": false,
+          "color": "#ffaa44",
+          "intensity": 7.0,
+          "kind": "point",
+          "range": 14.0
+        }
+      }
+    },
+    {
+      "id": "main_camera",
+      "name": "Showcase Camera",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          3.3,
+          6.8
+        ],
+        "rotation": [
+          -0.19,
+          0.0,
+          0.0,
+          0.982
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "far": 120.0,
+          "fov": 48.0,
+          "kind": "fixed",
+          "near": 0.10000000149011612,
+          "primary": true,
+          "projection": "perspective"
+        }
+      }
+    },
+    {
+      "id": "courtyard_floor",
+      "name": "Reflective Slate Courtyard",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            22.0,
+            0.5,
+            22.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": false,
+          "color": "#182132",
+          "metallic": 0.25,
+          "receiveShadow": true,
+          "roughness": 0.1599999964237213
+        }
+      }
+    },
+    {
+      "id": "back_wall",
+      "name": "Courtyard Arch Wall",
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          2.2,
+          -7.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            14.0,
+            4.400000095367432,
+            0.6000000238418579
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#1d2638",
+          "metallic": 0.15000000596046448,
+          "receiveShadow": true,
+          "roughness": 0.550000011920929
+        }
+      }
+    },
+    {
+      "id": "pillar_left",
+      "name": "Left Courtyard Pillar",
+      "tags": [],
+      "transform": {
+        "position": [
+          -5.2,
+          2.0,
+          -4.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 4.0,
+          "isTrigger": false,
+          "radius": 0.41999998688697815,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "metallic": 0.25,
+          "receiveShadow": true,
+          "roughness": 0.44999998807907104
+        }
+      }
+    },
+    {
+      "id": "pillar_right",
+      "name": "Right Courtyard Pillar",
+      "tags": [],
+      "transform": {
+        "position": [
+          5.2,
+          2.0,
+          -4.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 4.0,
+          "isTrigger": false,
+          "radius": 0.41999998688697815,
+          "shape": "cylinder"
+        },
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "castShadow": true,
+          "color": "#334155",
+          "metallic": 0.25,
+          "receiveShadow": true,
+          "roughness": 0.44999998807907104
+        }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Explorer",
+      "tags": [
+        "player"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          2.4
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 1.7999999523162842,
+          "isTrigger": false,
+          "radius": 0.4000000059604645,
+          "shape": "capsule"
+        },
+        "controller": {
+          "jump": 6.5,
+          "kind": "character3d",
+          "slopeLimitDeg": 45.0,
+          "speed": 6.0,
+          "stepHeight": 0.3499999940395355
+        },
+        "mesh": {
+          "asset": "builtin:capsule",
+          "castShadow": true,
+          "color": "#38bdf8",
+          "metallic": 0.15000000596046448,
+          "receiveShadow": true,
+          "roughness": 0.2800000011920929
+        },
+        "spawn": {
+          "for": "player"
+        }
+      }
+    },
+    {
+      "id": "pedestal_dais",
+      "name": "Octagonal Dais (.fbx)",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          -2.5
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "pedestal_fbx",
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "beacon_crystal",
+      "name": "Cyan Beacon Crystal (.blend KHR Emissive)",
+      "transform": {
+        "position": [
+          0.0,
+          1.45,
+          -2.5
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "beacon_blend",
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "lantern_left",
+      "name": "Amber Lantern Left (.obj/.mtl KHR Emissive)",
+      "transform": {
+        "position": [
+          -3.2,
+          0.0,
+          -1.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "lantern_obj",
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "lantern_right",
+      "name": "Amber Lantern Right (.obj/.mtl KHR Emissive)",
+      "transform": {
+        "position": [
+          3.2,
+          0.0,
+          -1.8
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "lantern_obj",
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "bgm_emitter",
+      "name": "Sanctum Ambient Hum (.ogg)",
+      "transform": {
+        "position": [
+          0.0,
+          1.0,
+          -2.5
+        ]
+      },
+      "components": {
+        "audio": {
+          "asset": "bgm_ogg",
+          "spatial": false,
+          "loop": true,
+          "volume": 0.25,
+          "autoplay": true
+        }
+      }
+    },
+    {
+      "id": "goal_chime_emitter",
+      "name": "Goal Chime (.mp3)",
+      "transform": {
+        "position": [
+          0.0,
+          1.5,
+          -2.5
+        ]
+      },
+      "components": {
+        "audio": {
+          "asset": "sfx_goal_mp3",
+          "spatial": true,
+          "loop": false,
+          "volume": 0.8,
+          "autoplay": false,
+          "range": 24.0
+        }
+      }
+    },
+    {
+      "id": "pickup_sfx_emitter",
+      "name": "Pickup SFX (.wav)",
+      "transform": {
+        "position": [
+          0.0,
+          0.8,
+          0.0
+        ]
+      },
+      "components": {
+        "audio": {
+          "asset": "sfx_pickup_wav",
+          "spatial": true,
+          "loop": false,
+          "volume": 0.7,
+          "autoplay": false,
+          "range": 16.0
+        }
+      }
+    },
+    {
+      "id": "showcase_goal",
+      "name": "Beacon Dais Goal",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.5,
+          -2.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "height": 1.2000000476837158,
+          "isTrigger": true,
+          "radius": 2.299999952316284,
+          "shape": "cylinder"
+        },
+        "goal": {
+          "id": "showcase_goal",
+          "labelKey": "hud.objective"
+        },
+        "trigger": {
+          "event": "goal-reached",
+          "once": true
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "external_assets_hud",
+    "name": "External Assets HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "panel_header",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "top": 16.0,
+            "left": 16.0,
+            "width": 520.0,
+            "padding": [
+              10.0,
+              14.0,
+              10.0,
+              14.0
+            ],
+            "gap": 4.0,
+            "background": "#0b1120dc",
+            "borderColor": "#38bdf866",
+            "borderWidth": 1.0,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "lbl_title",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.title",
+              "style": {
+                "color": "#f8fafc",
+                "fontSize": 17.0
+              },
+              "children": []
+            },
+            {
+              "id": "lbl_subtitle",
+              "kind": "text",
+              "visible": true,
+              "textKey": "hud.subtitle",
+              "style": {
+                "color": "#38e8ff",
+                "fontSize": 12.0
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "badge_controls",
+          "kind": "badge",
+          "visible": true,
+          "textKey": "hud.controls",
+          "style": {
+            "position": "absolute",
+            "bottom": 16.0,
+            "left": 16.0,
+            "padding": [
+              7.0,
+              12.0,
+              7.0,
+              12.0
+            ],
+            "background": "#0b1120dc",
+            "borderColor": "#f5b94277",
+            "color": "#e2e8f0",
+            "borderWidth": 1.0,
+            "borderRadius": 8.0,
+            "fontSize": 12.0
+          },
+          "children": []
+        }
+      ]
+    }
+  }
+}

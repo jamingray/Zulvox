@@ -9,7 +9,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use tokio::sync::Mutex;
 use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
-use zulvox_audio::{SynthSpec, list_presets, preset_spec, synthesize_to_wav_file};
+use zulvox_audio::{
+    SynthSpec, inspect_audio_file, list_presets, preset_spec, synthesize_to_wav_file,
+};
 use zulvox_contract::{
     AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
     LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
@@ -203,6 +205,54 @@ enum AssetsCommands {
     },
     /// Generate an asset via built-in `procgen-local` or an opted-in external provider.
     Generate(Box<AssetsGenerateArgs>),
+    /// Probe native formats and optional external asset converters (`Blender`, `Assimp`, `FBX2glTF`).
+    ImportProbe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import an external mesh (`.glb`/`.gltf`/`.obj`/`.fbx`/`.blend`), audio (`.wav`/`.ogg`/`.mp3`), or texture.
+    Import(Box<AssetsImportArgs>),
+    /// Inspect a `.wav`, `.ogg`, or `.mp3` audio file and report format and signal metrics.
+    AudioInfo {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct AssetsImportArgs {
+    /// Project directory containing `zulvox.project.json`.
+    project: PathBuf,
+    /// Path to external source file (`.obj`, `.fbx`, `.blend`, `.glb`, `.gltf`, `.ogg`, `.mp3`, `.wav`, `.png`, `.jpg`, `.hdr`).
+    source: PathBuf,
+    /// Optional project-relative output path (defaults to `assets/<stem>.glb` or `assets/<filename>`).
+    #[arg(long)]
+    out: Option<String>,
+    /// Converter backend (`auto`, `native`, `blender`, `assimp`, `fbx2gltf`).
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    /// Uniform import scale factor for mesh conversion.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// Shift imported mesh so minimum Y rests at `0.0`.
+    #[arg(long)]
+    ground: bool,
+    /// Center imported mesh horizontally on X and Z.
+    #[arg(long)]
+    center: bool,
+    /// Optional scene asset key to register in `scene.assets`.
+    #[arg(long)]
+    register_key: Option<String>,
+    /// Optional target scene file when registering `--register-key`.
+    #[arg(long)]
+    scene: Option<String>,
+    /// Timeout in seconds for external converter commands.
+    #[arg(long, default_value_t = 120)]
+    timeout: u64,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -1021,6 +1071,13 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 cmd_assets_hooks(&project, json).map(DispatchOutcome::Exit)
             }
             AssetsCommands::Generate(args) => cmd_assets_generate(*args).map(DispatchOutcome::Exit),
+            AssetsCommands::ImportProbe { json } => {
+                cmd_assets_import_probe(json).map(DispatchOutcome::Exit)
+            }
+            AssetsCommands::Import(args) => cmd_assets_import(*args).map(DispatchOutcome::Exit),
+            AssetsCommands::AudioInfo { file, json } => {
+                cmd_assets_audio_info(&file, json).map(DispatchOutcome::Exit)
+            }
         },
         Commands::GraphicsInfo { json } => cmd_graphics_info(json).map(DispatchOutcome::Exit),
     }
@@ -3136,6 +3193,122 @@ fn cmd_assets_generate(args: AssetsGenerateArgs) -> Result<ExitCode, String> {
             Ok(ExitCode::from(1))
         }
     }
+}
+
+fn cmd_assets_import_probe(json: bool) -> Result<ExitCode, String> {
+    let status = zulvox_workspace::probe_import_tools();
+    if json {
+        let text = serde_json::to_string_pretty(&status)
+            .map_err(|e| format!("failed to serialize import probe: {e}"))?;
+        println!("{text}");
+    } else {
+        println!("NATIVE MESH:    {}", status.native_mesh_formats.join(", "));
+        println!("NATIVE AUDIO:   {}", status.native_audio_formats.join(", "));
+        println!(
+            "NATIVE TEXTURE: {}",
+            status.native_texture_formats.join(", ")
+        );
+        println!("BRIDGE MESH:    {}", status.bridge_mesh_formats.join(", "));
+        for (name, info) in [
+            ("Blender", &status.blender),
+            ("Assimp", &status.assimp),
+            ("FBX2glTF", &status.fbx2gltf),
+        ] {
+            if info.available {
+                println!(
+                    "  {name}: available ({}) {}",
+                    info.path.as_deref().unwrap_or(""),
+                    info.version.as_deref().unwrap_or("")
+                );
+            } else {
+                println!("  {name}: not found");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_assets_import(args: AssetsImportArgs) -> Result<ExitCode, String> {
+    let project_dir = resolve_project_dir(&args.project);
+    let backend = zulvox_workspace::ImportBackend::parse(&args.backend).ok_or_else(|| {
+        format!(
+            "unknown backend '{}'; expected auto, native, blender, assimp, or fbx2gltf",
+            args.backend
+        )
+    })?;
+    let mut ws = Workspace::open(&project_dir)
+        .map_err(|e| format!("failed to open project {}: {e}", project_dir.display()))?;
+    let opts = zulvox_workspace::ImportAssetOptions {
+        source_path: args.source.clone(),
+        out_path: args.out.clone(),
+        backend,
+        scale: args.scale,
+        ground_y: args.ground,
+        center_xz: args.center,
+        register_asset_key: args.register_key.clone(),
+        scene_rel: args.scene.clone(),
+        timeout_s: args.timeout,
+    };
+    match ws.import_asset(&opts, "cli") {
+        Ok(res) => {
+            if args.json {
+                let text = serde_json::to_string_pretty(&res)
+                    .map_err(|e| format!("failed to serialize import result: {e}"))?;
+                println!("{text}");
+            } else {
+                println!(
+                    "IMPORT OK: {} -> {} (backend={} bytes={} rev={})",
+                    args.source.display(),
+                    res.out_path,
+                    res.backend_used,
+                    res.bytes,
+                    res.revision
+                );
+                if let Some(ref key) = res.registered_key {
+                    println!("  registered scene asset key: {key}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if args.json {
+                let val = serde_json::json!({
+                    "ok": false,
+                    "source": args.source.display().to_string(),
+                    "error": err.to_string(),
+                });
+                let text = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("failed to serialize import error: {e}"))?;
+                println!("{text}");
+            } else {
+                eprintln!("IMPORT FAIL: {err}");
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn cmd_assets_audio_info(file: &Path, json: bool) -> Result<ExitCode, String> {
+    let info = inspect_audio_file(file)
+        .map_err(|e| format!("failed to inspect audio {}: {e}", file.display()))?;
+    if json {
+        let text = serde_json::to_string_pretty(&info)
+            .map_err(|e| format!("failed to serialize audio info: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "AUDIO INFO: format={} sr={} ch={} frames={} durationS={:.3} peak={:.4} rms={:.4} sha256={}",
+            info.format.as_str(),
+            info.sample_rate,
+            info.channels,
+            info.frames,
+            info.duration_s,
+            info.peak,
+            info.rms,
+            info.sha256
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_graphics_info(json: bool) -> Result<ExitCode, String> {

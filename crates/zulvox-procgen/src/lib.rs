@@ -1,6 +1,7 @@
 //! Deterministic seeded procedural meshes, textures, and room layouts for Zulvox (Milestone 4).
 
 pub mod mesh;
+pub mod obj;
 pub mod room;
 pub mod texture;
 
@@ -11,6 +12,7 @@ use thiserror::Error;
 pub use mesh::{
     GeneratedMesh, MESH_KINDS, MeshGenSpec, generate_mesh, list_mesh_kinds, write_mesh_glb,
 };
+pub use obj::{ObjImportOptions, ObjImportReport, convert_obj_file_to_glb, convert_obj_str_to_glb};
 pub use room::{GeneratedRoom, RoomGenSpec, generate_room};
 pub use texture::{
     GeneratedTexture, TEXTURE_KINDS, TextureGenSpec, generate_texture, list_texture_kinds,
@@ -33,6 +35,8 @@ pub enum ProcgenError {
     },
     #[error("invalid parameter '{field}': {reason}")]
     InvalidParameter { field: &'static str, reason: String },
+    #[error("OBJ parse error: {0}")]
+    ObjParse(String),
     #[error("image encoding error: {0}")]
     Image(#[from] image::ImageError),
     #[error("JSON serialization error: {0}")]

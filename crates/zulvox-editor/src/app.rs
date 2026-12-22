@@ -125,6 +125,10 @@ pub struct EditorApp {
     pub(crate) asset_search: String,
     pub(crate) asset_catalog: Vec<AssetCatalogEntry>,
     pub(crate) active_drag: Option<BrowserDragPayload>,
+    pub(crate) import_panel_open: bool,
+    pub(crate) import_source_path: String,
+    pub(crate) import_ground: bool,
+    pub(crate) import_tools_status: zulvox_workspace::ImportToolsStatus,
     pub code_editor: CodeEditorState,
 
     // Orbit camera (Edit mode).
@@ -353,6 +357,10 @@ impl EditorApp {
             asset_search: String::new(),
             asset_catalog: Vec::new(),
             active_drag: None,
+            import_panel_open: false,
+            import_source_path: String::new(),
+            import_ground: false,
+            import_tools_status: zulvox_workspace::probe_import_tools(),
             code_editor: CodeEditorState::default(),
             orbit_target,
             orbit_yaw,

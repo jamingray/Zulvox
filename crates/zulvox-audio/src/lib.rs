@@ -1,11 +1,16 @@
 //! Deterministic procedural synthesis presets, spatial mixer, and optional audio output for Zulvox (Milestone 4).
 
 pub mod backend;
+pub mod codec;
 pub mod mixer;
 pub mod synth;
 pub mod wav;
 
 pub use backend::{AudioBackend, CpalAudioBackend, NullAudioBackend};
+pub use codec::{
+    AudioFormat, AudioInfo, decode_audio, decode_mp3, decode_ogg, detect_audio_format,
+    inspect_audio_file, is_supported_audio_extension, load_audio_file,
+};
 pub use mixer::{AudioEngine, AudioStatus, Listener, PlayRequest, SAMPLE_RATE};
 pub use synth::{
     SynthReport, SynthSpec, Waveform, list_presets, preset_spec, synthesize, synthesize_to_wav_file,
@@ -19,6 +24,13 @@ pub enum AudioError {
     InvalidWav(String),
     #[error("unsupported WAV format: {0}")]
     UnsupportedWav(String),
+    #[error("invalid {format} audio data: {message}")]
+    InvalidAudio {
+        format: &'static str,
+        message: String,
+    },
+    #[error("unsupported audio format: {0}")]
+    UnsupportedFormat(String),
     #[error("unknown synth preset: {0}")]
     UnknownPreset(String),
     #[error("invalid synth spec: {0}")]

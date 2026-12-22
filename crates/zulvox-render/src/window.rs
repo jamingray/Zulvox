@@ -13,7 +13,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 use zulvox_audio::{
-    AudioBackend, AudioClip, CpalAudioBackend, Listener, PlayRequest, load_wav_file, preset_spec,
+    AudioBackend, AudioClip, CpalAudioBackend, Listener, PlayRequest, load_audio_file, preset_spec,
     synthesize,
 };
 use zulvox_contract::{
@@ -314,22 +314,26 @@ struct PlayApp {
 fn load_audio_clip(
     project_root: Option<&Path>,
     cache: &mut BTreeMap<String, Arc<AudioClip>>,
-    asset: &str,
+    asset_key: &str,
+    resolved_rel_path: Option<&str>,
 ) -> Option<Arc<AudioClip>> {
-    if let Some(cached) = cache.get(asset) {
+    if let Some(cached) = cache.get(asset_key) {
         return Some(Arc::clone(cached));
     }
+    let rel = resolved_rel_path.unwrap_or(asset_key);
     let loaded = project_root
         .and_then(|root| {
-            let full = root.join(asset);
-            full.is_file().then(|| load_wav_file(&full).ok()).flatten()
+            let full = root.join(rel);
+            full.is_file()
+                .then(|| load_audio_file(&full).ok())
+                .flatten()
         })
         .or_else(|| {
-            let preset_name = asset.strip_prefix("preset:").unwrap_or(asset);
+            let preset_name = asset_key.strip_prefix("preset:").unwrap_or(asset_key);
             preset_spec(preset_name, 1).map(|spec| synthesize(&spec))
         })
         .map(Arc::new)?;
-    cache.insert(asset.to_string(), Arc::clone(&loaded));
+    cache.insert(asset_key.to_string(), Arc::clone(&loaded));
     Some(loaded)
 }
 
@@ -350,6 +354,7 @@ fn build_event_fallback_clips() -> BTreeMap<String, Arc<AudioClip>> {
 
 struct AutoplayAudio {
     asset: String,
+    resolved_path: Option<String>,
     position: Option<[f32; 3]>,
     volume: f32,
     spatial: bool,
@@ -366,6 +371,7 @@ impl PlayApp {
                 .filter_map(|ent| match ent.components.get("audio") {
                     Some(Component::Audio(a)) if ent.alive && a.autoplay => Some(AutoplayAudio {
                         asset: a.asset.clone(),
+                        resolved_path: w.scene.assets.get(&a.asset).map(|d| d.path.clone()),
                         position: Some(ent.transform.position),
                         volume: a.volume,
                         spatial: a.spatial,
@@ -381,6 +387,7 @@ impl PlayApp {
                 self.project_root.as_deref(),
                 &mut self.audio_clips,
                 &item.asset,
+                item.resolved_path.as_deref(),
             ) {
                 self.audio.play(PlayRequest {
                     clip,
@@ -780,7 +787,14 @@ impl PlayApp {
             if let Some(last) = new_events.last() {
                 self.last_event_seq = last.seq;
             }
-            let cues = w.drain_audio_cues();
+            let cues: Vec<(zulvox_sim::AudioCue, Option<String>)> = w
+                .drain_audio_cues()
+                .into_iter()
+                .map(|cue| {
+                    let resolved = w.scene.assets.get(&cue.asset).map(|d| d.path.clone());
+                    (cue, resolved)
+                })
+                .collect();
             (
                 alpha,
                 w.clock.tick_rate,
@@ -810,11 +824,12 @@ impl PlayApp {
                 });
             }
         }
-        for cue in cues {
+        for (cue, resolved_path) in cues {
             if let Some(clip) = load_audio_clip(
                 self.project_root.as_deref(),
                 &mut self.audio_clips,
                 &cue.asset,
+                resolved_path.as_deref(),
             ) {
                 self.audio.play(PlayRequest {
                     clip,

@@ -363,6 +363,12 @@ fn workspace_error_response(err: WorkspaceError) -> Response {
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string())
         }
         WorkspaceError::Service(msg) => json_error(StatusCode::BAD_GATEWAY, "service_error", msg),
+        WorkspaceError::ImportToolMissing(msg) => {
+            json_error(StatusCode::PRECONDITION_FAILED, "import_tool_missing", msg)
+        }
+        WorkspaceError::ImportFailed(msg) => {
+            json_error(StatusCode::UNPROCESSABLE_ENTITY, "import_failed", msg)
+        }
         WorkspaceError::Http(e) => json_error(StatusCode::BAD_GATEWAY, "http_error", e.to_string()),
     }
 }

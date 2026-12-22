@@ -23,6 +23,7 @@ pub struct CpuMesh {
     pub roughness: f32,
     pub normal_scale: f32,
     pub emissive_factor: [f32; 3],
+    pub emissive_strength: f32,
     pub texture_rgba: Option<(u32, u32, Vec<u8>)>,
     pub normal_rgba: Option<(u32, u32, Vec<u8>)>,
     pub metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
@@ -46,6 +47,7 @@ impl CpuMesh {
             roughness,
             normal_scale: 1.0,
             emissive_factor: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
             texture_rgba: None,
             normal_rgba: None,
             metallic_roughness_rgba: None,
@@ -597,6 +599,7 @@ struct GltfMaterialExtract {
     roughness: f32,
     normal_scale: f32,
     emissive_factor: [f32; 3],
+    emissive_strength: f32,
     texture_rgba: Option<(u32, u32, Vec<u8>)>,
     normal_rgba: Option<(u32, u32, Vec<u8>)>,
     metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
@@ -612,6 +615,7 @@ impl Default for GltfMaterialExtract {
             roughness: 0.6,
             normal_scale: 1.0,
             emissive_factor: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
             texture_rgba: None,
             normal_rgba: None,
             metallic_roughness_rgba: None,
@@ -643,6 +647,10 @@ fn collect_gltf_node(
                 mat_out.metallic = pbr.metallic_factor();
                 mat_out.roughness = pbr.roughness_factor();
                 mat_out.emissive_factor = mat.emissive_factor();
+                mat_out.emissive_strength = mat
+                    .emissive_strength()
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .unwrap_or(1.0);
                 if let Some(info) = pbr.base_color_texture()
                     && let Some(img) = images.get(info.texture().source().index())
                 {
@@ -787,6 +795,7 @@ pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
         roughness: mat_out.roughness,
         normal_scale: mat_out.normal_scale,
         emissive_factor: mat_out.emissive_factor,
+        emissive_strength: mat_out.emissive_strength,
         texture_rgba: mat_out.texture_rgba,
         normal_rgba: mat_out.normal_rgba,
         metallic_roughness_rgba: mat_out.metallic_roughness_rgba,

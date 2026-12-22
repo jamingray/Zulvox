@@ -39,14 +39,15 @@ use zulvox_sim::{
 use zulvox_ui::{DEFAULT_VIEWPORTS, compile_tsx_ui, parse_hex_rgba, render_ui_dts};
 use zulvox_vfx::list_presets as list_vfx_presets;
 use zulvox_workspace::{
-    PresenceHeartbeatRequest, PresenceKind, Workspace, WorkspaceError, WorkspaceServiceClient,
+    ImportAssetOptions, ImportBackend, PresenceHeartbeatRequest, PresenceKind, Workspace,
+    WorkspaceError, WorkspaceServiceClient, probe_import_tools,
 };
 
 use crate::tools::{
-    TOOLSET_ANIM, TOOLSET_ASSET_GEN, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_NAV,
-    TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE, TOOLSET_REPLAY,
-    TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW,
-    TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
+    TOOLSET_ANIM, TOOLSET_ASSET_GEN, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_IMPORT,
+    TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE,
+    TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX,
+    TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1405,6 +1406,7 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_PERSISTENCE
                                 | TOOLSET_EXPORT
                                 | TOOLSET_ASSET_GEN
+                                | TOOLSET_IMPORT
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -1631,19 +1633,25 @@ impl ZulvoxMcpServer {
             "audio.presets" => Ok(Self::ok_json(json!({ "presets": list_presets() }))),
             "audio.status" => {
                 let st = self.state.lock().await;
-                let wav_assets: Vec<String> = match st.workspace {
-                    Some(ref ws) => ws
-                        .list_assets()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|p| p.to_ascii_lowercase().ends_with(".wav"))
-                        .collect(),
+                let all_assets: Vec<String> = match st.workspace {
+                    Some(ref ws) => ws.list_assets().unwrap_or_default(),
                     None => Vec::new(),
                 };
+                let wav_assets: Vec<String> = all_assets
+                    .iter()
+                    .filter(|p| p.to_ascii_lowercase().ends_with(".wav"))
+                    .cloned()
+                    .collect();
+                let audio_assets: Vec<String> = all_assets
+                    .into_iter()
+                    .filter(|p| zulvox_audio::is_supported_audio_extension(p))
+                    .collect();
                 Ok(Self::ok_json(json!({
                     "sampleRate": SAMPLE_RATE,
                     "presets": list_presets(),
+                    "supportedFormats": ["wav", "ogg", "mp3"],
                     "wavAssets": wav_assets,
+                    "audioAssets": audio_assets,
                     "activeWorker": st.active_worker,
                     "backend": "null+cpal",
                 })))
@@ -3172,6 +3180,64 @@ impl ZulvoxMcpServer {
                         Ok(Self::err_json("asset_gen_failed", msg))
                     }
                     Err(e) => Ok(Self::err_json("asset_gen_failed", e.to_string())),
+                }
+            }
+            "assets.import_probe" => Ok(Self::ok_json(
+                serde_json::to_value(probe_import_tools()).expect("import probe serializes"),
+            )),
+            "assets.import" => {
+                let source_path = match Self::arg_str(&args, "sourcePath") {
+                    Ok(v) => PathBuf::from(v),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let backend = match Self::arg_opt_str(&args, "backend") {
+                    None => ImportBackend::Auto,
+                    Some(raw) => match ImportBackend::parse(raw) {
+                        Some(b) => b,
+                        None => {
+                            return Ok(Self::err_json(
+                                "invalid_args",
+                                format!(
+                                    "unknown backend '{raw}'; expected auto, native, blender, assimp, or fbx2gltf"
+                                ),
+                            ));
+                        }
+                    },
+                };
+                let opts = ImportAssetOptions {
+                    source_path,
+                    out_path: Self::arg_opt_str(&args, "outPath").map(ToOwned::to_owned),
+                    backend,
+                    scale: args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    ground_y: args
+                        .get("groundY")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    center_xz: args
+                        .get("centerXz")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    register_asset_key: Self::arg_opt_str(&args, "registerAssetKey")
+                        .map(ToOwned::to_owned),
+                    scene_rel: Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned),
+                    timeout_s: args.get("timeoutS").and_then(|v| v.as_u64()).unwrap_or(120),
+                };
+                let mut st = self.state.lock().await;
+                let actor = st.actor.clone();
+                let Some(ref mut ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                match ws.import_asset(&opts, &actor) {
+                    Ok(res) => Ok(Self::ok_json(
+                        serde_json::to_value(res).expect("import result serializes"),
+                    )),
+                    Err(WorkspaceError::ImportToolMissing(msg)) => {
+                        Ok(Self::err_json("import_tool_missing", msg))
+                    }
+                    Err(e) => Ok(Self::err_json("import_failed", e.to_string())),
                 }
             }
             _ => Err(McpError::invalid_params(

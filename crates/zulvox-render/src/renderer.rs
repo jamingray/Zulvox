@@ -180,6 +180,7 @@ struct GpuMesh {
     roughness: f32,
     normal_scale: f32,
     emissive_factor: [f32; 3],
+    emissive_strength: f32,
     texture_key: Option<String>,
     normal_key: Option<String>,
     mr_key: Option<String>,
@@ -1453,6 +1454,7 @@ impl WgpuRenderer {
             roughness: cpu.roughness,
             normal_scale: cpu.normal_scale,
             emissive_factor: cpu.emissive_factor,
+            emissive_strength: cpu.emissive_strength,
             texture_key,
             normal_key,
             mr_key,
@@ -1495,7 +1497,7 @@ impl WgpuRenderer {
         entity_id: &str,
         asset_key: &str,
         ent: &zulvox_sim::EntityState,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<(f32, f32, [f32; 3], f32)> {
         let asset = self.skinned_assets.get(asset_key)?;
         if asset.vertices.is_empty() || asset.indices.is_empty() {
             return None;
@@ -1521,6 +1523,8 @@ impl WgpuRenderer {
         let skinned = zulvox_anim::skin_mesh_vertices(asset, &pose);
         let metallic = asset.metallic;
         let roughness = asset.roughness;
+        let emissive_factor = asset.emissive_factor;
+        let emissive_strength = asset.emissive_strength;
 
         let needs_rebuild = match self.skinned_meshes.get(entity_id) {
             Some(gm) => {
@@ -1583,7 +1587,7 @@ impl WgpuRenderer {
             self.queue
                 .write_buffer(&gm.vb, 0, bytemuck::cast_slice(&gm.scratch_verts));
         }
-        Some((metallic, roughness))
+        Some((metallic, roughness, emissive_factor, emissive_strength))
     }
 
     fn upload_vfx_billboards(&mut self, world: &World, cam_forward: Vec3) -> bool {
@@ -2249,6 +2253,7 @@ impl WgpuRenderer {
                             mesh_roughness,
                             mesh_normal_scale,
                             mesh_emissive_factor,
+                            mesh_emissive_strength,
                             emb_albedo,
                             emb_normal,
                             emb_mr,
@@ -2262,6 +2267,7 @@ impl WgpuRenderer {
                                 gpu_m.roughness,
                                 gpu_m.normal_scale,
                                 gpu_m.emissive_factor,
+                                gpu_m.emissive_strength,
                                 gpu_m.texture_key.clone(),
                                 gpu_m.normal_key.clone(),
                                 gpu_m.mr_key.clone(),
@@ -2310,7 +2316,10 @@ impl WgpuRenderer {
                         {
                             em_rgb = [1.0, 1.0, 1.0];
                         }
-                        let em_strength = mesh.emissive_strength.unwrap_or(1.0).max(0.0);
+                        let em_strength = mesh
+                            .emissive_strength
+                            .unwrap_or(mesh_emissive_strength)
+                            .max(0.0);
                         let emissive_factor = [
                             em_rgb[0] * em_strength,
                             em_rgb[1] * em_strength,
@@ -2354,8 +2363,12 @@ impl WgpuRenderer {
                         });
                     }
                     MeshAssetRef::Skinned(asset_key) => {
-                        if let Some((metallic, roughness)) =
-                            self.update_skinned_mesh(eid, &asset_key, ent)
+                        if let Some((
+                            metallic,
+                            roughness,
+                            skin_emissive_factor,
+                            skin_emissive_strength,
+                        )) = self.update_skinned_mesh(eid, &asset_key, ent)
                         {
                             let albedo_opt =
                                 self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
@@ -2387,11 +2400,17 @@ impl WgpuRenderer {
                                     let c = parse_hex_color_linear(h);
                                     [c[0], c[1], c[2]]
                                 })
-                                .unwrap_or([0.0, 0.0, 0.0]);
-                            if emissive_opt.is_some() && mesh.emissive.is_none() {
+                                .unwrap_or(skin_emissive_factor);
+                            if emissive_opt.is_some()
+                                && mesh.emissive.is_none()
+                                && skin_emissive_factor == [0.0, 0.0, 0.0]
+                            {
                                 em_rgb = [1.0, 1.0, 1.0];
                             }
-                            let em_strength = mesh.emissive_strength.unwrap_or(1.0).max(0.0);
+                            let em_strength = mesh
+                                .emissive_strength
+                                .unwrap_or(skin_emissive_strength)
+                                .max(0.0);
                             let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
                             let map_flags = [
                                 if normal_opt.is_some() { 1.0 } else { 0.0 },

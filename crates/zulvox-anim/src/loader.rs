@@ -69,6 +69,10 @@ pub struct AnimationClip {
     pub channels: Vec<AnimChannel>,
 }
 
+fn default_emissive_strength() -> f32 {
+    1.0
+}
+
 /// Loaded skinned character mesh, skeleton hierarchy, clips, and primary PBR parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkinnedAsset {
@@ -79,6 +83,10 @@ pub struct SkinnedAsset {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default)]
+    pub emissive_factor: [f32; 3],
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +246,8 @@ fn parse_document(
     let mut base_color = [1.0, 1.0, 1.0, 1.0];
     let mut metallic = 0.0_f32;
     let mut roughness = 0.8_f32;
+    let mut emissive_factor = [0.0_f32; 3];
+    let mut emissive_strength = 1.0_f32;
     let mut captured_material = false;
 
     let skinned_meshes: Vec<gltf::Mesh<'_>> = doc
@@ -266,10 +276,16 @@ fn parse_document(
             }
 
             if !captured_material {
-                let pbr = prim.material().pbr_metallic_roughness();
+                let mat = prim.material();
+                let pbr = mat.pbr_metallic_roughness();
                 base_color = pbr.base_color_factor();
                 metallic = pbr.metallic_factor();
                 roughness = pbr.roughness_factor();
+                emissive_factor = mat.emissive_factor();
+                emissive_strength = mat
+                    .emissive_strength()
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .unwrap_or(1.0);
                 captured_material = true;
             }
 
@@ -438,5 +454,7 @@ fn parse_document(
         base_color,
         metallic,
         roughness,
+        emissive_factor,
+        emissive_strength,
     })
 }

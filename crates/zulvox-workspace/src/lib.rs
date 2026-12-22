@@ -6,6 +6,7 @@
 
 pub mod asset_gen;
 pub mod client;
+pub mod import;
 pub mod persistence;
 pub mod prefab;
 pub mod service;
@@ -29,6 +30,10 @@ use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 pub use client::{
     ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
     PresenceLeaveResponse, PresenceResponse, RevertResponse, SceneResponse, WorkspaceServiceClient,
+};
+pub use import::{
+    ExternalToolInfo, ImportAssetOptions, ImportAssetResult, ImportBackend, ImportToolsStatus,
+    probe_import_tools,
 };
 pub use prefab::{PrefabInstantiateOutcome, PrefabWriteOutcome};
 pub use service::{
@@ -85,6 +90,10 @@ pub enum WorkspaceError {
     AssetGenProviderMissing(String),
     #[error("asset generation failed: {0}")]
     AssetGenFailed(String),
+    #[error("external import tool unavailable: {0}")]
+    ImportToolMissing(String),
+    #[error("asset import failed: {0}")]
+    ImportFailed(String),
     #[error("scene patch failed validation")]
     ValidationRefused(ValidationReport),
     #[error("refusing to bind non-loopback address {0}; workspace service is loopback-only")]

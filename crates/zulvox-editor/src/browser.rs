@@ -161,7 +161,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Textures => ("TEX", PURPLE),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
-        AssetCategory::Audio => ("WAV", GREEN),
+        AssetCategory::Audio => ("AUD", GREEN),
         AssetCategory::All => ("ALL", TEXT_MUTED),
     }
 }
@@ -235,13 +235,30 @@ impl EditorApp {
                         asset_key: key,
                         detail: "texture".to_string(),
                     });
-                } else if lower.ends_with(".wav") {
+                } else if lower.ends_with(".wav")
+                    || lower.ends_with(".ogg")
+                    || lower.ends_with(".oga")
+                    || lower.ends_with(".mp3")
+                {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    let detail = if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+                        "OGG"
+                    } else if lower.ends_with(".mp3") {
+                        "MP3"
+                    } else {
+                        "WAV"
+                    };
                     entries.push(AssetCatalogEntry {
                         kind: AssetCategory::Audio,
                         label: file_stem_label(&rel),
                         rel_path: rel,
-                        asset_key: None,
-                        detail: "audio".to_string(),
+                        asset_key: key,
+                        detail: detail.to_string(),
                     });
                 }
             }
@@ -563,6 +580,7 @@ impl EditorApp {
     pub(crate) fn draw_assets_prefabs_tab(&mut self, ui: &mut Ui) {
         let mut trigger_refresh = false;
         let mut trigger_save_prefab = false;
+        let mut trigger_import = false;
         let mut trigger_open_code: Option<String> = None;
         let mut trigger_quick_drop: Option<BrowserDragPayload> = None;
 
@@ -597,7 +615,39 @@ impl EditorApp {
             {
                 trigger_save_prefab = true;
             }
+            if toolbar_toggle(ui, "+ Import", self.import_panel_open, TEAL) {
+                self.import_panel_open = !self.import_panel_open;
+            }
         });
+        if self.import_panel_open {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.import_source_path)
+                        .hint_text(
+                            "Path to .obj / .fbx / .blend / .glb / .ogg / .mp3 / .wav / .png",
+                        )
+                        .desired_width((ui.available_width() - 290.0).max(180.0)),
+                );
+                ui.checkbox(&mut self.import_ground, "Ground");
+                if ui
+                    .button(RichText::new("Import").color(TEAL).size(10.0))
+                    .clicked()
+                {
+                    trigger_import = true;
+                }
+                let blender_tag = if self.import_tools_status.blender.available {
+                    "Blender: ready"
+                } else {
+                    "Blender: missing"
+                };
+                ui.label(
+                    RichText::new(format!("OBJ/OGG/MP3 native · {blender_tag}"))
+                        .color(TEXT_DIM)
+                        .size(9.5),
+                );
+            });
+        }
         ui.add_space(4.0);
 
         let q = self.asset_search.trim().to_ascii_lowercase();
@@ -781,6 +831,40 @@ impl EditorApp {
         }
         if trigger_save_prefab {
             self.save_selected_as_prefab();
+        }
+        if trigger_import {
+            let trimmed = self.import_source_path.trim().to_string();
+            if trimmed.is_empty() {
+                self.set_status("Enter a source asset file path to import", true);
+            } else {
+                let src = Path::new(&trimmed).to_path_buf();
+                let stem_key = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.replace([' ', '-'], "_"))
+                    .filter(|s| !s.is_empty());
+                let opts = zulvox_workspace::ImportAssetOptions {
+                    source_path: src,
+                    ground_y: self.import_ground,
+                    register_asset_key: stem_key,
+                    ..zulvox_workspace::ImportAssetOptions::default()
+                };
+                match self.workspace.import_asset(&opts, "human") {
+                    Ok(res) => {
+                        self.reload_scene_from_disk();
+                        self.refresh_asset_browser();
+                        self.refresh_supervisor_caches();
+                        self.import_source_path.clear();
+                        self.set_status(
+                            format!("Imported '{}' via {}", res.out_path, res.backend_used),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_status(format!("Import failed: {err}"), true);
+                    }
+                }
+            }
         }
         if let Some(path) = trigger_open_code {
             let _ = self.open_code_file(&path);

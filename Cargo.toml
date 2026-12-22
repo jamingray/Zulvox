@@ -52,12 +52,13 @@ zulvox-export = { path = "crates/zulvox-export" }
 naga = { version = "31.0", features = ["wgsl-in"] }
 taffy = "0.17"
 cpal = "0.18"
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "mp3"] }
 wgpu = "31.0"
 winit = "0.30"
 egui = "0.38.1"
 egui-winit = "0.38.1"
 glam = "0.33"
-gltf = "1.4"
+gltf = { version = "1.4", features = ["KHR_materials_emissive_strength"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "1.0"

@@ -22,6 +22,7 @@ pub const TOOLSET_PREFAB: &str = "prefab";
 pub const TOOLSET_PERSISTENCE: &str = "persistence";
 pub const TOOLSET_EXPORT: &str = "export";
 pub const TOOLSET_ASSET_GEN: &str = "asset_gen";
+pub const TOOLSET_IMPORT: &str = "import";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -60,6 +61,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         "assets.hooks_status" | "assets.hooks_configure" | "assets.generate" => {
             Some(TOOLSET_ASSET_GEN)
         }
+        "assets.import_probe" | "assets.import" => Some(TOOLSET_IMPORT),
         _ => None,
     }
 }
@@ -386,7 +388,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         // Toolset Discovery & Self-Docs (4)
         tool(
             "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, `asset_gen`).",
+            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, `asset_gen`, `import`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -413,7 +415,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                                 "prefab",
                                 "persistence",
                                 "export",
-                                "asset_gen"
+                                "asset_gen",
+                                "import"
                             ]
                         }
                     }
@@ -1120,6 +1123,33 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "style": { "type": "string" },
                     "seed": { "type": "integer", "default": 0 },
                     "params": { "type": "object" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_IMPORT) {
+        tools.push(tool(
+            "assets.import_probe",
+            "Probe native formats (`.glb`/`.gltf`/`.obj`, `.wav`/`.ogg`/`.mp3`, `.png`/`.jpg`/`.hdr`) and optional external converters (`Blender`, `Assimp`, `FBX2glTF`).",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "assets.import",
+            "Import an external mesh (`.glb`/`.gltf`/`.obj`/`.fbx`/`.blend`), audio (`.wav`/`.ogg`/`.mp3`), or texture into the active project and optionally register it in `scene.assets`.",
+            json!({
+                "type": "object",
+                "required": ["sourcePath"],
+                "properties": {
+                    "sourcePath": { "type": "string", "description": "Path to external source file." },
+                    "outPath": { "type": "string", "description": "Optional project-relative output path (no '..' or '.zulvox/')." },
+                    "backend": { "type": "string", "enum": ["auto", "native", "blender", "assimp", "fbx2gltf"], "default": "auto" },
+                    "scale": { "type": "number", "default": 1.0 },
+                    "groundY": { "type": "boolean", "default": false },
+                    "centerXz": { "type": "boolean", "default": false },
+                    "registerAssetKey": { "type": "string", "description": "Optional asset key to add/replace in scene.assets." },
+                    "scene": { "type": "string", "description": "Optional target scene file path." },
+                    "timeoutS": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
                 }
             }),
         ));
