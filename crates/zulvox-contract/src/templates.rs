@@ -86,6 +86,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     strings,
                     input: None,
                     budgets: None,
+                    multiplayer: None,
                 },
                 assets: BTreeMap::new(),
                 entities: vec![
@@ -113,6 +114,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             distance: Some(10.0),
                             near: Some(0.1),
                             far: Some(500.0),
+                            player_index: None,
                         })),
                     floor_3d(),
                     player_3d([0.0, 1.0, 0.0]),
@@ -161,6 +163,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     strings,
                     input: None,
                     budgets: None,
+                    multiplayer: None,
                 },
                 assets: BTreeMap::new(),
                 entities: vec![
@@ -178,6 +181,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             distance: None,
                             near: Some(0.1),
                             far: Some(100.0),
+                            player_index: None,
                         })),
                     floor_2d(),
                     player_2d([0.0, 1.0, 0.0]),
@@ -210,6 +214,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     strings: BTreeMap::new(),
                     input: None,
                     budgets: None,
+                    multiplayer: None,
                 },
                 assets: BTreeMap::new(),
                 entities: vec![
@@ -237,11 +242,13 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             distance: None,
                             near: Some(0.1),
                             far: Some(500.0),
+                            player_index: None,
                         })),
                     EntityDoc::new("player_spawn", "Player Spawn")
                         .with_position([0.0, 0.0, 0.0])
                         .with_component(Component::Spawn(SpawnComponent {
                             for_kind: "player".to_string(),
+                            player_index: None,
                         })),
                 ],
                 ui: None,
@@ -270,6 +277,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                     strings: BTreeMap::new(),
                     input: None,
                     budgets: None,
+                    multiplayer: None,
                 },
                 assets: BTreeMap::new(),
                 entities: vec![
@@ -287,11 +295,13 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             distance: None,
                             near: Some(0.1),
                             far: Some(100.0),
+                            player_index: None,
                         })),
                     EntityDoc::new("player_spawn", "Player Spawn")
                         .with_position([0.0, 0.0, 0.0])
                         .with_component(Component::Spawn(SpawnComponent {
                             for_kind: "player".to_string(),
+                            player_index: None,
                         })),
                 ],
                 ui: None,
@@ -355,6 +365,7 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
         .with_tag("player")
         .with_component(Component::Spawn(SpawnComponent {
             for_kind: "player".to_string(),
+            player_index: None,
         }))
         .with_component(Component::Mesh(MeshComponent {
             asset: "builtin:capsule".to_string(),
@@ -395,6 +406,7 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             decel: Some(25.0),
             step_height: Some(0.35),
             slope_limit_deg: Some(45.0),
+            player_index: None,
         }))
 }
 
@@ -530,6 +542,7 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
         .with_tag("player")
         .with_component(Component::Spawn(SpawnComponent {
             for_kind: "player".to_string(),
+            player_index: None,
         }))
         .with_component(Component::Sprite(SpriteComponent {
             asset: None,
@@ -564,6 +577,7 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             decel: Some(30.0),
             step_height: Some(0.25),
             slope_limit_deg: Some(45.0),
+            player_index: None,
         }))
 }
 

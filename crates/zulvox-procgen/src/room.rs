@@ -156,6 +156,7 @@ fn generate_room_3d(
             .with_tag("player")
             .with_component(Component::Spawn(SpawnComponent {
                 for_kind: "player".to_string(),
+                player_index: None,
             }))
             .with_component(Component::Mesh(MeshComponent {
                 asset: "builtin:capsule".to_string(),
@@ -196,6 +197,7 @@ fn generate_room_3d(
                 decel: Some(25.0),
                 step_height: Some(0.35),
                 slope_limit_deg: Some(45.0),
+                player_index: None,
             })),
     );
 
@@ -357,6 +359,7 @@ fn generate_room_2d(
             .with_tag("player")
             .with_component(Component::Spawn(SpawnComponent {
                 for_kind: "player".to_string(),
+                player_index: None,
             }))
             .with_component(Component::Sprite(SpriteComponent {
                 asset: None,
@@ -391,6 +394,7 @@ fn generate_room_2d(
                 decel: Some(30.0),
                 step_height: None,
                 slope_limit_deg: None,
+                player_index: None,
             })),
     );
 

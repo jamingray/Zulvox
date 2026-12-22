@@ -1,0 +1,16 @@
+{
+  "selfTest": 1,
+  "description": "Player 1 moves diagonally toward the central beacon goal in the 4-player split-screen arena with zero non-finite scrubs.",
+  "maxFrames": 240,
+  "steps": [
+    { "frames": 10 },
+    { "axis": "move", "value": [0.65, 0.76], "frames": 60 },
+    { "frames": 20 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["goal-reached"],
+    "maxNonfinite": 0,
+    "entityMoved": { "player_1": 1.0 }
+  }
+}

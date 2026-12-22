@@ -872,6 +872,107 @@ pub struct SceneBudgets {
     pub max_triangles: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitScreenLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+    Grid,
+}
+
+fn default_split_players() -> u8 {
+    2
+}
+
+fn default_split_divider_width() -> u32 {
+    4
+}
+
+fn default_split_divider_color() -> String {
+    "#0f172a".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplitScreenConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_split_players")]
+    pub players: u8,
+    #[serde(default)]
+    pub layout: SplitScreenLayout,
+    #[serde(default = "default_split_divider_width")]
+    pub divider_width_px: u32,
+    #[serde(default = "default_split_divider_color")]
+    pub divider_color: String,
+    #[serde(default = "default_true")]
+    pub show_player_badges: bool,
+}
+
+impl Default for SplitScreenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            players: default_split_players(),
+            layout: SplitScreenLayout::Horizontal,
+            divider_width_px: default_split_divider_width(),
+            divider_color: default_split_divider_color(),
+            show_player_badges: true,
+        }
+    }
+}
+
+fn default_max_players() -> u8 {
+    2
+}
+
+fn default_max_rollback_frames() -> u32 {
+    8
+}
+
+fn default_input_delay_frames() -> u32 {
+    2
+}
+
+fn default_desync_check_interval() -> u64 {
+    30
+}
+
+fn default_input_redundancy() -> u32 {
+    6
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MultiplayerConfig {
+    #[serde(default = "default_max_players")]
+    pub max_players: u8,
+    #[serde(default = "default_max_rollback_frames")]
+    pub max_rollback_frames: u32,
+    #[serde(default = "default_input_delay_frames")]
+    pub input_delay_frames: u32,
+    #[serde(default = "default_desync_check_interval")]
+    pub desync_check_interval: u64,
+    #[serde(default = "default_input_redundancy")]
+    pub input_redundancy: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_screen: Option<SplitScreenConfig>,
+}
+
+impl Default for MultiplayerConfig {
+    fn default() -> Self {
+        Self {
+            max_players: default_max_players(),
+            max_rollback_frames: default_max_rollback_frames(),
+            input_delay_frames: default_input_delay_frames(),
+            desync_check_interval: default_desync_check_interval(),
+            input_redundancy: default_input_redundancy(),
+            split_screen: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneMeta {
@@ -892,6 +993,8 @@ pub struct SceneMeta {
     pub input: Option<InputMapConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budgets: Option<SceneBudgets>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplayer: Option<MultiplayerConfig>,
 }
 
 /// Entity transform in right-handed metres (`+X` right, `+Y` up, `-Z` forward).
@@ -1100,6 +1203,17 @@ impl SceneDocument {
                 SceneSpace::ThreeD => [0.0, -9.81, 0.0],
                 SceneSpace::TwoD => [0.0, -18.0, 0.0],
             })
+    }
+
+    /// Returns the effective multiplayer configuration (scene override -> manifest).
+    pub fn effective_multiplayer<'a>(
+        &'a self,
+        manifest: Option<&'a ProjectManifest>,
+    ) -> Option<&'a MultiplayerConfig> {
+        self.meta
+            .multiplayer
+            .as_ref()
+            .or_else(|| manifest.and_then(|m| m.multiplayer.as_ref()))
     }
 
     /// Canonical pretty JSON serialization with deterministic key ordering.

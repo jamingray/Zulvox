@@ -160,6 +160,14 @@ Zulvox `v1.4.0` extends `schemaVersion: 1` additively (100% backwards-compatible
 - **`environment.clouds` (`VolumetricCloudsConfig`):** Optional raymarched volumetric clouds configuration: `enabled` (default `true`), `coverage` (`0.0..=1.0`, default `0.52`), `density` (`0.0..=4.0`, default `0.85`), `altitude` (`10.0..=2000.0`, default `120.0`), `thickness` (`5.0..=1000.0`, default `65.0`), `windSpeed` (`-100.0..=100.0`, default `4.0`), `windDir` (finite non-zero `[x, z]`, default `[1.0, 0.35]`), `steps` (`8..=64`, default `32`), `sunScattering` (`0.0..=2.0`, default `0.75`). Invalid values emit `hd-render-config-invalid`.
 - **`environment.ocean` (`OceanConfig`):** Optional Gerstner/FFT ocean surface configuration: `enabled` (default `true`), `waterLevel` (finite, default `0.0`), `extent` (`10.0..=2000.0`, default `240.0`), `waveAmplitude` (`0.0..=8.0`, default `0.42`), `waveFrequency` (`0.02..=4.0`, default `0.22`), `choppiness` (`0.0..=1.5`, default `0.65`), `windSpeed` (`0.0..=20.0`, default `1.2`), `deepColor` (valid hex, default `"#062844"`), `shallowColor` (valid hex, default `"#188996"`), `foamStrength` (`0.0..=2.0`, default `0.75`), `absorption` (`0.01..=4.0`, default `0.38`). Invalid values emit `hd-render-config-invalid`.
 
+## v1.9.0 Multiplayer & Split-Screen
+
+Zulvox `v1.9.0` extends `schemaVersion: 1` additively for deterministic rollback networking and local multi-viewport split-screen:
+
+- **`multiplayer` (`MultiplayerConfig`) on `ProjectManifest` or `SceneMeta`:** `maxPlayers` (`1..=4`, default `2`), `maxRollbackFrames` (`1..=60`, default `8`), `inputDelayFrames` (`0..=16`, default `2`), `desyncCheckInterval` (`0..=600`, default `30`), `inputRedundancy` (`1..=16`, default `6`), and optional `splitScreen` (`SplitScreenConfig`).
+- **`splitScreen` (`SplitScreenConfig`):** `enabled` (default `true`), `players` (`1..=4`, `<= maxPlayers`, default `2`), `layout` (`horizontal|vertical|grid`, default `horizontal`), `dividerWidthPx` (`0..=16`, default `4`), `dividerColor` (hex, default `"#0f172a"`), `showPlayerBadges` (default `true`).
+- **`playerIndex` (`0..=3`):** Optional on `camera`, `controller`, and `spawn` components. `null` defaults to player `0` to preserve bit-exact single-player digests. Invalid or duplicate camera indices emit `multiplayer-config-invalid`.
+
 ## Scene Components
 
 Fields marked `*` are required. Unknown keys are refused.
@@ -179,6 +187,7 @@ Defines a perspective (3D) or orthographic (2D) camera. Exactly one camera per s
 - `distance`: `number` (default `null`) — Follow/orbit arm length in metres.
 - `near`: `number` (default `0.1`) — Near clip plane in metres.
 - `far`: `number` (default `1000`) — Far clip plane in metres.
+- `playerIndex`: `integer (0..3)` (default `null`) — Optional owning player index for split-screen multi-viewport rendering.
 
 Example:
 ```json
@@ -293,6 +302,7 @@ Deterministic character movement controller (3D, 2D platformer, or 2D top-down).
 - `maxFallSpeed`: `number` (default `null`) — Terminal fall speed (m/s).
 - `stepHeight`: `number` (default `0.3`) — Auto-step climb height (m).
 - `slopeLimitDeg`: `number` (default `45`) — Max walkable slope in degrees.
+- `playerIndex`: `integer (0..3)` (default `null`) — Optional owning player index (default null routes player 0 inputs).
 
 Example:
 ```json
@@ -320,6 +330,7 @@ Example:
 Marks an entity spawn point (e.g. for: "player").
 
 - `for*`: `string` (default `—`) — Actor role ("player", "npc", "item").
+- `playerIndex`: `integer (0..3)` (default `null`) — Optional owning player slot index for multiplayer spawning.
 
 Example:
 ```json
@@ -470,7 +481,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (54)
+### Error (55)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -526,6 +537,7 @@ Example:
 - `hd-render-config-invalid`: An HD renderer configuration under `environment` (`deferred`, `virtualGeometry`, `gi`, `clouds`, or `ocean`) contains non-finite, malformed, or out-of-range values. Fix: Use valid bounds: `deferred.maxLights` in `8..=64`; `virtualGeometry.clusterSize` in `16..=256`, `lodBias` in `-4.0..=4.0`, `errorThresholdPx` in `0.25..=16.0`; `gi.intensity` in `0.0..=4.0`, `maxDistance` in `1.0..=64.0`, `raysPerPixel` in `1..=16`, `bounces` in `1..=4`, power-of-two `voxelResolution` in `16..=64`; `clouds.coverage` in `0.0..=1.0`, `density` in `0.0..=4.0`, `altitude` in `10.0..=2000.0`, `thickness` in `5.0..=1000.0`, `windSpeed` in `-100.0..=100.0`, finite non-zero `windDir`, `steps` in `8..=64`, `sunScattering` in `0.0..=2.0`; finite `ocean.waterLevel`, `extent` in `10.0..=2000.0`, `waveAmplitude` in `0.0..=8.0`, `waveFrequency` in `0.02..=4.0`, `choppiness` in `0.0..=1.5`, `windSpeed` in `0.0..=20.0`, valid hex `deepColor`/`shallowColor`, `foamStrength` in `0.0..=2.0`, `absorption` in `0.01..=4.0`.
 - `dxr-config-invalid`: An `environment.dxr` hardware ray-tracing configuration contains non-finite or out-of-range values. Fix: Use `giRaysPerPixel` in `1..=8`, finite `giIntensity` in `0.0..=4.0`, finite `reflectionMaxRoughness` in `0.0..=1.0`, finite `reflectionIntensity` in `0.0..=2.0`, finite `maxDistance` in `1.0..=500.0`, `pathTraceBounces` in `1..=8`, `svgfPasses` in `0..=5`, and `pathTraceSpp` in `1..=16`.
 - `graphics-settings-invalid`: A `GraphicsSettings` configuration specifies a non-finite or out-of-range `renderScale`. Fix: Use a finite `renderScale` in `0.5..=1.0`.
+- `multiplayer-config-invalid`: A `multiplayer`, `splitScreen`, or component `playerIndex` setting is invalid, duplicated across cameras, or exceeds `maxPlayers`. Fix: Use `maxPlayers` in `1..=4`, `maxRollbackFrames` in `1..=60`, `inputDelayFrames` in `0..=16`, `desyncCheckInterval` in `0..=600`, `inputRedundancy` in `1..=16`, `splitScreen.players` in `1..=maxPlayers`, `dividerWidthPx` in `0..=16`, a valid hex `dividerColor`, unique camera `playerIndex` values in `0..=3`, and component `playerIndex < maxPlayers`.
 
 ### Warning (8)
 

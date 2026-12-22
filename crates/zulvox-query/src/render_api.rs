@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     CameraKind, CameraProjection, Component, GraphicsCapabilities, GraphicsSettings,
+    SplitScreenConfig,
 };
 use zulvox_sim::World;
 
@@ -35,6 +36,8 @@ pub struct RenderFrameRequest {
     pub save_path: Option<String>,
     #[serde(default)]
     pub include_base64: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_screen: Option<SplitScreenConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +286,81 @@ pub fn resolve_camera_basis(
         };
     };
 
+    build_camera_basis_from_entity(world, cam_ent, cam, a)
+}
+
+/// Resolves the camera basis for a specific split-screen `player_index` (`0..=3`).
+///
+/// Prefers an alive `CameraComponent` with `player_index == Some(player_index)`.
+/// Falls back to `resolve_camera_basis` for player `0`, and for players `> 0` synthesizes
+/// a follow camera behind the alive `ControllerComponent` owned by that player.
+pub fn resolve_camera_basis_for_player(
+    world: &World,
+    alpha: f32,
+    player_index: u8,
+) -> CameraBasisInfo {
+    let a = alpha.clamp(0.0, 1.0);
+    if let Some((cam_ent, cam)) =
+        world
+            .entities
+            .values()
+            .find_map(|e| match e.components.get("camera") {
+                Some(Component::Camera(c)) if e.alive && c.player_index == Some(player_index) => {
+                    Some((e, c))
+                }
+                _ => None,
+            })
+    {
+        return build_camera_basis_from_entity(world, cam_ent, cam, a);
+    }
+
+    if player_index == 0 {
+        return resolve_camera_basis(world, a, None);
+    }
+
+    let base = resolve_camera_basis(world, a, None);
+    if let Some(player_ent) = world.entities.values().find(|e| {
+        e.alive
+            && matches!(
+                e.components.get("controller"),
+                Some(Component::Controller(ctrl)) if ctrl.player_index == Some(player_index)
+            )
+    }) {
+        let tp = lerp3(
+            player_ent.prev_transform.position,
+            player_ent.transform.position,
+            a,
+        );
+        let dist = 9.0_f32;
+        let is_ortho = base.projection == "orthographic";
+        return CameraBasisInfo {
+            entity_id: Some(format!("__split_cam_p{}", player_index + 1)),
+            projection: base.projection,
+            eye: if is_ortho {
+                [tp[0], tp[1], base.eye[2].max(5.0)]
+            } else {
+                [tp[0], tp[1] + dist * 0.55, tp[2] + dist * 0.95]
+            },
+            target: if is_ortho { [tp[0], tp[1], 0.0] } else { tp },
+            up: [0.0, 1.0, 0.0],
+            fov_deg: base.fov_deg,
+            ortho_size: base.ortho_size,
+            near: base.near,
+            far: base.far,
+            pixels_per_unit: base.pixels_per_unit,
+            pixel_snap: base.pixel_snap,
+        };
+    }
+
+    base
+}
+
+fn build_camera_basis_from_entity(
+    world: &World,
+    cam_ent: &zulvox_sim::EntityState,
+    cam: &zulvox_contract::CameraComponent,
+    a: f32,
+) -> CameraBasisInfo {
     let cam_pos = lerp3(
         cam_ent.prev_transform.position,
         cam_ent.transform.position,

@@ -19,7 +19,10 @@ use zulvox_audio::{
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, Component, GraphicsCapabilities, GraphicsQualityPreset,
     GraphicsSettings, InputMapConfig, LowLatencyMode, PresentMode, RayTracingMode,
-    SettingsDocument, UpscalerMode,
+    SettingsDocument, SplitScreenConfig, UpscalerMode,
+};
+use zulvox_net::{
+    BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
 };
 use zulvox_sim::{GraphicsCommand, InputCommand, World, WorldSnapshot};
 use zulvox_ui::{hit_test_ui, layout_ui};
@@ -38,6 +41,29 @@ use crate::streamline::{
 };
 
 #[derive(Debug, Clone)]
+pub enum NetWindowMode {
+    Host {
+        bind_addr: String,
+        players: u8,
+    },
+    Join {
+        bind_addr: String,
+        peer_addr: String,
+        local_player: u8,
+        players: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct NetWindowConfig {
+    pub mode: NetWindowMode,
+    pub input_delay_frames: u32,
+    pub max_rollback_frames: u32,
+    pub desync_check_interval: u64,
+    pub input_redundancy: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct WindowRunOptions {
     pub present_mode: PresentMode,
     pub fps_cap: Option<u32>,
@@ -49,6 +75,8 @@ pub struct WindowRunOptions {
     pub initial_graphics: Option<GraphicsSettings>,
     pub open_settings_overlay: bool,
     pub builtin_graphics_overlay: BuiltinGraphicsOverlayMode,
+    pub split_screen: Option<SplitScreenConfig>,
+    pub net: Option<NetWindowConfig>,
 }
 
 /// Applies a declarative custom-UI graphics action (`ui-open-graphics-settings`,
@@ -143,6 +171,22 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::ArrowLeft => Some("ArrowLeft"),
         KeyCode::ArrowRight => Some("ArrowRight"),
         KeyCode::Space => Some("Space"),
+        KeyCode::Enter => Some("Enter"),
+        KeyCode::ShiftRight => Some("ShiftRight"),
+        KeyCode::ControlRight => Some("ControlRight"),
+        KeyCode::Slash => Some("Slash"),
+        KeyCode::KeyI => Some("KeyI"),
+        KeyCode::KeyJ => Some("KeyJ"),
+        KeyCode::KeyK => Some("KeyK"),
+        KeyCode::KeyL => Some("KeyL"),
+        KeyCode::KeyU => Some("KeyU"),
+        KeyCode::KeyO => Some("KeyO"),
+        KeyCode::Numpad8 => Some("Numpad8"),
+        KeyCode::Numpad4 => Some("Numpad4"),
+        KeyCode::Numpad5 => Some("Numpad5"),
+        KeyCode::Numpad6 => Some("Numpad6"),
+        KeyCode::Numpad0 => Some("Numpad0"),
+        KeyCode::NumpadEnter => Some("NumpadEnter"),
         _ => None,
     }
 }
@@ -309,6 +353,8 @@ struct PlayApp {
     fps_frames: u32,
     total_rendered: u64,
     init_error: Option<RenderError>,
+    net_session: Option<RollbackSession<UdpTransport>>,
+    local_split_players: u8,
 }
 
 fn load_audio_clip(
@@ -706,28 +752,104 @@ impl PlayApp {
         }
     }
 
-    fn sync_move_axis(&self) {
+    fn local_move_axis(&self, player_index: u8) -> [f32; 2] {
+        if self.local_split_players <= 1 || self.net_session.is_some() {
+            let mut x = 0.0_f32;
+            let mut y = 0.0_f32;
+            if self.pressed_keys.contains("KeyD") || self.pressed_keys.contains("ArrowRight") {
+                x += 1.0;
+            }
+            if self.pressed_keys.contains("KeyA") || self.pressed_keys.contains("ArrowLeft") {
+                x -= 1.0;
+            }
+            if self.pressed_keys.contains("KeyW") || self.pressed_keys.contains("ArrowUp") {
+                y += 1.0;
+            }
+            if self.pressed_keys.contains("KeyS") || self.pressed_keys.contains("ArrowDown") {
+                y -= 1.0;
+            }
+            return [x, y];
+        }
+
+        let (up, down, left, right) = match player_index {
+            0 => ("KeyW", "KeyS", "KeyA", "KeyD"),
+            1 => ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"),
+            2 => ("KeyI", "KeyK", "KeyJ", "KeyL"),
+            _ => ("Numpad8", "Numpad5", "Numpad4", "Numpad6"),
+        };
         let mut x = 0.0_f32;
         let mut y = 0.0_f32;
-        if self.pressed_keys.contains("KeyD") || self.pressed_keys.contains("ArrowRight") {
+        if self.pressed_keys.contains(right) {
             x += 1.0;
         }
-        if self.pressed_keys.contains("KeyA") || self.pressed_keys.contains("ArrowLeft") {
+        if self.pressed_keys.contains(left) {
             x -= 1.0;
         }
-        if self.pressed_keys.contains("KeyW") || self.pressed_keys.contains("ArrowUp") {
+        if self.pressed_keys.contains(up) {
             y += 1.0;
         }
-        if self.pressed_keys.contains("KeyS") || self.pressed_keys.contains("ArrowDown") {
+        if self.pressed_keys.contains(down) {
             y -= 1.0;
         }
+        [x, y]
+    }
+
+    fn sample_local_net_input(&self) -> PlayerFrameInput {
+        let mv = self.local_move_axis(0);
+        let mut btns = 0u16;
+        if self.pressed_keys.contains("Space") {
+            btns |= BTN_JUMP;
+        }
+        if self.pressed_keys.contains("KeyE") {
+            btns |= BTN_INTERACT;
+        }
+        PlayerFrameInput::from_move_and_buttons(mv, btns)
+    }
+
+    fn sync_move_axis(&self) {
+        if self.net_session.is_some() {
+            return;
+        }
         let mut w = self.world.blocking_lock();
-        w.apply_input(InputCommand {
-            action: "move".to_string(),
-            pressed: None,
-            axis: Some([x, y]),
-            frames: None,
-        });
+        if self.local_split_players <= 1 {
+            let axis = self.local_move_axis(0);
+            w.apply_input(InputCommand {
+                action: "move".to_string(),
+                pressed: None,
+                axis: Some(axis),
+                frames: None,
+            });
+        } else {
+            for p in 0..self.local_split_players.min(4) {
+                let axis = self.local_move_axis(p);
+                w.apply_player_input(
+                    p,
+                    InputCommand {
+                        action: "move".to_string(),
+                        pressed: None,
+                        axis: Some(axis),
+                        frames: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn map_player_button_action(&self, key_name: &str) -> Option<(u8, String)> {
+        if self.local_split_players <= 1 || self.net_session.is_some() {
+            return self.map_button_action(key_name).map(|a| (0, a));
+        }
+        match key_name {
+            "Space" => Some((0, "jump".to_string())),
+            "KeyE" => Some((0, "interact".to_string())),
+            "Enter" | "ShiftRight" => Some((1, "jump".to_string())),
+            "Slash" | "ControlRight" => Some((1, "interact".to_string())),
+            "KeyU" => Some((2, "jump".to_string())),
+            "KeyO" => Some((2, "interact".to_string())),
+            "Numpad0" => Some((3, "jump".to_string())),
+            "NumpadEnter" => Some((3, "interact".to_string())),
+            _ => None,
+        }
     }
 
     fn map_button_action(&self, key_name: &str) -> Option<String> {
@@ -765,7 +887,15 @@ impl PlayApp {
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
                 while self.accum_s >= fixed_dt {
-                    w.step_tick();
+                    if self.net_session.is_some() {
+                        let local_inp = self.sample_local_net_input();
+                        if let Some(ref mut net_sess) = self.net_session {
+                            let _ = net_sess.advance_tick(&mut w, local_inp);
+                            w.sync_net_status(Some(net_sess.ui_status()));
+                        }
+                    } else {
+                        w.step_tick();
+                    }
                     self.accum_s -= fixed_dt;
                 }
             }
@@ -1049,9 +1179,22 @@ impl PlayApp {
             } else {
                 ""
             };
+            let net_tag = if let Some(ref sess) = self.net_session {
+                let st = sess.stats();
+                format!(
+                    " | NET P{}/{} rb:{}",
+                    sess.config.local_player + 1,
+                    sess.config.player_count,
+                    st.rollbacks
+                )
+            } else if self.local_split_players >= 2 {
+                format!(" | Split {}P", self.local_split_players)
+            } else {
+                String::new()
+            };
             let title = format!(
-                "{} — {:.0} FPS | {} | {} | {}{} | sim {} Hz (tick {})",
-                self.opts.title, fps, preset, dxr_tag, up_tag, fg_tag, tick_rate, tick
+                "{} — {:.0} FPS | {} | {} | {}{}{} | sim {} Hz (tick {})",
+                self.opts.title, fps, preset, dxr_tag, up_tag, fg_tag, net_tag, tick_rate, tick
             );
             gpu.window.set_title(&title);
             self.fps_timer = now;
@@ -1123,6 +1266,7 @@ impl ApplicationHandler for PlayApp {
                 }
             };
 
+        renderer.set_splitscreen_override(self.opts.split_screen.clone());
         let size = window.inner_size();
         let win_w = size.width.max(1);
         let win_h = size.height.max(1);
@@ -1413,28 +1557,38 @@ impl ApplicationHandler for PlayApp {
                         match event.state {
                             ElementState::Pressed => {
                                 if self.pressed_keys.insert(name.to_string())
-                                    && let Some(action) = self.map_button_action(name)
+                                    && let Some((pidx, action)) =
+                                        self.map_player_button_action(name)
+                                    && self.net_session.is_none()
                                 {
                                     let mut w = self.world.blocking_lock();
-                                    w.apply_input(InputCommand {
-                                        action,
-                                        pressed: Some(true),
-                                        axis: None,
-                                        frames: None,
-                                    });
+                                    w.apply_player_input(
+                                        pidx,
+                                        InputCommand {
+                                            action,
+                                            pressed: Some(true),
+                                            axis: None,
+                                            frames: None,
+                                        },
+                                    );
                                 }
                             }
                             ElementState::Released => {
                                 if self.pressed_keys.remove(name)
-                                    && let Some(action) = self.map_button_action(name)
+                                    && let Some((pidx, action)) =
+                                        self.map_player_button_action(name)
+                                    && self.net_session.is_none()
                                 {
                                     let mut w = self.world.blocking_lock();
-                                    w.apply_input(InputCommand {
-                                        action,
-                                        pressed: Some(false),
-                                        axis: None,
-                                        frames: None,
-                                    });
+                                    w.apply_player_input(
+                                        pidx,
+                                        InputCommand {
+                                            action,
+                                            pressed: Some(false),
+                                            axis: None,
+                                            frames: None,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -1466,12 +1620,70 @@ pub fn run_play_window(
 ) -> Result<(), RenderError> {
     let event_loop = EventLoop::new().map_err(|e| RenderError::Surface(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let (initial_snapshot, last_event_seq, scene_graphics) = {
-        let w = world.blocking_lock();
+    let (initial_snapshot, last_event_seq, scene_graphics, local_split_players, net_session) = {
+        let mut w = world.blocking_lock();
+        let split_players = opts
+            .split_screen
+            .as_ref()
+            .filter(|s| s.enabled)
+            .map(|s| s.players)
+            .or_else(|| {
+                w.scene
+                    .meta
+                    .multiplayer
+                    .as_ref()
+                    .and_then(|m| m.split_screen.as_ref())
+                    .filter(|s| s.enabled)
+                    .map(|s| s.players)
+            })
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let net_sess = if let Some(ref net_cfg) = opts.net {
+            let (bind_addr, local_player, players, peer_opt) = match &net_cfg.mode {
+                NetWindowMode::Host { bind_addr, players } => {
+                    (bind_addr.as_str(), 0u8, (*players).clamp(1, 4), None)
+                }
+                NetWindowMode::Join {
+                    bind_addr,
+                    peer_addr,
+                    local_player,
+                    players,
+                } => (
+                    bind_addr.as_str(),
+                    (*local_player).min(3),
+                    (*players).clamp(1, 4),
+                    Some(peer_addr.as_str()),
+                ),
+            };
+            let mut transport =
+                UdpTransport::bind(bind_addr).map_err(|e| RenderError::Surface(e.to_string()))?;
+            if let Some(peer_s) = peer_opt {
+                let addr: std::net::SocketAddr = peer_s
+                    .parse()
+                    .map_err(|e| RenderError::Surface(format!("invalid --net-join addr: {e}")))?;
+                transport.add_peer(0, addr);
+            }
+            let rcfg = RollbackConfig {
+                player_count: players,
+                local_player,
+                max_rollback_frames: net_cfg.max_rollback_frames.max(1),
+                input_delay_frames: net_cfg.input_delay_frames,
+                desync_check_interval: net_cfg.desync_check_interval,
+                input_redundancy: net_cfg.input_redundancy.max(1),
+            };
+            let sess = RollbackSession::new(rcfg, transport, &w)
+                .map_err(|e| RenderError::Surface(e.to_string()))?;
+            w.sync_net_status(Some(sess.ui_status()));
+            Some(sess)
+        } else {
+            None
+        };
         (
             w.snapshot().ok(),
             w.latest_event_seq(),
             graphics_settings_from_scene(&w.scene),
+            split_players,
+            net_sess,
         )
     };
     let settings_doc = load_project_settings(project_root.as_deref());
@@ -1520,6 +1732,8 @@ pub fn run_play_window(
         fps_frames: 0,
         total_rendered: 0,
         init_error: None,
+        net_session,
+        local_split_players,
     };
     app.sync_audio_on_startup();
     event_loop

@@ -101,10 +101,11 @@ declare module "@zulvox/api" {
 
   export interface InputView {
     readonly context: string;
-    axis(name: string): Vec2;
-    pressed(name: string): boolean;
-    held(name: string): boolean;
-    released(name: string): boolean;
+    axis(name: string, playerIndex?: number): Vec2;
+    pressed(name: string, playerIndex?: number): boolean;
+    held(name: string, playerIndex?: number): boolean;
+    released(name: string, playerIndex?: number): boolean;
+    player(index: number): InputView;
   }
 
   export interface SimEventData {

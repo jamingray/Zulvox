@@ -70,6 +70,7 @@ fn terrain_test_scene(offset: [f32; 3]) -> SceneDocument {
                 decel: None,
                 step_height: Some(0.4),
                 slope_limit_deg: Some(50.0),
+                player_index: None,
             }));
     }
     s
@@ -257,6 +258,7 @@ fn animator_auto_locomotion_idle_walk_jump() {
                 decel: None,
                 step_height: Some(0.3),
                 slope_limit_deg: Some(45.0),
+                player_index: None,
             }));
     }
 
@@ -401,6 +403,7 @@ fn m2_m3_m4_benchmarks_preserve_exact_legacy_digest() {
         },
         SpawnComponent {
             for_kind: "player".to_string(),
+            player_index: None,
         },
     );
 }

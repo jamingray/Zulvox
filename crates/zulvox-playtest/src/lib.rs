@@ -168,9 +168,29 @@ fn find_player(world: &World) -> Option<(String, ControllerKind)> {
                 return None;
             }
             match ent.components.get("controller") {
-                Some(Component::Controller(ctrl)) => Some((id.clone(), ctrl.kind)),
+                Some(Component::Controller(ctrl)) if ctrl.player_index.unwrap_or(0) == 0 => {
+                    Some((id.clone(), ctrl.kind))
+                }
                 _ => None,
             }
+        })
+        .or_else(|| {
+            world.entities.iter().find_map(|(id, ent)| {
+                if !ent.alive || ent.components.contains_key("navAgent") {
+                    return None;
+                }
+                let is_spawn = matches!(
+                    ent.components.get("spawn"),
+                    Some(Component::Spawn(sp)) if sp.for_kind == "player"
+                );
+                if !is_spawn {
+                    return None;
+                }
+                match ent.components.get("controller") {
+                    Some(Component::Controller(ctrl)) => Some((id.clone(), ctrl.kind)),
+                    _ => None,
+                }
+            })
         })
         .or_else(|| {
             world.entities.iter().find_map(|(id, ent)| {

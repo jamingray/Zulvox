@@ -300,6 +300,8 @@ pub struct ProjectManifest {
     pub input: InputMapConfig,
     #[serde(default)]
     pub application: ApplicationMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplayer: Option<crate::scene::MultiplayerConfig>,
 }
 
 impl ProjectManifest {
@@ -339,6 +341,7 @@ impl ProjectManifest {
                 ..ProjectWindowConfig::default()
             },
             input,
+            multiplayer: None,
         }
     }
 }

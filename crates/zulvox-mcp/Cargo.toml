@@ -24,6 +24,7 @@ zulvox-nav.workspace = true
 zulvox-terrain.workspace = true
 zulvox-vfx.workspace = true
 zulvox-export.workspace = true
+zulvox-net.workspace = true
 rmcp.workspace = true
 axum.workspace = true
 clap.workspace = true

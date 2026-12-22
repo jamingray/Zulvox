@@ -23,6 +23,7 @@ members = [
     "crates/zulvox-editor",
     "crates/zulvox-export",
     "crates/zulvox-player",
+    "crates/zulvox-net",
 ]
 
 [workspace.package]
@@ -49,6 +50,7 @@ zulvox-nav = { path = "crates/zulvox-nav" }
 zulvox-vfx = { path = "crates/zulvox-vfx" }
 zulvox-profiler = { path = "crates/zulvox-profiler" }
 zulvox-export = { path = "crates/zulvox-export" }
+zulvox-net = { path = "crates/zulvox-net" }
 naga = { version = "31.0", features = ["wgsl-in"] }
 taffy = "0.17"
 cpal = "0.18"

@@ -9,6 +9,8 @@ use crate::world::{InputCommand, World};
 pub struct ReplayInputEvent {
     pub tick: u64,
     pub command: InputCommand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +78,8 @@ pub fn verify_replay_world(world: &mut World, replay: &ReplayFile) -> ReplayVeri
 
     for next_tick in 1..=replay.total_ticks {
         while input_idx < replay.inputs.len() && replay.inputs[input_idx].tick == next_tick {
-            world.apply_input(replay.inputs[input_idx].command.clone());
+            let ev = &replay.inputs[input_idx];
+            world.apply_player_input(ev.player_index.unwrap_or(0), ev.command.clone());
             input_idx += 1;
         }
         world.step_tick();

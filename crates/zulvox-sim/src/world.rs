@@ -252,6 +252,20 @@ impl InputState {
     }
 }
 
+/// Non-digested multiplayer/network status surfaced to UI bindings and window titles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetUiStatus {
+    pub mode: String,
+    pub local_player: u8,
+    pub player_count: u8,
+    pub connected_peers: u8,
+    pub ping_ms: u32,
+    pub rollbacks: u64,
+    pub confirmed_tick: u64,
+    pub desyncs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorldSnapshot {
@@ -259,6 +273,8 @@ pub struct WorldSnapshot {
     pub clock: SimClock,
     pub entities: BTreeMap<String, EntityState>,
     pub input: InputState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub player_inputs: BTreeMap<u8, InputState>,
     pub goals_reached: BTreeSet<String>,
     pub fired_triggers: BTreeSet<String>,
     pub player_vertical_vel: BTreeMap<String, f32>,
@@ -312,6 +328,8 @@ pub struct World {
     pub nav_grid: Option<NavGrid>,
     nav_agent_states: BTreeMap<String, NavAgentState>,
     pub input: InputState,
+    /// Per-player input states for players `1..=3` (player `0` lives in `input` for compatibility).
+    pub player_inputs: BTreeMap<u8, InputState>,
     pub goals_reached: BTreeSet<String>,
     fired_triggers: BTreeSet<String>,
     player_vertical_vel: BTreeMap<String, f32>,
@@ -338,6 +356,8 @@ pub struct World {
     pending_graphics_commands: Vec<GraphicsCommand>,
     /// Non-digested tick flight recorder (intentionally excluded from `WorldSnapshot` and `StateDigest`).
     pub profiler: FlightRecorder,
+    /// Non-digested networking status (intentionally excluded from `WorldSnapshot` and `StateDigest`).
+    net_status: Option<NetUiStatus>,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -448,6 +468,7 @@ impl World {
             nav_grid,
             nav_agent_states: BTreeMap::new(),
             input,
+            player_inputs: BTreeMap::new(),
             goals_reached: BTreeSet::new(),
             fired_triggers: BTreeSet::new(),
             player_vertical_vel: BTreeMap::new(),
@@ -469,6 +490,7 @@ impl World {
             graphics_capabilities: None,
             pending_graphics_commands: Vec::new(),
             profiler,
+            net_status: None,
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -807,14 +829,86 @@ impl World {
     }
 
     pub fn apply_input(&mut self, cmd: InputCommand) {
+        self.apply_player_input(0, cmd);
+    }
+
+    /// Reads the input state for `player_index` (`0` maps to `self.input`).
+    pub fn player_input(&self, player_index: u8) -> &InputState {
+        if player_index == 0 {
+            &self.input
+        } else {
+            static EMPTY: std::sync::OnceLock<InputState> = std::sync::OnceLock::new();
+            self.player_inputs
+                .get(&player_index)
+                .unwrap_or_else(|| EMPTY.get_or_init(InputState::default))
+        }
+    }
+
+    /// Mutably accesses the input state for `player_index` (`0` maps to `self.input`).
+    pub fn player_input_mut(&mut self, player_index: u8) -> &mut InputState {
+        if player_index == 0 {
+            &mut self.input
+        } else {
+            let default_ctx = self.input.context.clone();
+            self.player_inputs
+                .entry(player_index)
+                .or_insert_with(|| InputState {
+                    context: default_ctx,
+                    ..InputState::default()
+                })
+        }
+    }
+
+    /// Applies an input command to `player_index` (`0` maps to `self.input` for single-player parity).
+    pub fn apply_player_input(&mut self, player_index: u8, cmd: InputCommand) {
         if self.recording {
             self.recorded_inputs.push(ReplayInputEvent {
                 tick: self.clock.tick + 1,
                 command: cmd.clone(),
+                player_index: if player_index == 0 {
+                    None
+                } else {
+                    Some(player_index)
+                },
             });
         }
-        self.input.apply_command(&cmd);
+        self.player_input_mut(player_index).apply_command(&cmd);
         self.state_revision += 1;
+    }
+
+    /// Replaces the input state for `player_index` (used by deterministic rollback networking).
+    pub fn set_player_input_state(&mut self, player_index: u8, state: InputState) {
+        if player_index == 0 {
+            self.input = state;
+        } else {
+            self.player_inputs.insert(player_index, state);
+        }
+    }
+
+    /// Returns the number of configured/active players in this scene (`1..=4`).
+    pub fn active_player_count(&self) -> u8 {
+        if let Some(ref mp) = self.scene.meta.multiplayer {
+            return mp.max_players.clamp(1, 4);
+        }
+        let max_idx = self
+            .entities
+            .values()
+            .filter(|e| e.alive)
+            .filter_map(|e| match e.components.get("controller") {
+                Some(Component::Controller(c)) => c.player_index,
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        (max_idx + 1).clamp(1, 4)
+    }
+
+    pub fn sync_net_status(&mut self, status: Option<NetUiStatus>) {
+        self.net_status = status;
+    }
+
+    pub fn net_status(&self) -> Option<&NetUiStatus> {
+        self.net_status.as_ref()
     }
 
     pub fn emit_event(
@@ -995,6 +1089,22 @@ impl World {
             caps.map_or("Off", |c| c.active_upscaler.as_str())
                 .to_string(),
         );
+        out.insert(
+            "players.count".to_string(),
+            self.active_player_count().to_string(),
+        );
+        if let Some(ref ns) = self.net_status {
+            out.insert("net.mode".to_string(), ns.mode.clone());
+            out.insert("net.localPlayer".to_string(), ns.local_player.to_string());
+            out.insert("net.players".to_string(), ns.player_count.to_string());
+            out.insert("net.pingMs".to_string(), ns.ping_ms.to_string());
+            out.insert("net.rollbacks".to_string(), ns.rollbacks.to_string());
+            out.insert(
+                "net.confirmedTick".to_string(),
+                ns.confirmed_tick.to_string(),
+            );
+            out.insert("net.desyncs".to_string(), ns.desyncs.to_string());
+        }
         for (id, ent) in &self.entities {
             for (key, val) in &ent.script_state {
                 let rendered = match val {
@@ -1281,10 +1391,12 @@ impl World {
             .collect();
 
         let default_gravity = self.scene.effective_gravity(None)[1].abs();
-        let move_axis = self.input.axis("move");
-        let jump_pressed = self.input.pressed("jump") || self.input.held("jump");
 
         for (cid, ctrl) in controller_ids {
+            let pidx = ctrl.player_index.unwrap_or(0);
+            let pin = self.player_input(pidx);
+            let move_axis = pin.axis("move");
+            let jump_pressed = pin.pressed("jump") || pin.held("jump");
             let mut vy = *self.player_vertical_vel.get(&cid).unwrap_or(&0.0);
             let grounded_before = self.entities.get(&cid).is_some_and(|e| e.grounded);
             let grav = ctrl.gravity.unwrap_or(default_gravity);
@@ -1733,6 +1845,9 @@ impl World {
 
         // 8. Clear per-tick input edge flags and tick timed holds.
         self.input.end_tick();
+        for pin in self.player_inputs.values_mut() {
+            pin.end_tick();
+        }
         self.state_revision += 1;
 
         // 9. Record per-second checkpoint digest when recording a replay.
@@ -1849,6 +1964,7 @@ impl World {
             clock: self.clock.clone(),
             entities: self.entities.clone(),
             input: self.input.clone(),
+            player_inputs: self.player_inputs.clone(),
             goals_reached: self.goals_reached.clone(),
             fired_triggers: self.fired_triggers.clone(),
             player_vertical_vel: self.player_vertical_vel.clone(),
@@ -1875,6 +1991,7 @@ impl World {
         self.clock = snap.clock.clone();
         self.entities = snap.entities.clone();
         self.input = snap.input.clone();
+        self.player_inputs = snap.player_inputs.clone();
         self.goals_reached = snap.goals_reached.clone();
         self.fired_triggers = snap.fired_triggers.clone();
         self.player_vertical_vel = snap.player_vertical_vel.clone();

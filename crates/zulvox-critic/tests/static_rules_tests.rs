@@ -180,6 +180,7 @@ fn camera_and_spawn_rules() {
             distance: None,
             near: Some(10.0),
             far: Some(5.0),
+            player_index: None,
         })),
     );
     let rep = validate_scene(&s2, None, None);
@@ -274,6 +275,7 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
             decel: None,
             step_height: None,
             slope_limit_deg: None,
+            player_index: None,
         })),
     );
     s.entities.push(
@@ -1594,5 +1596,97 @@ fn v16_dxr_svgf_and_path_trace_rules_positive_and_negative() {
             .filter(|f| f.code == "dxr-config-invalid")
             .count(),
         3
+    );
+}
+
+#[test]
+fn v19_multiplayer_config_validation() {
+    use zulvox_contract::{
+        CameraComponent, CameraKind, CameraProjection, Component, EntityDoc, MultiplayerConfig,
+        SplitScreenConfig, SplitScreenLayout,
+    };
+
+    let mut good = base_3d();
+    good.meta.multiplayer = Some(MultiplayerConfig {
+        max_players: 2,
+        max_rollback_frames: 12,
+        input_delay_frames: 2,
+        desync_check_interval: 30,
+        input_redundancy: 6,
+        split_screen: Some(SplitScreenConfig {
+            enabled: true,
+            players: 2,
+            layout: SplitScreenLayout::Horizontal,
+            divider_width_px: 4,
+            divider_color: "#0f172a".to_string(),
+            show_player_badges: true,
+        }),
+    });
+    if let Some(Component::Camera(c)) = good
+        .entities
+        .iter_mut()
+        .find_map(|e| e.components.0.get_mut("camera"))
+    {
+        c.player_index = Some(0);
+    }
+    good.entities.push(
+        EntityDoc::new("cam_p2", "P2 Camera").with_component(Component::Camera(CameraComponent {
+            kind: CameraKind::Fixed,
+            projection: CameraProjection::Perspective,
+            fov: Some(60.0),
+            ortho_size: None,
+            pixels_per_unit: None,
+            pixel_snap: None,
+            primary: false,
+            target: None,
+            distance: None,
+            near: Some(0.1),
+            far: Some(500.0),
+            player_index: Some(1),
+        })),
+    );
+    let rep_good = validate_scene(&good, None, None);
+    assert!(
+        rep_good.ok,
+        "valid 2p split-screen scene failed: {:?}",
+        rep_good.findings
+    );
+
+    // Invalid ranges + duplicate camera playerIndex + playerIndex >= maxPlayers.
+    let mut bad = good.clone();
+    bad.meta.multiplayer = Some(MultiplayerConfig {
+        max_players: 2,
+        max_rollback_frames: 0,
+        input_delay_frames: 20,
+        desync_check_interval: 700,
+        input_redundancy: 0,
+        split_screen: Some(SplitScreenConfig {
+            enabled: true,
+            players: 3,
+            layout: SplitScreenLayout::Grid,
+            divider_width_px: 32,
+            divider_color: "not-hex".to_string(),
+            show_player_badges: true,
+        }),
+    });
+    if let Some(Component::Camera(c)) = bad
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "cam_p2")
+        .and_then(|e| e.components.0.get_mut("camera"))
+    {
+        c.player_index = Some(0); // duplicates P1 camera
+    }
+    let rep_bad = validate_scene(&bad, None, None);
+    assert!(!rep_bad.ok);
+    let count = rep_bad
+        .findings
+        .iter()
+        .filter(|f| f.code == "multiplayer-config-invalid")
+        .count();
+    assert!(
+        count >= 8,
+        "expected >= 8 multiplayer-config-invalid findings, got {count}: {:?}",
+        rep_bad.findings
     );
 }

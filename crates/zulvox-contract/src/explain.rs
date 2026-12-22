@@ -104,6 +104,13 @@ static COMPONENTS: &[ComponentMeta] = &[
                 default: "1000",
                 description: "Far clip plane in metres.",
             },
+            ComponentFieldMeta {
+                name: "playerIndex",
+                field_type: "integer (0..3)",
+                required: false,
+                default: "null",
+                description: "Optional owning player index for split-screen multi-viewport rendering.",
+            },
         ],
         example_json: r#"{"kind":"fixed","projection":"perspective","fov":60,"primary":true,"near":0.1,"far":500}"#,
     },
@@ -530,6 +537,13 @@ static COMPONENTS: &[ComponentMeta] = &[
                 default: "45",
                 description: "Max walkable slope in degrees.",
             },
+            ComponentFieldMeta {
+                name: "playerIndex",
+                field_type: "integer (0..3)",
+                required: false,
+                default: "null",
+                description: "Optional owning player index (default null routes player 0 inputs).",
+            },
         ],
         example_json: r#"{"kind":"character3d","speed":6.0,"jump":7.0}"#,
     },
@@ -587,13 +601,22 @@ static COMPONENTS: &[ComponentMeta] = &[
         name: "spawn",
         space: "3d|2d",
         summary: "Marks an entity spawn point (e.g. for: \"player\").",
-        fields: &[ComponentFieldMeta {
-            name: "for",
-            field_type: "string",
-            required: true,
-            default: "—",
-            description: "Actor role (\"player\", \"npc\", \"item\").",
-        }],
+        fields: &[
+            ComponentFieldMeta {
+                name: "for",
+                field_type: "string",
+                required: true,
+                default: "—",
+                description: "Actor role (\"player\", \"npc\", \"item\").",
+            },
+            ComponentFieldMeta {
+                name: "playerIndex",
+                field_type: "integer (0..3)",
+                required: false,
+                default: "null",
+                description: "Optional owning player slot index for multiplayer spawning.",
+            },
+        ],
         example_json: r#"{"for":"player"}"#,
     },
     ComponentMeta {
@@ -1274,6 +1297,14 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **`environment.gi` (`RtGiConfig`):** Optional ray-traced/voxel global illumination configuration: `enabled` (default `true`), `intensity` (`0.0..=4.0`, default `1.0`), `maxDistance` (`1.0..=64.0`, default `20.0`), `raysPerPixel` (`1..=16`, default `4`), `bounces` (`1..=4`, default `2`), `voxelResolution` (power-of-two `16..=64`, default `32`). Invalid values emit `hd-render-config-invalid`.\n\
 - **`environment.clouds` (`VolumetricCloudsConfig`):** Optional raymarched volumetric clouds configuration: `enabled` (default `true`), `coverage` (`0.0..=1.0`, default `0.52`), `density` (`0.0..=4.0`, default `0.85`), `altitude` (`10.0..=2000.0`, default `120.0`), `thickness` (`5.0..=1000.0`, default `65.0`), `windSpeed` (`-100.0..=100.0`, default `4.0`), `windDir` (finite non-zero `[x, z]`, default `[1.0, 0.35]`), `steps` (`8..=64`, default `32`), `sunScattering` (`0.0..=2.0`, default `0.75`). Invalid values emit `hd-render-config-invalid`.\n\
 - **`environment.ocean` (`OceanConfig`):** Optional Gerstner/FFT ocean surface configuration: `enabled` (default `true`), `waterLevel` (finite, default `0.0`), `extent` (`10.0..=2000.0`, default `240.0`), `waveAmplitude` (`0.0..=8.0`, default `0.42`), `waveFrequency` (`0.02..=4.0`, default `0.22`), `choppiness` (`0.0..=1.5`, default `0.65`), `windSpeed` (`0.0..=20.0`, default `1.2`), `deepColor` (valid hex, default `\"#062844\"`), `shallowColor` (valid hex, default `\"#188996\"`), `foamStrength` (`0.0..=2.0`, default `0.75`), `absorption` (`0.01..=4.0`, default `0.38`). Invalid values emit `hd-render-config-invalid`.\n\n",
+    );
+
+    out.push_str("## v1.9.0 Multiplayer & Split-Screen\n\n");
+    out.push_str(
+        "Zulvox `v1.9.0` extends `schemaVersion: 1` additively for deterministic rollback networking and local multi-viewport split-screen:\n\n\
+- **`multiplayer` (`MultiplayerConfig`) on `ProjectManifest` or `SceneMeta`:** `maxPlayers` (`1..=4`, default `2`), `maxRollbackFrames` (`1..=60`, default `8`), `inputDelayFrames` (`0..=16`, default `2`), `desyncCheckInterval` (`0..=600`, default `30`), `inputRedundancy` (`1..=16`, default `6`), and optional `splitScreen` (`SplitScreenConfig`).\n\
+- **`splitScreen` (`SplitScreenConfig`):** `enabled` (default `true`), `players` (`1..=4`, `<= maxPlayers`, default `2`), `layout` (`horizontal|vertical|grid`, default `horizontal`), `dividerWidthPx` (`0..=16`, default `4`), `dividerColor` (hex, default `\"#0f172a\"`), `showPlayerBadges` (default `true`).\n\
+- **`playerIndex` (`0..=3`):** Optional on `camera`, `controller`, and `spawn` components. `null` defaults to player `0` to preserve bit-exact single-player digests. Invalid or duplicate camera indices emit `multiplayer-config-invalid`.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

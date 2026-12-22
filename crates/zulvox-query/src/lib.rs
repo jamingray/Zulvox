@@ -32,7 +32,8 @@ use zulvox_sim::{InputCommand, World, WorldSnapshot};
 pub use render_api::{
     CameraBasisInfo, CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick,
     RenderBackend, RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
-    project_world_point, resolve_camera_basis, world_ray_from_pixel,
+    project_world_point, resolve_camera_basis, resolve_camera_basis_for_player,
+    world_ray_from_pixel,
 };
 
 #[derive(Debug, Error)]
@@ -542,6 +543,7 @@ async fn get_frame_png(State(state): State<AppState>, Query(q): Query<FramePngQu
         camera,
         save_path: None,
         include_base64: Some(false),
+        split_screen: None,
     };
     let w = state.world.lock().await;
     match renderer.render_png(&w, &req) {

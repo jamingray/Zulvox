@@ -289,13 +289,21 @@ impl Physics2D {
         if let Some(&bh) = self.entity_bodies.get(id)
             && let Some(body) = self.bodies.get_mut(bh)
         {
+            if body.is_kinematic() {
+                body.set_next_kinematic_position(pose);
+            }
             body.set_position(pose, true);
             body.set_linvel(Vec2::ZERO, true);
             body.set_angvel(0.0, true);
-        } else if let Some(&ch) = self.entity_colliders.get(id)
+        }
+        if let Some(&ch) = self.entity_colliders.get(id)
             && let Some(col) = self.colliders.get_mut(ch)
         {
-            col.set_position(pose);
+            let world_pose = col
+                .position_wrt_parent()
+                .map(|rel| pose * *rel)
+                .unwrap_or(pose);
+            col.set_position(world_pose);
         }
     }
 

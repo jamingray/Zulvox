@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "name": "Split-Screen Arena 3D",
+  "kind": "3d",
+  "startupScene": "scenes/arena.scene.json",
+  "engineVersion": "1.4.0",
+  "physics": {
+    "gravity": [0.0, -9.81, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.05, 0.07, 0.11, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Zulvox — Split-Screen Arena 3D",
+    "presentMode": "mailbox",
+    "builtinGraphicsOverlay": "disabled"
+  },
+  "multiplayer": {
+    "maxPlayers": 4,
+    "maxRollbackFrames": 12,
+    "inputDelayFrames": 2,
+    "desyncCheckInterval": 30,
+    "inputRedundancy": 8,
+    "splitScreen": {
+      "enabled": true,
+      "players": 2,
+      "layout": "horizontal",
+      "dividerWidthPx": 4,
+      "dividerColor": "#0f172a",
+      "showPlayerBadges": true
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.splitscreen-arena-3d",
+    "displayName": "Split-Screen Arena 3D",
+    "executableName": "splitscreen-arena-3d"
+  }
+}

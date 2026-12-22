@@ -156,6 +156,107 @@ pub fn validate_scene(
         }
     }
 
+    // 3.25. Multiplayer & split-screen config check (v1.9.0)
+    let mp_cfg = doc.effective_multiplayer(manifest);
+    let max_players_limit = mp_cfg.map(|m| m.max_players).unwrap_or(4);
+    if let Some(mp) = mp_cfg {
+        if !(1..=4).contains(&mp.max_players) {
+            push_finding(
+                &mut findings,
+                "multiplayer-config-invalid",
+                format!("multiplayer maxPlayers {} must be in 1..=4", mp.max_players),
+                None,
+                Some("/meta/multiplayer/maxPlayers".to_string()),
+            );
+        }
+        if !(1..=60).contains(&mp.max_rollback_frames) {
+            push_finding(
+                &mut findings,
+                "multiplayer-config-invalid",
+                format!(
+                    "multiplayer maxRollbackFrames {} must be in 1..=60",
+                    mp.max_rollback_frames
+                ),
+                None,
+                Some("/meta/multiplayer/maxRollbackFrames".to_string()),
+            );
+        }
+        if mp.input_delay_frames > 16 {
+            push_finding(
+                &mut findings,
+                "multiplayer-config-invalid",
+                format!(
+                    "multiplayer inputDelayFrames {} must be in 0..=16",
+                    mp.input_delay_frames
+                ),
+                None,
+                Some("/meta/multiplayer/inputDelayFrames".to_string()),
+            );
+        }
+        if mp.desync_check_interval > 600 {
+            push_finding(
+                &mut findings,
+                "multiplayer-config-invalid",
+                format!(
+                    "multiplayer desyncCheckInterval {} must be in 0..=600",
+                    mp.desync_check_interval
+                ),
+                None,
+                Some("/meta/multiplayer/desyncCheckInterval".to_string()),
+            );
+        }
+        if !(1..=16).contains(&mp.input_redundancy) {
+            push_finding(
+                &mut findings,
+                "multiplayer-config-invalid",
+                format!(
+                    "multiplayer inputRedundancy {} must be in 1..=16",
+                    mp.input_redundancy
+                ),
+                None,
+                Some("/meta/multiplayer/inputRedundancy".to_string()),
+            );
+        }
+        if let Some(ref ss) = mp.split_screen {
+            if !(1..=4).contains(&ss.players) || ss.players > mp.max_players {
+                push_finding(
+                    &mut findings,
+                    "multiplayer-config-invalid",
+                    format!(
+                        "splitScreen players {} must be in 1..=4 and <= maxPlayers ({})",
+                        ss.players, mp.max_players
+                    ),
+                    None,
+                    Some("/meta/multiplayer/splitScreen/players".to_string()),
+                );
+            }
+            if ss.divider_width_px > 16 {
+                push_finding(
+                    &mut findings,
+                    "multiplayer-config-invalid",
+                    format!(
+                        "splitScreen dividerWidthPx {} must be in 0..=16",
+                        ss.divider_width_px
+                    ),
+                    None,
+                    Some("/meta/multiplayer/splitScreen/dividerWidthPx".to_string()),
+                );
+            }
+            if !is_valid_hex_color(&ss.divider_color) {
+                push_finding(
+                    &mut findings,
+                    "multiplayer-config-invalid",
+                    format!(
+                        "splitScreen dividerColor '{}' is not a valid hex color",
+                        ss.divider_color
+                    ),
+                    None,
+                    Some("/meta/multiplayer/splitScreen/dividerColor".to_string()),
+                );
+            }
+        }
+    }
+
     // 3.5. Environment shadow & post-FX config checks (v1.1.0)
     if let Some(ref env) = doc.meta.environment {
         if let Some(ref shadows) = env.shadows {
@@ -1135,6 +1236,7 @@ pub fn validate_scene(
     let mut mesh_count = 0usize;
     let mut ordered_goals: Vec<u32> = Vec::new();
     let mut checked_prefabs = BTreeSet::new();
+    let mut camera_player_indices: BTreeMap<u8, String> = BTreeMap::new();
 
     for (idx, ent) in doc.entities.iter().enumerate() {
         let eid = ent.id.as_str();
@@ -1290,6 +1392,31 @@ pub fn validate_scene(
                             Some(eid),
                             Some(format!("/entities/{idx}/components/camera")),
                         );
+                    }
+                    if let Some(pidx) = cam.player_index {
+                        if pidx > 3 || (mp_cfg.is_some() && pidx >= max_players_limit) {
+                            push_finding(
+                                &mut findings,
+                                "multiplayer-config-invalid",
+                                format!(
+                                    "camera playerIndex {pidx} must be in 0..=3 and < maxPlayers ({max_players_limit})"
+                                ),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/camera/playerIndex")),
+                            );
+                        } else if let Some(prev) =
+                            camera_player_indices.insert(pidx, eid.to_string())
+                        {
+                            push_finding(
+                                &mut findings,
+                                "multiplayer-config-invalid",
+                                format!(
+                                    "duplicate camera playerIndex {pidx} on '{prev}' and '{eid}'"
+                                ),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/camera/playerIndex")),
+                            );
+                        }
                     }
                 }
                 Component::Mesh(mesh) => {
@@ -1632,6 +1759,19 @@ pub fn validate_scene(
                             Some(format!("/entities/{idx}/components/controller/gravity")),
                         );
                     }
+                    if let Some(pidx) = ctrl.player_index
+                        && (pidx > 3 || (mp_cfg.is_some() && pidx >= max_players_limit))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "multiplayer-config-invalid",
+                            format!(
+                                "controller playerIndex {pidx} must be in 0..=3 and < maxPlayers ({max_players_limit})"
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/controller/playerIndex")),
+                        );
+                    }
                 }
                 Component::Light(_) => {
                     light_count += 1;
@@ -1639,6 +1779,19 @@ pub fn validate_scene(
                 Component::Spawn(sp) => {
                     if sp.for_kind == "player" {
                         player_spawns += 1;
+                    }
+                    if let Some(pidx) = sp.player_index
+                        && (pidx > 3 || (mp_cfg.is_some() && pidx >= max_players_limit))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "multiplayer-config-invalid",
+                            format!(
+                                "spawn playerIndex {pidx} must be in 0..=3 and < maxPlayers ({max_players_limit})"
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/spawn/playerIndex")),
+                        );
                     }
                 }
                 Component::Goal(goal) => {

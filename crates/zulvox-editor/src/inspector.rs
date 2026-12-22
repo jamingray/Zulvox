@@ -84,6 +84,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             distance: None,
             near: Some(0.1),
             far: Some(160.0),
+            player_index: None,
         }),
         "script" => Component::Script(ScriptComponent {
             module: "scripts/main.ts".to_string(),
@@ -154,6 +155,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             decel: None,
             step_height: Some(0.4),
             slope_limit_deg: Some(45.0),
+            player_index: None,
         }),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
@@ -1539,6 +1541,43 @@ fn draw_camera_editor(ui: &mut Ui, sel_id: &str, c: &mut CameraComponent) -> boo
     changed |= opt_slider_f32_row(ui, "Ortho Size", &mut c.ortho_size, 12.0, 2.0..=60.0);
     changed |= opt_slider_f32_row(ui, "Near", &mut c.near, 0.1, 0.01..=5.0);
     changed |= opt_slider_f32_row(ui, "Far", &mut c.far, 150.0, 10.0..=1000.0);
+    changed |= draw_player_index_row(ui, ("cam_pidx", sel_id), &mut c.player_index);
+    changed
+}
+
+fn draw_player_index_row(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    player_index: &mut Option<u8>,
+) -> bool {
+    let mut changed = false;
+    let label = match *player_index {
+        None => "Default (P1)",
+        Some(0) => "P1 (0)",
+        Some(1) => "P2 (1)",
+        Some(2) => "P3 (2)",
+        Some(3) => "P4 (3)",
+        Some(_) => "Custom",
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Player Slot").color(TEXT_MUTED).size(10.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(label)
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for (val, text) in [
+                        (None, "Default (P1)"),
+                        (Some(0), "P1 (0)"),
+                        (Some(1), "P2 (1)"),
+                        (Some(2), "P3 (2)"),
+                        (Some(3), "P4 (3)"),
+                    ] {
+                        changed |= ui.selectable_value(player_index, val, text).changed();
+                    }
+                });
+        });
+    });
     changed
 }
 
@@ -1628,6 +1667,7 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
     changed |= slider_f32_row(ui, "Speed", &mut c.speed, 0.0..=25.0);
     changed |= slider_f32_row(ui, "Jump", &mut c.jump, 0.0..=25.0);
     changed |= opt_slider_f32_row(ui, "Step H.", &mut c.step_height, 0.4, 0.0..=2.0);
+    changed |= draw_player_index_row(ui, ("ctrl_pidx", sel_id), &mut c.player_index);
     changed
 }
 

@@ -18,6 +18,7 @@ zulvox-audio.workspace = true
 zulvox-anim.workspace = true
 zulvox-terrain.workspace = true
 zulvox-vfx.workspace = true
+zulvox-net.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 glam.workspace = true

@@ -759,6 +759,49 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         })?,
     )?;
     host.set(
+        "inputAxisFor",
+        Function::new(
+            ctx.clone(),
+            |player_index: u32, name: String| -> rquickjs::Result<Vec<f32>> {
+                with_host(|_, w| {
+                    let a = w.player_input(player_index.min(3) as u8).axis(&name);
+                    vec![a[0], a[1]]
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "inputPressedFor",
+        Function::new(
+            ctx.clone(),
+            |player_index: u32, name: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.player_input(player_index.min(3) as u8).pressed(&name))
+            },
+        )?,
+    )?;
+    host.set(
+        "inputHeldFor",
+        Function::new(
+            ctx.clone(),
+            |player_index: u32, name: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.player_input(player_index.min(3) as u8).held(&name))
+            },
+        )?,
+    )?;
+    host.set(
+        "inputReleasedFor",
+        Function::new(
+            ctx.clone(),
+            |player_index: u32, name: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    w.player_input(player_index.min(3) as u8)
+                        .buttons_released
+                        .contains(&name)
+                })
+            },
+        )?,
+    )?;
+    host.set(
         "eventEmit",
         Function::new(
             ctx.clone(),
@@ -1072,12 +1115,33 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     despawn(entity) { return host.despawn(unwrapId(entity)); },
   };
 
+  function makePlayerInput(idx) {
+    const p = idx | 0;
+    return {
+      get context() { return host.inputContext(); },
+      axis(name) { return host.inputAxisFor(p, name); },
+      pressed(name) { return host.inputPressedFor(p, name); },
+      held(name) { return host.inputHeldFor(p, name); },
+      released(name) { return host.inputReleasedFor(p, name); },
+      player(next) { return makePlayerInput(next); },
+    };
+  }
+
   const input = {
     get context() { return host.inputContext(); },
-    axis(name) { return host.inputAxis(name); },
-    pressed(name) { return host.inputPressed(name); },
-    held(name) { return host.inputHeld(name); },
-    released(name) { return host.inputReleased(name); },
+    axis(name, playerIndex) {
+      return playerIndex === undefined ? host.inputAxis(name) : host.inputAxisFor(playerIndex | 0, name);
+    },
+    pressed(name, playerIndex) {
+      return playerIndex === undefined ? host.inputPressed(name) : host.inputPressedFor(playerIndex | 0, name);
+    },
+    held(name, playerIndex) {
+      return playerIndex === undefined ? host.inputHeld(name) : host.inputHeldFor(playerIndex | 0, name);
+    },
+    released(name, playerIndex) {
+      return playerIndex === undefined ? host.inputReleased(name) : host.inputReleasedFor(playerIndex | 0, name);
+    },
+    player(index) { return makePlayerInput(index); },
   };
 
   const events = {

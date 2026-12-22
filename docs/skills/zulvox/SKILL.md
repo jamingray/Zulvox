@@ -13,7 +13,7 @@ Follow this loop in order so context stays lean and every change is validated an
 
 1. **Create or open the project:** Call `project.create` (`dir`, `template`: `3d-starter` | `2d-starter` | `3d-empty` | `2d-empty`) or `project.open` (`dir`).
 2. **Load authoritative docs:** Read the MCP resource `zulvox://docs/for-ai` before authoring scenes or scripts (and use `explain.search`, `explain.component`, `explain.rule` for quick lookups).
-3. **Keep toolsets lean:** Zulvox starts with **32 core tools** out of **86 total** across progressive toolsets. Call `tools.enable` with *only* the optional toolsets your task needs:
+3. **Keep toolsets lean:** Zulvox starts with **32 core tools** out of **89 total** across progressive toolsets. Call `tools.enable` with *only* the optional toolsets your task needs:
    - `view` (`view.render`, `view.inspect`, `view.cameras`, `view.project`)
    - `critic` (`critic.play`, `critic.check_ui`)
    - `ui` (`ui.read`, `ui.write`, `ui.check`, `ui.compile_tsx`)
@@ -23,7 +23,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - `persistence` (`save.list`, `save.read`, `save.write`, `settings.read`, `settings.write`, `strings.audit`, `strings.set`)
    - `profile` (`profile.summary`, `profile.why`, `profile.diff`, `profile.trace`)
    - `export` (`export.targets`, `export.build`, `export.verify`)
-   - Domain helpers: `replay`, `audio`, `procgen`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `import` (`assets.import_probe`, `assets.import`)
+   - Domain helpers: `replay`, `audio`, `procgen`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `import` (`assets.import_probe`, `assets.import`), `multiplayer` (`net.simulate`, `net.loopback_verify`, `splitscreen.preview`)
 4. **Author scene, scripts, UI, shaders, prefabs, and strings:**
    - Edit scenes via atomic RFC 6902 patches (`scene.patch`) or entity helpers (`entity.add`, `entity.set_component`, `entity.reparent`, `entity.delete`). Every mutation returns a revertible revision (`activity` / `revert`).
    - Author strict ES2020 TypeScript gameplay scripts with `script.write` / `script.check` (QuickJS sandbox; zero DOM/Node globals).
@@ -74,3 +74,13 @@ All non-builtin assets live under the project directory and are referenced via c
 ## Live Co-Editing with `zulvox-editor`
 
 When a human has `zulvox-editor` open on the same project, the Shared Workspace Service advertises its session endpoint via **`.zulvox/service.json`**. MCP edits flow through the authoritative workspace service with transaction locks, revision broadcasts, undo/redo history, and live presence (`tools.enable(["workspace"])` -> `workspace.presence`, `workspace.revision`) so agents and humans never silently overwrite each other.
+
+## Rollback Multiplayer & Local Split-Screen (`v1.9.0`)
+
+- **Schema:** Add optional `multiplayer` (`maxPlayers: 1..=4`, `maxRollbackFrames`, `inputDelayFrames`, `desyncCheckInterval`, `inputRedundancy`, optional `splitScreen`) on `zulvox.project.json` or `scene.meta`, and optional `playerIndex` (`0..=3`) on `camera`, `controller`, and `spawn` components. Scripts read player inputs via `ctx.input.player(index)` or `ctx.input.axis("move", index)`.
+- **Verification CLI:**
+  - `zulvox net sim <project> --players 2 --ticks 180 --latency 3 --jitter 1 --loss 10 --reorder 15 --json`
+  - `zulvox net loopback <project> --ticks 120 --seed 7 --json`
+  - `zulvox run <project> --offscreen --split-screen 4g --screenshot preview.png`
+  - `zulvox run <project> --window --net-host 127.0.0.1:7800 --players 2` / `--net-join 127.0.0.1:7800 --local-player 1`
+- **MCP:** Enable `tools.enable(["multiplayer"])` for `net.simulate`, `net.loopback_verify`, and `splitscreen.preview`.

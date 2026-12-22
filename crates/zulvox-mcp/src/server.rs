@@ -45,9 +45,9 @@ use zulvox_workspace::{
 
 use crate::tools::{
     TOOLSET_ANIM, TOOLSET_ASSET_GEN, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_IMPORT,
-    TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN, TOOLSET_PROFILE,
-    TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX,
-    TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
+    TOOLSET_MULTIPLAYER, TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN,
+    TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI,
+    TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1407,6 +1407,7 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_EXPORT
                                 | TOOLSET_ASSET_GEN
                                 | TOOLSET_IMPORT
+                                | TOOLSET_MULTIPLAYER
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -3239,6 +3240,211 @@ impl ZulvoxMcpServer {
                     }
                     Err(e) => Ok(Self::err_json("import_failed", e.to_string())),
                 }
+            }
+            "net.simulate" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let scene_rel = Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned);
+                let scene = match ws.read_scene(scene_rel.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_error", e.to_string())),
+                };
+                let manifest = ws.manifest().clone();
+                let root = ws.root().to_path_buf();
+                let cfg = zulvox_net::NetSimConfig {
+                    players: args
+                        .get("players")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2)
+                        .clamp(1, 4) as u8,
+                    ticks: args
+                        .get("ticks")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(180)
+                        .clamp(1, 1800),
+                    seed: args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42),
+                    latency_ticks: args
+                        .get("latencyTicks")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(3)
+                        .min(30),
+                    jitter_ticks: args
+                        .get("jitterTicks")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                        .min(15),
+                    packet_loss_pct: args
+                        .get("packetLossPct")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(10.0)
+                        .clamp(0.0, 50.0) as f32,
+                    reorder_pct: args
+                        .get("reorderPct")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(15.0)
+                        .clamp(0.0, 50.0) as f32,
+                    input_delay_frames: args
+                        .get("inputDelayFrames")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2)
+                        .min(16) as u32,
+                    max_rollback_frames: args
+                        .get("maxRollbackFrames")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(12)
+                        .clamp(1, 60) as u32,
+                    desync_check_interval: args
+                        .get("desyncCheckInterval")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(30)
+                        .min(600),
+                    input_redundancy: 8,
+                    inject_desync_tick: args.get("injectDesyncTick").and_then(|v| v.as_u64()),
+                };
+                let res = zulvox_net::run_net_simulation(&scene, Some(&manifest), &cfg, &|w| {
+                    let eng = zulvox_script::QuickJsScriptEngine::new(
+                        Some(root.clone()),
+                        zulvox_script::ScriptConfig::default(),
+                    )?;
+                    w.attach_script_engine(Box::new(eng))?;
+                    Ok(())
+                });
+                match res {
+                    Ok(rep) => Ok(Self::ok_json(
+                        serde_json::to_value(rep).expect("net sim report serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("net_sim_failed", e.to_string())),
+                }
+            }
+            "net.loopback_verify" => {
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let scene_rel = Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned);
+                let scene = match ws.read_scene(scene_rel.as_deref()) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_error", e.to_string())),
+                };
+                let manifest = ws.manifest().clone();
+                let root = ws.root().to_path_buf();
+                let ticks = args
+                    .get("ticks")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(90)
+                    .clamp(1, 1200);
+                let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(7);
+                let res = zulvox_net::run_udp_loopback_verification(
+                    &scene,
+                    Some(&manifest),
+                    ticks,
+                    seed,
+                    &|w| {
+                        let eng = zulvox_script::QuickJsScriptEngine::new(
+                            Some(root.clone()),
+                            zulvox_script::ScriptConfig::default(),
+                        )?;
+                        w.attach_script_engine(Box::new(eng))?;
+                        Ok(())
+                    },
+                );
+                match res {
+                    Ok(rep) => Ok(Self::ok_json(
+                        serde_json::to_value(rep).expect("net loopback report serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("net_loopback_failed", e.to_string())),
+                }
+            }
+            "splitscreen.preview" => {
+                let save_path = match Self::arg_str(&args, "savePath") {
+                    Ok(v) => PathBuf::from(v),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let layout = Self::arg_opt_str(&args, "layout").unwrap_or("2h");
+                let width = args
+                    .get("width")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(640)
+                    .clamp(64, 4096) as u32;
+                let height = args
+                    .get("height")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(360)
+                    .clamp(64, 4096) as u32;
+                let st = self.state.lock().await;
+                let Some(ref ws) = st.workspace else {
+                    return Ok(Self::err_json(
+                        "no_project",
+                        "Call project.open or project.create first.",
+                    ));
+                };
+                let target_path = if let Some(scene_rel) = Self::arg_opt_str(&args, "scene") {
+                    ws.root().join(scene_rel)
+                } else {
+                    ws.root().to_path_buf()
+                };
+                let runtime_bin = match ManagedWorker::resolve_zulvox_bin() {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Self::err_json("splitscreen_failed", e)),
+                };
+                let root = ws.root().to_path_buf();
+                drop(st);
+
+                let mut cmd = tokio::process::Command::new(&runtime_bin);
+                cmd.arg("run")
+                    .arg(&target_path)
+                    .arg("--project-root")
+                    .arg(&root)
+                    .arg("--offscreen")
+                    .arg("--frames")
+                    .arg("1")
+                    .arg("--width")
+                    .arg(width.to_string())
+                    .arg("--height")
+                    .arg(height.to_string())
+                    .arg("--split-screen")
+                    .arg(layout)
+                    .arg("--screenshot")
+                    .arg(&save_path);
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
+                let out = match cmd.output().await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return Ok(Self::err_json(
+                            "splitscreen_failed",
+                            format!("failed to invoke zulvox runtime: {e}"),
+                        ));
+                    }
+                };
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Ok(Self::err_json(
+                        "splitscreen_failed",
+                        format!("offscreen split-screen render failed: {stderr}"),
+                    ));
+                }
+                let players = match layout {
+                    "4" | "4g" => 4,
+                    "3" => 3,
+                    _ => 2,
+                };
+                Ok(Self::ok_json(json!({
+                    "ok": true,
+                    "path": save_path.display().to_string(),
+                    "layout": layout,
+                    "players": players,
+                    "width": width,
+                    "height": height,
+                })))
             }
             _ => Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),

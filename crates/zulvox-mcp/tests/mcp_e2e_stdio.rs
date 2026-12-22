@@ -1678,3 +1678,96 @@ fn mcp_stdio_e2e_v18_import_toolset() {
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+#[test]
+fn mcp_stdio_e2e_v19_multiplayer_toolset() {
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-v19", "version": "1.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    // Default lean tool count stays 32.
+    let list_default = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        list_default["result"]["tools"].as_array().unwrap().len(),
+        32
+    );
+
+    // Enable multiplayer alone -> 35 tools.
+    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["multiplayer"] }));
+    assert_eq!(en["ok"], true, "enable multiplayer failed: {en}");
+    let list_mp = mcp.call("tools/list", json!({}));
+    assert_eq!(list_mp["result"]["tools"].as_array().unwrap().len(), 35);
+
+    // Enable all 20 toolsets -> 89 tools.
+    let en_all = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export", "asset_gen", "import",
+                "multiplayer"
+            ]
+        }),
+    );
+    assert_eq!(en_all["ok"], true, "enable all failed: {en_all}");
+    let list_all = mcp.call("tools/list", json!({}));
+    assert_eq!(
+        list_all["result"]["tools"].as_array().unwrap().len(),
+        89,
+        "expected 89 total tools across 20 toolsets"
+    );
+
+    let kd3d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("key-door-3d");
+    mcp.call_tool("project.open", json!({ "dir": kd3d }));
+
+    let sim = mcp.call_tool(
+        "net.simulate",
+        json!({
+            "players": 2,
+            "ticks": 90,
+            "latencyTicks": 3,
+            "jitterTicks": 1,
+            "packetLossPct": 10.0,
+            "reorderPct": 10.0
+        }),
+    );
+    assert_eq!(sim["ok"], true, "net.simulate failed: {sim}");
+    assert_eq!(sim["allPeersMatchReference"], true);
+
+    let lb = mcp.call_tool("net.loopback_verify", json!({ "ticks": 60, "seed": 7 }));
+    assert_eq!(lb["ok"], true, "net.loopback_verify failed: {lb}");
+    assert_eq!(lb["allPeersMatchReference"], true);
+
+    let tmp_png = std::env::temp_dir().join(format!(
+        "zulvox-mcp-v19-split-{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let prev = mcp.call_tool(
+        "splitscreen.preview",
+        json!({
+            "savePath": tmp_png.display().to_string(),
+            "layout": "2h",
+            "width": 320,
+            "height": 180
+        }),
+    );
+    assert_eq!(prev["ok"], true, "splitscreen.preview failed: {prev}");
+    let png = std::fs::read(&tmp_png).expect("splitscreen png written");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let _ = std::fs::remove_file(&tmp_png);
+    mcp.close();
+}

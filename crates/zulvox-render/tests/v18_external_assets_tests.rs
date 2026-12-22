@@ -258,6 +258,7 @@ fn khr_materials_emissive_strength_loads_and_drives_hdr_bloom() {
         alpha: Some(0.0),
         save_path: None,
         include_base64: None,
+        split_screen: None,
     };
 
     let w_plain = build_emissive_world("cube_plain", "plain.glb");

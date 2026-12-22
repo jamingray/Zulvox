@@ -15,15 +15,17 @@ use zulvox_audio::{
 use zulvox_contract::{
     AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
     LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
-    SaveSlotDocument, SceneSpace, ShadowQuality, UpscalerMode, UpscalerQuality,
-    build_contract_freeze_snapshot, default_input_map_2d, default_input_map_3d, generate_template,
-    list_shader_templates, parse_manifest_json, parse_scene_json, render_for_ai_markdown,
+    SaveSlotDocument, SceneSpace, ShadowQuality, SplitScreenConfig, SplitScreenLayout,
+    UpscalerMode, UpscalerQuality, build_contract_freeze_snapshot, default_input_map_2d,
+    default_input_map_3d, generate_template, list_shader_templates, parse_manifest_json,
+    parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
 use zulvox_export::{
     ExportConfig, ExportProfile, ExportTarget, default_benchmark_cases, export_project,
     run_export_matrix, verify_export_target,
 };
+use zulvox_net::{NetSimConfig, run_net_simulation, run_udp_loopback_verification};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
@@ -35,9 +37,9 @@ use zulvox_query::{
     QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
 };
 use zulvox_render::{
-    GraphicsOverlayState, SharedWgpuRenderer, WgpuRenderer, WindowRunOptions,
-    build_settings_overlay_doc, graphics_settings_from_scene, load_project_settings,
-    run_play_window,
+    GraphicsOverlayState, NetWindowConfig, NetWindowMode, SharedWgpuRenderer, WgpuRenderer,
+    WindowRunOptions, build_settings_overlay_doc, graphics_settings_from_scene,
+    load_project_settings, run_play_window,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
@@ -180,6 +182,59 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Deterministic rollback networking verification (`sim` fault injection or live UDP `loopback`).
+    Net {
+        #[command(subcommand)]
+        action: NetCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetCommands {
+    /// Run a headless multi-peer rollback simulation under latency, jitter, packet loss, and reorder.
+    Sim(Box<NetSimArgs>),
+    /// Run a 2-peer real OS loopback UDP handshake and rollback convergence verification.
+    Loopback(Box<NetLoopbackArgs>),
+}
+
+#[derive(clap::Args)]
+struct NetSimArgs {
+    path: PathBuf,
+    #[arg(long, default_value_t = 2)]
+    players: u8,
+    #[arg(long, default_value_t = 180)]
+    ticks: u64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 3)]
+    latency: u64,
+    #[arg(long, default_value_t = 1)]
+    jitter: u64,
+    #[arg(long, default_value_t = 10.0)]
+    loss: f32,
+    #[arg(long, default_value_t = 15.0)]
+    reorder: f32,
+    #[arg(long, default_value_t = 2)]
+    input_delay: u32,
+    #[arg(long, default_value_t = 12)]
+    max_rollback: u32,
+    #[arg(long, default_value_t = 30)]
+    desync_interval: u64,
+    #[arg(long)]
+    inject_desync_tick: Option<u64>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct NetLoopbackArgs {
+    path: PathBuf,
+    #[arg(long, default_value_t = 120)]
+    ticks: u64,
+    #[arg(long, default_value_t = 7)]
+    seed: u64,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -697,6 +752,30 @@ struct RunArgs {
     /// Number of progressive path-tracing frames to accumulate for offscreen screenshots (1..=64).
     #[arg(long, default_value_t = 1)]
     pt_frames: u32,
+    /// Optional local split-screen override (`off`, `2h`, `2v`, `3`, `4`, `4g`).
+    #[arg(long)]
+    split_screen: Option<String>,
+    /// Host a live UDP rollback multiplayer session bound to `addr:port` (e.g. `127.0.0.1:7800`).
+    #[arg(long)]
+    net_host: Option<String>,
+    /// Join a live UDP rollback multiplayer host at `addr:port`.
+    #[arg(long)]
+    net_join: Option<String>,
+    /// Local bind address when using `--net-join` (defaults to `0.0.0.0:0`).
+    #[arg(long, default_value = "0.0.0.0:0")]
+    net_bind: String,
+    /// Number of players for `--net-host` / `--net-join` (1..=4).
+    #[arg(long, default_value_t = 2)]
+    players: u8,
+    /// Local player index when using `--net-join` (0..=3).
+    #[arg(long, default_value_t = 1)]
+    local_player: u8,
+    /// Input delay frames for live rollback networking (0..=16).
+    #[arg(long, default_value_t = 2)]
+    input_delay: u32,
+    /// Maximum rollback window depth in frames (1..=60).
+    #[arg(long, default_value_t = 12)]
+    max_rollback: u32,
 }
 
 #[derive(Subcommand)]
@@ -964,6 +1043,14 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 upscaler_quality,
                 settings_overlay,
                 pt_frames,
+                split_screen,
+                net_host,
+                net_join,
+                net_bind,
+                players,
+                local_player,
+                input_delay,
+                max_rollback,
             } = *args;
             cmd_run(
                 &path,
@@ -992,6 +1079,14 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 upscaler_quality.as_deref(),
                 settings_overlay,
                 pt_frames,
+                split_screen.as_deref(),
+                net_host.as_deref(),
+                net_join.as_deref(),
+                &net_bind,
+                players,
+                local_player,
+                input_delay,
+                max_rollback,
             )
             .await
         }
@@ -1080,7 +1175,135 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             }
         },
         Commands::GraphicsInfo { json } => cmd_graphics_info(json).map(DispatchOutcome::Exit),
+        Commands::Net { action } => match action {
+            NetCommands::Sim(args) => cmd_net_sim(*args).map(DispatchOutcome::Exit),
+            NetCommands::Loopback(args) => cmd_net_loopback(*args).map(DispatchOutcome::Exit),
+        },
     }
+}
+
+fn parse_split_screen_spec(raw: &str) -> Result<SplitScreenConfig, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "1" | "none" => Ok(SplitScreenConfig {
+            enabled: false,
+            players: 1,
+            ..SplitScreenConfig::default()
+        }),
+        "2h" | "2" | "horizontal" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 2,
+            layout: SplitScreenLayout::Horizontal,
+            ..SplitScreenConfig::default()
+        }),
+        "2v" | "vertical" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 2,
+            layout: SplitScreenLayout::Vertical,
+            ..SplitScreenConfig::default()
+        }),
+        "3" | "3g" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 3,
+            layout: SplitScreenLayout::Grid,
+            ..SplitScreenConfig::default()
+        }),
+        "4" | "4g" | "grid" | "quad" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 4,
+            layout: SplitScreenLayout::Grid,
+            ..SplitScreenConfig::default()
+        }),
+        other => Err(format!(
+            "unknown --split-screen '{other}'; expected one of: off, 2h, 2v, 3, 4, 4g"
+        )),
+    }
+}
+
+fn cmd_net_sim(args: NetSimArgs) -> Result<ExitCode, String> {
+    let (resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let cfg = NetSimConfig {
+        players: args.players.clamp(1, 4),
+        ticks: args.ticks,
+        seed: args.seed,
+        latency_ticks: args.latency,
+        jitter_ticks: args.jitter,
+        packet_loss_pct: args.loss,
+        reorder_pct: args.reorder,
+        input_delay_frames: args.input_delay,
+        max_rollback_frames: args.max_rollback.max(1),
+        desync_check_interval: args.desync_interval,
+        input_redundancy: 8,
+        inject_desync_tick: args.inject_desync_tick,
+    };
+    let root_for_scripts = resolved_root.clone();
+    let report = run_net_simulation(&scene, manifest.as_ref(), &cfg, &|w| {
+        if let Some(ref root) = root_for_scripts {
+            let eng = QuickJsScriptEngine::new(Some(root.clone()), ScriptConfig::default())?;
+            w.attach_script_engine(Box::new(eng))?;
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("net sim report serializes")
+        );
+    } else {
+        println!(
+            "net sim ({}p, {} ticks): ok={}, rollbacks={}, match_ref={}, dropped={}, reordered={}",
+            report.players,
+            report.ticks,
+            report.ok,
+            report.total_rollbacks,
+            report.all_peers_match_reference,
+            report.packets_dropped,
+            report.packets_reordered
+        );
+    }
+    Ok(if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn cmd_net_loopback(args: NetLoopbackArgs) -> Result<ExitCode, String> {
+    let (resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let root_for_scripts = resolved_root.clone();
+    let report =
+        run_udp_loopback_verification(&scene, manifest.as_ref(), args.ticks, args.seed, &|w| {
+            if let Some(ref root) = root_for_scripts {
+                let eng = QuickJsScriptEngine::new(Some(root.clone()), ScriptConfig::default())?;
+                w.attach_script_engine(Box::new(eng))?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("net loopback report serializes")
+        );
+    } else {
+        println!(
+            "net loopback (2p, {} ticks): ok={}, rollbacks={}, match_ref={}",
+            report.ticks, report.ok, report.total_rollbacks, report.all_peers_match_reference
+        );
+    }
+    Ok(if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_project_init(dir: &Path, template: &str, name: Option<&str>) -> Result<ExitCode, String> {
@@ -1301,11 +1524,13 @@ fn write_screenshot(
     width: u32,
     height: u32,
     pt_frames: u32,
+    split_screen: Option<&SplitScreenConfig>,
     out_path: &Path,
 ) -> Result<(), String> {
     let req = RenderFrameRequest {
         width: Some(width.max(64)),
         height: Some(height.max(64)),
+        split_screen: split_screen.cloned(),
         ..Default::default()
     };
     let clamped_pt_frames = pt_frames.clamp(1, 64);
@@ -1351,8 +1576,42 @@ async fn cmd_run(
     upscaler_quality_arg: Option<&str>,
     settings_overlay: bool,
     pt_frames: u32,
+    split_screen_arg: Option<&str>,
+    net_host_arg: Option<&str>,
+    net_join_arg: Option<&str>,
+    net_bind_arg: &str,
+    players: u8,
+    local_player: u8,
+    input_delay: u32,
+    max_rollback: u32,
 ) -> Result<DispatchOutcome, String> {
     let present_mode_override = present_mode_arg.map(parse_present_mode).transpose()?;
+    let split_screen_override = split_screen_arg.map(parse_split_screen_spec).transpose()?;
+    let net_window_cfg = if let Some(host_addr) = net_host_arg {
+        Some(NetWindowConfig {
+            mode: NetWindowMode::Host {
+                bind_addr: host_addr.to_string(),
+                players: players.clamp(1, 4),
+            },
+            input_delay_frames: input_delay,
+            max_rollback_frames: max_rollback.max(1),
+            desync_check_interval: 30,
+            input_redundancy: 6,
+        })
+    } else {
+        net_join_arg.map(|join_addr| NetWindowConfig {
+            mode: NetWindowMode::Join {
+                bind_addr: net_bind_arg.to_string(),
+                peer_addr: join_addr.to_string(),
+                local_player: local_player.min(3),
+                players: players.clamp(1, 4),
+            },
+            input_delay_frames: input_delay,
+            max_rollback_frames: max_rollback.max(1),
+            desync_check_interval: 30,
+            input_redundancy: 6,
+        })
+    };
     let graphics_preset = graphics_preset_arg.map(parse_graphics_preset).transpose()?;
     let ray_tracing_override = ray_tracing_arg.map(parse_ray_tracing_mode).transpose()?;
     let upscaler_override = upscaler_arg.map(parse_upscaler_mode).transpose()?;
@@ -1448,7 +1707,15 @@ async fn cmd_run(
         if let Some(spath) = screenshot
             && let Some(ref r) = offscreen_renderer
         {
-            write_screenshot(r, &world, width, height, pt_frames, spath)?;
+            write_screenshot(
+                r,
+                &world,
+                width,
+                height,
+                pt_frames,
+                split_screen_override.as_ref(),
+                spath,
+            )?;
         }
         println!(
             "zulvox-self-test {}",
@@ -1525,6 +1792,8 @@ async fn cmd_run(
                     .as_ref()
                     .and_then(|m| m.window.builtin_graphics_overlay)
                     .unwrap_or_default(),
+                split_screen: split_screen_override.clone(),
+                net: net_window_cfg,
             },
             save_replay: save_replay.map(ToOwned::to_owned),
             scene_name,
@@ -1593,7 +1862,15 @@ async fn cmd_run(
     if let Some(spath) = screenshot
         && let Some(ref r) = offscreen_renderer
     {
-        write_screenshot(r, &world, width, height, pt_frames, spath)?;
+        write_screenshot(
+            r,
+            &world,
+            width,
+            height,
+            pt_frames,
+            split_screen_override.as_ref(),
+            spath,
+        )?;
     }
     let summary = serde_json::json!({
         "summary": world.summary(),

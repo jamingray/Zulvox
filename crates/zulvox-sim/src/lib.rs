@@ -20,8 +20,8 @@ pub use script_api::{
     ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
 };
 pub use world::{
-    AudioCue, EntityState, GraphicsCommand, InputCommand, InputState, SimClock, SimError, SimEvent,
-    World, WorldSnapshot, WorldSummary,
+    AudioCue, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus, SimClock,
+    SimError, SimEvent, World, WorldSnapshot, WorldSummary,
 };
 pub use zulvox_profiler::{
     DEFAULT_BUDGET_MS, DEFAULT_REGRESSION_THRESHOLD_PCT, DEFAULT_RING_CAPACITY, FlightRecorder,

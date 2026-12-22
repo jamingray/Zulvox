@@ -2,7 +2,7 @@ use glam::{Mat4, Quat, Vec3};
 use zulvox_contract::TransformDoc;
 use zulvox_query::{
     CameraBasisInfo, CameraOverride, project_world_point, resolve_camera_basis,
-    world_ray_from_pixel,
+    resolve_camera_basis_for_player, world_ray_from_pixel,
 };
 use zulvox_sim::World;
 
@@ -60,7 +60,23 @@ pub fn resolve_camera(
     alpha: f32,
     override_cam: Option<&CameraOverride>,
 ) -> ResolvedCamera {
-    let mut basis = resolve_camera_basis(world, alpha, override_cam);
+    let basis = resolve_camera_basis(world, alpha, override_cam);
+    build_resolved_camera(basis, width, height)
+}
+
+/// Builds the WebGPU `[0, 1]` right-handed camera for a specific split-screen `player_index`.
+pub fn resolve_camera_for_player(
+    world: &World,
+    width: u32,
+    height: u32,
+    alpha: f32,
+    player_index: u8,
+) -> ResolvedCamera {
+    let basis = resolve_camera_basis_for_player(world, alpha, player_index);
+    build_resolved_camera(basis, width, height)
+}
+
+fn build_resolved_camera(mut basis: CameraBasisInfo, width: u32, height: u32) -> ResolvedCamera {
     let snap_step = if basis.projection == "orthographic" && basis.pixel_snap {
         let step = (basis.ortho_size / (height.max(1) as f32)).max(1e-6);
         basis.eye[0] = (basis.eye[0] / step).round() * step;

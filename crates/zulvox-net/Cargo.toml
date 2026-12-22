@@ -1,0 +1,14 @@
+[package]
+name = "zulvox-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-GPU deterministic rollback networking and simulated net-test harness for Zulvox."
+
+[dependencies]
+zulvox-contract.workspace = true
+zulvox-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand_chacha.workspace = true

@@ -1,0 +1,476 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Split-Screen Arena 3D",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [-30.0, -10.0, -30.0],
+      "max": [30.0, 20.0, 30.0]
+    },
+    "gravity": [0.0, -9.81, 0.0],
+    "environment": {
+      "skyColor": "#162238",
+      "ambientColor": "#b8cce8",
+      "ambientIntensity": 0.42,
+      "shadows": {
+        "enabled": true,
+        "resolution": 2048,
+        "orthoExtent": 26.0,
+        "bias": 0.0018,
+        "normalBias": 0.035,
+        "softness": 1.25,
+        "strength": 0.85,
+        "cascades": 3,
+        "cascadeLambda": 0.65,
+        "maxDistance": 60.0
+      },
+      "ibl": {
+        "enabled": true,
+        "preset": "studio",
+        "intensity": 0.9,
+        "skybox": true,
+        "rotationDeg": 20.0,
+        "resolution": 128
+      },
+      "postFx": {
+        "enabled": true,
+        "exposure": 1.08,
+        "bloom": {
+          "enabled": true,
+          "threshold": 1.15,
+          "knee": 0.5,
+          "intensity": 0.28,
+          "radius": 1.4
+        },
+        "vignette": 0.14,
+        "saturation": 1.06,
+        "contrast": 1.02
+      }
+    },
+    "strings": {
+      "goal.beacon": "Capture Center Beacon",
+      "hud.title": "SPLIT-SCREEN ARENA",
+      "hud.controls": "WASD+Spc | Arr+Ent | IJKL+U | Num8456+0"
+    },
+    "multiplayer": {
+      "maxPlayers": 4,
+      "maxRollbackFrames": 12,
+      "inputDelayFrames": 2,
+      "desyncCheckInterval": 30,
+      "inputRedundancy": 8,
+      "splitScreen": {
+        "enabled": true,
+        "players": 2,
+        "layout": "horizontal",
+        "dividerWidthPx": 4,
+        "dividerColor": "#0f172a",
+        "showPlayerBadges": true
+      }
+    }
+  },
+  "assets": {},
+  "entities": [
+    {
+      "id": "sun",
+      "name": "Key Sun Light",
+      "transform": {
+        "position": [8.0, 14.0, 10.0],
+        "rotation": [-0.34, 0.24, 0.09, 0.905],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "light": {
+          "kind": "directional",
+          "color": "#fff5e4",
+          "intensity": 2.6,
+          "castShadow": true
+        }
+      }
+    },
+    {
+      "id": "beacon_light",
+      "name": "Beacon Point Light",
+      "transform": { "position": [0.0, 2.8, 0.0] },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#7dd3fc",
+          "intensity": 4.2,
+          "range": 14.0
+        }
+      }
+    },
+    {
+      "id": "arena_controller",
+      "name": "Arena Relay Controller",
+      "transform": { "position": [0.0, 0.0, 0.0] },
+      "components": {
+        "script": {
+          "module": "scripts/arena_relay.ts",
+          "props": {}
+        }
+      }
+    },
+    {
+      "id": "floor",
+      "name": "Arena Floor",
+      "tags": ["ground"],
+      "transform": {
+        "position": [0.0, -0.5, 0.0],
+        "scale": [26.0, 1.0, 26.0]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#263144",
+          "metallic": 0.12,
+          "roughness": 0.62,
+          "castShadow": false,
+          "receiveShadow": true
+        },
+        "rigidbody": { "kind": "static", "friction": 0.8, "restitution": 0.0 },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0], "friction": 0.8, "restitution": 0.0 }
+      }
+    },
+    {
+      "id": "wall_north",
+      "name": "North Wall",
+      "tags": ["wall"],
+      "transform": { "position": [0.0, 1.0, -13.0], "scale": [27.0, 2.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#3a4962", "metallic": 0.08, "roughness": 0.72 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "wall_south",
+      "name": "South Wall",
+      "tags": ["wall"],
+      "transform": { "position": [0.0, 1.0, 13.0], "scale": [27.0, 2.0, 1.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#3a4962", "metallic": 0.08, "roughness": 0.72 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "wall_west",
+      "name": "West Wall",
+      "tags": ["wall"],
+      "transform": { "position": [-13.0, 1.0, 0.0], "scale": [1.0, 2.0, 25.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#3a4962", "metallic": 0.08, "roughness": 0.72 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "wall_east",
+      "name": "East Wall",
+      "tags": ["wall"],
+      "transform": { "position": [13.0, 1.0, 0.0], "scale": [1.0, 2.0, 25.0] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#3a4962", "metallic": 0.08, "roughness": 0.72 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+      }
+    },
+    {
+      "id": "pillar_nw",
+      "name": "Pillar NW",
+      "transform": { "position": [-6.5, 2.0, -6.5], "scale": [1.4, 4.0, 1.4] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#4f627f", "metallic": 0.25, "roughness": 0.48 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "cylinder", "radius": 0.5, "height": 1.0 }
+      }
+    },
+    {
+      "id": "pillar_ne",
+      "name": "Pillar NE",
+      "transform": { "position": [6.5, 2.0, -6.5], "scale": [1.4, 4.0, 1.4] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#4f627f", "metallic": 0.25, "roughness": 0.48 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "cylinder", "radius": 0.5, "height": 1.0 }
+      }
+    },
+    {
+      "id": "pillar_sw",
+      "name": "Pillar SW",
+      "transform": { "position": [-6.5, 2.0, 6.5], "scale": [1.4, 4.0, 1.4] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#4f627f", "metallic": 0.25, "roughness": 0.48 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "cylinder", "radius": 0.5, "height": 1.0 }
+      }
+    },
+    {
+      "id": "pillar_se",
+      "name": "Pillar SE",
+      "transform": { "position": [6.5, 2.0, 6.5], "scale": [1.4, 4.0, 1.4] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#4f627f", "metallic": 0.25, "roughness": 0.48 },
+        "rigidbody": { "kind": "static" },
+        "collider": { "shape": "cylinder", "radius": 0.5, "height": 1.0 }
+      }
+    },
+    {
+      "id": "pad_p1",
+      "name": "P1 Spawn Pad",
+      "transform": { "position": [-3.6, 0.04, 4.2], "scale": [2.6, 0.08, 2.6] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#1e3a5f", "emissive": "#38bdf8", "emissiveStrength": 0.65, "metallic": 0.3, "roughness": 0.35, "castShadow": false }
+      }
+    },
+    {
+      "id": "pad_p2",
+      "name": "P2 Spawn Pad",
+      "transform": { "position": [3.6, 0.04, 4.2], "scale": [2.6, 0.08, 2.6] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#581c2b", "emissive": "#fb7185", "emissiveStrength": 0.65, "metallic": 0.3, "roughness": 0.35, "castShadow": false }
+      }
+    },
+    {
+      "id": "pad_p3",
+      "name": "P3 Spawn Pad",
+      "transform": { "position": [-5.8, 0.04, -0.5], "scale": [2.6, 0.08, 2.6] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#0d4a3a", "emissive": "#34d399", "emissiveStrength": 0.65, "metallic": 0.3, "roughness": 0.35, "castShadow": false }
+      }
+    },
+    {
+      "id": "pad_p4",
+      "name": "P4 Spawn Pad",
+      "transform": { "position": [5.8, 0.04, -0.5], "scale": [2.6, 0.08, 2.6] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#523d0d", "emissive": "#fbbf24", "emissiveStrength": 0.65, "metallic": 0.3, "roughness": 0.35, "castShadow": false }
+      }
+    },
+    {
+      "id": "beacon_pedestal",
+      "name": "Beacon Pedestal",
+      "transform": { "position": [0.0, 0.2, 0.0], "scale": [2.4, 0.4, 2.4] },
+      "components": {
+        "mesh": { "asset": "builtin:cylinder", "color": "#64748b", "metallic": 0.5, "roughness": 0.32 }
+      }
+    },
+    {
+      "id": "goal_beacon",
+      "name": "Center Goal Beacon",
+      "tags": ["goal"],
+      "transform": { "position": [0.0, 1.35, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "components": {
+        "mesh": { "asset": "builtin:sphere", "color": "#38bdf8", "emissive": "#7dd3fc", "emissiveStrength": 2.2, "metallic": 0.2, "roughness": 0.18, "castShadow": false },
+        "collider": { "shape": "sphere", "radius": 1.1, "isTrigger": true },
+        "trigger": { "event": "goal-reached", "once": true },
+        "goal": { "id": "arena_goal", "labelKey": "goal.beacon", "order": 1 }
+      }
+    },
+    {
+      "id": "crate_left",
+      "name": "Energy Crate Left",
+      "tags": ["prop"],
+      "transform": { "position": [-2.0, 0.9, 0.5] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#94a3b8", "metallic": 0.65, "roughness": 0.28 },
+        "rigidbody": { "kind": "dynamic", "mass": 2.0, "friction": 0.6, "restitution": 0.15 },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0], "friction": 0.6, "restitution": 0.15 }
+      }
+    },
+    {
+      "id": "crate_right",
+      "name": "Energy Crate Right",
+      "tags": ["prop"],
+      "transform": { "position": [2.0, 0.9, -0.5] },
+      "components": {
+        "mesh": { "asset": "builtin:box", "color": "#cbd5e1", "metallic": 0.65, "roughness": 0.28 },
+        "rigidbody": { "kind": "dynamic", "mass": 2.0, "friction": 0.6, "restitution": 0.15 },
+        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0], "friction": 0.6, "restitution": 0.15 }
+      }
+    },
+    {
+      "id": "player_1",
+      "name": "Player 1 (Cyan)",
+      "tags": ["player"],
+      "transform": { "position": [-3.6, 0.95, 4.2] },
+      "components": {
+        "spawn": { "for": "player", "playerIndex": 0 },
+        "mesh": { "asset": "builtin:capsule", "color": "#38bdf8", "metallic": 0.25, "roughness": 0.24 },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.6, "friction": 0.0, "restitution": 0.0 },
+        "controller": { "kind": "character3d", "speed": 6.5, "jump": 7.5, "stepHeight": 0.35, "slopeLimitDeg": 45.0, "playerIndex": 0 }
+      }
+    },
+    {
+      "id": "player_2",
+      "name": "Player 2 (Coral)",
+      "tags": ["player"],
+      "transform": { "position": [3.6, 0.95, 4.2] },
+      "components": {
+        "spawn": { "for": "player", "playerIndex": 1 },
+        "mesh": { "asset": "builtin:capsule", "color": "#fb7185", "metallic": 0.25, "roughness": 0.24 },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.6, "friction": 0.0, "restitution": 0.0 },
+        "controller": { "kind": "character3d", "speed": 6.5, "jump": 7.5, "stepHeight": 0.35, "slopeLimitDeg": 45.0, "playerIndex": 1 }
+      }
+    },
+    {
+      "id": "player_3",
+      "name": "Player 3 (Emerald)",
+      "tags": ["player"],
+      "transform": { "position": [-5.8, 0.95, -0.5] },
+      "components": {
+        "spawn": { "for": "player", "playerIndex": 2 },
+        "mesh": { "asset": "builtin:capsule", "color": "#34d399", "metallic": 0.25, "roughness": 0.24 },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.6, "friction": 0.0, "restitution": 0.0 },
+        "controller": { "kind": "character3d", "speed": 6.5, "jump": 7.5, "stepHeight": 0.35, "slopeLimitDeg": 45.0, "playerIndex": 2 }
+      }
+    },
+    {
+      "id": "player_4",
+      "name": "Player 4 (Gold)",
+      "tags": ["player"],
+      "transform": { "position": [5.8, 0.95, -0.5] },
+      "components": {
+        "spawn": { "for": "player", "playerIndex": 3 },
+        "mesh": { "asset": "builtin:capsule", "color": "#fbbf24", "metallic": 0.25, "roughness": 0.24 },
+        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.6, "friction": 0.0, "restitution": 0.0 },
+        "controller": { "kind": "character3d", "speed": 6.5, "jump": 7.5, "stepHeight": 0.35, "slopeLimitDeg": 45.0, "playerIndex": 3 }
+      }
+    },
+    {
+      "id": "cam_p1",
+      "name": "Camera P1",
+      "transform": { "position": [-3.6, 5.2, 11.2] },
+      "components": {
+        "camera": {
+          "kind": "follow",
+          "projection": "perspective",
+          "fov": 56.0,
+          "primary": true,
+          "target": "player_1",
+          "distance": 8.0,
+          "near": 0.1,
+          "far": 200.0,
+          "playerIndex": 0
+        }
+      }
+    },
+    {
+      "id": "cam_p2",
+      "name": "Camera P2",
+      "transform": { "position": [3.6, 5.2, 11.2] },
+      "components": {
+        "camera": {
+          "kind": "follow",
+          "projection": "perspective",
+          "fov": 56.0,
+          "primary": false,
+          "target": "player_2",
+          "distance": 8.0,
+          "near": 0.1,
+          "far": 200.0,
+          "playerIndex": 1
+        }
+      }
+    },
+    {
+      "id": "cam_p3",
+      "name": "Camera P3",
+      "transform": { "position": [-3.6, 5.2, 2.8] },
+      "components": {
+        "camera": {
+          "kind": "follow",
+          "projection": "perspective",
+          "fov": 56.0,
+          "primary": false,
+          "target": "player_3",
+          "distance": 8.0,
+          "near": 0.1,
+          "far": 200.0,
+          "playerIndex": 2
+        }
+      }
+    },
+    {
+      "id": "cam_p4",
+      "name": "Camera P4",
+      "transform": { "position": [3.6, 5.2, 2.8] },
+      "components": {
+        "camera": {
+          "kind": "follow",
+          "projection": "perspective",
+          "fov": 56.0,
+          "primary": false,
+          "target": "player_4",
+          "distance": 8.0,
+          "near": 0.1,
+          "far": 200.0,
+          "playerIndex": 3
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "splitscreen_arena_hud",
+    "name": "Split-Screen Arena HUD",
+    "root": {
+      "id": "hud_root",
+      "kind": "container",
+      "style": {
+        "direction": "column",
+        "justifyContent": "space-between",
+        "alignItems": "center",
+        "padding": [12.0, 12.0, 12.0, 12.0]
+      },
+      "children": [
+        {
+          "id": "top_pill",
+          "kind": "panel",
+          "style": {
+            "position": "absolute",
+            "top": 12.0,
+            "left": 70.0,
+            "background": "#0b1220cc",
+            "borderColor": "#334155cc",
+            "borderWidth": 1.0,
+            "borderRadius": 6.0,
+            "padding": [5.0, 12.0, 5.0, 12.0]
+          },
+          "children": [
+            {
+              "id": "title_text",
+              "kind": "text",
+              "textKey": "hud.title",
+              "style": { "color": "#e2e8f0", "fontSize": 12.0 }
+            }
+          ]
+        },
+        {
+          "id": "bottom_pill",
+          "kind": "panel",
+          "style": {
+            "position": "absolute",
+            "bottom": 12.0,
+            "left": 12.0,
+            "background": "#0b1220cc",
+            "borderColor": "#334155aa",
+            "borderWidth": 1.0,
+            "borderRadius": 6.0,
+            "padding": [5.0, 12.0, 5.0, 12.0]
+          },
+          "children": [
+            {
+              "id": "controls_text",
+              "kind": "text",
+              "textKey": "hud.controls",
+              "style": { "color": "#cbd5e1", "fontSize": 11.0 }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

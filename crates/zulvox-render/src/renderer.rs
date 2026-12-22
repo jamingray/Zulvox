@@ -13,8 +13,9 @@ use wgpu::util::DeviceExt;
 use zulvox_contract::{
     AssetKind, BUILTIN_ASSETS, Component, DxrConfig, GraphicsCapabilities, GraphicsSettings,
     IblConfig, LightKind, LowLatencyMode, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig,
-    SceneSpace, ShadowConfig, ShadowQuality, UiDocument, UpscalerMode, UpscalerQuality,
-    VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
+    SceneSpace, ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument, UpscalerMode,
+    UpscalerQuality, VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl,
+    pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -24,6 +25,7 @@ use zulvox_sim::World;
 
 use crate::camera::{
     ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera,
+    resolve_camera_for_player,
 };
 use crate::clouds::VolumetricCloudsPass;
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
@@ -42,6 +44,9 @@ use crate::shadow::{
     SHADOW_LAYER_COUNT, SHADOW_LAYER_CSM_START, SHADOW_LAYER_POINT_START, SHADOW_LAYER_SPOT_START,
     ShadowDraw, ShadowPassSlice, ShadowResources, ShadowUniforms, compute_csm_cascades,
     compute_point_face_view_projs, compute_spot_view_proj,
+};
+use crate::splitscreen::{
+    SplitScreenBlitPass, ViewportRect, build_player_badges_doc, compute_split_viewports,
 };
 use crate::streamline::{
     D3D12_STATE_COMMON, D3D12_STATE_COPY_SOURCE, D3D12_STATE_NON_PIXEL_SRV,
@@ -354,11 +359,13 @@ pub struct WgpuRenderer {
     dxr: DxrPass,
     upscaler: TemporalUpscaler,
     streamline: StreamlineBridge,
+    splitscreen_blit: SplitScreenBlitPass,
     ui_pass: UiPass,
     pub last_virtual_geo_stats: VirtualGeoStats,
     pub hovered_ui: Option<String>,
     pub pressed_ui: Option<String>,
     pub graphics_override: Option<GraphicsSettings>,
+    pub splitscreen_override: Option<SplitScreenConfig>,
     pub overlay_doc: Option<UiDocument>,
     pub overlay_hovered: Option<String>,
     pub overlay_pressed: Option<String>,
@@ -644,6 +651,7 @@ impl WgpuRenderer {
             ..wgpu::SamplerDescriptor::default()
         });
 
+        let splitscreen_blit = SplitScreenBlitPass::new(&device);
         let ui_pass = UiPass::new(&device, &queue);
         let mut this = Self {
             device,
@@ -687,11 +695,13 @@ impl WgpuRenderer {
             dxr,
             upscaler,
             streamline,
+            splitscreen_blit,
             ui_pass,
             last_virtual_geo_stats: VirtualGeoStats::default(),
             hovered_ui: None,
             pressed_ui: None,
             graphics_override: None,
+            splitscreen_override: None,
             overlay_doc: None,
             overlay_hovered: None,
             overlay_pressed: None,
@@ -738,6 +748,136 @@ impl WgpuRenderer {
             .and_then(|e| e.dxr.as_ref())
             .filter(|d| d.enabled)
             .map(|d| d.mode);
+    }
+
+    pub fn set_splitscreen_override(&mut self, cfg: Option<SplitScreenConfig>) {
+        self.splitscreen_override = cfg;
+    }
+
+    fn effective_splitscreen(
+        &self,
+        world: &World,
+        req_override: Option<&SplitScreenConfig>,
+    ) -> Option<SplitScreenConfig> {
+        let cfg = req_override
+            .or(self.splitscreen_override.as_ref())
+            .or_else(|| {
+                world
+                    .scene
+                    .meta
+                    .multiplayer
+                    .as_ref()
+                    .and_then(|m| m.split_screen.as_ref())
+            })?;
+        (cfg.enabled && cfg.players >= 2).then(|| cfg.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_splitscreen_tiles(
+        &mut self,
+        world: &World,
+        dst_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+        cfg: &SplitScreenConfig,
+    ) -> Vec<ViewportRect> {
+        let viewports = compute_split_viewports(width, height, cfg);
+        let clear_rgba = parse_hex_color_linear(&cfg.divider_color);
+        let mut clear_enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("zulvox-split-clear-encoder"),
+            });
+        self.splitscreen_blit.clear_target(
+            &mut clear_enc,
+            dst_view,
+            [clear_rgba[0], clear_rgba[1], clear_rgba[2]],
+        );
+        self.queue.submit(std::iter::once(clear_enc.finish()));
+
+        // Temporarily disable temporal upscaler/SVGF reuse across split-screen tiles so
+        // independent player cameras never cross-contaminate motion or history buffers.
+        let saved_gfx = self.graphics_override.clone();
+        if let Some(ref mut g) = self.graphics_override {
+            g.upscaler = UpscalerMode::Off;
+            g.render_scale = 1.0;
+        }
+        let saved_prev_vp = self.prev_view_proj.take();
+
+        for vp in &viewports {
+            let (tile_color_view, tile_depth_view) = {
+                let tile = self.splitscreen_blit.get_or_create_tile(
+                    &self.device,
+                    vp.player_index,
+                    vp.width,
+                    vp.height,
+                    format,
+                );
+                (tile.color_view.clone(), tile.depth_view.clone())
+            };
+
+            let cam = resolve_camera_for_player(world, vp.width, vp.height, alpha, vp.player_index);
+            let unjittered_vp = cam.view_proj;
+            let setup = self.build_frame_setup(
+                world,
+                &cam,
+                unjittered_vp,
+                vp.width,
+                vp.height,
+                false,
+                false,
+                [0.0, 0.0],
+            );
+            self.queue
+                .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+            let color_format = if setup.postfx_active {
+                HDR_COLOR_FORMAT
+            } else {
+                format
+            };
+            self.ensure_color_pipelines(color_format);
+            let (items, _) = self.prepare_draws(world, alpha, &cam);
+            self.ensure_custom_pipelines(world, &items, color_format);
+            if !items.is_empty() {
+                self.ensure_draws_capacity(items.len());
+                let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+                self.queue
+                    .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+            }
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zulvox-split-tile-encoder"),
+                });
+            self.encode_shadow_for_items(&mut encoder, &setup, &items);
+            self.prepare_ibl_and_group3(world, &setup, color_format);
+            self.encode_frame_color_passes(
+                &mut encoder,
+                world,
+                &setup,
+                &items,
+                &tile_color_view,
+                &tile_depth_view,
+                format,
+                vp.width,
+                vp.height,
+                setup.view_proj,
+                false,
+                false,
+                false,
+            );
+            self.splitscreen_blit
+                .blit_tile(&self.device, &mut encoder, dst_view, format, *vp);
+            self.queue.submit(std::iter::once(encoder.finish()));
+        }
+
+        self.graphics_override = saved_gfx;
+        self.prev_view_proj = saved_prev_vp;
+        self.streamline.set_dlss_sr_active(false);
+        self.streamline.set_dlss_rr_active(false);
+        viewports
     }
 
     pub fn streamline_bridge(&self) -> &StreamlineBridge {
@@ -4171,6 +4311,70 @@ impl WgpuRenderer {
             .and_then(|e| e.dxr.as_ref())
             .filter(|c| c.enabled)
             .map(|c| c.mode);
+        if override_cam.is_none()
+            && let Some(split_cfg) = self.effective_splitscreen(world, None)
+        {
+            let vps = self.render_splitscreen_tiles(
+                world, color_view, format, width, height, alpha, &split_cfg,
+            );
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zulvox-split-ui-encoder"),
+                });
+            self.ui_pass.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                color_view,
+                format,
+                width,
+                height,
+                world,
+                self.hovered_ui.as_deref(),
+                self.pressed_ui.as_deref(),
+            );
+            if split_cfg.show_player_badges {
+                let badges = build_player_badges_doc(&vps, width, height);
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    color_view,
+                    format,
+                    width,
+                    height,
+                    &badges,
+                    &empty_map,
+                    &empty_map,
+                    None,
+                    None,
+                    2,
+                );
+            }
+            if let Some(ref overlay_doc) = self.overlay_doc {
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    color_view,
+                    format,
+                    width,
+                    height,
+                    overlay_doc,
+                    &empty_map,
+                    &empty_map,
+                    self.overlay_hovered.as_deref(),
+                    self.overlay_pressed.as_deref(),
+                    1,
+                );
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            return;
+        }
         let (render_w, render_h, upscaler_active, apply_jitter) =
             self.resolve_render_dims(width, height);
         let mut cam = resolve_camera(world, render_w, render_h, alpha, override_cam);
@@ -4332,6 +4536,91 @@ impl WgpuRenderer {
             .and_then(|e| e.dxr.as_ref())
             .filter(|c| c.enabled)
             .map(|c| c.mode);
+        if let Some(split_cfg) = self.effective_splitscreen(world, None) {
+            let vps = self.render_splitscreen_tiles(
+                world, final_view, format, width, height, alpha, &split_cfg,
+            );
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zulvox-sl-split-ui-encoder"),
+                });
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: final_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: hudless_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let mut final_drawn_ui = self.ui_pass.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                final_view,
+                format,
+                width,
+                height,
+                world,
+                self.hovered_ui.as_deref(),
+                self.pressed_ui.as_deref(),
+            );
+            if split_cfg.show_player_badges {
+                let badges = build_player_badges_doc(&vps, width, height);
+                let empty_map = BTreeMap::new();
+                final_drawn_ui |= self.ui_pass.encode_document_slot(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    final_view,
+                    format,
+                    width,
+                    height,
+                    &badges,
+                    &empty_map,
+                    &empty_map,
+                    None,
+                    None,
+                    2,
+                );
+            }
+            if let Some(ref overlay_doc) = self.overlay_doc {
+                let empty_map = BTreeMap::new();
+                final_drawn_ui |= self.ui_pass.encode_document_slot(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    final_view,
+                    format,
+                    width,
+                    height,
+                    overlay_doc,
+                    &empty_map,
+                    &empty_map,
+                    self.overlay_hovered.as_deref(),
+                    self.overlay_pressed.as_deref(),
+                    1,
+                );
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            return if final_drawn_ui {
+                D3D12_STATE_RENDER_TARGET
+            } else {
+                D3D12_STATE_COPY_SOURCE
+            };
+        }
         let (render_w, render_h, upscaler_active, apply_jitter) =
             self.resolve_render_dims(width, height);
         let mut cam = resolve_camera(world, render_w, render_h, alpha, None);
@@ -4642,8 +4931,12 @@ impl WgpuRenderer {
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut final_rgba = Vec::new();
-        for frame_i in 0..total_frames {
-            let is_last = frame_i + 1 == total_frames;
+        let split_opt = if req.camera.is_none() {
+            self.effective_splitscreen(world, req.split_screen.as_ref())
+        } else {
+            None
+        };
+        if let Some(split_cfg) = split_opt {
             self.last_scene_dxr_mode = world
                 .scene
                 .meta
@@ -4652,115 +4945,36 @@ impl WgpuRenderer {
                 .and_then(|e| e.dxr.as_ref())
                 .filter(|c| c.enabled)
                 .map(|c| c.mode);
-            let (render_w, render_h, upscaler_active, apply_jitter) =
-                self.resolve_render_dims(w, h);
-            let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
-            let unjittered_vp = cam.view_proj;
-            let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
-            let setup = self.build_frame_setup(
+            let vps = self.render_splitscreen_tiles(
                 world,
-                &cam,
-                unjittered_vp,
-                render_w,
-                render_h,
-                upscaler_active,
-                apply_jitter,
-                jitter_ndc,
-            );
-            self.queue
-                .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-
-            let color_format = if setup.postfx_active {
-                HDR_COLOR_FORMAT
-            } else {
-                OFFSCREEN_COLOR_FORMAT
-            };
-            self.ensure_color_pipelines(color_format);
-
-            let (items, _) = self.prepare_draws(world, alpha, &cam);
-            self.ensure_custom_pipelines(world, &items, color_format);
-            if !items.is_empty() {
-                self.ensure_draws_capacity(items.len());
-                let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-                self.queue
-                    .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-            }
-
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("zulvox-offscreen-encoder"),
-                });
-            let prev_view_proj = self.resolve_prev_view_proj(
-                world,
-                render_w,
-                render_h,
-                req.camera.as_ref(),
-                setup.view_proj,
-            );
-            let req_dlss = self
-                .graphics_override
-                .as_ref()
-                .is_some_and(|g| g.upscaler == UpscalerMode::Dlss);
-            let is_pt = self.dxr_supported
-                && setup
-                    .dxr_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
-            let want_rr = setup.postfx_active
-                && req_dlss
-                && is_pt
-                && self.streamline.status().dlss_rr_supported;
-            let want_sr = setup.postfx_active
-                && req_dlss
-                && !want_rr
-                && self.streamline.status().dlss_sr_supported;
-            let try_dlss = want_rr || want_sr;
-            let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
-
-            self.encode_shadow_for_items(&mut encoder, &setup, &items);
-            self.prepare_ibl_and_group3(world, &setup, color_format);
-            self.encode_frame_color_passes(
-                &mut encoder,
-                world,
-                &setup,
-                &items,
                 &color_view,
-                &depth_view,
                 OFFSCREEN_COLOR_FORMAT,
                 w,
                 h,
-                prev_view_proj,
-                try_dlss,
-                want_rr,
-                compute_mvec,
+                alpha,
+                &split_cfg,
             );
-            if try_dlss {
-                self.queue.submit(std::iter::once(encoder.finish()));
-                let dlss_ok =
-                    self.try_eval_native_dlss(&setup, prev_view_proj, w, h, want_rr, want_sr);
-                let mut post_enc =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("zulvox-offscreen-post-dlss"),
-                        });
-                self.encode_post_dlss_or_fallback(
-                    &mut post_enc,
-                    &setup,
-                    &color_view,
-                    OFFSCREEN_COLOR_FORMAT,
-                    w,
-                    h,
-                    prev_view_proj,
-                    dlss_ok,
-                );
-                encoder = post_enc;
-            } else {
-                self.streamline.set_dlss_sr_active(false);
-                self.streamline.set_dlss_rr_active(false);
-            }
-            if is_last {
-                self.ui_pass.encode(
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("zulvox-offscreen-split-ui"),
+                });
+            self.ui_pass.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &color_view,
+                OFFSCREEN_COLOR_FORMAT,
+                w,
+                h,
+                world,
+                self.hovered_ui.as_deref(),
+                self.pressed_ui.as_deref(),
+            );
+            if split_cfg.show_player_badges {
+                let badges = build_player_badges_doc(&vps, w, h);
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4768,13 +4982,156 @@ impl WgpuRenderer {
                     OFFSCREEN_COLOR_FORMAT,
                     w,
                     h,
-                    world,
-                    self.hovered_ui.as_deref(),
-                    self.pressed_ui.as_deref(),
+                    &badges,
+                    &empty_map,
+                    &empty_map,
+                    None,
+                    None,
+                    2,
                 );
-                if let Some(ref overlay_doc) = self.overlay_doc {
-                    let empty_map = BTreeMap::new();
-                    self.ui_pass.encode_document_slot(
+            }
+            if let Some(ref overlay_doc) = self.overlay_doc {
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &color_view,
+                    OFFSCREEN_COLOR_FORMAT,
+                    w,
+                    h,
+                    overlay_doc,
+                    &empty_map,
+                    &empty_map,
+                    self.overlay_hovered.as_deref(),
+                    self.overlay_pressed.as_deref(),
+                    1,
+                );
+            }
+            let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
+            final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+        } else {
+            for frame_i in 0..total_frames {
+                let is_last = frame_i + 1 == total_frames;
+                self.last_scene_dxr_mode = world
+                    .scene
+                    .meta
+                    .environment
+                    .as_ref()
+                    .and_then(|e| e.dxr.as_ref())
+                    .filter(|c| c.enabled)
+                    .map(|c| c.mode);
+                let (render_w, render_h, upscaler_active, apply_jitter) =
+                    self.resolve_render_dims(w, h);
+                let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
+                let unjittered_vp = cam.view_proj;
+                let jitter_ndc =
+                    self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
+                let setup = self.build_frame_setup(
+                    world,
+                    &cam,
+                    unjittered_vp,
+                    render_w,
+                    render_h,
+                    upscaler_active,
+                    apply_jitter,
+                    jitter_ndc,
+                );
+                self.queue
+                    .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+
+                let color_format = if setup.postfx_active {
+                    HDR_COLOR_FORMAT
+                } else {
+                    OFFSCREEN_COLOR_FORMAT
+                };
+                self.ensure_color_pipelines(color_format);
+
+                let (items, _) = self.prepare_draws(world, alpha, &cam);
+                self.ensure_custom_pipelines(world, &items, color_format);
+                if !items.is_empty() {
+                    self.ensure_draws_capacity(items.len());
+                    let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+                    self.queue
+                        .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+                }
+
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("zulvox-offscreen-encoder"),
+                        });
+                let prev_view_proj = self.resolve_prev_view_proj(
+                    world,
+                    render_w,
+                    render_h,
+                    req.camera.as_ref(),
+                    setup.view_proj,
+                );
+                let req_dlss = self
+                    .graphics_override
+                    .as_ref()
+                    .is_some_and(|g| g.upscaler == UpscalerMode::Dlss);
+                let is_pt = self.dxr_supported
+                    && setup
+                        .dxr_cfg
+                        .as_ref()
+                        .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
+                let want_rr = setup.postfx_active
+                    && req_dlss
+                    && is_pt
+                    && self.streamline.status().dlss_rr_supported;
+                let want_sr = setup.postfx_active
+                    && req_dlss
+                    && !want_rr
+                    && self.streamline.status().dlss_sr_supported;
+                let try_dlss = want_rr || want_sr;
+                let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
+
+                self.encode_shadow_for_items(&mut encoder, &setup, &items);
+                self.prepare_ibl_and_group3(world, &setup, color_format);
+                self.encode_frame_color_passes(
+                    &mut encoder,
+                    world,
+                    &setup,
+                    &items,
+                    &color_view,
+                    &depth_view,
+                    OFFSCREEN_COLOR_FORMAT,
+                    w,
+                    h,
+                    prev_view_proj,
+                    try_dlss,
+                    want_rr,
+                    compute_mvec,
+                );
+                if try_dlss {
+                    self.queue.submit(std::iter::once(encoder.finish()));
+                    let dlss_ok =
+                        self.try_eval_native_dlss(&setup, prev_view_proj, w, h, want_rr, want_sr);
+                    let mut post_enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("zulvox-offscreen-post-dlss"),
+                            });
+                    self.encode_post_dlss_or_fallback(
+                        &mut post_enc,
+                        &setup,
+                        &color_view,
+                        OFFSCREEN_COLOR_FORMAT,
+                        w,
+                        h,
+                        prev_view_proj,
+                        dlss_ok,
+                    );
+                    encoder = post_enc;
+                } else {
+                    self.streamline.set_dlss_sr_active(false);
+                    self.streamline.set_dlss_rr_active(false);
+                }
+                if is_last {
+                    self.ui_pass.encode(
                         &self.device,
                         &self.queue,
                         &mut encoder,
@@ -4782,21 +5139,36 @@ impl WgpuRenderer {
                         OFFSCREEN_COLOR_FORMAT,
                         w,
                         h,
-                        overlay_doc,
-                        &empty_map,
-                        &empty_map,
-                        self.overlay_hovered.as_deref(),
-                        self.overlay_pressed.as_deref(),
-                        1,
+                        world,
+                        self.hovered_ui.as_deref(),
+                        self.pressed_ui.as_deref(),
                     );
+                    if let Some(ref overlay_doc) = self.overlay_doc {
+                        let empty_map = BTreeMap::new();
+                        self.ui_pass.encode_document_slot(
+                            &self.device,
+                            &self.queue,
+                            &mut encoder,
+                            &color_view,
+                            OFFSCREEN_COLOR_FORMAT,
+                            w,
+                            h,
+                            overlay_doc,
+                            &empty_map,
+                            &empty_map,
+                            self.overlay_hovered.as_deref(),
+                            self.overlay_pressed.as_deref(),
+                            1,
+                        );
+                    }
+                    let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
+                    final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+                } else {
+                    self.queue.submit(std::iter::once(encoder.finish()));
                 }
-                let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
-                final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
-            } else {
-                self.queue.submit(std::iter::once(encoder.finish()));
+                self.prev_view_proj = Some(setup.view_proj);
+                self.frame_counter = self.frame_counter.wrapping_add(1);
             }
-            self.prev_view_proj = Some(setup.view_proj);
-            self.frame_counter = self.frame_counter.wrapping_add(1);
         }
 
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, final_rgba)

@@ -1,0 +1,229 @@
+use zulvox_contract::{
+    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
+    ControllerComponent, ControllerKind, EntityDoc, MultiplayerConfig, RigidBodyComponent,
+    RigidBodyKind, SceneDocument, SceneMeta, SceneSpace, SpawnComponent,
+};
+use zulvox_net::{
+    NetPacket, NetSimConfig, PlayerFrameInput, decode_packet, encode_packet, run_net_simulation,
+    run_udp_loopback_verification,
+};
+
+fn mp_arena_scene(players: u8) -> SceneDocument {
+    let mut entities = vec![
+        EntityDoc::new("floor", "Floor")
+            .with_position([0.0, -0.5, 0.0])
+            .with_tag("ground")
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Static,
+                mass: None,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([40.0, 1.0, 40.0]),
+                radius: None,
+                height: None,
+                center: [0.0, 0.0, 0.0],
+                is_trigger: false,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+            })),
+        EntityDoc::new("cam_p1", "Camera P1")
+            .with_position([0.0, 6.0, 12.0])
+            .with_component(Component::Camera(CameraComponent {
+                kind: CameraKind::Follow,
+                projection: CameraProjection::Perspective,
+                fov: Some(60.0),
+                ortho_size: None,
+                pixels_per_unit: None,
+                pixel_snap: None,
+                primary: true,
+                target: Some("p0".to_string()),
+                distance: Some(8.0),
+                near: Some(0.1),
+                far: Some(500.0),
+                player_index: Some(0),
+            })),
+    ];
+
+    for i in 0..players {
+        let x = (i as f32 - (players as f32 - 1.0) * 0.5) * 3.5;
+        entities.push(
+            EntityDoc::new(format!("p{i}"), format!("Player {}", i + 1))
+                .with_position([x, 1.0, 0.0])
+                .with_tag("player")
+                .with_component(Component::Spawn(SpawnComponent {
+                    for_kind: "player".to_string(),
+                    player_index: Some(i),
+                }))
+                .with_component(Component::Collider(ColliderComponent {
+                    shape: ColliderShape::Capsule,
+                    size: None,
+                    radius: Some(0.4),
+                    height: Some(1.6),
+                    center: [0.0, 0.0, 0.0],
+                    is_trigger: false,
+                    friction: Some(0.0),
+                    restitution: Some(0.0),
+                }))
+                .with_component(Component::Controller(ControllerComponent {
+                    kind: ControllerKind::Character3d,
+                    speed: 6.0,
+                    jump: 7.0,
+                    gravity: None,
+                    max_fall_speed: Some(40.0),
+                    accel: None,
+                    decel: None,
+                    step_height: Some(0.3),
+                    slope_limit_deg: Some(45.0),
+                    player_index: Some(i),
+                })),
+        );
+    }
+
+    SceneDocument {
+        schema_version: 1,
+        meta: SceneMeta {
+            name: "NetArena".to_string(),
+            space: SceneSpace::ThreeD,
+            tick_rate: Some(60),
+            bounds: None,
+            gravity: Some([0.0, -9.81, 0.0]),
+            environment: None,
+            strings: Default::default(),
+            input: None,
+            budgets: None,
+            multiplayer: Some(MultiplayerConfig {
+                max_players: players,
+                max_rollback_frames: 12,
+                input_delay_frames: 2,
+                desync_check_interval: 30,
+                input_redundancy: 8,
+                split_screen: None,
+            }),
+        },
+        assets: Default::default(),
+        entities,
+        ui: None,
+    }
+}
+
+#[test]
+fn packet_codec_roundtrip_and_magic_validation() {
+    let pkt = NetPacket::InputBundle {
+        player_index: 1,
+        start_tick: 42,
+        inputs: vec![
+            PlayerFrameInput::from_move_and_buttons([0.5, -0.75], 1),
+            PlayerFrameInput::from_move_and_buttons([0.0, 1.0], 0),
+        ],
+        ack_tick: 40,
+    };
+    let bytes = encode_packet(&pkt).expect("encode packet");
+    let decoded = decode_packet(&bytes).expect("decode packet");
+    assert_eq!(decoded, pkt);
+    assert!(decode_packet(b"BAD!").is_err());
+}
+
+#[test]
+fn two_peer_rollback_converges_with_latency() {
+    let scene = mp_arena_scene(2);
+    let cfg = NetSimConfig {
+        players: 2,
+        ticks: 180,
+        latency_ticks: 3,
+        jitter_ticks: 0,
+        packet_loss_pct: 0.0,
+        reorder_pct: 0.0,
+        ..NetSimConfig::default()
+    };
+    let report = run_net_simulation(&scene, None, &cfg, &|_| Ok(())).expect("net sim");
+    assert!(report.ok, "report failed: {report:?}");
+    assert!(report.all_peers_match_reference);
+    assert!(report.desync_reports.is_empty());
+}
+
+#[test]
+fn two_peer_rollback_converges_under_loss_jitter_and_reorder() {
+    let scene = mp_arena_scene(2);
+    let cfg = NetSimConfig {
+        players: 2,
+        ticks: 180,
+        latency_ticks: 4,
+        jitter_ticks: 2,
+        packet_loss_pct: 15.0,
+        reorder_pct: 20.0,
+        input_delay_frames: 2,
+        max_rollback_frames: 16,
+        input_redundancy: 10,
+        ..NetSimConfig::default()
+    };
+    let report = run_net_simulation(&scene, None, &cfg, &|_| Ok(())).expect("harsh net sim");
+    assert!(report.ok, "harsh net sim failed: {report:?}");
+    assert!(report.all_peers_match_reference);
+    assert!(
+        report.total_rollbacks > 0,
+        "expected rollbacks under harsh latency/loss: {report:?}"
+    );
+    assert!(report.desync_reports.is_empty());
+}
+
+#[test]
+fn four_peer_rollback_converges_to_exact_reference() {
+    let scene = mp_arena_scene(4);
+    let cfg = NetSimConfig {
+        players: 4,
+        ticks: 150,
+        latency_ticks: 3,
+        jitter_ticks: 1,
+        packet_loss_pct: 10.0,
+        reorder_pct: 15.0,
+        input_delay_frames: 2,
+        max_rollback_frames: 14,
+        input_redundancy: 8,
+        ..NetSimConfig::default()
+    };
+    let report = run_net_simulation(&scene, None, &cfg, &|_| Ok(())).expect("4p net sim");
+    assert!(report.ok, "4p net sim failed: {report:?}");
+    assert!(report.all_peers_match_reference);
+    assert_eq!(report.peers.len(), 4);
+    assert!(report.desync_reports.is_empty());
+}
+
+#[test]
+fn desync_injection_is_detected_by_statedigest_checksums() {
+    let scene = mp_arena_scene(2);
+    let cfg = NetSimConfig {
+        players: 2,
+        ticks: 120,
+        latency_ticks: 2,
+        jitter_ticks: 0,
+        packet_loss_pct: 0.0,
+        reorder_pct: 0.0,
+        desync_check_interval: 15,
+        inject_desync_tick: Some(40),
+        ..NetSimConfig::default()
+    };
+    let report = run_net_simulation(&scene, None, &cfg, &|_| Ok(())).expect("desync sim");
+    assert!(!report.ok, "expected desync failure, got: {report:?}");
+    assert!(
+        !report.desync_reports.is_empty(),
+        "expected StateDigest desync report: {report:?}"
+    );
+}
+
+#[test]
+fn udp_loopback_two_peer_rollback_converges() {
+    let scene = mp_arena_scene(2);
+    let report = run_udp_loopback_verification(&scene, None, 90, 7, &|_| Ok(()))
+        .expect("udp loopback verification");
+    assert!(report.ok, "udp loopback failed: {report:?}");
+    assert!(report.all_peers_match_reference);
+    assert_eq!(report.transport, "udp-loopback");
+    assert!(report.peers[0].packets_sent > 0);
+    assert!(report.peers[1].packets_received > 0);
+}

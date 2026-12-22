@@ -6197,6 +6197,7 @@ dependencies = [
  "zulvox-critic",
  "zulvox-export",
  "zulvox-nav",
+ "zulvox-net",
  "zulvox-playtest",
  "zulvox-procgen",
  "zulvox-script",
@@ -6216,6 +6217,18 @@ dependencies = [
  "thiserror 2.0.21",
  "zulvox-contract",
  "zulvox-terrain",
+]
+
+[[package]]
+name = "zulvox-net"
+version = "1.4.0"
+dependencies = [
+ "rand_chacha 0.10.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zulvox-contract",
+ "zulvox-sim",
 ]
 
 [[package]]
@@ -6323,6 +6336,7 @@ dependencies = [
  "zulvox-audio",
  "zulvox-contract",
  "zulvox-critic",
+ "zulvox-net",
  "zulvox-query",
  "zulvox-script",
  "zulvox-sim",
@@ -6348,6 +6362,7 @@ dependencies = [
  "zulvox-critic",
  "zulvox-export",
  "zulvox-nav",
+ "zulvox-net",
  "zulvox-playtest",
  "zulvox-procgen",
  "zulvox-profiler",

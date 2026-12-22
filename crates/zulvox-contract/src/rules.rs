@@ -455,6 +455,13 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use a finite `renderScale` in `0.5..=1.0`.",
         since: "1.5.0",
     },
+    RuleMeta {
+        code: "multiplayer-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `multiplayer`, `splitScreen`, or component `playerIndex` setting is invalid, duplicated across cameras, or exceeds `maxPlayers`.",
+        remediation: "Use `maxPlayers` in `1..=4`, `maxRollbackFrames` in `1..=60`, `inputDelayFrames` in `0..=16`, `desyncCheckInterval` in `0..=600`, `inputRedundancy` in `1..=16`, `splitScreen.players` in `1..=maxPlayers`, `dividerWidthPx` in `0..=16`, a valid hex `dividerColor`, unique camera `playerIndex` values in `0..=3`, and component `playerIndex < maxPlayers`.",
+        since: "1.9.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

@@ -90,6 +90,9 @@ struct Cli {
     /// Ray tracing mode override (`off`, `shadows`, `reflections`, `rtx_lighting`, `path_tracing`).
     #[arg(long)]
     ray_tracing: Option<String>,
+    /// Optional local split-screen override (`off`, `2h`, `2v`, `3`, `4`, `4g`).
+    #[arg(long)]
+    split_screen: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -271,6 +274,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
     #[cfg(feature = "window")]
     {
+        let split_screen = cli
+            .split_screen
+            .as_deref()
+            .map(parse_split_screen_spec)
+            .transpose()?;
         let open_window =
             cli.window || (cli.frames.is_none() && !cli.offscreen && cli.screenshot.is_none());
         if open_window {
@@ -299,6 +307,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     .window
                     .builtin_graphics_overlay
                     .unwrap_or_default(),
+                split_screen: split_screen.clone(),
+                net: None,
             };
             let shared = Arc::new(tokio::sync::Mutex::new(world));
             run_play_window(shared, Some(project_root), input_map, opts)
@@ -473,6 +483,45 @@ fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
         "immediate" | "uncapped" => Ok(PresentMode::Immediate),
         other => Err(format!(
             "unknown --present-mode '{other}'; expected one of: vsync, mailbox, immediate"
+        )),
+    }
+}
+
+#[cfg(feature = "window")]
+fn parse_split_screen_spec(raw: &str) -> Result<zulvox_contract::SplitScreenConfig, String> {
+    use zulvox_contract::{SplitScreenConfig, SplitScreenLayout};
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "1" | "none" => Ok(SplitScreenConfig {
+            enabled: false,
+            players: 1,
+            ..SplitScreenConfig::default()
+        }),
+        "2h" | "2" | "horizontal" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 2,
+            layout: SplitScreenLayout::Horizontal,
+            ..SplitScreenConfig::default()
+        }),
+        "2v" | "vertical" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 2,
+            layout: SplitScreenLayout::Vertical,
+            ..SplitScreenConfig::default()
+        }),
+        "3" | "3g" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 3,
+            layout: SplitScreenLayout::Grid,
+            ..SplitScreenConfig::default()
+        }),
+        "4" | "4g" | "grid" | "quad" => Ok(SplitScreenConfig {
+            enabled: true,
+            players: 4,
+            layout: SplitScreenLayout::Grid,
+            ..SplitScreenConfig::default()
+        }),
+        other => Err(format!(
+            "unknown --split-screen '{other}'; expected one of: off, 2h, 2v, 3, 4, 4g"
         )),
     }
 }

@@ -62,6 +62,8 @@ pub struct CameraComponent {
     pub near: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub far: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -285,6 +287,8 @@ pub struct ControllerComponent {
     pub step_height: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slope_limit_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -314,6 +318,8 @@ pub struct LightComponent {
 pub struct SpawnComponent {
     #[serde(rename = "for")]
     pub for_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

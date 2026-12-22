@@ -23,6 +23,7 @@ pub const TOOLSET_PERSISTENCE: &str = "persistence";
 pub const TOOLSET_EXPORT: &str = "export";
 pub const TOOLSET_ASSET_GEN: &str = "asset_gen";
 pub const TOOLSET_IMPORT: &str = "import";
+pub const TOOLSET_MULTIPLAYER: &str = "multiplayer";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -62,6 +63,7 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
             Some(TOOLSET_ASSET_GEN)
         }
         "assets.import_probe" | "assets.import" => Some(TOOLSET_IMPORT),
+        "net.simulate" | "net.loopback_verify" | "splitscreen.preview" => Some(TOOLSET_MULTIPLAYER),
         _ => None,
     }
 }
@@ -1150,6 +1152,57 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "registerAssetKey": { "type": "string", "description": "Optional asset key to add/replace in scene.assets." },
                     "scene": { "type": "string", "description": "Optional target scene file path." },
                     "timeoutS": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_MULTIPLAYER) {
+        tools.push(tool(
+            "net.simulate",
+            "Run a deterministic multi-peer rollback simulation under simulated latency, jitter, packet loss, and reorder against the active scene.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "players": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+                    "ticks": { "type": "integer", "minimum": 1, "maximum": 1800, "default": 180 },
+                    "seed": { "type": "integer", "default": 42 },
+                    "latencyTicks": { "type": "integer", "minimum": 0, "maximum": 30, "default": 3 },
+                    "jitterTicks": { "type": "integer", "minimum": 0, "maximum": 15, "default": 1 },
+                    "packetLossPct": { "type": "number", "minimum": 0, "maximum": 50, "default": 10.0 },
+                    "reorderPct": { "type": "number", "minimum": 0, "maximum": 50, "default": 15.0 },
+                    "inputDelayFrames": { "type": "integer", "minimum": 0, "maximum": 16, "default": 2 },
+                    "maxRollbackFrames": { "type": "integer", "minimum": 1, "maximum": 60, "default": 12 },
+                    "desyncCheckInterval": { "type": "integer", "minimum": 0, "maximum": 600, "default": 30 },
+                    "injectDesyncTick": { "type": "integer" },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "net.loopback_verify",
+            "Run a 2-peer real OS loopback UDP handshake and deterministic rollback convergence verification on the active scene.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticks": { "type": "integer", "minimum": 1, "maximum": 1200, "default": 90 },
+                    "seed": { "type": "integer", "default": 7 },
+                    "scene": { "type": "string" }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "splitscreen.preview",
+            "Render a local multi-viewport split-screen PNG preview (`2h`, `2v`, `3`, `4g`) of the active scene offscreen.",
+            json!({
+                "type": "object",
+                "required": ["savePath"],
+                "properties": {
+                    "savePath": { "type": "string", "description": "Output PNG path." },
+                    "layout": { "type": "string", "enum": ["2h", "2v", "3", "4g"], "default": "2h" },
+                    "width": { "type": "integer", "default": 640 },
+                    "height": { "type": "integer", "default": 360 },
+                    "scene": { "type": "string" }
                 }
             }),
         ));

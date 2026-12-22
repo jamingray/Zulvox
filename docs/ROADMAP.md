@@ -23,7 +23,7 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 | **v1.7** | `v1.7.0` | Done | Rich Supervisor Editor Upgrade (component editors for lights/PBR/shadows/IBL/HD/DXR/graphics presets, prefab/asset browser with drag-drop, embedded script & shader editor) |
 | **v1.7.1** | — | Done | Path-tracing mirror denoising (reflected G-buffer SVGF + `R2` sampling), silent `sl.interposer.dll` stdout guard (`graphics-info --json` clean), native DX12 `slEvaluateFeature` (DLSS SR & RR) + DXGI swapchain proxy (DLSS-G 2x) |
 | **v1.8** | `v1.8.0` | Done | External Assets & Audio Completeness (`.ogg`/`.mp3` decoding via `symphonia`, `KHR_materials_emissive_strength`, pure-Rust `.obj`+`.mtl` → `.glb`, `.fbx`/`.blend` import bridge, `external-assets-showcase-3d`) |
-| **v1.9** | `v1.9.0` | Planned | Rollback Networked Multiplayer & Local Split-Screen (deterministic lockstep/rollback built on `WorldSnapshot` + `StateDigest` + `InputLog`, multi-viewport split-screen) |
+| **v1.9** | `v1.9.0` | Done | Rollback Networked Multiplayer & Local Split-Screen (`zulvox-net` deterministic rollback over `WorldSnapshot`+`StateDigest`+UDP/fault-injection, 2–4P multi-viewport split-screen, 20th MCP toolset `multiplayer`, `splitscreen-arena-3d`) |
 | **v2.0** | `v2.0.0` | Planned | WebGPU/WebGL2 Web Export Parity & macOS (Metal) / Mobile Pipelines (PBR WebGPU browser player, macOS Metal & Android/iOS export targets, code signing helpers) |
 
 ## Checkpoint Exit Gates
@@ -199,6 +199,13 @@ Every milestone delivers a working, verified artifact, passes all automated exit
 - [x] **Showcase `benchmarks/external-assets-showcase-3d/`:** 6 assets imported via `zulvox assets import` (`beacon_blend.glb` `7.0`, `pedestal_fbx.glb`, `lantern_obj.glb` `4.5`, `ambient_sanctum.ogg`, `chime_goal.mp3`, `pickup.wav`); `validate`/`ui-check`/`strings check` `0e/0w`; `playtest --seed 7` (`22t`, `68b1a3b1...`); `smoke` (`90f`, `d6ab7403...`); Windows `.exe` export+verify (`entries=10`, `28,927,552 B`); live DX12 window smoke exit `0` (`0 B` stdout/`0 B` stderr); 3 inspected captures (`v1_8-*.png`).
 - [x] **Verification:** `cargo fmt --all -- --check`, `cargo clippy --offline` (default & `--features nvidia-streamline`) `0` warnings, `cargo check --offline -p zulvox-player --no-default-features` pass, `cargo test --offline --workspace --no-fail-fast` (**245/245** across 85 suites) + live `v16_svgf_streamline_tests` (**7/7**), release Streamline build (**16** DLLs intact, all 4 `.exe` rebuilt), `graphics-info --json` clean (`0 B` before `{`, `0 B` stderr), `contract-freeze --check v1.6.0-freeze.json` OK, `docgen` idempotent, 6/6 golden digests exact (see [M17](milestones/M17-v1.8-external-assets-and-audio.md)); tag `v1.8.0`.
 
+### Post-1.0 Release `v1.9.0` — Rollback Networked Multiplayer & Local Split-Screen
+- [x] **Additive `v1.9.0` contract (`schemaVersion: 1`):** `SplitScreenLayout`, `SplitScreenConfig`, `MultiplayerConfig`, optional `multiplayer` on `ProjectManifest`/`SceneMeta`, optional `playerIndex` (`0..=3`) on `CameraComponent`/`ControllerComponent`/`SpawnComponent`, rule #63 `multiplayer-config-invalid`, emitted `docs/contract/v1.9.0-freeze.json` (`sha256: 7b768c64...a03f`).
+- [x] **Multi-player simulation, physics & scripting:** `World.player_inputs` (`BTreeMap<u8, InputState>`, Player `0` stays in `World.input`), `ReplayInputEvent.playerIndex`, `NetUiStatus`, `ctx.input.player(idx)`, `find_player()` preferring Player `0`, and `PhysicsWorld::set_pose` collider/kinematic sync fix.
+- [x] **Zero-GPU `zulvox-net` rollback crate:** `ZVNP` codec, quantized `PlayerFrameInput`, non-blocking `UdpTransport` + fault-injecting `SimulatedNetHub`, `RollbackSession` (prediction, rollback/resim, audio cue suppression, redundant input bundles, periodic `StateDigest` desync detection), `rollback_suite` (**6/6** pass).
+- [x] **Multi-viewport split-screen & networked Play window:** `splitscreen.rs` (`1P/2H/2V/3P/4P`, `SplitScreenBlitPass`, corner `P1`–`P4` badges, `disable_temporal` across tiles, free-fly Editor untouched), multi-player local keyboard routing + live UDP `RollbackSession` window mode, Editor `Player Slot` inspector ComboBox, `v19_splitscreen_tests` (**2/2** RTX 5080).
+- [x] **CLI, player, MCP & showcase:** `zulvox net sim|loopback`, `--split-screen`/`--net-host`/`--net-join`, `zulvox-player --split-screen` (headless `--no-default-features` clean), 20th MCP toolset **`multiplayer`** (**32 core / 86 prior / 89 total**), `benchmarks/splitscreen-arena-3d/` (`validate`/`build --require-tsc`/`ui-check` `0e/0w`, `playtest` `37t`, `smoke` `90f`, `net sim` 2P `54` rb & 4P `234` rb & UDP loopback all bit-exact), 3 inspected captures (`v1_9-*.png`); see [M18](milestones/M18-v1.9-rollback-multiplayer-splitscreen.md); tag `v1.9.0`.
+
 ## Known Limitations & Post-1.0 Backlog
 
 Tracked explicitly from `v0.8.0`–`v1.7.1` evaluation and mapped onto the `v1.8.0`–`v2.0.0` release roadmap:
@@ -212,8 +219,8 @@ Tracked explicitly from `v0.8.0`–`v1.7.1` evaluation and mapped onto the `v1.8
 ### `v1.8.0` (Done) — External Assets & Audio Completeness
 - **Shipped baseline:** Imports **glTF 2.0 (`.glb`/`.gltf`)** with **`KHR_materials_emissive_strength`** (static & rigged), pure-Rust **`.obj`+`.mtl` → `.glb`** conversion, **`.fbx`/`.blend` → `.glb`** bridge (via Blender/Assimp/FBX2glTF when installed; verified live with Blender 5.3.0), **`.png`/`.jpeg`/`.hdr`** textures, **`.wav`/`.ogg`/`.oga`/`.mp3`** audio via `symphonia`, and **`*.shader.wgsl`** shaders (see [M17](milestones/M17-v1.8-external-assets-and-audio.md)).
 
-### `v1.9.0` (Planned) — Rollback Networked Multiplayer & Local Split-Screen
-- Deterministic lockstep/rollback networking built on `WorldSnapshot` + `StateDigest` + `InputLog`, plus multi-viewport local split-screen.
+### `v1.9.0` (Done) — Rollback Networked Multiplayer & Local Split-Screen
+- **Shipped baseline:** Zero-GPU `zulvox-net` deterministic rollback engine (UDP + fault-injection simulator, `WorldSnapshot` + `StateDigest` desync detection), 2–4P local split-screen (`2h`/`2v`/`3`/`4g`) with independent cameras and keyboard routing, `multiplayer` MCP toolset, and `benchmarks/splitscreen-arena-3d/` (see [M18](milestones/M18-v1.9-rollback-multiplayer-splitscreen.md)).
 
 ### `v2.0.0` (Planned) — WebGPU/WebGL2 Web Export Parity & macOS (Metal) / Mobile Pipelines
 - **Current baseline:** Windows DX12 native executables (`zulvox-player.exe`, `zulvox-editor.exe`, exported `<game>.exe`) are fully verified; native Linux ELF embedding requires a Linux Rust toolchain cache (`build-linux.sh` / `Dockerfile.linux` provided for portable bundles); `--target web` currently ships an HTML5 Canvas + `zulvox_core.wasm` player.

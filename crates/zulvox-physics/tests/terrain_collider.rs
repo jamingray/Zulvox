@@ -160,6 +160,7 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
             strings: Default::default(),
             input: None,
             budgets: None,
+            multiplayer: None,
         },
         assets: Default::default(),
         ui: None,
@@ -178,6 +179,7 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
                         decel: None,
                         step_height: Some(0.4),
                         slope_limit_deg: Some(50.0),
+                        player_index: None,
                     },
                 ))
                 .with_component(Component::Collider(ColliderComponent {
