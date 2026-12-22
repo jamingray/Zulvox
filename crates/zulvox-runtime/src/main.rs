@@ -22,8 +22,9 @@ use zulvox_contract::{
 };
 use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
 use zulvox_export::{
-    ExportConfig, ExportProfile, ExportTarget, default_benchmark_cases, export_project,
-    run_export_matrix, verify_export_target,
+    ExportConfig, ExportProfile, ExportTarget, SigningConfig, default_benchmark_cases,
+    execute_signing_plan, export_project, probe_signing_tools, run_export_matrix,
+    verify_export_target, verify_release_checksums,
 };
 use zulvox_net::{NetSimConfig, run_net_simulation, run_udp_loopback_verification};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario};
@@ -165,8 +166,10 @@ enum Commands {
     },
     /// Export a Zulvox project into a standalone Windows, Linux, or Web/WASM bundle.
     Export(Box<ExportArgs>),
-    /// Verify a standalone exported executable, `.zpak` archive, or Web/WASM bundle directory.
+    /// Verify a standalone exported executable, `.zpak` archive, or Web/macOS/Android/iOS bundle directory.
     ExportVerify(Box<ExportVerifyArgs>),
+    /// Probe signing toolchains, generate dry-run signing/notarization plans, or verify release checksums.
+    ExportSign(Box<ExportSignArgs>),
     /// Run standalone export and verification across the M1-M7 benchmark matrix.
     ExportMatrix(Box<ExportMatrixArgs>),
     /// Emit or verify the deterministic v1.0.0 canonical contract freeze snapshot.
@@ -374,11 +377,47 @@ struct ExportVerifyArgs {
 }
 
 #[derive(clap::Args)]
+struct ExportSignArgs {
+    /// Exported artifact path or bundle directory (required unless `--probe` is set).
+    path: Option<PathBuf>,
+    /// Target platform (`windows`, `linux`, `macos`, `android`, `ios`, `web`).
+    #[arg(long)]
+    target: Option<String>,
+    /// Public signing certificate identity / CN (never a private key).
+    #[arg(long)]
+    identity: Option<String>,
+    /// Optional Android keystore path.
+    #[arg(long)]
+    keystore: Option<PathBuf>,
+    /// Optional macOS entitlements.plist path.
+    #[arg(long)]
+    entitlements: Option<PathBuf>,
+    /// Optional RFC 3161 HTTPS timestamp authority URL.
+    #[arg(long)]
+    timestamp_url: Option<String>,
+    /// Optional Apple Team ID for notarization.
+    #[arg(long)]
+    apple_team_id: Option<String>,
+    /// Execute signing commands instead of dry-run planning (default is dry-run).
+    #[arg(long)]
+    execute: bool,
+    /// Probe host signing and mobile/Apple packaging toolchains.
+    #[arg(long)]
+    probe: bool,
+    /// Verify `SHA256SUMS.txt` and optional Web `sri-manifest.json` in `path`.
+    #[arg(long)]
+    verify_checksums: bool,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
 struct ExportMatrixArgs {
     /// Output directory root for per-target exported benchmark artifacts.
     #[arg(long)]
     out: PathBuf,
-    /// Comma-separated export targets (`windows`, `linux`, `web`).
+    /// Comma-separated export targets (`windows`, `linux`, `macos`, `android`, `ios`, `web`).
     #[arg(long, default_value = "windows,linux,web")]
     targets: String,
     /// Build profile for resolving native `zulvox-player` (`release` or `debug`).
@@ -1159,6 +1198,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
         },
         Commands::Export(args) => cmd_export(*args).map(DispatchOutcome::Exit),
         Commands::ExportVerify(args) => cmd_export_verify(*args).map(DispatchOutcome::Exit),
+        Commands::ExportSign(args) => cmd_export_sign(*args).map(DispatchOutcome::Exit),
         Commands::ExportMatrix(args) => cmd_export_matrix(*args).map(DispatchOutcome::Exit),
         Commands::ContractFreeze(args) => cmd_contract_freeze(*args).map(DispatchOutcome::Exit),
         Commands::Assets { action } => match action {
@@ -2860,9 +2900,12 @@ fn parse_export_target(raw: &str) -> Result<ExportTarget, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "windows" | "win" => Ok(ExportTarget::Windows),
         "linux" => Ok(ExportTarget::Linux),
+        "macos" | "mac" | "darwin" => Ok(ExportTarget::Macos),
+        "android" | "apk" | "aab" => Ok(ExportTarget::Android),
+        "ios" | "ipa" | "iphoneos" => Ok(ExportTarget::Ios),
         "web" | "wasm" => Ok(ExportTarget::Web),
         other => Err(format!(
-            "unknown export target '{other}'; expected one of: windows, linux, web"
+            "unknown export target '{other}'; expected one of: windows, linux, macos, android, ios, web"
         )),
     }
 }
@@ -2997,8 +3040,25 @@ fn cmd_export_verify(args: ExportVerifyArgs) -> Result<ExitCode, String> {
                         .get("bundleValid")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let sri_valid = val
+                        .get("sriValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     println!(
-                        "EXPORT VERIFY {status}: {} (type=web, wasmValid={wasm_valid}, pakValid={pak_valid}, bundleValid={bundle_valid})",
+                        "EXPORT VERIFY {status}: {} (type=web, wasmValid={wasm_valid}, pakValid={pak_valid}, bundleValid={bundle_valid}, sriValid={sri_valid})",
+                        args.target_path.display()
+                    );
+                } else if let Some(btype) = val.get("type").and_then(|v| v.as_str()) {
+                    let pak_valid = val
+                        .get("pakValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let cs_valid = val
+                        .get("checksumsValid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    println!(
+                        "EXPORT VERIFY {status}: {} (type={btype}, pakValid={pak_valid}, checksumsValid={cs_valid})",
                         args.target_path.display()
                     );
                 } else {
@@ -3049,6 +3109,103 @@ fn cmd_export_verify(args: ExportVerifyArgs) -> Result<ExitCode, String> {
             Ok(ExitCode::from(1))
         }
     }
+}
+
+fn cmd_export_sign(args: ExportSignArgs) -> Result<ExitCode, String> {
+    if args.probe {
+        let probe = probe_signing_tools();
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&probe)
+                    .map_err(|e| format!("failed to serialize probe: {e}"))?
+            );
+        } else {
+            println!("SIGNING TOOLS (host={}):", probe.host_os);
+            for (tool, avail) in &probe.tools {
+                let state = if avail.available {
+                    "available"
+                } else {
+                    "missing"
+                };
+                let p = avail.path.as_deref().unwrap_or("-");
+                println!("  - {tool}: {state} ({p})");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(path) = args.path else {
+        return Err("missing artifact <PATH>; pass <PATH> or --probe".to_string());
+    };
+
+    if args.verify_checksums {
+        let rep = verify_release_checksums(&path);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep)
+                    .map_err(|e| format!("failed to serialize checksum report: {e}"))?
+            );
+        } else {
+            let st = if rep.ok { "OK" } else { "FAIL" };
+            println!(
+                "CHECKSUMS {st}: {} (files={}, sri={})",
+                rep.dir, rep.checked_files, rep.sri_checked
+            );
+            for err in &rep.errors {
+                println!("  [error] {err}");
+            }
+        }
+        return Ok(if rep.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let Some(target_raw) = args.target.as_deref() else {
+        return Err("missing --target <windows|linux|macos|android|ios|web>".to_string());
+    };
+    let target = parse_export_target(target_raw)?;
+    let cfg = SigningConfig {
+        target,
+        artifact_path: path,
+        identity: args.identity,
+        keystore: args.keystore,
+        entitlements: args.entitlements,
+        timestamp_url: args.timestamp_url,
+        apple_team_id: args.apple_team_id,
+        dry_run: !args.execute,
+    };
+    let rep = execute_signing_plan(&cfg).map_err(|e| format!("export-sign failed: {e}"))?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep)
+                .map_err(|e| format!("failed to serialize signing report: {e}"))?
+        );
+    } else {
+        let st = if rep.ok { "OK" } else { "FAIL" };
+        println!(
+            "EXPORT SIGN {st}: target={} dryRun={} executed={} steps={}",
+            rep.target.as_str(),
+            rep.dry_run,
+            rep.executed,
+            rep.steps.len()
+        );
+        for s in &rep.steps {
+            println!(
+                "  - {} ({}, available={})",
+                s.label, s.program, s.tool_available
+            );
+        }
+    }
+    Ok(if rep.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_export_matrix(args: ExportMatrixArgs) -> Result<ExitCode, String> {

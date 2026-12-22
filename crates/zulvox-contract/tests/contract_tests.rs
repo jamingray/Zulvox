@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "1.9.0");
+    assert_eq!(snap_a.contract_version, "2.0.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -862,7 +862,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 63);
+    assert_eq!(all_rules().len(), 64);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1013,7 +1013,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 63);
+    assert_eq!(all_rules().len(), 64);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1174,7 +1174,7 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.4.0");
-    assert_eq!(all_rules().len(), 63);
+    assert_eq!(all_rules().len(), 64);
 
     let docs = render_for_ai_markdown();
     for needle in [
@@ -1381,7 +1381,7 @@ fn v15_graphics_settings_dxr_config_and_rules() {
     assert!(parse_scene_json(bad_dxr).is_err());
 
     // 63-rule freeze check with v1.9.0 rules.
-    assert_eq!(all_rules().len(), 63);
+    assert_eq!(all_rules().len(), 64);
     for code in ["dxr-config-invalid", "graphics-settings-invalid"] {
         let meta = find_rule(code).expect(code);
         assert_eq!(meta.severity, RuleSeverity::Error);
@@ -1561,10 +1561,10 @@ fn v16_svgf_streamline_and_custom_ui_contract() {
         serde_json::from_str(&caps_rt_json).expect("deserialize v1.6 caps");
     assert!(caps_rt.streamline_bridge_compiled);
 
-    // Freeze metadata invariants: version bumped to 1.9.0, schemaVersion stays 1, 63 rules.
-    assert_eq!(CONTRACT_FROZEN_VERSION, "1.9.0");
+    // Freeze metadata invariants: version bumped to 2.0.0, schemaVersion stays 1, 64 rules.
+    assert_eq!(CONTRACT_FROZEN_VERSION, "2.0.0");
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 63);
+    assert_eq!(all_rules().len(), 64);
 }
 
 #[test]
@@ -1610,10 +1610,51 @@ fn v19_multiplayer_contract_and_freeze() {
     assert!(s_rt.meta.multiplayer.is_none());
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "1.9.0");
+    assert_eq!(snap.contract_version, "2.0.0");
     assert_eq!(snap.schema_version, 1);
     assert!(
         snap.rule_codes
             .contains(&"multiplayer-config-invalid".to_string())
+    );
+}
+
+#[test]
+fn v20_distribution_contract_and_freeze() {
+    use zulvox_contract::{
+        DistributionConfig, MobileOrientation, RuleSeverity, WebBackendPreference, find_rule,
+        parse_manifest_json,
+    };
+
+    let dist = DistributionConfig::default();
+    assert_eq!(dist.version, "1.0.0");
+    assert_eq!(dist.android_min_sdk, Some(26));
+    assert_eq!(dist.orientation, Some(MobileOrientation::Landscape));
+    assert_eq!(dist.web_backend, Some(WebBackendPreference::Auto));
+    assert_eq!(dist.web_sri, Some(true));
+
+    let json = serde_json::to_string(&dist).expect("serialize distribution config");
+    let rt: DistributionConfig =
+        serde_json::from_str(&json).expect("deserialize distribution config");
+    assert_eq!(rt, dist);
+
+    // Backwards compatibility: manifests omitting distribution still parse cleanly and omit it on serialize.
+    let generated = zulvox_contract::generate_template(
+        zulvox_contract::ProjectTemplate::ThreeDStarter,
+        "Dist Compat",
+    );
+    let m_json = serde_json::to_string(&generated.manifest).unwrap();
+    assert!(!m_json.contains("distribution"));
+    let m_rt = parse_manifest_json(&m_json).unwrap();
+    assert!(m_rt.distribution.is_none());
+
+    let rule = find_rule("distribution-config-invalid").expect("rule #64 exists");
+    assert_eq!(rule.severity, RuleSeverity::Error);
+    assert_eq!(rule.since, "2.0.0");
+
+    let snap = zulvox_contract::build_contract_freeze_snapshot();
+    assert_eq!(snap.contract_version, "2.0.0");
+    assert!(
+        snap.rule_codes
+            .contains(&"distribution-config-invalid".to_string())
     );
 }

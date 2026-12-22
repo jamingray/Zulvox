@@ -1690,3 +1690,60 @@ fn v19_multiplayer_config_validation() {
         rep_bad.findings
     );
 }
+
+#[test]
+fn v20_distribution_config_validation() {
+    use zulvox_contract::{DistributionConfig, MobileOrientation, WebBackendPreference};
+
+    let tpl = generate_template(ProjectTemplate::ThreeDStarter, "Dist Validation");
+    let mut manifest = tpl.manifest;
+    let scene = tpl.scene;
+
+    manifest.distribution = Some(DistributionConfig {
+        version: "2.0.0".to_string(),
+        bundle_id: Some("dev.zulvox.showcase".to_string()),
+        android_package: Some("dev.zulvox.showcase".to_string()),
+        apple_team_id: Some("ABCDE12345".to_string()),
+        macos_min_version: Some("13.0".to_string()),
+        ios_min_version: Some("16.0".to_string()),
+        android_min_sdk: Some(26),
+        orientation: Some(MobileOrientation::Landscape),
+        signing_identity: Some("Developer ID Application: Zulvox (ABCDE12345)".to_string()),
+        timestamp_url: Some("https://timestamp.digicert.com".to_string()),
+        web_backend: Some(WebBackendPreference::Auto),
+        web_sri: Some(true),
+    });
+    let rep_ok = validate_scene(&scene, None, Some(&manifest));
+    assert!(
+        rep_ok.ok,
+        "valid distribution config failed: {:?}",
+        rep_ok.findings
+    );
+
+    manifest.distribution = Some(DistributionConfig {
+        version: "not-semver".to_string(),
+        bundle_id: Some("nodots".to_string()),
+        android_package: Some("dev.bad-pkg.app".to_string()),
+        apple_team_id: Some("BAD TEAM!".to_string()),
+        macos_min_version: None,
+        ios_min_version: None,
+        android_min_sdk: Some(15),
+        orientation: None,
+        signing_identity: Some("-----BEGIN PRIVATE KEY-----".to_string()),
+        timestamp_url: Some("http://insecure.example.com".to_string()),
+        web_backend: None,
+        web_sri: None,
+    });
+    let rep_bad = validate_scene(&scene, None, Some(&manifest));
+    assert!(!rep_bad.ok);
+    let count = rep_bad
+        .findings
+        .iter()
+        .filter(|f| f.code == "distribution-config-invalid")
+        .count();
+    assert_eq!(
+        count, 7,
+        "expected 7 distribution-config-invalid findings, got {count}: {:?}",
+        rep_bad.findings
+    );
+}

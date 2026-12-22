@@ -24,8 +24,9 @@ use zulvox_contract::{
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui, validate_wgsl_source};
 use zulvox_export::{
-    ExportConfig, ExportError, ExportProfile, ExportTarget, ZPAK_FORMAT_VERSION, export_project,
-    resolve_player_binary, verify_export_target,
+    ExportConfig, ExportError, ExportProfile, ExportTarget, SigningConfig, ZPAK_FORMAT_VERSION,
+    execute_signing_plan, export_project, probe_signing_tools, resolve_player_binary,
+    verify_export_target, verify_release_checksums,
 };
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
@@ -46,8 +47,9 @@ use zulvox_workspace::{
 use crate::tools::{
     TOOLSET_ANIM, TOOLSET_ASSET_GEN, TOOLSET_AUDIO, TOOLSET_CRITIC, TOOLSET_EXPORT, TOOLSET_IMPORT,
     TOOLSET_MULTIPLAYER, TOOLSET_NAV, TOOLSET_PERSISTENCE, TOOLSET_PREFAB, TOOLSET_PROCGEN,
-    TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_TERRAIN, TOOLSET_UI,
-    TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list, toolset_for_tool,
+    TOOLSET_PROFILE, TOOLSET_REPLAY, TOOLSET_SCRIPTS, TOOLSET_SHADER, TOOLSET_SIGNING,
+    TOOLSET_TERRAIN, TOOLSET_UI, TOOLSET_VFX, TOOLSET_VIEW, TOOLSET_WORKSPACE, build_tool_list,
+    toolset_for_tool,
 };
 use crate::worker::ManagedWorker;
 
@@ -1408,6 +1410,7 @@ impl ZulvoxMcpServer {
                                 | TOOLSET_ASSET_GEN
                                 | TOOLSET_IMPORT
                                 | TOOLSET_MULTIPLAYER
+                                | TOOLSET_SIGNING
                         )
                     {
                         st.enabled_toolsets.insert(ts.to_string());
@@ -2891,6 +2894,10 @@ impl ZulvoxMcpServer {
                     resolve_player_binary(ExportTarget::Linux, ExportProfile::Release, None);
                 let linux_dbg =
                     resolve_player_binary(ExportTarget::Linux, ExportProfile::Debug, None);
+                let mac_rel =
+                    resolve_player_binary(ExportTarget::Macos, ExportProfile::Release, None);
+                let mac_dbg =
+                    resolve_player_binary(ExportTarget::Macos, ExportProfile::Debug, None);
                 let opt_str = |p: &Option<PathBuf>| {
                     p.as_ref()
                         .map(|path| Value::String(path.to_string_lossy().into_owned()))
@@ -2903,6 +2910,12 @@ impl ZulvoxMcpServer {
                         "zpak": true,
                         "embeddedExecutable": true,
                         "wasm": true,
+                        "webGpu": true,
+                        "webGl2": true,
+                        "webSri": true,
+                        "macosMetal": true,
+                        "mobilePipelines": true,
+                        "signingHelpers": true,
                     },
                     "targets": [
                         {
@@ -2923,17 +2936,46 @@ impl ZulvoxMcpServer {
                             "debugPlayerPath": opt_str(&linux_dbg),
                         },
                         {
+                            "target": "macos",
+                            "nativeEmbedSupported": true,
+                            "portableFallbackSupported": true,
+                            "backend": "metal",
+                            "releasePlayerAvailable": mac_rel.is_some(),
+                            "releasePlayerPath": opt_str(&mac_rel),
+                            "debugPlayerAvailable": mac_dbg.is_some(),
+                            "debugPlayerPath": opt_str(&mac_dbg),
+                        },
+                        {
+                            "target": "android",
+                            "nativeEmbedSupported": false,
+                            "gradleKotlinDsl": true,
+                        },
+                        {
+                            "target": "ios",
+                            "nativeEmbedSupported": false,
+                            "xcodegenMetal": true,
+                        },
+                        {
                             "target": "web",
                             "nativeEmbedSupported": false,
                             "wasmSupported": true,
+                            "webGpuSupported": true,
+                            "webGl2Supported": true,
+                            "sriEnabled": true,
                             "bundleFiles": [
                                 "game.zpak",
                                 "game.bundle.json",
                                 "zulvox_core.wasm",
                                 "index.html",
                                 "styles.css",
+                                "zulvox-meshes.js",
+                                "zulvox-shaders.js",
+                                "zulvox-gpu.js",
                                 "zulvox-web.js",
-                                "selftest-web.mjs"
+                                "sri-manifest.json",
+                                "package.json",
+                                "selftest-web.mjs",
+                                "SHA256SUMS.txt"
                             ],
                         }
                     ],
@@ -2947,12 +2989,15 @@ impl ZulvoxMcpServer {
                 let target = match target_raw.trim().to_ascii_lowercase().as_str() {
                     "windows" => ExportTarget::Windows,
                     "linux" => ExportTarget::Linux,
+                    "macos" | "mac" | "darwin" => ExportTarget::Macos,
+                    "android" => ExportTarget::Android,
+                    "ios" => ExportTarget::Ios,
                     "web" => ExportTarget::Web,
                     other => {
                         return Ok(Self::err_json(
                             "invalid_args",
                             format!(
-                                "unknown export target '{other}'; expected windows, linux, or web"
+                                "unknown export target '{other}'; expected windows, linux, macos, android, ios, or web"
                             ),
                         ));
                     }
@@ -3445,6 +3490,66 @@ impl ZulvoxMcpServer {
                     "width": width,
                     "height": height,
                 })))
+            }
+            "export.sign_probe" => {
+                let probe = probe_signing_tools();
+                Ok(Self::ok_json(
+                    serde_json::to_value(probe).expect("probe serializes"),
+                ))
+            }
+            "export.sign_plan" => {
+                let target_raw = match Self::arg_str(&args, "target") {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let target = match target_raw.trim().to_ascii_lowercase().as_str() {
+                    "windows" => ExportTarget::Windows,
+                    "linux" => ExportTarget::Linux,
+                    "macos" | "mac" | "darwin" => ExportTarget::Macos,
+                    "android" => ExportTarget::Android,
+                    "ios" => ExportTarget::Ios,
+                    "web" => ExportTarget::Web,
+                    other => {
+                        return Ok(Self::err_json(
+                            "invalid_args",
+                            format!("unknown export target '{other}'"),
+                        ));
+                    }
+                };
+                let artifact_path = match Self::arg_str(&args, "artifactPath") {
+                    Ok(v) => PathBuf::from(v),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                let cfg = SigningConfig {
+                    target,
+                    artifact_path,
+                    identity: Self::arg_opt_str(&args, "identity").map(ToOwned::to_owned),
+                    keystore: Self::arg_opt_str(&args, "keystore").map(PathBuf::from),
+                    entitlements: Self::arg_opt_str(&args, "entitlements").map(PathBuf::from),
+                    timestamp_url: Self::arg_opt_str(&args, "timestampUrl").map(ToOwned::to_owned),
+                    apple_team_id: Self::arg_opt_str(&args, "appleTeamId").map(ToOwned::to_owned),
+                    dry_run: args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true),
+                };
+                match tokio::task::spawn_blocking(move || execute_signing_plan(&cfg)).await {
+                    Ok(Ok(rep)) => Ok(Self::ok_json(
+                        serde_json::to_value(rep).expect("signing report serializes"),
+                    )),
+                    Ok(Err(e)) => Ok(Self::err_json("sign_plan_failed", e.to_string())),
+                    Err(e) => Ok(Self::err_json("sign_task_failed", e.to_string())),
+                }
+            }
+            "export.verify_checksums" => {
+                let dir_raw = match Self::arg_str(&args, "dir") {
+                    Ok(v) => PathBuf::from(v),
+                    Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                };
+                match tokio::task::spawn_blocking(move || verify_release_checksums(&dir_raw)).await
+                {
+                    Ok(rep) => Ok(Self::ok_json(
+                        serde_json::to_value(rep).expect("checksum report serializes"),
+                    )),
+                    Err(e) => Ok(Self::err_json("checksum_task_failed", e.to_string())),
+                }
             }
             _ => Err(McpError::invalid_params(
                 format!("unknown tool: {name}"),

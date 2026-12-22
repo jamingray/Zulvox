@@ -462,6 +462,13 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use `maxPlayers` in `1..=4`, `maxRollbackFrames` in `1..=60`, `inputDelayFrames` in `0..=16`, `desyncCheckInterval` in `0..=600`, `inputRedundancy` in `1..=16`, `splitScreen.players` in `1..=maxPlayers`, `dividerWidthPx` in `0..=16`, a valid hex `dividerColor`, unique camera `playerIndex` values in `0..=3`, and component `playerIndex < maxPlayers`.",
         since: "1.9.0",
     },
+    RuleMeta {
+        code: "distribution-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `distribution` configuration block in `zulvox.project.json` has an invalid version, bundle/package ID, Android minSdk, Apple Team ID, timestamp URL, or signing identity.",
+        remediation: "Use a semver-like `version`, valid reverse-DNS `bundleId`/`androidPackage` (at least 2 dot-separated segments), `androidMinSdk` in `21..=36`, alphanumeric `appleTeamId`, HTTPS `timestampUrl` with no whitespace, and a public `signingIdentity` without private key material.",
+        since: "2.0.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

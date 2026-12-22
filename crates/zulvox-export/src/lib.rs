@@ -1,8 +1,11 @@
 //! Deterministic standalone export, ZPAK archive format, web bundling, and matrix orchestration
 //! for Zulvox (Milestone 8).
 
+pub mod apple;
 pub mod matrix;
+pub mod mobile;
 pub mod pak;
+pub mod signing;
 pub mod web;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,17 +22,26 @@ use zulvox_contract::{StringsCatalog, parse_manifest_json, parse_scene_json};
 use zulvox_critic::{validate_scene, validate_scene_ui};
 use zulvox_script::typecheck_project;
 
+pub use apple::{
+    export_ios_bundle, export_macos_bundle, has_macho_magic, verify_ios_bundle, verify_macos_bundle,
+};
 pub use matrix::{
     ExportMatrixReport, MatrixCase, MatrixCaseResult, MatrixTestMode, default_benchmark_cases,
     run_export_matrix,
 };
+pub use mobile::{export_android_bundle, sanitize_android_package, verify_android_bundle};
 pub use pak::{
     PakEntry, PakManifest, PakVerifyReport, ZPAK_FOOTER_LEN, ZPAK_FOOTER_MAGIC,
     ZPAK_FORMAT_VERSION, ZPAK_MAGIC, collect_project_files, embed_pak_into_executable,
     extract_embedded_to_cache, extract_pak_bytes_to_dir, extract_pak_file_to_cache,
     pack_project_to_bytes, pack_project_to_file, read_pak_from_file, verify_pak_file,
 };
-pub use web::{build_zulvox_core_wasm, export_web_bundle};
+pub use signing::{
+    ChecksumVerifyReport, SigningConfig, SigningPlanReport, SigningStep, SigningToolProbe,
+    ToolAvailability, build_signing_plan, execute_signing_plan, generate_release_checksums,
+    probe_signing_tools, verify_release_checksums,
+};
+pub use web::{build_zulvox_core_wasm, export_web_bundle, webgpu_wgsl_shaders};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,6 +54,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum ExportTarget {
     Windows,
     Linux,
+    Macos,
+    Android,
+    Ios,
     Web,
 }
 
@@ -51,6 +66,9 @@ impl ExportTarget {
         match self {
             Self::Windows => "windows",
             Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Android => "android",
+            Self::Ios => "ios",
             Self::Web => "web",
         }
     }
@@ -336,7 +354,8 @@ pub fn resolve_player_binary(
         return match target {
             ExportTarget::Windows => Some(p.to_path_buf()),
             ExportTarget::Linux => has_elf_magic(p).then(|| p.to_path_buf()),
-            ExportTarget::Web => None,
+            ExportTarget::Macos => has_macho_magic(p).then(|| p.to_path_buf()),
+            ExportTarget::Android | ExportTarget::Ios | ExportTarget::Web => None,
         };
     }
 
@@ -382,7 +401,30 @@ pub fn resolve_player_binary(
                 .into_iter()
                 .find(|p| p.is_file() && has_elf_magic(p))
         }
-        ExportTarget::Web => None,
+        ExportTarget::Macos => {
+            candidates.push(
+                PathBuf::from("target")
+                    .join("universal-apple-darwin")
+                    .join(prof)
+                    .join("zulvox-player"),
+            );
+            candidates.push(
+                PathBuf::from("target")
+                    .join("aarch64-apple-darwin")
+                    .join(prof)
+                    .join("zulvox-player"),
+            );
+            candidates.push(
+                PathBuf::from("target")
+                    .join("x86_64-apple-darwin")
+                    .join(prof)
+                    .join("zulvox-player"),
+            );
+            candidates
+                .into_iter()
+                .find(|p| p.is_file() && has_macho_magic(p))
+        }
+        ExportTarget::Android | ExportTarget::Ios | ExportTarget::Web => None,
     }
 }
 
@@ -472,6 +514,9 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
 
     let (pak_bytes, pak_manifest) = pack_project_to_bytes(&cfg.project_root)?;
     let slug = slugify_name(&pak_manifest.project_name);
+    let project_manifest = fs::read_to_string(cfg.project_root.join("zulvox.project.json"))
+        .ok()
+        .and_then(|raw| parse_manifest_json(&raw).ok());
     fs::create_dir_all(&cfg.out_dir)?;
 
     let mut artifacts = Vec::new();
@@ -538,6 +583,42 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
                 (out_pak.to_string_lossy().into_owned(), false)
             }
         }
+        ExportTarget::Macos => {
+            let macho =
+                resolve_player_binary(ExportTarget::Macos, cfg.profile, cfg.player_bin.as_deref());
+            let (primary, embedded, mac_artifacts) = export_macos_bundle(
+                project_manifest.as_ref(),
+                &cfg.out_dir,
+                &slug,
+                &pak_bytes,
+                &pak_manifest,
+                macho.as_deref(),
+            )?;
+            artifacts.extend(mac_artifacts);
+            (primary, embedded)
+        }
+        ExportTarget::Android => {
+            let (primary, android_artifacts) = export_android_bundle(
+                project_manifest.as_ref(),
+                &cfg.out_dir,
+                &slug,
+                &pak_bytes,
+                &pak_manifest,
+            )?;
+            artifacts.extend(android_artifacts);
+            (primary, false)
+        }
+        ExportTarget::Ios => {
+            let (primary, ios_artifacts) = export_ios_bundle(
+                project_manifest.as_ref(),
+                &cfg.out_dir,
+                &slug,
+                &pak_bytes,
+                &pak_manifest,
+            )?;
+            artifacts.extend(ios_artifacts);
+            (primary, false)
+        }
         ExportTarget::Web => {
             let web_artifacts =
                 export_web_bundle(&cfg.project_root, &cfg.out_dir, &pak_bytes, &pak_manifest)?;
@@ -552,6 +633,8 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
         }
     };
 
+    let _ = generate_release_checksums(&cfg.out_dir)?;
+    artifacts.push("SHA256SUMS.txt".to_string());
     artifacts.sort();
     let total_bytes = sum_artifact_bytes(&cfg.out_dir, &artifacts);
     let mut report = ExportReport {
@@ -576,8 +659,7 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
     Ok(report)
 }
 
-/// Verifies either an exported Web bundle directory (via `node selftest-web.mjs`)
-/// or a `.zpak`/embedded executable (via [`verify_pak_file`]).
+/// Verifies an exported Web, macOS, Android, iOS bundle directory, or standalone `.zpak`/executable.
 pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
     if path.is_dir() && path.join("selftest-web.mjs").is_file() {
         let mut cmd = Command::new("node");
@@ -589,8 +671,44 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
         cmd.arg("selftest-web.mjs").current_dir(path);
         let out = cmd.output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed: Value = serde_json::from_str(stdout.trim())?;
+        let mut parsed: Value = serde_json::from_str(stdout.trim())?;
+        if path.join("SHA256SUMS.txt").is_file() {
+            let cs = verify_release_checksums(path);
+            parsed["checksumsValid"] = Value::Bool(cs.ok);
+            if !cs.ok {
+                parsed["ok"] = Value::Bool(false);
+                if let Some(errs) = parsed.get_mut("errors").and_then(|v| v.as_array_mut()) {
+                    for e in cs.errors {
+                        errs.push(Value::String(e));
+                    }
+                }
+            }
+        }
         return Ok(parsed);
+    }
+
+    if path.is_dir()
+        && (path.extension().and_then(|e| e.to_str()) == Some("app")
+            || fs::read_dir(path).is_ok_and(|mut d| {
+                d.any(|e| {
+                    e.ok().is_some_and(|en| {
+                        en.path().extension().and_then(|x| x.to_str()) == Some("app")
+                    })
+                })
+            }))
+    {
+        return Ok(verify_macos_bundle(path));
+    }
+
+    if path.is_dir()
+        && path.join("app/build.gradle.kts").is_file()
+        && path.join("app/src/main/AndroidManifest.xml").is_file()
+    {
+        return Ok(verify_android_bundle(path));
+    }
+
+    if path.is_dir() && path.join("project.yml").is_file() && path.join("Info.plist").is_file() {
+        return Ok(verify_ios_bundle(path));
     }
 
     let report = verify_pak_file(path);

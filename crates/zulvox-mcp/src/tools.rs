@@ -24,6 +24,7 @@ pub const TOOLSET_EXPORT: &str = "export";
 pub const TOOLSET_ASSET_GEN: &str = "asset_gen";
 pub const TOOLSET_IMPORT: &str = "import";
 pub const TOOLSET_MULTIPLAYER: &str = "multiplayer";
+pub const TOOLSET_SIGNING: &str = "signing";
 
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
@@ -64,6 +65,9 @@ pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
         }
         "assets.import_probe" | "assets.import" => Some(TOOLSET_IMPORT),
         "net.simulate" | "net.loopback_verify" | "splitscreen.preview" => Some(TOOLSET_MULTIPLAYER),
+        "export.sign_probe" | "export.sign_plan" | "export.verify_checksums" => {
+            Some(TOOLSET_SIGNING)
+        }
         _ => None,
     }
 }
@@ -1040,18 +1044,18 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
     if enabled_toolsets.contains(TOOLSET_EXPORT) {
         tools.push(tool(
             "export.targets",
-            "List supported standalone export targets (`windows`, `linux`, `web`), resolved native `zulvox-player` binaries, and ZPAK/WASM capabilities.",
+            "List all 6 standalone export targets (`windows`, `linux`, `macos`, `android`, `ios`, `web`), resolved native `zulvox-player` binaries, and WebGPU/WebGL2/signing capabilities.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
             "export.build",
-            "Run preflight validation, pack a deterministic `.zpak` archive, and emit a standalone `windows`, `linux`, or `web` export bundle.",
+            "Run preflight validation, pack a deterministic `.zpak` archive, emit `SHA256SUMS.txt`, and build a standalone `windows`, `linux`, `macos`, `android`, `ios`, or `web` export bundle.",
             json!({
                 "type": "object",
                 "required": ["target", "outDir"],
                 "properties": {
                     "dir": { "type": "string", "description": "Optional project directory (defaults to the open workspace root)." },
-                    "target": { "type": "string", "enum": ["windows", "linux", "web"] },
+                    "target": { "type": "string", "enum": ["windows", "linux", "macos", "android", "ios", "web"] },
                     "outDir": { "type": "string", "description": "Output directory for standalone export artifacts." },
                     "profile": { "type": "string", "enum": ["release", "debug"], "default": "release" },
                     "playerBin": { "type": "string", "description": "Optional explicit path to a prebuilt `zulvox-player` binary." },
@@ -1203,6 +1207,43 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "width": { "type": "integer", "default": 640 },
                     "height": { "type": "integer", "default": 360 },
                     "scene": { "type": "string" }
+                }
+            }),
+        ));
+    }
+
+    if enabled_toolsets.contains(TOOLSET_SIGNING) {
+        tools.push(tool(
+            "export.sign_probe",
+            "Probe host availability of cross-platform code-signing, notarization, Apple, Android, and Linux packaging tools.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool(
+            "export.sign_plan",
+            "Refresh `SHA256SUMS.txt`, emit `signing-manifest.json`, and produce (or opt-in execute) a platform signing and notarization plan.",
+            json!({
+                "type": "object",
+                "required": ["target", "artifactPath"],
+                "properties": {
+                    "target": { "type": "string", "enum": ["windows", "linux", "macos", "android", "ios", "web"] },
+                    "artifactPath": { "type": "string" },
+                    "identity": { "type": "string" },
+                    "keystore": { "type": "string" },
+                    "entitlements": { "type": "string" },
+                    "timestampUrl": { "type": "string" },
+                    "appleTeamId": { "type": "string" },
+                    "dryRun": { "type": "boolean", "default": true }
+                }
+            }),
+        ));
+        tools.push(tool(
+            "export.verify_checksums",
+            "Verify `SHA256SUMS.txt` SHA-256 digests and optional Web `sri-manifest.json` SHA-384 Subresource Integrity hashes in an export directory.",
+            json!({
+                "type": "object",
+                "required": ["dir"],
+                "properties": {
+                    "dir": { "type": "string" }
                 }
             }),
         ));

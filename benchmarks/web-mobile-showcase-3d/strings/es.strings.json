@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "locale": "es",
+  "entries": {
+    "hud.title": "DEMO WEB Y MOVIL",
+    "hud.goal": "Alcanza el Cristal de Energia",
+    "hud.controls": "WASD / Flechas / Tactil + Espacio"
+  }
+}

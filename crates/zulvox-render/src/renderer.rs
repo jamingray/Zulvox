@@ -310,6 +310,11 @@ pub fn create_wgpu_instance() -> wgpu::Instance {
             desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path };
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // Prefer Apple Metal natively on macOS; explicit WGPU_BACKEND env var still overrides via .with_env().
+        desc.backends = wgpu::Backends::METAL;
+    }
     wgpu::Instance::new(desc.with_env())
 }
 

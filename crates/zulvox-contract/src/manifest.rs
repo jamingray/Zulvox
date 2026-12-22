@@ -280,6 +280,82 @@ impl Default for ApplicationMeta {
     }
 }
 
+/// Preferred mobile screen orientation for Android and iOS exports (`v2.0.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MobileOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+    Auto,
+}
+
+/// Preferred browser renderer backend for Web exports (`v2.0.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WebBackendPreference {
+    #[default]
+    Auto,
+    Webgpu,
+    Webgl2,
+    Canvas2d,
+}
+
+fn default_distribution_version() -> String {
+    "1.0.0".to_string()
+}
+
+/// Optional cross-platform packaging, web backend, mobile, and code-signing metadata (`v2.0.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DistributionConfig {
+    #[serde(default = "default_distribution_version")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_min_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_min_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_min_sdk: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<MobileOrientation>,
+    /// Public signing certificate CN / Developer ID identity (never store private keys here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_identity: Option<String>,
+    /// Optional RFC 3161 HTTPS timestamp authority URL for code signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_backend: Option<WebBackendPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_sri: Option<bool>,
+}
+
+impl Default for DistributionConfig {
+    fn default() -> Self {
+        Self {
+            version: default_distribution_version(),
+            bundle_id: None,
+            android_package: None,
+            apple_team_id: None,
+            macos_min_version: Some("13.0".to_string()),
+            ios_min_version: Some("16.0".to_string()),
+            android_min_sdk: Some(26),
+            orientation: Some(MobileOrientation::Landscape),
+            signing_identity: None,
+            timestamp_url: None,
+            web_backend: Some(WebBackendPreference::Auto),
+            web_sri: Some(true),
+        }
+    }
+}
+
 /// Top-level `zulvox.project.json` project manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -302,6 +378,8 @@ pub struct ProjectManifest {
     pub application: ApplicationMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiplayer: Option<crate::scene::MultiplayerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<DistributionConfig>,
 }
 
 impl ProjectManifest {
@@ -342,6 +420,7 @@ impl ProjectManifest {
             },
             input,
             multiplayer: None,
+            distribution: None,
         }
     }
 }

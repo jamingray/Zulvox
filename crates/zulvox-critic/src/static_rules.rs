@@ -257,6 +257,11 @@ pub fn validate_scene(
         }
     }
 
+    // 3.4. Distribution metadata validation (v2.0.0)
+    if let Some(dist) = manifest.and_then(|m| m.distribution.as_ref()) {
+        validate_distribution_config(dist, &mut findings);
+    }
+
     // 3.5. Environment shadow & post-FX config checks (v1.1.0)
     if let Some(ref env) = doc.meta.environment {
         if let Some(ref shadows) = env.shadows {
@@ -2572,6 +2577,119 @@ fn validate_prefab_file(
     }
     visiting.pop();
     checked.insert(norm);
+}
+
+/// Validates optional `distribution` manifest metadata against v2.0.0 constraints.
+fn validate_distribution_config(
+    dist: &zulvox_contract::DistributionConfig,
+    out: &mut Vec<Finding>,
+) {
+    let is_semver_like = |v: &str| {
+        let base = v.split('-').next().unwrap_or("");
+        let parts: Vec<&str> = base.split('.').collect();
+        (2..=3).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            && v.is_ascii()
+            && !v.chars().any(char::is_whitespace)
+    };
+    let is_reverse_dns = |id: &str| {
+        let segs: Vec<&str> = id.split('.').collect();
+        segs.len() >= 2
+            && segs.iter().all(|s| {
+                !s.is_empty()
+                    && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+    };
+
+    if dist.version.trim().is_empty() || !is_semver_like(&dist.version) {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!(
+                "distribution.version '{}' must be a non-empty semver-like string (e.g. '1.0.0')",
+                dist.version
+            ),
+            None,
+            Some("/distribution/version".to_string()),
+        );
+    }
+    if let Some(ref bid) = dist.bundle_id
+        && !is_reverse_dns(bid)
+    {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!("distribution.bundleId '{bid}' must be a valid reverse-DNS identifier"),
+            None,
+            Some("/distribution/bundleId".to_string()),
+        );
+    }
+    if let Some(ref pkg) = dist.android_package
+        && (!is_reverse_dns(pkg) || pkg.contains('-'))
+    {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!(
+                "distribution.androidPackage '{pkg}' must be a valid reverse-DNS Java/Kotlin package (no hyphens)"
+            ),
+            None,
+            Some("/distribution/androidPackage".to_string()),
+        );
+    }
+    if let Some(min_sdk) = dist.android_min_sdk
+        && !(21..=36).contains(&min_sdk)
+    {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!("distribution.androidMinSdk {min_sdk} must be in 21..=36"),
+            None,
+            Some("/distribution/androidMinSdk".to_string()),
+        );
+    }
+    if let Some(ref team) = dist.apple_team_id
+        && (team.is_empty() || team.len() > 16 || !team.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!("distribution.appleTeamId '{team}' must be 1..=16 ASCII alphanumeric chars"),
+            None,
+            Some("/distribution/appleTeamId".to_string()),
+        );
+    }
+    if let Some(ref ts_url) = dist.timestamp_url
+        && (!ts_url.starts_with("https://")
+            || ts_url.len() <= "https://".len()
+            || ts_url.chars().any(char::is_whitespace))
+    {
+        push_finding(
+            out,
+            "distribution-config-invalid",
+            format!(
+                "distribution.timestampUrl '{ts_url}' must be an https:// URL with no whitespace"
+            ),
+            None,
+            Some("/distribution/timestampUrl".to_string()),
+        );
+    }
+    if let Some(ref id) = dist.signing_identity {
+        let upper = id.to_ascii_uppercase();
+        if id.trim().is_empty() || upper.contains("-----BEGIN") || upper.contains("PRIVATE KEY") {
+            push_finding(
+                out,
+                "distribution-config-invalid",
+                "distribution.signingIdentity must be a non-empty public certificate identity without private key material".to_string(),
+                None,
+                Some("/distribution/signingIdentity".to_string()),
+            );
+        }
+    }
 }
 
 /// Validates live/persistent [`GraphicsSettings`] against v1.5.0 bounds.

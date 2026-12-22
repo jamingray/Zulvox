@@ -529,3 +529,254 @@ fn default_benchmark_cases_has_all_nine_with_confirmed_digests() {
         }
     }
 }
+
+#[test]
+fn webgpu_wgsl_shaders_validate_with_naga() {
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    for (name, src) in zulvox_export::webgpu_wgsl_shaders() {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {name}: {}", e.emit_to_string(src)));
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {name}: {e}"));
+    }
+}
+
+#[test]
+fn web_export_verifies_glb_emissive_strength_and_sri_tamper() {
+    let tmp = TempDir::new("zulvox-web-glb-sri");
+    let out_dir = tmp.path().join("web-ext");
+    let showcase =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/external-assets-showcase-3d");
+
+    let cfg = ExportConfig {
+        project_root: showcase,
+        target: ExportTarget::Web,
+        out_dir: out_dir.clone(),
+        profile: ExportProfile::Release,
+        player_bin: None,
+        require_tsc: false,
+        skip_validation: false,
+    };
+    let report = export_project(&cfg).expect("export external-assets-showcase-3d to web");
+    assert!(report.ok);
+    assert!(out_dir.join("sri-manifest.json").is_file());
+    assert!(out_dir.join("SHA256SUMS.txt").is_file());
+    assert!(out_dir.join("package.json").is_file());
+    assert!(out_dir.join("zulvox-shaders.js").is_file());
+
+    let verify = verify_export_target(&out_dir).expect("verify web export");
+    assert_eq!(verify["ok"], true, "verify={verify}");
+    assert_eq!(verify["wasmValid"], true);
+    assert_eq!(verify["sriValid"], true);
+    assert_eq!(verify["shadersValid"], true);
+    assert_eq!(verify["checksumsValid"], true);
+    assert!(
+        verify["glbAssetsVerified"].as_u64().unwrap_or(0) >= 3,
+        "expected >= 3 GLB assets verified: {verify}"
+    );
+    assert!(
+        verify["glbEmissiveStrengthCount"].as_u64().unwrap_or(0) >= 2,
+        "expected KHR_materials_emissive_strength detected: {verify}"
+    );
+
+    // Tamper zulvox-gpu.js by 1 byte -> sriValid and checksumsValid must fail.
+    let gpu_js = out_dir.join("zulvox-gpu.js");
+    let mut bytes = fs::read(&gpu_js).unwrap();
+    bytes.push(b' ');
+    fs::write(&gpu_js, bytes).unwrap();
+    let bad = verify_export_target(&out_dir).expect("verify tampered web export");
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["sriValid"], false);
+    assert_eq!(bad["checksumsValid"], false);
+}
+
+#[test]
+fn export_macos_app_bundle_portable_and_macho_embed() {
+    let tmp = TempDir::new("zulvox-macos-export");
+    let proj = tmp.path().join("proj");
+    create_valid_project(&proj, "Metal Demo");
+
+    let out_portable = tmp.path().join("mac-portable");
+    let cfg = ExportConfig {
+        project_root: proj.clone(),
+        target: ExportTarget::Macos,
+        out_dir: out_portable.clone(),
+        profile: ExportProfile::Release,
+        player_bin: None,
+        require_tsc: false,
+        skip_validation: false,
+    };
+    let report = export_project(&cfg).unwrap();
+    assert!(report.ok);
+    assert!(!report.native_binary_embedded);
+    let verify = verify_export_target(&out_portable).unwrap();
+    assert_eq!(verify["ok"], true, "verify={verify}");
+    assert_eq!(verify["type"], "macos");
+    assert_eq!(verify["plistValid"], true);
+    assert_eq!(verify["pakValid"], true);
+
+    // Embed synthetic 64-bit Mach-O header and confirm nativeBinaryEmbedded=true.
+    let macho = tmp.path().join("zulvox-player-macho");
+    fs::write(&macho, b"\xCF\xFA\xED\xFEFAKE_MACHO_64").unwrap();
+    let out_macho = tmp.path().join("mac-macho");
+    let cfg_m = ExportConfig {
+        project_root: proj,
+        target: ExportTarget::Macos,
+        out_dir: out_macho.clone(),
+        profile: ExportProfile::Release,
+        player_bin: Some(macho),
+        require_tsc: false,
+        skip_validation: false,
+    };
+    let rep_m = export_project(&cfg_m).unwrap();
+    assert!(rep_m.ok);
+    assert!(rep_m.native_binary_embedded);
+    let ver_m = verify_export_target(&out_macho).unwrap();
+    assert_eq!(ver_m["ok"], true, "ver_m={ver_m}");
+    assert_eq!(ver_m["nativeBinaryEmbedded"], true);
+
+    // Tamper .zpak inside .app/Contents/Resources -> fails verification.
+    let pak_path = out_macho.join("Metal Demo.app/Contents/Resources/metal-demo.zpak");
+    let mut pak_bytes = fs::read(&pak_path).unwrap();
+    let idx = pak_bytes.len() - ZPAK_FOOTER_LEN - 1;
+    pak_bytes[idx] ^= 0x55;
+    fs::write(&pak_path, pak_bytes).unwrap();
+    let bad = verify_export_target(&out_macho).unwrap();
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["pakValid"], false);
+}
+
+#[test]
+fn export_android_gradle_bundle_and_verify() {
+    let tmp = TempDir::new("zulvox-android-export");
+    let proj = tmp.path().join("proj");
+    create_valid_project(&proj, "Pocket Arena");
+    let out_dir = tmp.path().join("android-out");
+    let cfg = ExportConfig {
+        project_root: proj,
+        target: ExportTarget::Android,
+        out_dir: out_dir.clone(),
+        profile: ExportProfile::Release,
+        player_bin: None,
+        require_tsc: false,
+        skip_validation: false,
+    };
+    let rep = export_project(&cfg).unwrap();
+    assert!(rep.ok);
+    let ver = verify_export_target(&out_dir).unwrap();
+    assert_eq!(ver["ok"], true, "ver={ver}");
+    assert_eq!(ver["type"], "android");
+    assert_eq!(ver["gradleValid"], true);
+    assert_eq!(ver["manifestValid"], true);
+    assert_eq!(ver["pakValid"], true);
+    assert_eq!(ver["checksumsValid"], true);
+
+    // Tamper AndroidManifest.xml -> checksums fail.
+    let mpath = out_dir.join("app/src/main/AndroidManifest.xml");
+    let orig = fs::read_to_string(&mpath).unwrap();
+    fs::write(&mpath, format!("{orig}\n<!-- tamper -->\n")).unwrap();
+    let bad = verify_export_target(&out_dir).unwrap();
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["checksumsValid"], false);
+}
+
+#[test]
+fn export_ios_xcode_bundle_and_verify() {
+    let tmp = TempDir::new("zulvox-ios-export");
+    let proj = tmp.path().join("proj");
+    create_valid_project(&proj, "Sky Runner");
+    let out_dir = tmp.path().join("ios-out");
+    let cfg = ExportConfig {
+        project_root: proj,
+        target: ExportTarget::Ios,
+        out_dir: out_dir.clone(),
+        profile: ExportProfile::Release,
+        player_bin: None,
+        require_tsc: false,
+        skip_validation: false,
+    };
+    let rep = export_project(&cfg).unwrap();
+    assert!(rep.ok);
+    let ver = verify_export_target(&out_dir).unwrap();
+    assert_eq!(ver["ok"], true, "ver={ver}");
+    assert_eq!(ver["type"], "ios");
+    assert_eq!(ver["plistValid"], true);
+    assert_eq!(ver["projectYmlValid"], true);
+    assert_eq!(ver["pakValid"], true);
+    assert_eq!(ver["checksumsValid"], true);
+
+    // Tamper Info.plist -> fails verification.
+    fs::write(out_dir.join("Info.plist"), "<plist/>").unwrap();
+    let bad = verify_export_target(&out_dir).unwrap();
+    assert_eq!(bad["ok"], false);
+}
+
+#[test]
+fn signing_probe_plan_checksums_and_tamper_detection() {
+    use zulvox_export::{
+        SigningConfig, execute_signing_plan, probe_signing_tools, verify_release_checksums,
+    };
+
+    let probe = probe_signing_tools();
+    assert!(!probe.host_os.is_empty());
+    assert!(probe.tools.contains_key("codesign"));
+    assert!(probe.tools.contains_key("signtool"));
+    assert!(probe.tools.contains_key("apksigner"));
+    assert!(probe.tools.contains_key("gpg"));
+
+    let tmp = TempDir::new("zulvox-sign-plan");
+    let proj = tmp.path().join("proj");
+    create_valid_project(&proj, "Signed Demo");
+
+    for target in [
+        ExportTarget::Windows,
+        ExportTarget::Linux,
+        ExportTarget::Macos,
+        ExportTarget::Android,
+        ExportTarget::Ios,
+        ExportTarget::Web,
+    ] {
+        let out_dir = tmp.path().join(target.as_str());
+        let rep = export_project(&ExportConfig {
+            project_root: proj.clone(),
+            target,
+            out_dir: out_dir.clone(),
+            profile: ExportProfile::Release,
+            player_bin: None,
+            require_tsc: false,
+            skip_validation: false,
+        });
+        // Windows may lack prebuilt zulvox-player.exe in isolated test cwd; test signing dir directly if skipped.
+        let artifact = match rep {
+            Ok(r) => PathBuf::from(r.primary_artifact),
+            Err(ExportError::UnsupportedTarget(_)) => {
+                fs::create_dir_all(&out_dir).unwrap();
+                let stub = out_dir.join("stub.exe");
+                fs::write(&stub, b"stub").unwrap();
+                stub
+            }
+            Err(e) => panic!("unexpected export error for {target:?}: {e}"),
+        };
+        let plan = execute_signing_plan(&SigningConfig {
+            target,
+            artifact_path: artifact,
+            identity: Some("Developer ID Application: Zulvox".to_string()),
+            keystore: None,
+            entitlements: None,
+            timestamp_url: Some("https://timestamp.digicert.com".to_string()),
+            apple_team_id: Some("ABCDE12345".to_string()),
+            dry_run: true,
+        })
+        .expect("dry-run signing plan succeeds");
+        assert!(plan.ok);
+        assert!(plan.dry_run);
+        assert!(!plan.executed);
+        assert!(out_dir.join("signing-manifest.json").is_file());
+        let cs = verify_release_checksums(&out_dir);
+        assert!(cs.ok, "checksums failed for {target:?}: {:?}", cs.errors);
+    }
+}

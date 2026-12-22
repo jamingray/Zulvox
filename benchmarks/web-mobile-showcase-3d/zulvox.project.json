@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "name": "Web Mobile Showcase 3D",
+  "kind": "3d",
+  "startupScene": "scenes/showcase.scene.json",
+  "engineVersion": "1.4.0",
+  "physics": {
+    "gravity": [0.0, -9.81, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.09, 0.14, 0.22, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Zulvox — Web & Mobile Showcase 3D",
+    "presentMode": "vsync"
+  },
+  "application": {
+    "id": "dev.zulvox.webmobileshowcase",
+    "displayName": "Web Mobile Showcase 3D",
+    "executableName": "web-mobile-showcase-3d"
+  },
+  "distribution": {
+    "version": "2.0.0",
+    "bundleId": "dev.zulvox.webmobileshowcase",
+    "androidPackage": "dev.zulvox.webmobileshowcase",
+    "appleTeamId": "ZULVOX2026",
+    "macosMinVersion": "13.0",
+    "iosMinVersion": "16.0",
+    "androidMinSdk": 26,
+    "orientation": "landscape",
+    "signingIdentity": "Developer ID Application: Zulvox Studio",
+    "timestampUrl": "https://timestamp.digicert.com",
+    "webBackend": "auto",
+    "webSri": true
+  }
+}

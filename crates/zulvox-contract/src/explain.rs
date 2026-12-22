@@ -1307,6 +1307,14 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **`playerIndex` (`0..=3`):** Optional on `camera`, `controller`, and `spawn` components. `null` defaults to player `0` to preserve bit-exact single-player digests. Invalid or duplicate camera indices emit `multiplayer-config-invalid`.\n\n",
     );
 
+    out.push_str("## v2.0.0 WebGPU/WebGL2 Web Export, macOS (Metal), Mobile & Signing\n\n");
+    out.push_str(
+        "Zulvox `v2.0.0` extends `schemaVersion: 1` additively with cross-platform distribution metadata, full PBR WebGPU/WebGL2 web export parity, macOS Metal `.app`, Android Gradle, iOS XcodeGen pipelines, and code-signing/notarization helpers:\n\n\
+- **`distribution` (`DistributionConfig`) on `ProjectManifest`:** Optional metadata block: `version` (default `\"1.0.0\"`), `bundleId` (reverse-DNS Apple ID), `androidPackage` (reverse-DNS Java/Kotlin `applicationId`), `appleTeamId`, `macosMinVersion` (`\"13.0\"`), `iosMinVersion` (`\"16.0\"`), `androidMinSdk` (`21..=36`, default `26`), `orientation` (`landscape|portrait|auto`), `signingIdentity` (public CN/Developer ID only — never private keys), `timestampUrl` (`https://...`), `webBackend` (`auto|webgpu|webgl2|canvas2d`), `webSri` (default `true`). Invalid fields emit `distribution-config-invalid`.\n\
+- **Export targets (6):** `windows`, `linux`, `macos` (`.app` bundle with `Contents/Resources/<slug>.zpak` + universal arm64/x64 Mach-O embedding + Hardened Runtime notarization scripts), `android` (Gradle Kotlin DSL + `AndroidManifest.xml` + signing script), `ios` (XcodeGen `project.yml` + Metal `Info.plist` + `ExportOptions.plist`), and `web` (WebGPU + WebGL2 + Canvas2D PBR player, `.glb` loader with `KHR_materials_emissive_strength`, Web Audio asset decoding, touch controls, W3C SHA-384 `sri-manifest.json`, upgraded `zulvox_core.wasm`).\n\
+- **Signing & integrity CLI/MCP:** Every export writes `SHA256SUMS.txt`. Use `zulvox export-sign` (or MCP toolset `signing`: `export.sign_probe`, `export.sign_plan`, `export.verify_checksums`) to inspect host toolchains, generate dry-run signing/notarization plans, or verify checksums and Web SRI integrity.\n\n",
+    );
+
     out.push_str("## Scene Components\n\n");
     out.push_str("Fields marked `*` are required. Unknown keys are refused.\n\n");
     for c in COMPONENTS {

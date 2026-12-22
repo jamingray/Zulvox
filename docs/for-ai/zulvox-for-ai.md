@@ -168,6 +168,14 @@ Zulvox `v1.9.0` extends `schemaVersion: 1` additively for deterministic rollback
 - **`splitScreen` (`SplitScreenConfig`):** `enabled` (default `true`), `players` (`1..=4`, `<= maxPlayers`, default `2`), `layout` (`horizontal|vertical|grid`, default `horizontal`), `dividerWidthPx` (`0..=16`, default `4`), `dividerColor` (hex, default `"#0f172a"`), `showPlayerBadges` (default `true`).
 - **`playerIndex` (`0..=3`):** Optional on `camera`, `controller`, and `spawn` components. `null` defaults to player `0` to preserve bit-exact single-player digests. Invalid or duplicate camera indices emit `multiplayer-config-invalid`.
 
+## v2.0.0 WebGPU/WebGL2 Web Export, macOS (Metal), Mobile & Signing
+
+Zulvox `v2.0.0` extends `schemaVersion: 1` additively with cross-platform distribution metadata, full PBR WebGPU/WebGL2 web export parity, macOS Metal `.app`, Android Gradle, iOS XcodeGen pipelines, and code-signing/notarization helpers:
+
+- **`distribution` (`DistributionConfig`) on `ProjectManifest`:** Optional metadata block: `version` (default `"1.0.0"`), `bundleId` (reverse-DNS Apple ID), `androidPackage` (reverse-DNS Java/Kotlin `applicationId`), `appleTeamId`, `macosMinVersion` (`"13.0"`), `iosMinVersion` (`"16.0"`), `androidMinSdk` (`21..=36`, default `26`), `orientation` (`landscape|portrait|auto`), `signingIdentity` (public CN/Developer ID only — never private keys), `timestampUrl` (`https://...`), `webBackend` (`auto|webgpu|webgl2|canvas2d`), `webSri` (default `true`). Invalid fields emit `distribution-config-invalid`.
+- **Export targets (6):** `windows`, `linux`, `macos` (`.app` bundle with `Contents/Resources/<slug>.zpak` + universal arm64/x64 Mach-O embedding + Hardened Runtime notarization scripts), `android` (Gradle Kotlin DSL + `AndroidManifest.xml` + signing script), `ios` (XcodeGen `project.yml` + Metal `Info.plist` + `ExportOptions.plist`), and `web` (WebGPU + WebGL2 + Canvas2D PBR player, `.glb` loader with `KHR_materials_emissive_strength`, Web Audio asset decoding, touch controls, W3C SHA-384 `sri-manifest.json`, upgraded `zulvox_core.wasm`).
+- **Signing & integrity CLI/MCP:** Every export writes `SHA256SUMS.txt`. Use `zulvox export-sign` (or MCP toolset `signing`: `export.sign_probe`, `export.sign_plan`, `export.verify_checksums`) to inspect host toolchains, generate dry-run signing/notarization plans, or verify checksums and Web SRI integrity.
+
 ## Scene Components
 
 Fields marked `*` are required. Unknown keys are refused.
@@ -481,7 +489,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (55)
+### Error (56)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -538,6 +546,7 @@ Example:
 - `dxr-config-invalid`: An `environment.dxr` hardware ray-tracing configuration contains non-finite or out-of-range values. Fix: Use `giRaysPerPixel` in `1..=8`, finite `giIntensity` in `0.0..=4.0`, finite `reflectionMaxRoughness` in `0.0..=1.0`, finite `reflectionIntensity` in `0.0..=2.0`, finite `maxDistance` in `1.0..=500.0`, `pathTraceBounces` in `1..=8`, `svgfPasses` in `0..=5`, and `pathTraceSpp` in `1..=16`.
 - `graphics-settings-invalid`: A `GraphicsSettings` configuration specifies a non-finite or out-of-range `renderScale`. Fix: Use a finite `renderScale` in `0.5..=1.0`.
 - `multiplayer-config-invalid`: A `multiplayer`, `splitScreen`, or component `playerIndex` setting is invalid, duplicated across cameras, or exceeds `maxPlayers`. Fix: Use `maxPlayers` in `1..=4`, `maxRollbackFrames` in `1..=60`, `inputDelayFrames` in `0..=16`, `desyncCheckInterval` in `0..=600`, `inputRedundancy` in `1..=16`, `splitScreen.players` in `1..=maxPlayers`, `dividerWidthPx` in `0..=16`, a valid hex `dividerColor`, unique camera `playerIndex` values in `0..=3`, and component `playerIndex < maxPlayers`.
+- `distribution-config-invalid`: A `distribution` configuration block in `zulvox.project.json` has an invalid version, bundle/package ID, Android minSdk, Apple Team ID, timestamp URL, or signing identity. Fix: Use a semver-like `version`, valid reverse-DNS `bundleId`/`androidPackage` (at least 2 dot-separated segments), `androidMinSdk` in `21..=36`, alphanumeric `appleTeamId`, HTTPS `timestampUrl` with no whitespace, and a public `signingIdentity` without private key material.
 
 ### Warning (8)
 

@@ -6163,7 +6163,9 @@ dependencies = [
 name = "zulvox-export"
 version = "1.4.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
+ "naga",
  "schemars",
  "serde",
  "serde_json",

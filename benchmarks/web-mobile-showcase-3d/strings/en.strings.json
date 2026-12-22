@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "hud.title": "WEB & MOBILE SHOWCASE",
+    "hud.goal": "Reach the Energy Crystal",
+    "hud.controls": "WASD / Arrows / Touch + Space"
+  }
+}

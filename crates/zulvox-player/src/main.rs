@@ -118,12 +118,21 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     if cli.verify_pak {
-        let target = match cli.pak {
-            Some(ref p) => p.clone(),
-            None => std::env::current_exe()
-                .map_err(|e| format!("failed to locate current executable: {e}"))?,
+        let report = match cli.pak {
+            Some(ref p) => verify_pak_file(p),
+            None => {
+                let exe_path = std::env::current_exe()
+                    .map_err(|e| format!("failed to locate current executable: {e}"))?;
+                let direct = verify_pak_file(&exe_path);
+                if direct.ok {
+                    direct
+                } else if let Some(bundle_pak) = discover_macos_app_bundle_pak(&exe_path) {
+                    verify_pak_file(&bundle_pak)
+                } else {
+                    direct
+                }
+            }
         };
-        let report = verify_pak_file(&target);
         let json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize PakVerifyReport: {e}"))?;
         println!("{json}");
@@ -344,6 +353,33 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn discover_macos_app_bundle_pak(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    let resources_dir = contents_dir.join("Resources");
+    if !resources_dir.is_dir() {
+        return None;
+    }
+    if let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) {
+        let preferred = resources_dir.join(format!("{stem}.zpak"));
+        if preferred.is_file() {
+            return Some(preferred);
+        }
+    }
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&resources_dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("zpak") {
+            candidates.push(p);
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
 fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(pak_path) = pak {
         let (cache_dir, _manifest) = extract_pak_file_to_cache(pak_path)
@@ -364,14 +400,29 @@ fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<Pa
 
     let exe_path =
         std::env::current_exe().map_err(|e| format!("failed to locate current executable: {e}"))?;
-    match extract_embedded_to_cache(&exe_path)
-        .map_err(|e| format!("failed to extract embedded pak from {}: {e}", exe_path.display()))?
-    {
+    match extract_embedded_to_cache(&exe_path).map_err(|e| {
+        format!(
+            "failed to extract embedded pak from {}: {e}",
+            exe_path.display()
+        )
+    })? {
         Some((cache_dir, _manifest)) => Ok(cache_dir),
-        None => Err(
-            "no embedded ZPAK bundle found in this executable; pass --pak <file.zpak>, --project <dir>, or run an exported standalone binary"
-                .to_string(),
-        ),
+        None => {
+            if let Some(bundle_pak) = discover_macos_app_bundle_pak(&exe_path) {
+                let (cache_dir, _manifest) =
+                    extract_pak_file_to_cache(&bundle_pak).map_err(|e| {
+                        format!(
+                            "failed to extract app bundle pak {}: {e}",
+                            bundle_pak.display()
+                        )
+                    })?;
+                return Ok(cache_dir);
+            }
+            Err(
+                "no embedded ZPAK bundle found in this executable; pass --pak <file.zpak>, --project <dir>, or run an exported standalone binary"
+                    .to_string(),
+            )
+        }
     }
 }
 

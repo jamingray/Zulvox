@@ -1333,14 +1333,16 @@ fn mcp_stdio_e2e_m8_export() {
         );
     }
 
-    // 3. export.targets reports windows, linux, and web.
+    // 3. export.targets reports all 6 v2.0.0 targets.
     let targets = mcp.call_tool("export.targets", json!({}));
     assert_eq!(targets["ok"], true, "export.targets failed: {targets}");
     assert_eq!(targets["capabilities"]["zpak"], true);
     assert_eq!(targets["capabilities"]["wasm"], true);
+    assert_eq!(targets["capabilities"]["webGpu"], true);
+    assert_eq!(targets["capabilities"]["webGl2"], true);
     let target_arr = targets["targets"].as_array().unwrap();
-    assert_eq!(target_arr.len(), 3, "expected 3 export targets: {targets}");
-    for expected in ["windows", "linux", "web"] {
+    assert_eq!(target_arr.len(), 6, "expected 6 export targets: {targets}");
+    for expected in ["windows", "linux", "macos", "android", "ios", "web"] {
         assert!(
             target_arr.iter().any(|t| t["target"] == expected),
             "missing target '{expected}': {targets}"
@@ -1770,4 +1772,101 @@ fn mcp_stdio_e2e_v19_multiplayer_toolset() {
 
     let _ = std::fs::remove_file(&tmp_png);
     mcp.close();
+}
+
+#[test]
+fn mcp_stdio_e2e_v20_web_mobile_signing() {
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-v20", "version": "2.0.0" }
+        }),
+    );
+    assert!(init.get("result").is_some(), "initialize failed: {init}");
+    mcp.notify("notifications/initialized");
+
+    // Default lean count remains 32.
+    assert_eq!(
+        mcp.call("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        32
+    );
+
+    // Enable signing alone -> 35.
+    let en_sign = mcp.call_tool("tools.enable", json!({ "toolsets": ["signing"] }));
+    assert_eq!(en_sign["ok"], true, "enable signing failed: {en_sign}");
+    assert_eq!(
+        mcp.call("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        35
+    );
+
+    // Enable all 21 toolsets -> 92 total.
+    let en_all = mcp.call_tool(
+        "tools.enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export", "asset_gen", "import",
+                "multiplayer", "signing"
+            ]
+        }),
+    );
+    assert_eq!(en_all["ok"], true, "enable all failed: {en_all}");
+    assert_eq!(
+        mcp.call("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        92,
+        "expected 92 tools across 21 toolsets"
+    );
+
+    let tmp_root =
+        std::env::temp_dir().join(format!("zulvox-mcp-v20-{}", uuid::Uuid::new_v4().simple()));
+    let proj = tmp_root.join("proj");
+    mcp.call_tool(
+        "project.create",
+        json!({ "dir": proj, "template": "3d-starter", "name": "V20 Export Test" }),
+    );
+
+    for target in ["macos", "android", "ios", "web"] {
+        let out_dir = tmp_root.join(target);
+        let built = mcp.call_tool(
+            "export.build",
+            json!({ "target": target, "outDir": out_dir }),
+        );
+        assert_eq!(built["ok"], true, "export.build({target}) failed: {built}");
+        let verified = mcp.call_tool("export.verify", json!({ "path": out_dir }));
+        assert_eq!(
+            verified["ok"], true,
+            "export.verify({target}) failed: {verified}"
+        );
+        let cs = mcp.call_tool("export.verify_checksums", json!({ "dir": out_dir }));
+        assert_eq!(cs["ok"], true, "verify_checksums({target}) failed: {cs}");
+        let plan = mcp.call_tool(
+            "export.sign_plan",
+            json!({
+                "target": target,
+                "artifactPath": built["primaryArtifact"],
+                "dryRun": true
+            }),
+        );
+        assert_eq!(plan["ok"], true, "sign_plan({target}) failed: {plan}");
+        assert_eq!(plan["dryRun"], true);
+    }
+
+    let probe = mcp.call_tool("export.sign_probe", json!({}));
+    assert!(probe["tools"].is_object(), "sign_probe failed: {probe}");
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

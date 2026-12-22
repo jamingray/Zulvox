@@ -267,7 +267,10 @@ pub fn run_export_matrix(
             let player_bin = match target {
                 ExportTarget::Windows => player_bin_win.map(Path::to_path_buf),
                 ExportTarget::Linux => player_bin_linux.map(Path::to_path_buf),
-                ExportTarget::Web => None,
+                ExportTarget::Macos
+                | ExportTarget::Android
+                | ExportTarget::Ios
+                | ExportTarget::Web => None,
             };
             let cfg = ExportConfig {
                 project_root: case.project_dir.clone(),
@@ -417,6 +420,32 @@ pub fn run_export_matrix(
                         total_bytes: report.total_bytes,
                         duration_ms: started.elapsed().as_millis() as u64,
                         details,
+                    }
+                }
+                ExportTarget::Macos | ExportTarget::Android | ExportTarget::Ios => {
+                    let v = crate::verify_export_target(&case_out).unwrap_or_else(
+                        |e| serde_json::json!({ "ok": false, "errors": [e.to_string()] }),
+                    );
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let pv = v.get("pakValid").and_then(|x| x.as_bool()).unwrap_or(false);
+                    MatrixCaseResult {
+                        name: case.name.clone(),
+                        target,
+                        ok,
+                        native_binary_embedded: report.native_binary_embedded,
+                        pak_valid: pv,
+                        test_ok: ok,
+                        digest: None,
+                        expected_digest: case.expected_digest.clone(),
+                        digest_match: None,
+                        artifact: report.primary_artifact,
+                        total_bytes: report.total_bytes,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        details: if ok {
+                            format!("{} bundle verified", target.as_str())
+                        } else {
+                            v.to_string()
+                        },
                     }
                 }
                 ExportTarget::Web => {

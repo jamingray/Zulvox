@@ -1,0 +1,16 @@
+{
+  "selfTest": 1,
+  "description": "Player walks forward to touch the glowing Energy Crystal goal with zero non-finite scrubs.",
+  "maxFrames": 180,
+  "steps": [
+    { "frames": 8 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 80 },
+    { "frames": 10 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["goal-reached"],
+    "maxNonfinite": 0,
+    "entityMoved": { "player": 1.0 }
+  }
+}

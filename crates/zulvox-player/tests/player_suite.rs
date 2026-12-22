@@ -214,3 +214,63 @@ fn raw_player_without_embedded_pak_reports_clear_error() {
         "expected guidance mentioning --pak and --project, got: {stderr}"
     );
 }
+
+#[test]
+fn macos_app_bundle_resources_pak_auto_discovery() {
+    let project = workspace_root().join("benchmarks/goal-walk-2d");
+    let temp = TempDirGuard::new("macos-app-bundle");
+    let macos_dir = temp.path().join("Demo.app/Contents/MacOS");
+    let resources_dir = temp.path().join("Demo.app/Contents/Resources");
+    fs::create_dir_all(&macos_dir).expect("create MacOS dir");
+    fs::create_dir_all(&resources_dir).expect("create Resources dir");
+
+    let exe_name = if cfg!(windows) { "demo.exe" } else { "demo" };
+    let bundled_exe = macos_dir.join(exe_name);
+    fs::copy(PLAYER_BIN, &bundled_exe).expect("copy player into .app/Contents/MacOS");
+
+    let pak_path = resources_dir.join("demo.zpak");
+    let manifest = pack_project_to_file(&project, &pak_path).expect("pack goal-walk-2d");
+
+    // 1. --verify-pak with no flags discovers Contents/Resources/demo.zpak.
+    let verify_out = Command::new(&bundled_exe)
+        .arg("--verify-pak")
+        .output()
+        .expect("run bundled player --verify-pak");
+    assert_eq!(
+        verify_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_json = parse_stdout_json(&verify_out.stdout);
+    assert_eq!(verify_json["ok"], true, "verify report: {verify_json}");
+    assert_eq!(verify_json["embedded"], false);
+    assert_eq!(verify_json["archiveSha256"], manifest.archive_sha256);
+
+    // 2. --self-test reach-goal with no --pak/--project flags runs from Resources/demo.zpak.
+    let st_out = Command::new(&bundled_exe)
+        .arg("--self-test")
+        .arg("reach-goal")
+        .output()
+        .expect("run bundled player --self-test reach-goal");
+    assert_eq!(
+        st_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_json = parse_stdout_json(&st_out.stdout);
+    assert_eq!(st_json["ok"], true, "selftest report: {st_json}");
+
+    // 3. Explicit --pak matches bundle digest identically.
+    let pak_st_out = Command::new(PLAYER_BIN)
+        .arg("--pak")
+        .arg(&pak_path)
+        .arg("--self-test")
+        .arg("reach-goal")
+        .output()
+        .expect("run explicit --pak --self-test reach-goal");
+    assert_eq!(pak_st_out.status.code(), Some(0));
+    let pak_st_json = parse_stdout_json(&pak_st_out.stdout);
+    assert_eq!(pak_st_json["digest"], st_json["digest"]);
+}
