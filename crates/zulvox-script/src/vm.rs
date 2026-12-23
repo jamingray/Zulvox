@@ -1428,6 +1428,131 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "dialogueStart",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.dialogue_start(&id))
+        })?,
+    )?;
+    host.set(
+        "dialogueAdvance",
+        Function::new(ctx.clone(), || -> rquickjs::Result<bool> {
+            with_host(|_, w| w.dialogue_advance())
+        })?,
+    )?;
+    host.set(
+        "dialogueChoose",
+        Function::new(ctx.clone(), |idx: i32| -> rquickjs::Result<bool> {
+            with_host(|_, w| idx >= 0 && w.dialogue_choose(idx as usize))
+        })?,
+    )?;
+    host.set(
+        "dialogueStop",
+        Function::new(ctx.clone(), || -> rquickjs::Result<()> {
+            with_host(|_, w| w.dialogue_stop())
+        })?,
+    )?;
+    host.set(
+        "dialogueIsActive",
+        Function::new(ctx.clone(), || -> rquickjs::Result<bool> {
+            with_host(|_, w| w.dialogue_state.active_dialogue.is_some())
+        })?,
+    )?;
+    host.set(
+        "dialogueCurrentNode",
+        Function::new(ctx.clone(), || -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.dialogue_state.active_node.clone())
+        })?,
+    )?;
+    host.set(
+        "dialogueGetFlag",
+        Function::new(ctx.clone(), |key: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.dialogue_flag(&key))
+        })?,
+    )?;
+    host.set(
+        "dialogueSetFlag",
+        Function::new(
+            ctx.clone(),
+            |key: String, val: bool| -> rquickjs::Result<()> {
+                with_host(|_, w| w.dialogue_set_flag(&key, val))
+            },
+        )?,
+    )?;
+    host.set(
+        "dialogueGetCounter",
+        Function::new(ctx.clone(), |key: String| -> rquickjs::Result<i32> {
+            with_host(|_, w| w.dialogue_counter(&key))
+        })?,
+    )?;
+    host.set(
+        "dialogueSetCounter",
+        Function::new(
+            ctx.clone(),
+            |key: String, val: i32| -> rquickjs::Result<()> {
+                with_host(|_, w| w.dialogue_set_counter(&key, val))
+            },
+        )?,
+    )?;
+    host.set(
+        "dialogueAddCounter",
+        Function::new(
+            ctx.clone(),
+            |key: String, delta: i32| -> rquickjs::Result<i32> {
+                with_host(|_, w| w.dialogue_add_counter(&key, delta))
+            },
+        )?,
+    )?;
+    host.set(
+        "cameraSetPriority",
+        Function::new(
+            ctx.clone(),
+            |id: String, prio: i32| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.camera_set_priority(&id, prio))
+            },
+        )?,
+    )?;
+    host.set(
+        "cameraActivate",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.camera_activate(&id))
+        })?,
+    )?;
+    host.set(
+        "cameraSetEnabled",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.camera_set_enabled(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
+        "cameraShake",
+        Function::new(
+            ctx.clone(),
+            |trauma: f64, dur_s: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.camera_shake(trauma as f32, dur_s as f32))
+            },
+        )?,
+    )?;
+    host.set(
+        "cameraActiveId",
+        Function::new(ctx.clone(), || -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.active_virtual_camera_id().map(ToOwned::to_owned))
+        })?,
+    )?;
+    host.set(
+        "animTriggerHitReaction",
+        Function::new(
+            ctx.clone(),
+            |id: String, ix: f64, iy: f64, iz: f64, dur_s: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    w.trigger_hit_reaction(&id, [ix as f32, iy as f32, iz as f32], dur_s as f32)
+                })
+            },
+        )?,
+    )?;
+    host.set(
         "audioSetMusicState",
         Function::new(ctx.clone(), |state: String| -> rquickjs::Result<bool> {
             with_host(|_, w| {
@@ -1745,6 +1870,15 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       },
       clearIkTarget(chain) { return host.animClearIkTarget(id, String(chain)); },
       setIkWeight(chain, weight) { return host.animSetIkWeight(id, String(chain), Number(weight)); },
+      triggerHitReaction(impulse, durationS) {
+        return host.animTriggerHitReaction(
+          id,
+          Number(impulse[0] ?? 0),
+          Number(impulse[1] ?? 0),
+          Number(impulse[2] ?? 0),
+          durationS === undefined ? 0.35 : Number(durationS)
+        );
+      },
       sequencePlay() { return host.sequencePlay(id); },
       sequencePause() { return host.sequencePause(id); },
       sequenceStop() { return host.sequenceStop(id); },
@@ -2026,6 +2160,39 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     setIkWeight(entity, chain, weight) {
       return host.animSetIkWeight(unwrapId(entity), String(chain), Number(weight));
     },
+    triggerHitReaction(entity, impulse, durationS) {
+      return host.animTriggerHitReaction(
+        unwrapId(entity),
+        Number(impulse[0] ?? 0),
+        Number(impulse[1] ?? 0),
+        Number(impulse[2] ?? 0),
+        durationS === undefined ? 0.35 : Number(durationS)
+      );
+    },
+  };
+
+  const dialogue = {
+    start(id) { return host.dialogueStart(String(id)); },
+    advance() { return host.dialogueAdvance(); },
+    choose(idx) { return host.dialogueChoose(Number(idx) | 0); },
+    stop() { host.dialogueStop(); },
+    isActive() { return host.dialogueIsActive(); },
+    currentNode() { const n = host.dialogueCurrentNode(); return n === undefined ? null : n; },
+    getFlag(key) { return host.dialogueGetFlag(String(key)); },
+    setFlag(key, value) { host.dialogueSetFlag(String(key), !!value); },
+    getCounter(key) { return host.dialogueGetCounter(String(key)); },
+    setCounter(key, value) { host.dialogueSetCounter(String(key), Number(value) | 0); },
+    addCounter(key, delta) { return host.dialogueAddCounter(String(key), Number(delta) | 0); },
+  };
+
+  const camera = {
+    setPriority(entity, priority) { return host.cameraSetPriority(unwrapId(entity), Number(priority) | 0); },
+    activate(entity) { return host.cameraActivate(unwrapId(entity)); },
+    setEnabled(entity, enabled) { return host.cameraSetEnabled(unwrapId(entity), !!enabled); },
+    shake(trauma, durationS) {
+      return host.cameraShake(Number(trauma), durationS === undefined ? 0.35 : Number(durationS));
+    },
+    activeId() { const r = host.cameraActiveId(); return r === undefined ? null : r; },
   };
 
   const ai = {
@@ -2101,6 +2268,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       sequence,
       audio,
       ai,
+      dialogue,
+      camera,
       time,
       rng,
       get state() { return ensureState(id); },

@@ -301,6 +301,21 @@ pub const BUILTIN_UI_ACTIONS: &[BuiltinUiActionMeta] = &[
         pattern: "ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]",
         summary: "Set volume on an audio mixer bus directly (`ui-audio-bus:master:0.8`) or bind a `slider` widget (`ui-audio-bus:master`).",
     },
+    BuiltinUiActionMeta {
+        action: "ui-dialogue-advance",
+        pattern: "ui-dialogue-advance",
+        summary: "Advance the active dialogue node along its `next` edge or end it when `end: true`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-dialogue-choose:*",
+        pattern: "ui-dialogue-choose:<index>",
+        summary: "Select an available dialogue choice by zero-based index (`0..=63`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-dialogue-close",
+        pattern: "ui-dialogue-close",
+        summary: "Close the active dialogue graph immediately.",
+    },
 ];
 
 fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
@@ -331,8 +346,15 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
             | "ui-close-graphics-settings"
             | "ui-graphics-save"
             | "ui-graphics-reset"
+            | "ui-dialogue-advance"
+            | "ui-dialogue-close"
     ) {
         return true;
+    }
+    if let Some(idx_s) = action.strip_prefix("ui-dialogue-choose:") {
+        return !idx_s.is_empty()
+            && idx_s.bytes().all(|b| b.is_ascii_digit())
+            && idx_s.parse::<usize>().is_ok_and(|i| i <= 63);
     }
     if let Some(p) = action.strip_prefix("ui-graphics-preset:") {
         return matches!(p, "low" | "medium" | "high" | "ultra");

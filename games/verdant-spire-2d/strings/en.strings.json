@@ -1,23 +1,27 @@
 {
-    "schemaVersion":  1,
-    "locale":  "en",
-    "entries":  {
-                    "goal.shrine":  "Awaken the Canopy Shrine",
-                    "hud.title":  "Verdant Spire 2D",
-                    "hud.objective":  "Gather the Sunseed Key on the spire ledge",
-                    "hud.progress":  "Goals: {goalsReached}/{goalsTotal}",
-                    "hud.renderRes":  "Render: {graphics.renderResolution}",
-                    "hud.modeWindowed":  "Windowed",
-                    "hud.modeBorderless":  "Borderless",
-                    "hud.res720":  "720p",
-                    "hud.res900":  "900p",
-                    "hud.resAuto":  "Auto",
-                    "hud.pause":  "Pause",
-                    "hud.reset":  "Reset",
-                    "hud.displayTitle":  "Display, Audio \u0026 Lift",
-                    "hud.windowMode":  "Window: {graphics.windowMode} | {graphics.renderResolution}",
-                    "hud.controls":  "Arrows Move | Space Jump | Tab UI Focus",
-                    "hud.masterAudio":  "Master Audio",
-                    "hud.stoneLift":  "Stone Lift Active"
-                }
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.shrine": "Awaken the Canopy Shrine",
+    "hud.title": "Verdant Spire 2D",
+    "hud.objective": "Gather the Sunseed Key on the spire ledge",
+    "hud.progress": "Goals: {goalsReached}/{goalsTotal}",
+    "hud.renderRes": "Render: {graphics.renderResolution}",
+    "hud.modeWindowed": "Windowed",
+    "hud.modeBorderless": "Borderless",
+    "hud.res720": "720p",
+    "hud.res900": "900p",
+    "hud.resAuto": "Auto",
+    "hud.pause": "Pause",
+    "hud.reset": "Reset",
+    "hud.displayTitle": "Display, Audio & Lift",
+    "hud.windowMode": "Window: {graphics.windowMode} | {graphics.renderResolution}",
+    "hud.controls": "Arrows Move | Space Jump | Tab UI Focus",
+    "hud.masterAudio": "Master Audio",
+    "hud.stoneLift": "Stone Lift Active",
+    "dlg.shrine.speaker": "Canopy Shrine",
+    "dlg.shrine.awaken": "The Sunseed returns warm light to the high canopy.",
+    "dlg.shrine.choiceAccept": "Accept the Canopy Blessing.",
+    "dlg.shrine.blessed": "May the verdant spire guide your step."
+  }
 }

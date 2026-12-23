@@ -269,6 +269,20 @@ export class ZulvoxWebSim {
       axes: { move: [0, 0], look: [0, 0] },
     };
     this.activeMusicState = null;
+    this.dialogueState = {
+      activeDialogue: null,
+      activeNode: null,
+      flags: {},
+      counters: {},
+    };
+    this.cameraRig = {
+      priorityOverrides: {},
+      enabledOverrides: {},
+      activeVcam: null,
+      shakeTrauma: 0,
+      shakeDecayPerS: 0,
+      shakeTimeS: 0,
+    };
 
     this.entities = [];
     this.entityMap = new Map();
@@ -400,6 +414,10 @@ export class ZulvoxWebSim {
         ent.components.mesh.material = materialKey ? String(materialKey) : undefined;
         return true;
       },
+      triggerHitReaction(impulse, durationS = 0.35) {
+        ent.hitReaction = { impulse: [...(impulse || [0, 0, -1])], elapsedS: 0, durationS: Number(durationS) || 0.35 };
+        return true;
+      },
       setTrailEmitting(emitting) {
         if (!ent.components?.trail) return false;
         ent.components.trail.emitting = Boolean(emitting);
@@ -513,6 +531,59 @@ export class ZulvoxWebSim {
         setIkTarget(id, chain, target, weight = 1) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; t.ikTargets[chain] = { target, weight }; return true; },
         clearIkTarget(id, chain) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; delete t.ikTargets[chain]; return true; },
         setIkWeight(id, chain, weight) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t || !t.ikTargets[chain]) return false; t.ikTargets[chain].weight = weight; return true; },
+        triggerHitReaction(id, impulse, durationS = 0.35) {
+          const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id);
+          if (!t) return false;
+          t.hitReaction = { impulse: [...(impulse || [0, 0, -1])], elapsedS: 0, durationS: Number(durationS) || 0.35 };
+          return true;
+        },
+      },
+      dialogue: {
+        start(id) { return sim.dialogueStart(String(id)); },
+        advance() { return sim.dialogueAdvance(); },
+        choose(idx) { return sim.dialogueChoose(Number(idx) | 0); },
+        stop() { sim.dialogueStop(); },
+        isActive() { return Boolean(sim.dialogueState.activeDialogue); },
+        currentNode() { return sim.dialogueState.activeNode; },
+        getFlag(key) { return Boolean(sim.dialogueState.flags[String(key)]); },
+        setFlag(key, value) { sim.dialogueState.flags[String(key)] = Boolean(value); },
+        getCounter(key) { return sim.dialogueState.counters[String(key)] ?? 0; },
+        setCounter(key, value) { sim.dialogueState.counters[String(key)] = Number(value) | 0; },
+        addCounter(key, delta) {
+          const k = String(key);
+          sim.dialogueState.counters[k] = (sim.dialogueState.counters[k] ?? 0) + (Number(delta) | 0);
+          return sim.dialogueState.counters[k];
+        },
+      },
+      camera: {
+        setPriority(id, priority) {
+          const k = typeof id === "string" ? id : id?.id;
+          if (!k || !sim.entityMap.get(k)?.components?.virtualCamera) return false;
+          sim.cameraRig.priorityOverrides[k] = Number(priority) | 0;
+          return true;
+        },
+        activate(id) {
+          const k = typeof id === "string" ? id : id?.id;
+          if (!k || !sim.entityMap.get(k)?.components?.virtualCamera) return false;
+          sim.cameraRig.enabledOverrides[k] = true;
+          sim.cameraRig.priorityOverrides[k] = 999;
+          sim.cameraRig.activeVcam = k;
+          return true;
+        },
+        setEnabled(id, enabled) {
+          const k = typeof id === "string" ? id : id?.id;
+          if (!k || !sim.entityMap.get(k)?.components?.virtualCamera) return false;
+          sim.cameraRig.enabledOverrides[k] = Boolean(enabled);
+          return true;
+        },
+        shake(trauma, durationS = 0.35) {
+          const add = Math.max(0, Math.min(1, Number(trauma) || 0));
+          if (add <= 0) return false;
+          sim.cameraRig.shakeTrauma = Math.min(1, sim.cameraRig.shakeTrauma + add);
+          sim.cameraRig.shakeDecayPerS = sim.cameraRig.shakeTrauma / Math.max(0.05, Number(durationS) || 0.35);
+          return true;
+        },
+        activeId() { return sim.cameraRig.activeVcam; },
       },
       ai: {
         getBlackboard(id, key) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.aiBlackboard?.[key] ?? null; },
@@ -662,8 +733,84 @@ export class ZulvoxWebSim {
     if (jumpPressed) this.input.actions.add("jump");
   }
 
+  dialogueStart(id) {
+    const doc = (this.bundle.dialogues || {})[id];
+    if (!doc) return false;
+    this.dialogueState.activeDialogue = id;
+    this.dialogueState.activeNode = doc.entryNode;
+    return true;
+  }
+
+  dialogueAdvance() {
+    const did = this.dialogueState.activeDialogue;
+    const nid = this.dialogueState.activeNode;
+    const doc = did ? (this.bundle.dialogues || {})[did] : null;
+    const node = doc?.nodes?.find((n) => n.id === nid);
+    if (!node || node.end || !node.next) {
+      this.dialogueStop();
+      return Boolean(node);
+    }
+    this.dialogueState.activeNode = node.next;
+    return true;
+  }
+
+  dialogueChoose(idx) {
+    const did = this.dialogueState.activeDialogue;
+    const nid = this.dialogueState.activeNode;
+    const doc = did ? (this.bundle.dialogues || {})[did] : null;
+    const node = doc?.nodes?.find((n) => n.id === nid);
+    const ch = node?.choices?.[idx];
+    if (!ch) return false;
+    for (const eff of ch.effects || []) {
+      if (eff.op === "set-flag") this.dialogueState.flags[eff.key] = Boolean(eff.value);
+      if (eff.op === "set-counter") this.dialogueState.counters[eff.key] = Number(eff.value) | 0;
+      if (eff.op === "add-counter") this.dialogueState.counters[eff.key] = (this.dialogueState.counters[eff.key] ?? 0) + (Number(eff.delta) | 0);
+      if (eff.op === "emit-event") this.emitEvent(eff.event, "dialogue", eff.targetEntity || null, eff.data || {});
+    }
+    if (ch.next) this.dialogueState.activeNode = ch.next;
+    else this.dialogueStop();
+    return true;
+  }
+
+  dialogueStop() {
+    this.dialogueState.activeDialogue = null;
+    this.dialogueState.activeNode = null;
+  }
+
+  resolveEntityMaterial(ent) {
+    const mc = ent?.components?.mesh;
+    if (!mc) return null;
+    const tpl = mc.material ? (this.bundle.materials || {})[mc.material] : null;
+    if (!tpl) return mc;
+    return {
+      ...tpl,
+      ...mc,
+      color: mc.color || tpl.baseColor,
+      metallic: mc.metallic ?? tpl.metallic,
+      roughness: mc.roughness ?? tpl.roughness,
+      emissive: mc.emissive || tpl.emissive,
+      emissiveStrength: mc.emissiveStrength ?? tpl.emissiveStrength,
+    };
+  }
+
   dispatchUiClick(nodeId, action) {
     this.emitEvent("ui-click", "ui", null, { nodeId, action: action || null });
+    if (action === "ui-dialogue-advance") {
+      this.dialogueAdvance();
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action === "ui-dialogue-close") {
+      this.dialogueStop();
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action && action.startsWith("ui-dialogue-choose:")) {
+      const idx = Number(action.slice("ui-dialogue-choose:".length));
+      if (Number.isInteger(idx) && idx >= 0) this.dialogueChoose(idx);
+      this._flushEvents();
+      return { handled: true };
+    }
     if (action === "ui-reset") {
       this.reset();
       return { handled: true, reset: true };
@@ -720,6 +867,14 @@ export class ZulvoxWebSim {
     if (this.activeMusicState) {
       out["audio.musicState"] = this.activeMusicState;
     }
+    out["dialogue.active"] = String(Boolean(this.dialogueState.activeDialogue));
+    out["dialogue.nodeId"] = this.dialogueState.activeNode || "";
+    for (const [k, v] of Object.entries(this.dialogueState.flags)) {
+      out[`quest.${k}`] = String(v);
+    }
+    for (const [k, v] of Object.entries(this.dialogueState.counters)) {
+      out[`counter.${k}`] = String(v);
+    }
     for (const ent of this.entities) {
       for (const [k, v] of Object.entries(ent.scriptState || {})) {
         out[`state.${ent.id}.${k}`] = String(v);
@@ -749,6 +904,21 @@ export class ZulvoxWebSim {
         if (tr.property === "position" && Array.isArray(val)) tgt.pos = [...val];
         else if (tr.property === "rotation" && Array.isArray(val)) tgt.rot = normalizeQuat(val);
         else if (tr.property === "scale" && Array.isArray(val)) tgt.scale = [...val];
+        else if (tr.property === "splineProgress" && typeof val === "number" && tr.splineEntity) {
+          const spEnt = this.entityMap.get(tr.splineEntity);
+          const sp = spEnt?.components?.spline;
+          if (sp && Array.isArray(sp.points) && sp.points.length >= 2) {
+            const n = sp.points.length;
+            const u = sp.closed ? (((val % 1) + 1) % 1) : Math.max(0, Math.min(1, val));
+            const f = u * (sp.closed ? n : n - 1);
+            const i0 = Math.floor(f) % n;
+            const i1 = sp.closed ? (i0 + 1) % n : Math.min(i0 + 1, n - 1);
+            const a = f - Math.floor(f);
+            const p0 = sp.points[i0], p1 = sp.points[i1];
+            const off = sp.worldSpace ? [0, 0, 0] : spEnt.pos;
+            tgt.pos = [off[0] + p0[0] + (p1[0] - p0[0]) * a, off[1] + p0[1] + (p1[1] - p0[1]) * a, off[2] + p0[2] + (p1[2] - p0[2]) * a];
+          }
+        }
       }
       const dx = ent.pos[0] - prevPos[0];
       const dy = ent.pos[1] - prevPos[1];
@@ -856,6 +1026,10 @@ export class ZulvoxWebSim {
     this.tick += 1;
     this.timeS = this.tick * dt;
     this._stepSequences(dt);
+    if (this.cameraRig.shakeTrauma > 0) {
+      this.cameraRig.shakeTimeS += dt;
+      this.cameraRig.shakeTrauma = Math.max(0, this.cameraRig.shakeTrauma - this.cameraRig.shakeDecayPerS * dt);
+    }
 
     const gravMag = Math.abs(this.gravityY);
     const moveAxis = this.input.axes.move || [0, 0];

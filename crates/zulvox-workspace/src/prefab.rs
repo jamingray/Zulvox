@@ -102,6 +102,9 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             Component::Behavior(bh) => {
                 out.insert(bh.tree.clone());
             }
+            Component::Dialogue(dlg) => {
+                out.insert(dlg.graph.clone());
+            }
             Component::Foliage(fol) => {
                 out.insert(fol.asset.clone());
                 if let Some(ref mat) = fol.material {
@@ -130,7 +133,9 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             | Component::NavObstacle(_)
             | Component::NavLink(_)
             | Component::NavCostZone(_)
-            | Component::Spline(_) => {}
+            | Component::Spline(_)
+            | Component::VirtualCamera(_)
+            | Component::BoneSocket(_) => {}
         }
     }
 }

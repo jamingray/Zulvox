@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use zulvox_contract::{
-    AssetKind, BehaviorTreeDocument, BtNode, Component, FoliageAreaShape, GraphicsSettings,
-    IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest, RigidBodyKind,
-    RuleSeverity, SceneDocument, SceneSpace, SplineKind, StringsCatalog, find_rule,
-    is_builtin_asset, parse_behavior_tree_json, parse_material_json, parse_prefab_json,
+    AssetKind, BehaviorTreeDocument, BtNode, Component, DialogueDocument, FoliageAreaShape,
+    GraphicsSettings, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
+    RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, SplineKind, StringsCatalog,
+    VirtualCameraMode, find_rule, is_builtin_asset, parse_behavior_tree_json, parse_dialogue_json,
+    parse_material_json, parse_prefab_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -1300,6 +1301,28 @@ pub fn validate_scene(
                         &mut findings,
                         "behavior-invalid",
                         format!("failed to read behavior tree '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
+                }
+            } else if decl.kind == AssetKind::Dialogue {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => match parse_dialogue_json(&raw) {
+                        Ok(dlg) => {
+                            validate_dialogue_doc(&mut findings, key, &dlg, doc, None);
+                        }
+                        Err(err) => push_finding(
+                            &mut findings,
+                            "dialogue-invalid",
+                            format!("invalid dialogue graph '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        ),
+                    },
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "dialogue-invalid",
+                        format!("failed to read dialogue graph '{}': {err}", decl.path),
                         None,
                         Some(format!("/assets/{key}/path")),
                     ),
@@ -3825,6 +3848,185 @@ pub fn validate_scene(
                         }
                     }
                 }
+                Component::Dialogue(dlg) => {
+                    let base = format!("/entities/{idx}/components/dialogue");
+                    if dlg.graph.trim().is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "dialogue-invalid",
+                            "dialogue graph asset key must be non-empty",
+                            Some(eid),
+                            Some(format!("{base}/graph")),
+                        );
+                    } else {
+                        match doc.assets.get(&dlg.graph) {
+                            None => push_finding(
+                                &mut findings,
+                                "dialogue-invalid",
+                                format!("dialogue graph '{}' is not declared in scene.assets", dlg.graph),
+                                Some(eid),
+                                Some(format!("{base}/graph")),
+                            ),
+                            Some(decl) if decl.kind != AssetKind::Dialogue => push_finding(
+                                &mut findings,
+                                "dialogue-invalid",
+                                format!(
+                                    "dialogue asset '{}' must have kind 'dialogue' (got {:?})",
+                                    dlg.graph, decl.kind
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/graph")),
+                            ),
+                            Some(_) => {}
+                        }
+                    }
+                }
+                Component::VirtualCamera(vc) => {
+                    let base = format!("/entities/{idx}/components/virtualCamera");
+                    if !vc.distance.is_finite() || vc.distance <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            format!("virtualCamera distance {} must be finite and > 0", vc.distance),
+                            Some(eid),
+                            Some(format!("{base}/distance")),
+                        );
+                    }
+                    if let Some(fov) = vc.fov
+                        && (!fov.is_finite() || fov <= 1.0 || fov >= 179.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            format!("virtualCamera fov {fov} must be finite inside (1, 179)"),
+                            Some(eid),
+                            Some(format!("{base}/fov")),
+                        );
+                    }
+                    if let Some(os) = vc.ortho_size
+                        && (!os.is_finite() || os <= 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            format!("virtualCamera orthoSize {os} must be finite and > 0"),
+                            Some(eid),
+                            Some(format!("{base}/orthoSize")),
+                        );
+                    }
+                    if !vc.blend_duration_s.is_finite() || vc.blend_duration_s < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            format!(
+                                "virtualCamera blendDurationS {} must be finite and >= 0",
+                                vc.blend_duration_s
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/blendDurationS")),
+                        );
+                    }
+                    if !vc.offset.iter().all(|v| v.is_finite())
+                        || !vc.target_offset.iter().all(|v| v.is_finite())
+                        || !vc.deadzone.iter().all(|v| v.is_finite() && *v >= 0.0)
+                        || !vc.look_ahead.is_finite()
+                        || !vc.rail_progress.is_finite()
+                    {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            "virtualCamera vectors/deadzone/lookAhead/railProgress must be finite (deadzone >= 0)",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if let Some(ref tgt) = vc.target
+                        && !id_set.contains(tgt.as_str())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "virtual-camera-invalid",
+                            format!("virtualCamera target '{tgt}' does not exist in scene"),
+                            Some(eid),
+                            Some(format!("{base}/target")),
+                        );
+                    }
+                    if vc.mode == VirtualCameraMode::Rail {
+                        match vc.rail_spline.as_deref() {
+                            None => push_finding(
+                                &mut findings,
+                                "virtual-camera-invalid",
+                                "virtualCamera mode 'rail' requires railSpline",
+                                Some(eid),
+                                Some(format!("{base}/railSpline")),
+                            ),
+                            Some(se) => match doc.entity(se) {
+                                Some(ent) if ent.components.0.contains_key("spline") => {}
+                                _ => push_finding(
+                                    &mut findings,
+                                    "virtual-camera-invalid",
+                                    format!(
+                                        "virtualCamera railSpline '{se}' must exist and have a 'spline' component"
+                                    ),
+                                    Some(eid),
+                                    Some(format!("{base}/railSpline")),
+                                ),
+                            },
+                        }
+                    }
+                }
+                Component::BoneSocket(sock) => {
+                    let base = format!("/entities/{idx}/components/boneSocket");
+                    if sock.target_entity.trim().is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "bone-socket-invalid",
+                            "boneSocket targetEntity must be non-empty",
+                            Some(eid),
+                            Some(format!("{base}/targetEntity")),
+                        );
+                    } else if sock.target_entity == *eid {
+                        push_finding(
+                            &mut findings,
+                            "bone-socket-invalid",
+                            format!("boneSocket targetEntity '{eid}' cannot reference itself"),
+                            Some(eid),
+                            Some(format!("{base}/targetEntity")),
+                        );
+                    } else if !id_set.contains(sock.target_entity.as_str()) {
+                        push_finding(
+                            &mut findings,
+                            "bone-socket-invalid",
+                            format!(
+                                "boneSocket targetEntity '{}' does not exist in scene",
+                                sock.target_entity
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/targetEntity")),
+                        );
+                    }
+                    if sock.bone.trim().is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "bone-socket-invalid",
+                            "boneSocket bone name must be non-empty",
+                            Some(eid),
+                            Some(format!("{base}/bone")),
+                        );
+                    }
+                    if !sock.offset.iter().all(|v| v.is_finite())
+                        || !sock.rotation_euler_deg.iter().all(|v| v.is_finite())
+                        || !sock.scale.iter().all(|v| v.is_finite() && *v > 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "bone-socket-invalid",
+                            "boneSocket requires finite offset/rotationEulerDeg and finite positive scale",
+                            Some(eid),
+                            Some(base),
+                        );
+                    }
+                }
             }
         }
 
@@ -4591,6 +4793,241 @@ fn validate_behavior_tree_doc(
         }
     }
     visit_bt(findings, asset_key, &base, eid, &bt.root, &mut seen);
+}
+
+fn validate_dialogue_doc(
+    findings: &mut Vec<Finding>,
+    asset_key: &str,
+    dlg: &DialogueDocument,
+    scene: &SceneDocument,
+    eid: Option<&str>,
+) {
+    let base = format!("/assets/{asset_key}/path");
+    if dlg.schema_version != 1 {
+        push_finding(
+            findings,
+            "dialogue-invalid",
+            format!(
+                "dialogue '{asset_key}' schemaVersion {} must equal 1",
+                dlg.schema_version
+            ),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    if dlg.id.trim().is_empty() || dlg.name.trim().is_empty() || dlg.entry_node.trim().is_empty() {
+        push_finding(
+            findings,
+            "dialogue-invalid",
+            format!("dialogue '{asset_key}' requires non-empty id, name, and entryNode"),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    if dlg.nodes.is_empty() {
+        push_finding(
+            findings,
+            "dialogue-invalid",
+            format!("dialogue '{asset_key}' must define at least one node"),
+            eid,
+            Some(base),
+        );
+        return;
+    }
+
+    let mut node_map = BTreeMap::new();
+    for node in &dlg.nodes {
+        let nid = node.id.trim();
+        if nid.is_empty() {
+            push_finding(
+                findings,
+                "dialogue-invalid",
+                format!("dialogue '{asset_key}' contains a node with an empty id"),
+                eid,
+                Some(base.clone()),
+            );
+            continue;
+        }
+        if node_map.insert(nid.to_string(), node).is_some() {
+            push_finding(
+                findings,
+                "dialogue-invalid",
+                format!("dialogue '{asset_key}' contains duplicate node id '{nid}'"),
+                eid,
+                Some(base.clone()),
+            );
+        }
+    }
+
+    if !node_map.contains_key(dlg.entry_node.trim()) {
+        push_finding(
+            findings,
+            "dialogue-invalid",
+            format!(
+                "dialogue '{asset_key}' entryNode '{}' does not exist",
+                dlg.entry_node
+            ),
+            eid,
+            Some(base.clone()),
+        );
+    }
+
+    let check_str_key = |findings: &mut Vec<Finding>, raw: &str, ctx: &str| {
+        let k = raw.strip_prefix('@').unwrap_or(raw);
+        if k.trim().is_empty() || !scene.meta.strings.contains_key(k) {
+            push_finding(
+                findings,
+                "dialogue-invalid",
+                format!("dialogue '{asset_key}' {ctx} string key '{raw}' missing from meta.strings"),
+                eid,
+                Some(base.clone()),
+            );
+        }
+    };
+
+    for node in &dlg.nodes {
+        let nid = node.id.as_str();
+        check_str_key(findings, &node.speaker_key, &format!("node '{nid}' speakerKey"));
+        check_str_key(findings, &node.line_key, &format!("node '{nid}' lineKey"));
+
+        if let Some(ref next) = node.next
+            && !node_map.contains_key(next.as_str())
+        {
+            push_finding(
+                findings,
+                "dialogue-invalid",
+                format!("dialogue '{asset_key}' node '{nid}' next '{next}' does not exist"),
+                eid,
+                Some(base.clone()),
+            );
+        }
+        if !node.end && node.next.is_none() && node.choices.is_empty() {
+            push_finding(
+                findings,
+                "dialogue-invalid",
+                format!(
+                    "dialogue '{asset_key}' node '{nid}' is a dead end (set end=true, next, or choices)"
+                ),
+                eid,
+                Some(base.clone()),
+            );
+        }
+
+        let mut seen_choices = BTreeSet::new();
+        for ch in &node.choices {
+            if ch.id.trim().is_empty() || !seen_choices.insert(ch.id.as_str()) {
+                push_finding(
+                    findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{asset_key}' node '{nid}' has empty or duplicate choice id '{}'",
+                        ch.id
+                    ),
+                    eid,
+                    Some(base.clone()),
+                );
+            }
+            check_str_key(
+                findings,
+                &ch.text_key,
+                &format!("node '{nid}' choice '{}' textKey", ch.id),
+            );
+            if let Some(ref next) = ch.next
+                && !node_map.contains_key(next.as_str())
+            {
+                push_finding(
+                    findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{asset_key}' node '{nid}' choice '{}' next '{next}' does not exist",
+                        ch.id
+                    ),
+                    eid,
+                    Some(base.clone()),
+                );
+            }
+            if let Some(ref cond) = ch.condition
+                && cond.flag.as_deref().is_none_or(|s| s.trim().is_empty())
+                && cond.counter.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                push_finding(
+                    findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{asset_key}' node '{nid}' choice '{}' condition requires flag or counter",
+                        ch.id
+                    ),
+                    eid,
+                    Some(base.clone()),
+                );
+            }
+            for eff in &ch.effects {
+                match eff {
+                    zulvox_contract::DialogueEffect::SetFlag { key, .. }
+                    | zulvox_contract::DialogueEffect::SetCounter { key, .. }
+                    | zulvox_contract::DialogueEffect::AddCounter { key, .. }
+                        if key.trim().is_empty() =>
+                    {
+                        push_finding(
+                            findings,
+                            "dialogue-invalid",
+                            format!("dialogue '{asset_key}' choice '{}' effect has empty key", ch.id),
+                            eid,
+                            Some(base.clone()),
+                        );
+                    }
+                    zulvox_contract::DialogueEffect::EmitEvent { event, .. }
+                        if event.trim().is_empty() =>
+                    {
+                        push_finding(
+                            findings,
+                            "dialogue-invalid",
+                            format!("dialogue '{asset_key}' choice '{}' emit-event has empty event name", ch.id),
+                            eid,
+                            Some(base.clone()),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // BFS reachability from entryNode.
+    if node_map.contains_key(dlg.entry_node.trim()) {
+        let mut reachable = BTreeSet::new();
+        let mut queue = vec![dlg.entry_node.trim().to_string()];
+        while let Some(cur) = queue.pop() {
+            if !reachable.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(n) = node_map.get(&cur) {
+                if let Some(ref next) = n.next
+                    && node_map.contains_key(next.as_str())
+                {
+                    queue.push(next.clone());
+                }
+                for ch in &n.choices {
+                    if let Some(ref next) = ch.next
+                        && node_map.contains_key(next.as_str())
+                    {
+                        queue.push(next.clone());
+                    }
+                }
+            }
+        }
+        for nid in node_map.keys() {
+            if !reachable.contains(nid) {
+                push_finding(
+                    findings,
+                    "dialogue-invalid",
+                    format!("dialogue '{asset_key}' node '{nid}' is unreachable from entryNode '{}'", dlg.entry_node),
+                    eid,
+                    Some(base.clone()),
+                );
+            }
+        }
+    }
 }
 
 fn validate_sequence_doc(

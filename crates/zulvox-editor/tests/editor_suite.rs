@@ -1390,6 +1390,7 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         AssetCategory::Textures,
         AssetCategory::Sequences,
         AssetCategory::Behaviors,
+        AssetCategory::Dialogues,
         AssetCategory::Shaders,
         AssetCategory::Scripts,
         AssetCategory::Audio,
@@ -1399,7 +1400,7 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         assert_eq!(img.pixels().len(), 48 * 48);
     }
 
-    // 5. v2.7.0 components are registered in ADDABLE_COMPONENTS.
+    // 5. v2.7.0 & v3.0.0 components are registered in ADDABLE_COMPONENTS.
     for key in [
         "behavior",
         "navObstacle",
@@ -1407,10 +1408,13 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         "navCostZone",
         "spline",
         "foliage",
+        "dialogue",
+        "virtualCamera",
+        "boneSocket",
     ] {
         assert!(
             zulvox_editor::inspector::ADDABLE_COMPONENTS.contains(&key),
-            "missing v2.7.0 component '{key}' in ADDABLE_COMPONENTS"
+            "missing v2.7.0/v3.0.0 component '{key}' in ADDABLE_COMPONENTS"
         );
     }
 }

@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.7.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v3.0.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v2.7.0`)
+# Zulvox Game Development Workflow (`v3.0.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **89** static rules, **34** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **92** static rules, **37** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -44,7 +44,7 @@ Follow this loop in order so context stays lean and every change is validated an
 8. **Performance diagnosis:**
    - After profiling ticks, inspect hotspots and root causes with `profile_summary`, `profile_why`, `profile_diff`, and `profile_trace`.
 9. **Standalone export & integrity verification (pure MCP or CLI):**
-   - Call `export_targets` (inspect each target's `featureParity` — as of `v2.7.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, timeline sequences, bundled `*.mat.json` materials & `*.bt.json` behavior trees, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
+   - Call `export_targets` (inspect each target's `featureParity` — as of `v3.0.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera & shake, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, Web Audio DSP zone filtering, and a collapsible `[F10]` Graphics/Audio/Debug drawer), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
 
 ## MCP Resources
 
@@ -87,7 +87,7 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 
 ## Cross-Platform Export, WebGPU/WebGL2 & Signing (`v2.0.0`)
 
-- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, bundled `*.mat.json` materials & `*.bt.json` behavior trees, `SceneDocument.ui` 9-slice HUD overlays & live clicks, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 2700`).
+- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera/shake, `SceneDocument.ui` 9-slice HUD overlays & live clicks, `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 3000`).
 - **Distribution manifest:** Optional `distribution` block on `zulvox.project.json` (`version`, `bundleId`, `androidPackage`, `appleTeamId`, `macosMinVersion`, `iosMinVersion`, `androidMinSdk`, `orientation`, public `signingIdentity`, `timestampUrl`, `webBackend`, `webSri`).
 - **MCP & CLI equivalents:**
   - `export_targets` — inspect available targets, player binaries, and `featureParity`
@@ -181,3 +181,18 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 - **Splines & Seeded GPU-Instanced Foliage:**
   - `spline` (`kind`: `catmull-rom` | `bezier`, `points`, `closed`, `worldSpace`, `samplesPerSegment`; rule #88 `spline-invalid`) evaluates arc-length-parameterized paths reusable by `SequenceTrack` (`property: "splineProgress"`, `splineEntity`) and `ctx.world.sampleSpline(entityId, t)`.
   - `foliage` (`asset`, optional `material`/`color`, `areaShape`: `box` | `disc` | `spline` | `terrain`, `extents`/`radius`/`splineEntity`/`splineWidth`/`terrainEntity`, `count`, `minSpacing`, `slopeRangeDeg`, `heightRange`, `scaleRange`, `randomYaw`, `castShadow`, `seed`, `enabled`; rule #89 `foliage-invalid`) scatters ChaCha8-seeded instances strictly outside `StateDigest` and automatically batches opaque static 3D runs into hardware-instanced indirect draw calls (`build_instanced_cull_plan`).
+
+## Dialogue Graphs, Virtual Cameras, Bone Sockets & WebGPU v3.0 (`v3.0.0`)
+
+- **Declarative Localized Dialogue & Quest/Flag Graphs (`*.dialogue.json`):**
+  - Declare dialogue graphs under `assets/**/*.dialogue.json` (`DialogueDocument`, `"kind": "dialogue"`, schema #11) with `entryNode`, localized `speakerKey`/`lineKey`/`textKey` keys (validated against `meta.strings`), guarded `choices` (`flag`/`counter` conditions), and `effects` (`set-flag`, `set-counter`, `add-counter`, `emit-event`).
+  - Attach `dialogue` (`graph`, `autoStart`, `enabled`; rule #90 `dialogue-invalid` enforces BFS reachability, dead-end checks, unique IDs, and string keys). Runtime `dialogue_state` is hashed in `StateDigest` under tag `0xA5` only when non-empty.
+  - Control via `@zulvox/api` `ctx.dialogue.{start, advance, choose, stop, isActive, currentNode, getFlag, setFlag, getCounter, setCounter, addCounter}`, built-in UI actions (`ui-dialogue-advance`, `ui-dialogue-choose:<index>`, `ui-dialogue-close`), and `{dialogue.*}` / `{quest.*}` / `{counter.*}` bindings.
+- **Priority-Ranked Virtual Cameras & Trauma Shake:**
+  - Attach `virtualCamera` (`mode`: `follow` | `orbit` | `rail` | `dolly`, `priority`, `enabled`, `target`, `offset`, `targetOffset`, `distance`, `fov`/`orthoSize`, `deadzone`, `lookAhead`, `railSpline`, `railProgress`, `blendCurve`: `linear` | `cubic` | `ease-in-out`, `blendDurationS`; rule #91 `virtual-camera-invalid`).
+  - Control via `@zulvox/api` `ctx.camera.{setPriority, activate, setEnabled, shake, activeId}`. `camera_rig` and trauma-based `cameraShake` stay strictly outside `StateDigest`.
+- **Skeletal `boneSocket` Attachments & Impulse Hit-Reactions:**
+  - Attach `boneSocket` (`targetEntity`, `bone` with aliases `hand_r`/`hand_l`/`back`/`foot_l`/`foot_r`, `offset`, `rotationEulerDeg`, `scale`, `enabled`; rule #92 `bone-socket-invalid`) to pin weapons, lanterns, or charms to live animated glTF joints (falling back to entity transform when target has no skeletal rig).
+  - Trigger deterministic damped impulse hit-reactions via `ctx.anim.triggerHitReaction(id, impulse, durationS)` or `entity.triggerHitReaction(impulse, durationS)` (hashed under tag `0xA6` only when `Some`).
+- **WebGPU `v3.0.0` Export Upgrades:**
+  - `zulvox_core.wasm` exports `api_version() == 3000`; `zulvox-gpu.js` adds pure-JS KTX2 (`RGBA8` + `BC7` Mode-6) decoding with native WebGPU BC7 fast-path when supported; `zulvox-sim-web.js` / `zulvox-web.js` add parity for `material`, `dialogue`, `virtualCamera`, `shake`, `hitReaction`, `splineProgress`, and a collapsible in-browser `[F10]` Graphics/Audio/Debug drawer.

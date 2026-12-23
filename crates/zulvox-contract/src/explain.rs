@@ -1958,6 +1958,54 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r##"{"asset":"builtin:cylinder","material":"observatory_brass","areaShape":"disc","radius":11.0,"count":120,"seed":7}"##,
     },
+    ComponentMeta {
+        name: "dialogue",
+        space: "both",
+        summary: "Declarative localized Dialogue & Quest/Flag Graph component (`*.dialogue.json`, `v3.0.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "graph", field_type: "string", required: true, default: "\"\"", description: "Asset key referencing a `*.dialogue.json` document (`kind: \"dialogue\"`)." },
+            ComponentFieldMeta { name: "autoStart", field_type: "boolean", required: false, default: "false", description: "Start the dialogue graph automatically on scene load." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Enable or disable this dialogue component." },
+        ],
+        example_json: r##"{"graph":"sentinel_dialogue","autoStart":false,"enabled":true}"##,
+    },
+    ComponentMeta {
+        name: "virtualCamera",
+        space: "both",
+        summary: "Priority-ranked virtual camera rig with smooth blending, deadzone, look-ahead, and trauma shake (`v3.0.0`, outside `StateDigest`).",
+        fields: &[
+            ComponentFieldMeta { name: "mode", field_type: "\"follow\" | \"orbit\" | \"rail\" | \"dolly\"", required: false, default: "\"follow\"", description: "Virtual camera tracking behavior." },
+            ComponentFieldMeta { name: "priority", field_type: "i32", required: false, default: "10", description: "Higher priority wins active camera selection." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Whether this virtual camera participates in selection." },
+            ComponentFieldMeta { name: "target", field_type: "string?", required: false, default: "null", description: "Target entity ID to track." },
+            ComponentFieldMeta { name: "offset", field_type: "[number, number, number]", required: false, default: "[0,2.5,6.5]", description: "Camera position offset." },
+            ComponentFieldMeta { name: "targetOffset", field_type: "[number, number, number]", required: false, default: "[0,1.2,0]", description: "Look-at offset added to target position." },
+            ComponentFieldMeta { name: "distance", field_type: "number", required: false, default: "7.0", description: "Orbit/dolly radius in metres (`> 0`)." },
+            ComponentFieldMeta { name: "fov", field_type: "number?", required: false, default: "null", description: "Optional perspective FOV override in degrees `(1, 179)`." },
+            ComponentFieldMeta { name: "orthoSize", field_type: "number?", required: false, default: "null", description: "Optional orthographic vertical span override (`> 0`)." },
+            ComponentFieldMeta { name: "deadzone", field_type: "[number, number]", required: false, default: "[0,0]", description: "Horizontal/vertical tracking deadzone." },
+            ComponentFieldMeta { name: "lookAhead", field_type: "number", required: false, default: "0.0", description: "Velocity look-ahead factor." },
+            ComponentFieldMeta { name: "railSpline", field_type: "string?", required: false, default: "null", description: "Spline entity ID used when `mode == \"rail\"`." },
+            ComponentFieldMeta { name: "railProgress", field_type: "number", required: false, default: "0.0", description: "Normalized `[0, 1]` progress along `railSpline`." },
+            ComponentFieldMeta { name: "blendCurve", field_type: "\"linear\" | \"cubic\" | \"ease-in-out\"", required: false, default: "\"cubic\"", description: "Cross-camera transition easing curve." },
+            ComponentFieldMeta { name: "blendDurationS", field_type: "number", required: false, default: "0.45", description: "Transition blend duration in seconds (`>= 0`)." },
+        ],
+        example_json: r##"{"mode":"follow","priority":20,"target":"orrery_beacon","offset":[0,3.6,5.4],"blendCurve":"cubic","blendDurationS":0.6}"##,
+    },
+    ComponentMeta {
+        name: "boneSocket",
+        space: "both",
+        summary: "Pins an entity (lantern, weapon, VFX, sprite) to a live glTF skeletal joint transform (`v3.0.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "targetEntity", field_type: "string", required: true, default: "\"\"", description: "Entity ID carrying the target rig/transform." },
+            ComponentFieldMeta { name: "bone", field_type: "string", required: true, default: "\"hand_r\"", description: "Joint name (aliases `hand_r`/`hand_l`/`back`/`foot_l`/`foot_r` supported on 7-joint rigs)." },
+            ComponentFieldMeta { name: "offset", field_type: "[number, number, number]", required: false, default: "[0,0,0]", description: "Local socket translation offset." },
+            ComponentFieldMeta { name: "rotationEulerDeg", field_type: "[number, number, number]", required: false, default: "[0,0,0]", description: "Local socket Euler XYZ rotation in degrees." },
+            ComponentFieldMeta { name: "scale", field_type: "[number, number, number]", required: false, default: "[1,1,1]", description: "Local socket scale multiplier." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle socket attachment." },
+        ],
+        example_json: r##"{"targetEntity":"player","bone":"hand_r","offset":[0,-0.34,-0.2],"scale":[0.22,0.22,0.22]}"##,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2749,6 +2797,15 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Deterministic Behavior Trees (`*.bt.json`, `behavior`):** `BehaviorTreeDocument` (`kind: \"behavior\"`) with typed snapshotted blackboard (`Bool`/`Float`/`Vec3`/`String`), 12 node kinds (`selector`, `sequence`, `parallel`, `inverter`, `repeat`, `cooldown`, `check-blackboard`, `set-blackboard`, `move-to`, `wait`, `emit-event`, `script-leaf`), rule #85 `behavior-invalid`, and `@zulvox/api` `ctx.ai.*`.\n\
 - **Dynamic Navigation (`navObstacle`, `navLink`, `navCostZone`):** Runtime-toggleable carving obstacles (rule #86 `nav-obstacle-invalid`), bidirectional/one-way off-mesh jump/drop/portal links and weighted A* hazard cost zones (rule #87 `nav-link-invalid`), and `@zulvox/api` `setNavObstacleEnabled`/`setNavLinkEnabled`.\n\
 - **Splines & Seeded Instanced Foliage (`spline`, `foliage`):** Deterministic Catmull-Rom/cubic Bezier splines with arc-length LUTs (rule #88 `spline-invalid`), `SequenceTrack` `property: \"splineProgress\"` path following, `ctx.world.sampleSpline`, and ChaCha8-seeded GPU-instanced `foliage` scattering rendered strictly outside `StateDigest` (rule #89 `foliage-invalid`).\n\n",
+    );
+
+    out.push_str("## v3.0.0 Dialogue & Quest Graphs, Virtual Cameras & Shake, Bone Sockets & WebGPU v3.0\n\n");
+    out.push_str(
+        "Zulvox `v3.0.0` completes Wave 2 Modern Engine Parity (`schemaVersion: 1` additive, `api_version() == 3000`):\n\n\
+- **Localized Dialogue & Quest/Flag Graphs (`*.dialogue.json`, `dialogue`):** `DialogueDocument` (`kind: \"dialogue\"`, schema #11) with `@stringKey` localization, guarded choices (`flag`/`counter`), deterministic `EventBus` effects, rule #90 `dialogue-invalid` (dead ends, unreachable nodes, missing strings), `@zulvox/api` `ctx.dialogue.*`, `{dialogue.*}` / `{quest.*}` UI bindings, and `ui-dialogue-*` built-in actions (hashed under `StateDigest` tag `0xA5` only when active/non-empty).\n\
+- **Virtual Camera Rig & Trauma Shake (`virtualCamera`):** Priority-ranked `follow`/`orbit`/`rail`/`dolly` cameras with cubic/linear/ease-in-out blending, deadzone, look-ahead, and trauma-based `cameraShake` (rule #91 `virtual-camera-invalid`, `@zulvox/api` `ctx.camera.*`, strictly outside `StateDigest`).\n\
+- **Skeletal `boneSocket` Attachments & Impulse Hit-Reactions (`boneSocket`):** Attaches props/lights/trails to live glTF joint transforms (`hand_r`, `head`, `back`, etc., rule #92 `bone-socket-invalid`) and supports damped deterministic impulse hit-reactions via `triggerHitReaction` (`StateDigest` tag `0xA6` only when active).\n\
+- **WebGPU `v3.0.0` Export Polish:** Pure-JS KTX2/BC7 Mode-6/RGBA8 decoding in `zulvox-gpu.js`, Web parity for `material`/`trail`/`spline`/`dialogue`/`virtualCamera`/`hitReaction`, and collapsible in-browser `[F10]` Graphics/Audio/Debug drawer.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

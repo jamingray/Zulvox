@@ -50,6 +50,21 @@ pub fn compute_digest_with_vfx(
     goals_reached: &BTreeSet<String>,
     vfx_digest: Option<&str>,
 ) -> StateDigest {
+    compute_digest_with_dialogue(seed, tick, entities, goals_reached, vfx_digest, None)
+}
+
+/// Computes per-subsystem SHA-256 hashes including optional VFX digest and dialogue state.
+///
+/// `dialogue_state` (`0xA5`) and `hit_reaction` (`0xA6`) are mixed ONLY when active/non-empty
+/// so all legacy M1–M7 golden digests stay 100% bit-exact.
+pub fn compute_digest_with_dialogue(
+    seed: u64,
+    tick: u64,
+    entities: &BTreeMap<String, EntityState>,
+    goals_reached: &BTreeSet<String>,
+    vfx_digest: Option<&str>,
+    dialogue_state: Option<&crate::dialogue::DialogueRuntimeState>,
+) -> StateDigest {
     let mut h_tx = Sha256::new();
     let mut h_ph = Sha256::new();
     let mut h_sc = Sha256::new();
@@ -209,6 +224,48 @@ pub fn compute_digest_with_vfx(
                 h_sc.update(k.as_bytes());
                 h_sc.update(c.to_le_bytes());
             }
+        }
+        if let Some(ref hr) = ent.hit_reaction {
+            h_sc.update([0xA6]);
+            for v in hr.impulse {
+                hash_f32(&mut h_sc, v);
+            }
+            hash_f32(&mut h_sc, hr.elapsed_s);
+            hash_f32(&mut h_sc, hr.duration_s);
+        }
+    }
+
+    if let Some(dlg) = dialogue_state
+        && !dlg.is_empty_for_digest()
+    {
+        h_sc.update([0xA5]);
+        match dlg.active_dialogue {
+            Some(ref id) => {
+                h_sc.update([1]);
+                h_sc.update((id.len() as u64).to_le_bytes());
+                h_sc.update(id.as_bytes());
+            }
+            None => h_sc.update([0]),
+        }
+        match dlg.active_node {
+            Some(ref nid) => {
+                h_sc.update([1]);
+                h_sc.update((nid.len() as u64).to_le_bytes());
+                h_sc.update(nid.as_bytes());
+            }
+            None => h_sc.update([0]),
+        }
+        h_sc.update((dlg.flags.len() as u64).to_le_bytes());
+        for (k, v) in &dlg.flags {
+            h_sc.update((k.len() as u64).to_le_bytes());
+            h_sc.update(k.as_bytes());
+            h_sc.update([u8::from(*v)]);
+        }
+        h_sc.update((dlg.counters.len() as u64).to_le_bytes());
+        for (k, v) in &dlg.counters {
+            h_sc.update((k.len() as u64).to_le_bytes());
+            h_sc.update(k.as_bytes());
+            h_sc.update(v.to_le_bytes());
         }
     }
 

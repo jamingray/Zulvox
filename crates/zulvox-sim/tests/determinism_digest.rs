@@ -1024,3 +1024,120 @@ fn v27_behavior_tree_navlinks_and_spline_determinism() {
     assert!(w1.set_nav_obstacle_enabled("wall_obs", false));
     assert!(w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
 }
+
+#[test]
+fn v30_dialogue_hit_reaction_and_vcam_digest_isolation() {
+    use zulvox_contract::{
+        Component, EntityDoc, VirtualCameraComponent, parse_dialogue_json,
+    };
+
+    let scene = parse_scene_json(
+        r##"{
+            "schemaVersion": 1,
+            "meta": {
+                "name": "V30Sim",
+                "space": "3d",
+                "strings": {
+                    "s": "Sentinel",
+                    "g": "Greetings",
+                    "c": "Accept",
+                    "d": "Farewell"
+                }
+            },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "transform": { "position": [0.0, 0.0, 0.0] },
+                    "components": {}
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+    let mut s = scene;
+    s.entities.push(
+        EntityDoc::new("vcam_a", "VCamA").with_component(Component::VirtualCamera(
+            VirtualCameraComponent {
+                priority: 10,
+                enabled: true,
+                target: Some("hero".to_string()),
+                ..Default::default()
+            },
+        )),
+    );
+    s.entities.push(
+        EntityDoc::new("vcam_b", "VCamB").with_component(Component::VirtualCamera(
+            VirtualCameraComponent {
+                priority: 20,
+                enabled: false,
+                target: Some("hero".to_string()),
+                offset: [3.0, 4.0, 5.0],
+                ..Default::default()
+            },
+        )),
+    );
+    let dlg = parse_dialogue_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "quest_dlg",
+            "name": "Quest",
+            "entryNode": "greet",
+            "nodes": [
+                {
+                    "id": "greet",
+                    "speakerKey": "@s",
+                    "lineKey": "@g",
+                    "choices": [
+                        {
+                            "id": "accept",
+                            "textKey": "@c",
+                            "next": "done",
+                            "effects": [
+                                { "op": "set-flag", "key": "accepted", "value": true },
+                                { "op": "add-counter", "key": "shards", "delta": 3 }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "done",
+                    "speakerKey": "@s",
+                    "lineKey": "@d",
+                    "end": true
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let mut w1 = World::from_scene(s.clone(), None, 19);
+    let mut w2 = World::from_scene(s, None, 19);
+    w1.register_dialogue("quest_dlg".to_string(), dlg.clone());
+    w2.register_dialogue("quest_dlg".to_string(), dlg);
+
+    assert!(w1.dialogue_start("quest_dlg"));
+    assert!(w2.dialogue_start("quest_dlg"));
+    assert_eq!(w1.digest(), w2.digest());
+
+    let snap = w1.snapshot().unwrap();
+    assert!(w1.dialogue_choose(0));
+    assert!(w1.dialogue_flag("accepted"));
+    assert_eq!(w1.dialogue_counter("shards"), 3);
+    assert!(w1.trigger_hit_reaction("hero", [0.0, 0.0, -1.0], 0.4));
+    w1.step_n(5);
+
+    w2.restore(&snap).unwrap();
+    assert!(w2.dialogue_choose(0));
+    assert!(w2.trigger_hit_reaction("hero", [0.0, 0.0, -1.0], 0.4));
+    w2.step_n(5);
+    assert_eq!(w1.digest(), w2.digest(), "dialogue + hitReaction must stay bit-exact");
+
+    // VirtualCamera activation and shake MUST stay strictly outside StateDigest!
+    let digest_before = w1.digest();
+    assert!(w1.camera_activate("vcam_b"));
+    assert!(w1.camera_shake(0.75, 0.5));
+    assert_eq!(w1.digest(), digest_before, "camera rig must not alter StateDigest");
+    assert_eq!(w1.active_virtual_camera_id(), Some("vcam_b"));
+}

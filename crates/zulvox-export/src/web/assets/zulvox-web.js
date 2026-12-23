@@ -140,25 +140,82 @@ function resolveCameraEntity(state, ent, cam) {
   };
 }
 
-function resolveCameraForPlayer(state, playerIndex) {
-  const exact = state.entities.find((e) => e.components?.camera && e.components.camera.playerIndex === playerIndex);
-  if (exact) return resolveCameraEntity(state, exact, exact.components.camera);
+function resolveCameraForPlayer(state, playerIndex, sim = null) {
+  let baseCam = null;
   if (playerIndex === 0) {
-    const prim = state.entities.find((e) => e.components?.camera?.primary) || state.entities.find((e) => e.components?.camera);
-    if (prim) return resolveCameraEntity(state, prim, prim.components.camera);
-    return { eye: [0, 5, 11], target: [0, 1, 0], up: [0, 1, 0], ortho: !state.is3d, fovDeg: 60, orthoSize: 12, near: 0.1, far: 500 };
+    let bestVcam = null;
+    for (const ent of state.entities) {
+      const vc = ent.components?.virtualCamera;
+      if (!vc) continue;
+      const enOverride = sim?.cameraRig?.enabledOverrides?.[ent.id];
+      const enabled = enOverride !== undefined ? Boolean(enOverride) : vc.enabled !== false;
+      if (!enabled) continue;
+      const prioOverride = sim?.cameraRig?.priorityOverrides?.[ent.id];
+      const priority = prioOverride !== undefined ? Number(prioOverride) : (vc.priority ?? 10);
+      if (!bestVcam || priority > bestVcam.priority) {
+        bestVcam = { ent, vc, priority };
+      }
+    }
+    if (bestVcam) {
+      if (sim?.cameraRig) sim.cameraRig.activeVcam = bestVcam.ent.id;
+      const { ent, vc } = bestVcam;
+      const tgtEnt = vc.target ? state.entities.find((e) => e.id === vc.target) : null;
+      const tPos = tgtEnt ? tgtEnt.pos : ent.pos;
+      const off = vc.offset || [0, 2.5, 6.5];
+      const tOff = vc.targetOffset || [0, 1.2, 0];
+      const target = [tPos[0] + tOff[0], tPos[1] + tOff[1], tPos[2] + tOff[2]];
+      const eye = [tPos[0] + off[0], tPos[1] + off[1], tPos[2] + off[2]];
+      baseCam = {
+        eye,
+        target,
+        up: [0, 1, 0],
+        ortho: !state.is3d || vc.orthoSize != null,
+        fovDeg: vc.fov ?? 60,
+        orthoSize: vc.orthoSize ?? 12,
+        near: vc.near ?? 0.1,
+        far: vc.far ?? 500,
+      };
+    } else if (sim?.cameraRig) {
+      sim.cameraRig.activeVcam = null;
+    }
   }
-  const base = resolveCameraForPlayer(state, 0);
-  const pEnt = state.controllers.find((e) => (e.components.controller.playerIndex ?? 0) === playerIndex);
-  if (pEnt) {
-    const dist = 9.0;
+  if (!baseCam) {
+    const exact = state.entities.find((e) => e.components?.camera && e.components.camera.playerIndex === playerIndex);
+    if (exact) {
+      baseCam = resolveCameraEntity(state, exact, exact.components.camera);
+    } else if (playerIndex === 0) {
+      const prim = state.entities.find((e) => e.components?.camera?.primary) || state.entities.find((e) => e.components?.camera);
+      if (prim) baseCam = resolveCameraEntity(state, prim, prim.components.camera);
+      else baseCam = { eye: [0, 5, 11], target: [0, 1, 0], up: [0, 1, 0], ortho: !state.is3d, fovDeg: 60, orthoSize: 12, near: 0.1, far: 500 };
+    } else {
+      const base = resolveCameraForPlayer(state, 0, sim);
+      const pEnt = state.controllers.find((e) => (e.components.controller.playerIndex ?? 0) === playerIndex);
+      if (pEnt) {
+        const dist = 9.0;
+        baseCam = {
+          ...base,
+          eye: base.ortho ? [pEnt.pos[0], pEnt.pos[1], Math.max(base.eye[2], 5)] : [pEnt.pos[0], pEnt.pos[1] + dist * 0.55, pEnt.pos[2] + dist * 0.95],
+          target: base.ortho ? [pEnt.pos[0], pEnt.pos[1], 0] : [...pEnt.pos],
+        };
+      } else {
+        baseCam = base;
+      }
+    }
+  }
+  const trauma = sim?.cameraRig?.shakeTrauma || 0;
+  if (trauma > 1e-4) {
+    const t = sim.cameraRig.shakeTimeS || 0;
+    const amp = trauma * trauma * 0.25;
+    const sx = Math.sin(t * 47.3) * amp;
+    const sy = Math.cos(t * 53.1) * amp;
+    const sz = Math.sin(t * 39.7 + 1.1) * amp * 0.5;
     return {
-      ...base,
-      eye: base.ortho ? [pEnt.pos[0], pEnt.pos[1], Math.max(base.eye[2], 5)] : [pEnt.pos[0], pEnt.pos[1] + dist * 0.55, pEnt.pos[2] + dist * 0.95],
-      target: base.ortho ? [pEnt.pos[0], pEnt.pos[1], 0] : [...pEnt.pos],
+      ...baseCam,
+      eye: [baseCam.eye[0] + sx, baseCam.eye[1] + sy, baseCam.eye[2] + sz],
+      target: [baseCam.target[0] + sx * 0.5, baseCam.target[1] + sy * 0.5, baseCam.target[2]],
     };
   }
-  return base;
+  return baseCam;
 }
 
 function renderStrings(bundle, scene, locale) {
@@ -228,9 +285,33 @@ function samplePlayerInput(playerIndex, keys, touchState) {
   return { x: Math.max(-1, Math.min(1, mx)), y: Math.max(-1, Math.min(1, my)), jump };
 }
 
-async function prepareSceneMeshes(renderer, state) {
+async function prepareSceneMeshes(renderer, state, sim = null) {
   const glbCache = new Map();
+  const texCache = new Map();
   const assetEntries = state.scene.assets || {};
+  const loadTexAsset = async (texKey) => {
+    if (!texKey) return null;
+    if (texCache.has(texKey)) return texCache.get(texKey);
+    const decl = assetEntries[texKey];
+    const p = decl?.path || "";
+    if (!p) return null;
+    const lower = p.toLowerCase();
+    if (!lower.endsWith(".png") && !lower.endsWith(".jpg") && !lower.endsWith(".jpeg") && !lower.endsWith(".ktx2")) {
+      return null;
+    }
+    try {
+      const res = await fetch(`./${p}`);
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      const mimeType = lower.endsWith(".ktx2") ? "image/ktx2" : (lower.endsWith(".png") ? "image/png" : "image/jpeg");
+      const view = await renderer.uploadTexture(`tex:${texKey}`, { bytes: new Uint8Array(buf), mimeType });
+      texCache.set(texKey, view);
+      return view;
+    } catch (err) {
+      console.warn(`Failed to load texture asset '${texKey}' (${p}):`, err);
+      return null;
+    }
+  };
   for (const [key, decl] of Object.entries(assetEntries)) {
     const p = decl?.path || "";
     if (!p.toLowerCase().endsWith(".glb")) continue;
@@ -256,12 +337,14 @@ async function prepareSceneMeshes(renderer, state) {
     const mc = ent.components?.mesh;
     const sc = ent.components?.sprite;
     if (mc) {
+      const mcEff = sim?.resolveEntityMaterial ? (sim.resolveEntityMaterial(ent) || mc) : mc;
       const scale = colliderVisualScale(mc.asset, ent.components?.collider, ent.scale);
       const model = mat4TRS(ent.pos, ent.rot, scale);
       const normalMat = mat4NormalMat4(model);
-      const overrideCol = mc.color ? parseHexColorLinear(mc.color) : null;
-      const overrideEm = mc.emissive ? parseHexColorLinear(mc.emissive) : null;
-      const overrideEmStr = mc.emissiveStrength;
+      const overrideCol = mcEff.color ? parseHexColorLinear(mcEff.color) : null;
+      const overrideEm = mcEff.emissive ? parseHexColorLinear(mcEff.emissive) : null;
+      const overrideEmStr = mcEff.emissiveStrength;
+      const explicitAlbedo = mcEff.albedoMap ? await loadTexAsset(mcEff.albedoMap) : null;
       if (mc.asset.startsWith("builtin:")) {
         const mesh = buildBuiltinMesh(mc.asset);
         const gpuMesh = renderer.uploadMesh(mc.asset, mesh);
@@ -272,12 +355,12 @@ async function prepareSceneMeshes(renderer, state) {
           model,
           normalMat,
           gpuMesh,
-          texView: null,
-          hasTexture: false,
+          texView: explicitAlbedo,
+          hasTexture: Boolean(explicitAlbedo),
           worldPos: ent.pos,
           baseColor: overrideCol || [0.78, 0.82, 0.88, 1.0],
-          metallic: mc.metallic ?? 0.0,
-          roughness: mc.roughness ?? 0.55,
+          metallic: mcEff.metallic ?? 0.0,
+          roughness: mcEff.roughness ?? 0.55,
           emissive: overrideEm ? [overrideEm[0] * emStr, overrideEm[1] * emStr, overrideEm[2] * emStr] : [0, 0, 0],
           unlit2d: false,
           castShadow: mc.castShadow !== false,
@@ -289,18 +372,19 @@ async function prepareSceneMeshes(renderer, state) {
           const base = overrideCol || m.baseColorFactor || [1, 1, 1, 1];
           const emRgb = overrideEm || m.emissiveFactor || [0, 0, 0];
           const emStr = overrideEm ? (overrideEmStr ?? 1.0) : (overrideEmStr ?? m.emissiveStrength ?? 1.0);
+          const texView = explicitAlbedo || prim.texView;
           drawItems.push({
             ent,
             scale,
             model,
             normalMat,
             gpuMesh: prim.gpuMesh,
-            texView: prim.texView,
-            hasTexture: Boolean(m.texture && prim.texView),
+            texView,
+            hasTexture: Boolean(texView && (explicitAlbedo || m.texture)),
             worldPos: ent.pos,
             baseColor: base,
-            metallic: mc.metallic ?? m.metallicFactor ?? 0.0,
-            roughness: mc.roughness ?? m.roughnessFactor ?? 0.55,
+            metallic: mcEff.metallic ?? m.metallicFactor ?? 0.0,
+            roughness: mcEff.roughness ?? m.roughnessFactor ?? 0.55,
             emissive: [emRgb[0] * emStr, emRgb[1] * emStr, emRgb[2] * emStr],
             unlit2d: false,
             castShadow: mc.castShadow !== false,
@@ -313,16 +397,17 @@ async function prepareSceneMeshes(renderer, state) {
       const scale = [sz[0] * ent.scale[0], sz[1] * ent.scale[1], 1];
       const model = mat4TRS(ent.pos, ent.rot, scale);
       const gpuMesh = renderer.uploadMesh("builtin:quad", buildBuiltinMesh("builtin:quad"));
+      const spriteTex = sc.asset ? await loadTexAsset(sc.asset) : null;
       drawItems.push({
         ent,
         scale,
         model,
         normalMat: mat4NormalMat4(model),
         gpuMesh,
-        texView: null,
-        hasTexture: false,
+        texView: spriteTex,
+        hasTexture: Boolean(spriteTex),
         worldPos: ent.pos,
-        baseColor: parseHexColorLinear(sc.color || "#38bdf8"),
+        baseColor: parseHexColorLinear(sc.color || "#ffffff"),
         metallic: 0.0,
         roughness: 1.0,
         emissive: [0, 0, 0],
@@ -485,7 +570,7 @@ async function main() {
     gpuBadge.textContent = nextRenderer.kind.toUpperCase();
     gpuBadge.className = `badge gpu-${nextRenderer.kind}`;
     adapterEl.textContent = nextRenderer.adapterName || nextRenderer.kind;
-    drawItems = await prepareSceneMeshes(nextRenderer, state);
+    drawItems = await prepareSceneMeshes(nextRenderer, state, sim);
     renderer = nextRenderer;
     statusLine.textContent = `Loaded ${pakManifest.projectName} (${pakManifest.entryCount} entries, ${nextRenderer.kind.toUpperCase()}, ${bundle.startupScene}).`;
   };
@@ -542,12 +627,60 @@ async function main() {
     state.entities = sim.entities;
     state.controllers = sim.controllers;
     webUi.mount();
-    drawItems = await prepareSceneMeshes(renderer, state);
+    drawItems = await prepareSceneMeshes(renderer, state, sim);
     if (audioEnabled) playTone(audioCtx, 392.0, 0.08);
   });
 
   const keys = new Set();
-  window.addEventListener("keydown", (e) => keys.add(e.code));
+  const f10Drawer = document.getElementById("f10-drawer");
+  const f10Toggle = document.getElementById("f10-drawer-toggle");
+  const f10Close = document.getElementById("f10-drawer-close");
+  const f10Scale = document.getElementById("f10-render-scale");
+  const f10Vol = document.getElementById("f10-master-vol");
+  const f10Shadows = document.getElementById("f10-shadows-btn");
+  const f10Pause = document.getElementById("f10-pause-btn");
+  const f10ActiveCam = document.getElementById("f10-active-cam");
+  const f10Dialogue = document.getElementById("f10-dialogue");
+  const f10Ktx2 = document.getElementById("f10-ktx2");
+  const f10Draws = document.getElementById("f10-draws");
+  if (f10Ktx2) {
+    f10Ktx2.textContent = String((bundle.assets || []).filter((a) => a.toLowerCase().endsWith(".ktx2")).length);
+  }
+  const toggleDrawer = () => {
+    if (f10Drawer) f10Drawer.hidden = !f10Drawer.hidden;
+  };
+  if (f10Toggle) f10Toggle.addEventListener("click", toggleDrawer);
+  if (f10Close) f10Close.addEventListener("click", () => { if (f10Drawer) f10Drawer.hidden = true; });
+  if (f10Scale) {
+    f10Scale.addEventListener("input", () => {
+      const s = Number(f10Scale.value) || 1.0;
+      canvas.width = Math.max(64, Math.round(1280 * s));
+      canvas.height = Math.max(64, Math.round(720 * s));
+    });
+  }
+  if (f10Vol) {
+    f10Vol.addEventListener("input", () => {
+      if (masterGain) masterGain.gain.value = Math.max(0, Math.min(1, Number(f10Vol.value) || 0)) * 0.4;
+    });
+  }
+  if (f10Shadows) {
+    f10Shadows.addEventListener("click", () => {
+      shadowsOn = !shadowsOn;
+      f10Shadows.textContent = shadowsOn ? "Shadows: On" : "Shadows: Off";
+      shadowBtn.textContent = f10Shadows.textContent;
+      shadowBtn.classList.toggle("active", shadowsOn);
+    });
+  }
+  if (f10Pause) {
+    f10Pause.addEventListener("click", () => {
+      sim.paused = !sim.paused;
+      f10Pause.textContent = sim.paused ? "Resume" : "Pause";
+    });
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "F10") { e.preventDefault(); toggleDrawer(); }
+    keys.add(e.code);
+  });
   window.addEventListener("keyup", (e) => keys.delete(e.code));
 
   // Modern Web Guidance: pause rendering when off-screen or tab is hidden.
@@ -579,7 +712,7 @@ async function main() {
     sim.setInput([inp.x, -inp.y], inp.jump);
     sim.stepTick();
     if (audioEnabled && busFilter) {
-      const cam0 = resolveCameraForPlayer(state, 0);
+      const cam0 = resolveCameraForPlayer(state, 0, sim);
       const zone = sim.evaluateAudioZone(cam0.eye);
       if (zone.lowPassHz != null) {
         busFilter.frequency.setTargetAtTime(Math.max(80, zone.lowPassHz), audioCtx.currentTime, 0.05);
@@ -607,7 +740,7 @@ async function main() {
 
     const splitCfg = resolveSplitCfg();
     const viewports = computeSplitViewports(canvas.width, canvas.height, splitCfg);
-    const cameras = viewports.map((vp) => resolveCameraForPlayer(state, vp.playerIndex));
+    const cameras = viewports.map((vp) => resolveCameraForPlayer(state, vp.playerIndex, sim));
     updateSplitBadges(viewports, canvas, splitCfg.showPlayerBadges !== false);
     const visibleItems = drawItems.filter((d) => d.ent.visible !== false);
     renderer.render(state.scene, visibleItems, viewports, cameras, {
@@ -617,6 +750,9 @@ async function main() {
     });
 
     tickEl.textContent = String(state.tick);
+    if (f10ActiveCam) f10ActiveCam.textContent = sim.cameraRig?.activeVcam || "primary";
+    if (f10Dialogue) f10Dialogue.textContent = sim.dialogueState?.activeNode || "idle";
+    if (f10Draws) f10Draws.textContent = String(visibleItems.length);
     if (state.controllers[0]) {
       playerEl.textContent = state.controllers[0].pos.map((v) => v.toFixed(1)).join(", ");
     }

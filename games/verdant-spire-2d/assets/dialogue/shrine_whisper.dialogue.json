@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "shrine_whisper",
+  "name": "Canopy Shrine Whisper",
+  "entryNode": "awaken",
+  "nodes": [
+    {
+      "id": "awaken",
+      "speakerKey": "dlg.shrine.speaker",
+      "lineKey": "dlg.shrine.awaken",
+      "choices": [
+        {
+          "id": "accept_blessing",
+          "textKey": "dlg.shrine.choiceAccept",
+          "next": "blessed",
+          "effects": [
+            {
+              "op": "set-flag",
+              "key": "shrine_blessed",
+              "value": true
+            },
+            {
+              "op": "add-counter",
+              "key": "blessings",
+              "delta": 1
+            },
+            {
+              "op": "emit-event",
+              "event": "shrine-blessing"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "blessed",
+      "speakerKey": "dlg.shrine.speaker",
+      "lineKey": "dlg.shrine.blessed",
+      "end": true
+    }
+  ]
+}

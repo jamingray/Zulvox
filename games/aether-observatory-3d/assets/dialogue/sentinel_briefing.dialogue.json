@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "sentinel_briefing",
+  "name": "Terrace Sentinel Briefing",
+  "entryNode": "greet",
+  "nodes": [
+    {
+      "id": "greet",
+      "speakerKey": "dlg.sentinel.speaker",
+      "lineKey": "dlg.sentinel.greet",
+      "choices": [
+        {
+          "id": "accept",
+          "textKey": "dlg.sentinel.choiceAccept",
+          "next": "farewell",
+          "effects": [
+            {
+              "op": "set-flag",
+              "key": "briefed",
+              "value": true
+            },
+            {
+              "op": "emit-event",
+              "event": "sentinel-briefed"
+            }
+          ]
+        },
+        {
+          "id": "ask_sanctum",
+          "textKey": "dlg.sentinel.choiceLore",
+          "next": "sanctum_lore"
+        }
+      ]
+    },
+    {
+      "id": "sanctum_lore",
+      "speakerKey": "dlg.sentinel.speaker",
+      "lineKey": "dlg.sentinel.lore",
+      "next": "farewell"
+    },
+    {
+      "id": "farewell",
+      "speakerKey": "dlg.sentinel.speaker",
+      "lineKey": "dlg.sentinel.farewell",
+      "end": true
+    }
+  ]
+}

@@ -20,8 +20,9 @@ pub use rigged_gen::{
     RiggedCharacterSpec, generate_rigged_character_glb, write_rigged_character_glb,
 };
 pub use skin::{
-    JointPose, SkinPose, blend_poses, evaluate_animator, evaluate_clip, rest_pose,
-    skin_mesh_vertices,
+    HitReactionState, JointPose, SkinPose, apply_hit_reaction, blend_poses,
+    compute_joint_world_matrices, evaluate_animator, evaluate_clip, joint_world_transform,
+    resolve_joint_index, rest_pose, skin_mesh_vertices,
 };
 
 /// Errors returned while loading skinned glTF/GLB assets or generating rigged characters.

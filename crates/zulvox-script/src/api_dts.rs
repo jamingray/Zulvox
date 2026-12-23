@@ -79,6 +79,7 @@ declare module "@zulvox/api" {
     setIkTarget(chain: string, target: Vec3, weight?: number): boolean;
     clearIkTarget(chain: string): boolean;
     setIkWeight(chain: string, weight: number): boolean;
+    triggerHitReaction(impulse: Vec3, durationS?: number): boolean;
     sequencePlay(): boolean;
     sequencePause(): boolean;
     sequenceStop(): boolean;
@@ -337,7 +338,31 @@ declare module "@zulvox/api" {
     readonly sequence: SequenceView;
     readonly audio: AudioView;
     readonly ai: AiView;
+    readonly dialogue: DialogueView;
+    readonly camera: CameraView;
     log(message: string, data?: unknown): void;
+  }
+
+  export interface DialogueView {
+    start(id: string): boolean;
+    advance(): boolean;
+    choose(index: number): boolean;
+    stop(): void;
+    isActive(): boolean;
+    currentNode(): string | null;
+    getFlag(key: string): boolean;
+    setFlag(key: string, value: boolean): void;
+    getCounter(key: string): number;
+    setCounter(key: string, value: number): void;
+    addCounter(key: string, delta: number): number;
+  }
+
+  export interface CameraView {
+    setPriority(entity: string | EntityHandle, priority: number): boolean;
+    activate(entity: string | EntityHandle): boolean;
+    setEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
+    shake(trauma: number, durationS?: number): boolean;
+    activeId(): string | null;
   }
 
   export type BlackboardValue = boolean | number | Vec3 | string;
@@ -366,6 +391,7 @@ declare module "@zulvox/api" {
     setIkTarget(entity: string | EntityHandle, chain: string, target: Vec3, weight?: number): boolean;
     clearIkTarget(entity: string | EntityHandle, chain: string): boolean;
     setIkWeight(entity: string | EntityHandle, chain: string, weight: number): boolean;
+    triggerHitReaction(entity: string | EntityHandle, impulse: Vec3, durationS?: number): boolean;
   }
 
   export interface UpdateBatch<S extends Record<string, unknown> = Record<string, unknown>> {

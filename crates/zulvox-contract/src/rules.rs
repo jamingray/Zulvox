@@ -644,6 +644,27 @@ static RULES: &[RuleMeta] = &[
         remediation: "Reference valid `mesh`/`texture`/`builtin:*` assets and optional `material`/`splineEntity`/`terrainEntity`, and keep `count` in `0..=4096`, `minSpacing >= 0`, and ordered positive scale ranges.",
         since: "2.7.0",
     },
+    RuleMeta {
+        code: "dialogue-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `dialogue` component or `*.dialogue.json` graph asset is missing, malformed, has duplicate/unreachable/dead-end nodes, or references missing localization string keys.",
+        remediation: "Declare a valid `DialogueDocument` (`kind: \"dialogue\"`, `schemaVersion: 1`, valid `entryNode`, unique node IDs, reachable graph, no dead-end non-ending nodes) and define all referenced keys in `meta.strings`.",
+        since: "3.0.0",
+    },
+    RuleMeta {
+        code: "virtual-camera-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `virtualCamera` component specifies invalid distance, FOV, ortho size, blend duration, missing target/rail spline, or non-finite parameters.",
+        remediation: "Set finite positive `distance`/`orthoSize`, `fov` in `(1, 179)`, `blendDurationS >= 0`, valid `target` entity ID, and a `railSpline` entity carrying a `spline` component when `mode == \"rail\"`.",
+        since: "3.0.0",
+    },
+    RuleMeta {
+        code: "bone-socket-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `boneSocket` component references a missing/self target entity, empty bone name, non-finite offset/rotation, or non-positive scale.",
+        remediation: "Point `targetEntity` to another existing entity ID, specify a non-empty `bone` name, and provide finite `offset`/`rotationEulerDeg` with finite positive `scale`.",
+        since: "3.0.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "2.7.0");
+    assert_eq!(snap_a.contract_version, "3.0.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -569,6 +569,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let expected_schemas = [
         "AssetGenHooksConfig",
         "BehaviorTreeDocument",
+        "DialogueDocument",
         "MaterialDocument",
         "PrefabDocument",
         "ProjectManifest",
@@ -864,7 +865,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1015,7 +1016,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1176,7 +1177,7 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.4.0");
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
 
     let docs = render_for_ai_markdown();
     for needle in [
@@ -1383,7 +1384,7 @@ fn v15_graphics_settings_dxr_config_and_rules() {
     assert!(parse_scene_json(bad_dxr).is_err());
 
     // 71-rule freeze check with v2.2.0 rules.
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
     for code in ["dxr-config-invalid", "graphics-settings-invalid"] {
         let meta = find_rule(code).expect(code);
         assert_eq!(meta.severity, RuleSeverity::Error);
@@ -1564,9 +1565,9 @@ fn v16_svgf_streamline_and_custom_ui_contract() {
     assert!(caps_rt.streamline_bridge_compiled);
 
     // Freeze metadata invariants: version bumped to 2.2.0, schemaVersion stays 1, 71 rules.
-    assert_eq!(CONTRACT_FROZEN_VERSION, "2.7.0");
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.0.0");
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
 }
 
 #[test]
@@ -1612,7 +1613,7 @@ fn v19_multiplayer_contract_and_freeze() {
     assert!(s_rt.meta.multiplayer.is_none());
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.7.0");
+    assert_eq!(snap.contract_version, "3.0.0");
     assert_eq!(snap.schema_version, 1);
     assert!(
         snap.rule_codes
@@ -1654,7 +1655,7 @@ fn v20_distribution_contract_and_freeze() {
     assert_eq!(rule.since, "2.0.0");
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.7.0");
+    assert_eq!(snap.contract_version, "3.0.0");
     assert!(
         snap.rule_codes
             .contains(&"distribution-config-invalid".to_string())
@@ -1782,7 +1783,7 @@ fn v21_window_modes_render_resolution_and_audio_contract() {
     };
 
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(all_rules().len(), 92);
 
     // 1. WindowMode serde + aliases.
     assert_eq!(WindowMode::default(), WindowMode::Windowed);
@@ -2051,7 +2052,7 @@ fn v21_window_modes_render_resolution_and_audio_contract() {
         assert_eq!(r.since, "2.1.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.7.0");
+    assert_eq!(snap.contract_version, "3.0.0");
     assert!(
         snap.rule_codes
             .contains(&"window-config-invalid".to_string())
@@ -2184,7 +2185,7 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_contract_roundtrip() {
     }
 
     // 3. Components, rules #68..#71, freeze, docs.
-    assert_eq!(list_components().len(), 34);
+    assert_eq!(list_components().len(), 37);
     for code in [
         "light2d-config-invalid",
         "parallax2d-config-invalid",
@@ -2196,9 +2197,9 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_contract_roundtrip() {
         assert_eq!(r.since, "2.2.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.7.0");
-    assert_eq!(snap.component_kinds.len(), 34);
-    assert_eq!(snap.rule_codes.len(), 89);
+    assert_eq!(snap.contract_version, "3.0.0");
+    assert_eq!(snap.component_kinds.len(), 37);
+    assert_eq!(snap.rule_codes.len(), 92);
     let md = render_for_ai_markdown();
     for needle in ["v2.2.0", "light2d", "parallax2d", "joint", "collisionLayer"] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
@@ -2398,7 +2399,7 @@ fn v23_anim_graph_ik_decal_and_reflection_probe_contract_roundtrip() {
     }
 
     // 4. Components, rules #72..#75, freeze, docs.
-    assert_eq!(list_components().len(), 34);
+    assert_eq!(list_components().len(), 37);
     for code in [
         "anim-graph-invalid",
         "ik-chain-invalid",
@@ -2410,9 +2411,9 @@ fn v23_anim_graph_ik_decal_and_reflection_probe_contract_roundtrip() {
         assert_eq!(r.since, "2.3.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.7.0");
-    assert_eq!(snap.component_kinds.len(), 34);
-    assert_eq!(snap.rule_codes.len(), 89);
+    assert_eq!(snap.contract_version, "3.0.0");
+    assert_eq!(snap.component_kinds.len(), 37);
+    assert_eq!(snap.rule_codes.len(), 92);
     let md = render_for_ai_markdown();
     for needle in ["v2.3.0", "decal", "reflectionProbe", "ikChains", "gpuCull"] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
@@ -2518,7 +2519,7 @@ fn v24_ui_widgets_focus_moving_platforms_and_sequencer_roundtrip() {
         other => panic!("unexpected: {other:?}"),
     }
 
-    assert_eq!(list_components().len(), 34);
+    assert_eq!(list_components().len(), 37);
     for code in ["ui-widget-invalid", "ui-focus-neighbor-invalid", "sequence-invalid"] {
         let r = find_rule(code).expect(code);
         assert_eq!(r.severity, RuleSeverity::Error);
@@ -2661,11 +2662,11 @@ fn v27_behavior_nav_spline_foliage_contracts() {
         sample_spline_world,
     };
 
-    assert_eq!(CONTRACT_FROZEN_VERSION, "2.7.0");
-    assert_eq!(list_components().len(), 34);
-    assert_eq!(all_rules().len(), 89);
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.0.0");
+    assert_eq!(list_components().len(), 37);
+    assert_eq!(all_rules().len(), 92);
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.schemas.len(), 10);
+    assert_eq!(snap.schemas.len(), 11);
     assert!(snap.schemas.contains_key("BehaviorTreeDocument"));
 
     let bt = parse_behavior_tree_json(
@@ -2732,6 +2733,96 @@ fn v27_behavior_nav_spline_foliage_contracts() {
         "navLink",
         "spline",
         "foliage",
+    ] {
+        assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
+    }
+}
+
+#[test]
+fn v30_dialogue_vcam_bone_socket_contracts() {
+    use zulvox_contract::{
+        BoneSocketComponent, CONTRACT_FROZEN_VERSION, CameraBlendCurve, Component,
+        DialogueComponent, RuleSeverity, VirtualCameraComponent, VirtualCameraMode, all_rules,
+        build_contract_freeze_snapshot, find_rule, is_builtin_ui_action, list_components,
+        parse_dialogue_json, render_for_ai_markdown,
+    };
+
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.0.0");
+    assert_eq!(list_components().len(), 37);
+    assert_eq!(all_rules().len(), 92);
+    let snap = build_contract_freeze_snapshot();
+    assert_eq!(snap.schemas.len(), 11);
+    assert!(snap.schemas.contains_key("DialogueDocument"));
+
+    let dlg = parse_dialogue_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "briefing",
+            "name": "Sentinel Briefing",
+            "entryNode": "greet",
+            "nodes": [
+                {
+                    "id": "greet",
+                    "speakerKey": "@dlg.speaker",
+                    "lineKey": "@dlg.greet",
+                    "choices": [
+                        {
+                            "id": "ok",
+                            "textKey": "@dlg.ok",
+                            "next": "done",
+                            "effects": [{ "op": "set-flag", "key": "briefed", "value": true }]
+                        }
+                    ]
+                },
+                {
+                    "id": "done",
+                    "speakerKey": "@dlg.speaker",
+                    "lineKey": "@dlg.done",
+                    "end": true
+                }
+            ]
+        }"##,
+    )
+    .expect("dialogue parses");
+    assert_eq!(dlg.nodes.len(), 2);
+
+    assert_eq!(
+        Component::Dialogue(DialogueComponent::default()).kind_name(),
+        "dialogue"
+    );
+    let vc = VirtualCameraComponent {
+        mode: VirtualCameraMode::Follow,
+        blend_curve: CameraBlendCurve::Cubic,
+        ..Default::default()
+    };
+    assert_eq!(Component::VirtualCamera(vc).kind_name(), "virtualCamera");
+    assert_eq!(
+        Component::BoneSocket(BoneSocketComponent::default()).kind_name(),
+        "boneSocket"
+    );
+
+    assert!(is_builtin_ui_action("ui-dialogue-advance"));
+    assert!(is_builtin_ui_action("ui-dialogue-choose:0"));
+    assert!(is_builtin_ui_action("ui-dialogue-close"));
+    assert!(!is_builtin_ui_action("ui-dialogue-choose:99"));
+
+    for code in [
+        "dialogue-invalid",
+        "virtual-camera-invalid",
+        "bone-socket-invalid",
+    ] {
+        let r = find_rule(code).expect(code);
+        assert_eq!(r.severity, RuleSeverity::Error);
+        assert_eq!(r.since, "3.0.0");
+    }
+
+    let md = render_for_ai_markdown();
+    for needle in [
+        "v3.0.0",
+        "DialogueDocument",
+        "virtualCamera",
+        "boneSocket",
+        "ui-dialogue-advance",
     ] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
     }

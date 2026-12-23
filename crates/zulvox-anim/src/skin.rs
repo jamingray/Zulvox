@@ -1,6 +1,7 @@
 //! Deterministic skeletal pose evaluation, blending, and CPU linear-blend skinning.
 
 use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 use zulvox_contract::AnimatorComponent;
 
 use crate::loader::{AnimChannel, ChannelPath, SkinnedAsset};
@@ -276,4 +277,142 @@ pub fn skin_mesh_vertices(asset: &SkinnedAsset, pose: &SkinPose) -> Vec<([f32; 3
         out.push((skinned_p.to_array(), n_unit.to_array()));
     }
     out
+}
+
+/// Deterministic damped impulse hit-reaction state (`v3.0.0`, `GAP-G4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HitReactionState {
+    pub impulse: [f32; 3],
+    pub elapsed_s: f32,
+    pub duration_s: f32,
+}
+
+/// Resolves a skeleton joint index by exact name, with ergonomic aliases for procedural 7-joint rigs.
+pub fn resolve_joint_index(asset: &SkinnedAsset, bone_name: &str) -> Option<usize> {
+    if let Some(i) = asset.joints.iter().position(|j| j.name == bone_name) {
+        return Some(i);
+    }
+    let alias = match bone_name {
+        "hand_r" => "arm_r",
+        "hand_l" => "arm_l",
+        "back" | "chest" | "spine" => "torso",
+        "foot_l" => "leg_l",
+        "foot_r" => "leg_r",
+        _ => return None,
+    };
+    asset.joints.iter().position(|j| j.name == alias)
+}
+
+/// Computes parent-to-child model-space world matrices for every joint in `asset`.
+pub fn compute_joint_world_matrices(asset: &SkinnedAsset, pose: &SkinPose) -> Vec<Mat4> {
+    let n = asset.joints.len();
+    let local_mats: Vec<Mat4> = asset
+        .joints
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            let jp = pose.locals.get(i).copied().unwrap_or(JointPose {
+                t: Vec3::from_array(j.rest_translation),
+                r: normalize_quat_safe(Quat::from_xyzw(
+                    j.rest_rotation[0],
+                    j.rest_rotation[1],
+                    j.rest_rotation[2],
+                    j.rest_rotation[3],
+                )),
+                s: Vec3::from_array(j.rest_scale),
+            });
+            Mat4::from_scale_rotation_translation(jp.s, normalize_quat_safe(jp.r), jp.t)
+        })
+        .collect();
+    let mut globals = vec![None; n];
+    let mut visiting = vec![false; n];
+    (0..n)
+        .map(|i| resolve_global_matrix(i, asset, &local_mats, &mut globals, &mut visiting))
+        .collect()
+}
+
+/// Returns the model-space transform matrix of `bone_name` (supporting procedural rig aliases).
+pub fn joint_world_transform(
+    asset: &SkinnedAsset,
+    pose: &SkinPose,
+    bone_name: &str,
+) -> Option<Mat4> {
+    let idx = resolve_joint_index(asset, bone_name)?;
+    let mats = compute_joint_world_matrices(asset, pose);
+    mats.get(idx).copied()
+}
+
+/// Applies a deterministic damped impulse hit-reaction recoil to `torso` (or `root`/`head`).
+pub fn apply_hit_reaction(asset: &SkinnedAsset, pose: &mut SkinPose, reaction: &HitReactionState) {
+    if reaction.duration_s <= 0.0 || !reaction.duration_s.is_finite() {
+        return;
+    }
+    let u = (reaction.elapsed_s / reaction.duration_s).clamp(0.0, 1.0);
+    if u >= 1.0 || u <= 0.0 {
+        return;
+    }
+    let Some(idx) = resolve_joint_index(asset, "torso")
+        .or_else(|| resolve_joint_index(asset, "root"))
+        .or_else(|| resolve_joint_index(asset, "head"))
+    else {
+        return;
+    };
+    let amp = (-6.0 * u).exp() * (std::f32::consts::PI * u).sin() * 1.8;
+    let imp = Vec3::from_array(reaction.impulse);
+    let pitch = (imp.z * 0.65 * amp).clamp(-0.6, 0.6);
+    let roll = (-imp.x * 0.65 * amp).clamp(-0.6, 0.6);
+    let delta_rot = Quat::from_euler(glam::EulerRot::XYZ, pitch, 0.0, roll);
+    if let Some(jp) = pose.locals.get_mut(idx) {
+        jp.r = normalize_quat_safe(delta_rot * jp.r);
+        jp.t += Vec3::new(imp.x * 0.08 * amp, imp.y * 0.05 * amp, imp.z * 0.08 * amp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::load_skinned_glb_bytes;
+    use crate::rigged_gen::{RiggedCharacterSpec, generate_rigged_character_glb};
+
+    #[test]
+    fn v30_joint_world_transform_and_hit_reaction() {
+        let glb = generate_rigged_character_glb(&RiggedCharacterSpec::preset("hero", 7))
+            .expect("generate hero glb");
+        let asset = load_skinned_glb_bytes(&glb).expect("load skinned hero");
+
+        assert!(resolve_joint_index(&asset, "hand_r").is_some());
+        let p0 = evaluate_clip(&asset, "walk", 0.0, true);
+        let p1 = evaluate_clip(&asset, "walk", 0.35, true);
+        let m0 = joint_world_transform(&asset, &p0, "hand_r").expect("hand_r at t=0");
+        let m1 = joint_world_transform(&asset, &p1, "hand_r").expect("hand_r at t=0.35");
+        let (_, _, t0) = m0.to_scale_rotation_translation();
+        let (_, _, t1) = m1.to_scale_rotation_translation();
+        assert!((t1 - t0).length() > 0.01, "expected hand_r to move in walk clip");
+
+        let mut hit_pose = p0.clone();
+        let torso_idx = resolve_joint_index(&asset, "torso").expect("torso");
+        apply_hit_reaction(
+            &asset,
+            &mut hit_pose,
+            &HitReactionState {
+                impulse: [0.0, 0.0, -1.0],
+                elapsed_s: 0.08,
+                duration_s: 0.35,
+            },
+        );
+        assert_ne!(hit_pose.locals[torso_idx].r, p0.locals[torso_idx].r);
+
+        let mut done_pose = p0.clone();
+        apply_hit_reaction(
+            &asset,
+            &mut done_pose,
+            &HitReactionState {
+                impulse: [0.0, 0.0, -1.0],
+                elapsed_s: 0.35,
+                duration_s: 0.35,
+            },
+        );
+        assert_eq!(done_pose.locals[torso_idx].r, p0.locals[torso_idx].r);
+    }
 }

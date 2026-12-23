@@ -382,8 +382,10 @@ pub fn resolve_camera_basis(
                 })
         });
 
-    let Some((cam_ent, cam)) = primary else {
-        return CameraBasisInfo {
+    let base_cam = if let Some((cam_ent, cam)) = primary {
+        build_camera_basis_from_entity(world, cam_ent, cam, a)
+    } else {
+        CameraBasisInfo {
             entity_id: None,
             projection: "perspective".to_string(),
             eye: [0.0, 5.0, 10.0],
@@ -395,10 +397,190 @@ pub fn resolve_camera_basis(
             far: 500.0,
             pixels_per_unit: 16.0,
             pixel_snap: false,
-        };
+        }
     };
 
-    build_camera_basis_from_entity(world, cam_ent, cam, a)
+    // Resolve highest-priority enabled virtual camera (outside `StateDigest`).
+    let mut best_vcam: Option<(i32, &str)> = None;
+    for (eid, ent) in &world.entities {
+        if !ent.alive {
+            continue;
+        }
+        if let Some(Component::VirtualCamera(vc)) = ent.components.get("virtualCamera") {
+            let enabled = world
+                .camera_rig
+                .enabled_overrides
+                .get(eid)
+                .copied()
+                .unwrap_or(vc.enabled);
+            if !enabled {
+                continue;
+            }
+            let prio = world
+                .camera_rig
+                .priority_overrides
+                .get(eid)
+                .copied()
+                .unwrap_or(vc.priority);
+            if best_vcam
+                .is_none_or(|(bp, bid)| prio > bp || (prio == bp && eid.as_str() < bid))
+            {
+                best_vcam = Some((prio, eid.as_str()));
+            }
+        }
+    }
+
+    let mut result = if let Some((_, vcid)) = best_vcam {
+        let cur = build_vcam_basis(world, vcid, &base_cam, a);
+        let dur = world.camera_rig.blend_duration_s;
+        if dur > 1e-4
+            && world.camera_rig.blend_elapsed_s < dur
+            && let Some(prev_id) = world.camera_rig.prev_vcam.as_deref()
+            && prev_id != vcid
+        {
+            let prev = if world
+                .entities
+                .get(prev_id)
+                .is_some_and(|e| e.alive && e.components.contains_key("virtualCamera"))
+            {
+                build_vcam_basis(world, prev_id, &base_cam, a)
+            } else {
+                base_cam.clone()
+            };
+            let u = (world.camera_rig.blend_elapsed_s / dur).clamp(0.0, 1.0);
+            let t = match world.camera_rig.blend_curve {
+                zulvox_contract::CameraBlendCurve::Linear => u,
+                zulvox_contract::CameraBlendCurve::Cubic => 1.0 - (1.0 - u).powi(3),
+                zulvox_contract::CameraBlendCurve::EaseInOut => u * u * (3.0 - 2.0 * u),
+            };
+            CameraBasisInfo {
+                entity_id: cur.entity_id,
+                projection: cur.projection,
+                eye: lerp3(prev.eye, cur.eye, t),
+                target: lerp3(prev.target, cur.target, t),
+                up: cur.up,
+                fov_deg: prev.fov_deg + (cur.fov_deg - prev.fov_deg) * t,
+                ortho_size: prev.ortho_size + (cur.ortho_size - prev.ortho_size) * t,
+                near: cur.near,
+                far: cur.far,
+                pixels_per_unit: cur.pixels_per_unit,
+                pixel_snap: cur.pixel_snap,
+            }
+        } else {
+            cur
+        }
+    } else {
+        base_cam
+    };
+
+    // Apply deterministic harmonic trauma shake (outside `StateDigest`).
+    let trauma = world.camera_rig.shake_trauma;
+    if trauma > 1e-4 {
+        let amp = trauma * trauma * world.camera_rig.shake_max_offset.max(0.05);
+        let tt = world.camera_rig.shake_time_s * 37.0;
+        let ox = (tt * 1.13).sin() * amp;
+        let oy = (tt * 1.71 + 1.2).sin() * amp * 0.8;
+        let oz = if result.projection == "orthographic" {
+            0.0
+        } else {
+            (tt * 0.97 + 2.4).cos() * amp * 0.35
+        };
+        result.eye = add3(result.eye, [ox, oy, oz]);
+        result.target = add3(result.target, [ox * 0.5, oy * 0.5, 0.0]);
+    }
+    result
+}
+
+fn build_vcam_basis(
+    world: &World,
+    vcid: &str,
+    base: &CameraBasisInfo,
+    a: f32,
+) -> CameraBasisInfo {
+    let Some(ent) = world.entities.get(vcid) else {
+        return base.clone();
+    };
+    let Some(Component::VirtualCamera(vc)) = ent.components.get("virtualCamera") else {
+        return base.clone();
+    };
+    let (vpos, vrot, _) = resolve_entity_world_transform(world, vcid, a).unwrap_or((
+        ent.world_transform.position,
+        ent.world_transform.rotation,
+        ent.world_transform.scale,
+    ));
+    let target_ent = vc.target.as_deref().and_then(|tid| world.entities.get(tid));
+    let (tgt_base, tgt_vel) = if let Some(te) = target_ent {
+        let tp = resolve_entity_world_transform(world, &te.id, a)
+            .map(|(p, _, _)| p)
+            .unwrap_or(te.world_transform.position);
+        (tp, te.linear_velocity)
+    } else {
+        (vpos, [0.0, 0.0, 0.0])
+    };
+    let mut look = add3(tgt_base, vc.target_offset);
+    if vc.look_ahead.abs() > 1e-4 {
+        look = add3(look, scale3(tgt_vel, vc.look_ahead));
+    }
+    let eye = match vc.mode {
+        zulvox_contract::VirtualCameraMode::Rail => {
+            if let Some(se_id) = vc.rail_spline.as_deref()
+                && let Some(sample) = world.sample_spline_world(se_id, vc.rail_progress)
+            {
+                add3(sample.position, vc.offset)
+            } else {
+                add3(look, vc.offset)
+            }
+        }
+        zulvox_contract::VirtualCameraMode::Orbit => {
+            let dir = quat_rotate(vrot, [0.0, 0.0, 1.0]);
+            add3(look, scale3(dir, vc.distance.max(0.5)))
+        }
+        zulvox_contract::VirtualCameraMode::Dolly => {
+            let off_len = dot3(vc.offset, vc.offset).sqrt();
+            if off_len > 1e-4 {
+                add3(look, scale3(vc.offset, vc.distance.max(0.5) / off_len))
+            } else {
+                add3(look, [0.0, 0.0, vc.distance.max(0.5)])
+            }
+        }
+        zulvox_contract::VirtualCameraMode::Follow => {
+            let mut desired = add3(look, vc.offset);
+            if vc.deadzone[0] > 0.0 {
+                let dx = tgt_base[0] - vpos[0];
+                if dx.abs() < vc.deadzone[0] {
+                    desired[0] = vpos[0] + vc.offset[0];
+                }
+            }
+            if vc.deadzone[1] > 0.0 {
+                let dy = tgt_base[1] - vpos[1];
+                if dy.abs() < vc.deadzone[1] {
+                    desired[1] = vpos[1] + vc.offset[1];
+                }
+            }
+            desired
+        }
+    };
+    let mut out_eye = eye;
+    if base.projection == "orthographic" && vc.ortho_size.is_some() {
+        out_eye[2] = out_eye[2].max(5.0);
+    }
+    CameraBasisInfo {
+        entity_id: Some(vcid.to_string()),
+        projection: if vc.ortho_size.is_some() {
+            "orthographic".to_string()
+        } else {
+            base.projection.clone()
+        },
+        eye: out_eye,
+        target: look,
+        up: [0.0, 1.0, 0.0],
+        fov_deg: vc.fov.unwrap_or(base.fov_deg),
+        ortho_size: vc.ortho_size.unwrap_or(base.ortho_size),
+        near: base.near,
+        far: base.far,
+        pixels_per_unit: base.pixels_per_unit,
+        pixel_snap: base.pixel_snap,
+    }
 }
 
 /// Resolves the camera basis for a specific split-screen `player_index` (`0..=3`).

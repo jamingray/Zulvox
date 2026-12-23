@@ -8,6 +8,7 @@ pub mod anim_graph;
 pub mod asset_gen;
 pub mod behavior;
 pub mod components;
+pub mod dialogue;
 pub mod explain;
 pub mod freeze;
 pub mod manifest;
@@ -38,17 +39,22 @@ pub use behavior::{
 pub use components::{
     AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
     AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS,
-    BehaviorComponent, CameraComponent, CameraKind, CameraProjection, ColliderComponent,
-    ColliderShape, Component, ControllerComponent, ControllerKind, DecalComponent,
-    FogVolumeComponent, FogVolumeShape, FoliageAreaShape, FoliageScatterComponent, GoalComponent,
-    HudComponent, IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind,
-    LightComponent, LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent,
-    NavAgentMode, NavCostZoneComponent, NavCostZoneShape, NavLinkComponent, NavLinkKind,
-    NavObstacleComponent, NavObstacleShape, Parallax2dComponent, ReflectionProbeComponent,
-    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent,
-    SequencerComponent, SpawnComponent, SplineComponent, SpriteComponent, TerrainComponent,
-    TerrainOp, TilemapComponent, TilemapLayer, TrailComponent, TriggerComponent,
-    VfxEmitterComponent, is_builtin_asset,
+    BehaviorComponent, BoneSocketComponent, CameraBlendCurve, CameraComponent, CameraKind,
+    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
+    ControllerKind, DecalComponent, DialogueComponent, FogVolumeComponent, FogVolumeShape,
+    FoliageAreaShape, FoliageScatterComponent, GoalComponent, HudComponent, IkChainSpec,
+    JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LockAxes,
+    MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode, NavCostZoneComponent,
+    NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape,
+    Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset,
+    RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent,
+    SplineComponent, SpriteComponent, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
+    TrailComponent, TriggerComponent, VfxEmitterComponent, VirtualCameraComponent,
+    VirtualCameraMode, is_builtin_asset,
+};
+pub use dialogue::{
+    DialogueChoice, DialogueCompareOp, DialogueCondition, DialogueDocument, DialogueEffect,
+    DialogueNode, DialogueValue, parse_dialogue_json,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
@@ -103,7 +109,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.7.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "3.0.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v2.7.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v3.0.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -78,6 +78,9 @@ Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`
 | `ui-graphics-resolution:<W>x<H>` | Switch display window resolution (`W` in `64..=7680`, `H` in `64..=4320`). |
 | `ui-graphics-render-res:<auto|W>x<H>` | Switch decoupled internal render resolution (`auto` or `<W>x<H>` with `W` in `64..=7680`, `H` in `64..=4320`). |
 | `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` | Set volume on an audio mixer bus directly (`ui-audio-bus:master:0.8`) or bind a `slider` widget (`ui-audio-bus:master`). |
+| `ui-dialogue-advance` | Advance the active dialogue node along its `next` edge or end it when `end: true`. |
+| `ui-dialogue-choose:<index>` | Select an available dialogue choice by zero-based index (`0..=63`). |
+| `ui-dialogue-close` | Close the active dialogue graph immediately. |
 
 Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
 
@@ -296,6 +299,15 @@ Zulvox `v2.7.0` delivers Wave 2 AI, dynamic navigation, and GPU-instanced world 
 - **Deterministic Behavior Trees (`*.bt.json`, `behavior`):** `BehaviorTreeDocument` (`kind: "behavior"`) with typed snapshotted blackboard (`Bool`/`Float`/`Vec3`/`String`), 12 node kinds (`selector`, `sequence`, `parallel`, `inverter`, `repeat`, `cooldown`, `check-blackboard`, `set-blackboard`, `move-to`, `wait`, `emit-event`, `script-leaf`), rule #85 `behavior-invalid`, and `@zulvox/api` `ctx.ai.*`.
 - **Dynamic Navigation (`navObstacle`, `navLink`, `navCostZone`):** Runtime-toggleable carving obstacles (rule #86 `nav-obstacle-invalid`), bidirectional/one-way off-mesh jump/drop/portal links and weighted A* hazard cost zones (rule #87 `nav-link-invalid`), and `@zulvox/api` `setNavObstacleEnabled`/`setNavLinkEnabled`.
 - **Splines & Seeded Instanced Foliage (`spline`, `foliage`):** Deterministic Catmull-Rom/cubic Bezier splines with arc-length LUTs (rule #88 `spline-invalid`), `SequenceTrack` `property: "splineProgress"` path following, `ctx.world.sampleSpline`, and ChaCha8-seeded GPU-instanced `foliage` scattering rendered strictly outside `StateDigest` (rule #89 `foliage-invalid`).
+
+## v3.0.0 Dialogue & Quest Graphs, Virtual Cameras & Shake, Bone Sockets & WebGPU v3.0
+
+Zulvox `v3.0.0` completes Wave 2 Modern Engine Parity (`schemaVersion: 1` additive, `api_version() == 3000`):
+
+- **Localized Dialogue & Quest/Flag Graphs (`*.dialogue.json`, `dialogue`):** `DialogueDocument` (`kind: "dialogue"`, schema #11) with `@stringKey` localization, guarded choices (`flag`/`counter`), deterministic `EventBus` effects, rule #90 `dialogue-invalid` (dead ends, unreachable nodes, missing strings), `@zulvox/api` `ctx.dialogue.*`, `{dialogue.*}` / `{quest.*}` UI bindings, and `ui-dialogue-*` built-in actions (hashed under `StateDigest` tag `0xA5` only when active/non-empty).
+- **Virtual Camera Rig & Trauma Shake (`virtualCamera`):** Priority-ranked `follow`/`orbit`/`rail`/`dolly` cameras with cubic/linear/ease-in-out blending, deadzone, look-ahead, and trauma-based `cameraShake` (rule #91 `virtual-camera-invalid`, `@zulvox/api` `ctx.camera.*`, strictly outside `StateDigest`).
+- **Skeletal `boneSocket` Attachments & Impulse Hit-Reactions (`boneSocket`):** Attaches props/lights/trails to live glTF joint transforms (`hand_r`, `head`, `back`, etc., rule #92 `bone-socket-invalid`) and supports damped deterministic impulse hit-reactions via `triggerHitReaction` (`StateDigest` tag `0xA6` only when active).
+- **WebGPU `v3.0.0` Export Polish:** Pure-JS KTX2/BC7 Mode-6/RGBA8 decoding in `zulvox-gpu.js`, Web parity for `material`/`trail`/`spline`/`dialogue`/`virtualCamera`/`hitReaction`, and collapsible in-browser `[F10]` Graphics/Audio/Debug drawer.
 
 ## Scene Components
 
@@ -916,9 +928,63 @@ Example:
 {"asset":"builtin:cylinder","material":"observatory_brass","areaShape":"disc","radius":11.0,"count":120,"seed":7}
 ```
 
+### `dialogue` (both)
+
+Declarative localized Dialogue & Quest/Flag Graph component (`*.dialogue.json`, `v3.0.0`).
+
+- `graph*`: `string` (default `""`) — Asset key referencing a `*.dialogue.json` document (`kind: "dialogue"`).
+- `autoStart`: `boolean` (default `false`) — Start the dialogue graph automatically on scene load.
+- `enabled`: `boolean` (default `true`) — Enable or disable this dialogue component.
+
+Example:
+```json
+{"graph":"sentinel_dialogue","autoStart":false,"enabled":true}
+```
+
+### `virtualCamera` (both)
+
+Priority-ranked virtual camera rig with smooth blending, deadzone, look-ahead, and trauma shake (`v3.0.0`, outside `StateDigest`).
+
+- `mode`: `"follow" | "orbit" | "rail" | "dolly"` (default `"follow"`) — Virtual camera tracking behavior.
+- `priority`: `i32` (default `10`) — Higher priority wins active camera selection.
+- `enabled`: `boolean` (default `true`) — Whether this virtual camera participates in selection.
+- `target`: `string?` (default `null`) — Target entity ID to track.
+- `offset`: `[number, number, number]` (default `[0,2.5,6.5]`) — Camera position offset.
+- `targetOffset`: `[number, number, number]` (default `[0,1.2,0]`) — Look-at offset added to target position.
+- `distance`: `number` (default `7.0`) — Orbit/dolly radius in metres (`> 0`).
+- `fov`: `number?` (default `null`) — Optional perspective FOV override in degrees `(1, 179)`.
+- `orthoSize`: `number?` (default `null`) — Optional orthographic vertical span override (`> 0`).
+- `deadzone`: `[number, number]` (default `[0,0]`) — Horizontal/vertical tracking deadzone.
+- `lookAhead`: `number` (default `0.0`) — Velocity look-ahead factor.
+- `railSpline`: `string?` (default `null`) — Spline entity ID used when `mode == "rail"`.
+- `railProgress`: `number` (default `0.0`) — Normalized `[0, 1]` progress along `railSpline`.
+- `blendCurve`: `"linear" | "cubic" | "ease-in-out"` (default `"cubic"`) — Cross-camera transition easing curve.
+- `blendDurationS`: `number` (default `0.45`) — Transition blend duration in seconds (`>= 0`).
+
+Example:
+```json
+{"mode":"follow","priority":20,"target":"orrery_beacon","offset":[0,3.6,5.4],"blendCurve":"cubic","blendDurationS":0.6}
+```
+
+### `boneSocket` (both)
+
+Pins an entity (lantern, weapon, VFX, sprite) to a live glTF skeletal joint transform (`v3.0.0`).
+
+- `targetEntity*`: `string` (default `""`) — Entity ID carrying the target rig/transform.
+- `bone*`: `string` (default `"hand_r"`) — Joint name (aliases `hand_r`/`hand_l`/`back`/`foot_l`/`foot_r` supported on 7-joint rigs).
+- `offset`: `[number, number, number]` (default `[0,0,0]`) — Local socket translation offset.
+- `rotationEulerDeg`: `[number, number, number]` (default `[0,0,0]`) — Local socket Euler XYZ rotation in degrees.
+- `scale`: `[number, number, number]` (default `[1,1,1]`) — Local socket scale multiplier.
+- `enabled`: `boolean` (default `true`) — Toggle socket attachment.
+
+Example:
+```json
+{"targetEntity":"player","bone":"hand_r","offset":[0,-0.34,-0.2],"scale":[0.22,0.22,0.22]}
+```
+
 ## Validation Rule Codes
 
-### Error (80)
+### Error (83)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -1000,6 +1066,9 @@ Example:
 - `nav-link-invalid`: A `navLink` or `navCostZone` component has non-finite coordinates, zero-length endpoints, non-positive cost/extents/radius, or `costMultiplier <= 0`. Fix: Ensure `navLink` has distinct finite `start`/`end` and `cost > 0`, and `navCostZone` has finite positive `extents`/`radius` and `costMultiplier > 0`.
 - `spline-invalid`: A `spline` component has fewer than 2 control points, non-finite coordinates, or invalid `samplesPerSegment`. Fix: Provide at least 2 finite `[x, y, z]` control points (4+ for Bezier segments) and `samplesPerSegment` in `2..=64`.
 - `foliage-invalid`: A `foliage` scatter component references a missing asset/material/spline/terrain or specifies invalid count, spacing, area, slope, height, or scale ranges. Fix: Reference valid `mesh`/`texture`/`builtin:*` assets and optional `material`/`splineEntity`/`terrainEntity`, and keep `count` in `0..=4096`, `minSpacing >= 0`, and ordered positive scale ranges.
+- `dialogue-invalid`: A `dialogue` component or `*.dialogue.json` graph asset is missing, malformed, has duplicate/unreachable/dead-end nodes, or references missing localization string keys. Fix: Declare a valid `DialogueDocument` (`kind: "dialogue"`, `schemaVersion: 1`, valid `entryNode`, unique node IDs, reachable graph, no dead-end non-ending nodes) and define all referenced keys in `meta.strings`.
+- `virtual-camera-invalid`: A `virtualCamera` component specifies invalid distance, FOV, ortho size, blend duration, missing target/rail spline, or non-finite parameters. Fix: Set finite positive `distance`/`orthoSize`, `fov` in `(1, 179)`, `blendDurationS >= 0`, valid `target` entity ID, and a `railSpline` entity carrying a `spline` component when `mode == "rail"`.
+- `bone-socket-invalid`: A `boneSocket` component references a missing/self target entity, empty bone name, non-finite offset/rotation, or non-positive scale. Fix: Point `targetEntity` to another existing entity ID, specify a non-empty `bone` name, and provide finite `offset`/`rotationEulerDeg` with finite positive `scale`.
 
 ### Warning (9)
 

@@ -30,6 +30,7 @@ pub enum AssetCategory {
     Textures,
     Sequences,
     Behaviors,
+    Dialogues,
     Shaders,
     Scripts,
     Audio,
@@ -148,6 +149,20 @@ impl ThumbnailCache {
                             None
                         }
                     }
+                    AssetCategory::Dialogues => {
+                        let bubble = dx.abs() < 0.34 && fy > 0.22 && fy < 0.66;
+                        let tail = fx > 0.24 && fx < 0.42 && fy >= 0.66 && fy < (0.84 - (fx - 0.24) * 1.0);
+                        let line = ((fy > 0.34 && fy < 0.40) || (fy > 0.48 && fy < 0.54))
+                            && fx > 0.24
+                            && fx < 0.76;
+                        if tail {
+                            Some(0.85)
+                        } else if bubble {
+                            Some(if line { 0.30 } else { 0.95 })
+                        } else {
+                            None
+                        }
+                    }
                     AssetCategory::Audio => {
                         let wave = (fx * 18.0).sin().abs() * 0.32;
                         if dy.abs() < wave.max(0.04) && fx > 0.1 && fx < 0.9 {
@@ -261,6 +276,10 @@ pub enum BrowserDragPayload {
         rel_path: String,
         label: String,
     },
+    Dialogue {
+        rel_path: String,
+        label: String,
+    },
     Script {
         rel_path: String,
         label: String,
@@ -276,6 +295,7 @@ impl BrowserDragPayload {
             | Self::Material { label, .. }
             | Self::Shader { label, .. }
             | Self::Behavior { label, .. }
+            | Self::Dialogue { label, .. }
             | Self::Script { label, .. } => label,
         }
     }
@@ -370,6 +390,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Textures => ("TEX", PURPLE),
         AssetCategory::Sequences => ("SEQ", Color32::from_rgb(0xc0, 0x84, 0xfc)),
         AssetCategory::Behaviors => ("BT", PURPLE),
+        AssetCategory::Dialogues => ("DLG", AMBER),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         AssetCategory::Audio => ("AUD", GREEN),
@@ -552,6 +573,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: "behavior".to_string(),
+                    });
+                } else if lower.ends_with(".dialogue.json") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Dialogues,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "dialogue".to_string(),
                     });
                 }
             }
@@ -1006,6 +1041,26 @@ impl EditorApp {
                 );
                 Ok(sel_id)
             }
+            BrowserDragPayload::Dialogue { rel_path, label } => {
+                let Some(sel_id) = self.selected_entity.clone() else {
+                    return Err("select an entity to assign dialogue graph".to_string());
+                };
+                let Some(ent) = self.scene_doc.entity(&sel_id).cloned() else {
+                    return Err("selected entity missing".to_string());
+                };
+                let key = self.ensure_asset_decl(AssetKind::Dialogue, &rel_path)?;
+                let mut dlg = match ent.components.get("dialogue").cloned() {
+                    Some(Component::Dialogue(existing)) => existing,
+                    _ => zulvox_contract::DialogueComponent::default(),
+                };
+                dlg.graph = key;
+                self.commit_entity_component(&sel_id, "dialogue", Component::Dialogue(dlg))?;
+                self.set_status(
+                    format!("Assigned dialogue '{label}' to '{sel_id}'"),
+                    false,
+                );
+                Ok(sel_id)
+            }
             BrowserDragPayload::Script { rel_path, label } => {
                 let Some(sel_id) = self.selected_entity.clone() else {
                     self.open_code_file(&rel_path)?;
@@ -1047,6 +1102,7 @@ impl EditorApp {
                 (AssetCategory::Textures, "Textures"),
                 (AssetCategory::Sequences, "Sequences"),
                 (AssetCategory::Behaviors, "Behaviors"),
+                (AssetCategory::Dialogues, "Dialogues"),
                 (AssetCategory::Shaders, "Shaders"),
                 (AssetCategory::Scripts, "Scripts"),
                 (AssetCategory::Audio, "Audio"),
@@ -1290,6 +1346,12 @@ impl EditorApp {
                                                     label: entry.label.clone(),
                                                 })
                                             }
+                                            AssetCategory::Dialogues => {
+                                                Some(BrowserDragPayload::Dialogue {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
                                             AssetCategory::Scripts => {
                                                 Some(BrowserDragPayload::Script {
                                                     rel_path: entry.rel_path.clone(),
@@ -1384,6 +1446,12 @@ impl EditorApp {
                                             }
                                             AssetCategory::Behaviors => {
                                                 Some(BrowserDragPayload::Behavior {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Dialogues => {
+                                                Some(BrowserDragPayload::Dialogue {
                                                     rel_path: entry.rel_path.clone(),
                                                     label: entry.label.clone(),
                                                 })

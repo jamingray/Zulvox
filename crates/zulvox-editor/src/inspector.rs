@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use zulvox_contract::{
     AdaptiveMusicComponent, AnimatorComponent, AssetKind, AudioAttenuation, AudioBus,
-    AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BehaviorComponent,
-    BloomConfig, CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape,
-    Component, ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig,
-    DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape, FoliageAreaShape,
+    AudioComponent, AudioZoneComponent, AudioZoneShape,
+    BUILTIN_ASSETS, BehaviorComponent, BloomConfig, BoneSocketComponent, CameraBlendCurve,
+    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
+    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DialogueComponent,
+    DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape, FoliageAreaShape,
     FoliageScatterComponent, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
     IblConfig, IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
     LightKind, LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace,
@@ -17,8 +18,8 @@ use zulvox_contract::{
     ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset, RigidBodyComponent,
     RigidBodyKind, RtGiConfig, ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality,
     SplineComponent, SplineKind, SpriteComponent, SsaoConfig, SsrConfig, TrailComponent,
-    TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig,
-    VolumetricCloudsConfig,
+    TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualCameraComponent,
+    VirtualCameraMode, VirtualGeometryConfig, VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
 
@@ -53,6 +54,9 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "navCostZone",
     "spline",
     "foliage",
+    "dialogue",
+    "virtualCamera",
+    "boneSocket",
     "collider",
     "rigidbody",
     "controller",
@@ -281,6 +285,9 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "navCostZone" => Component::NavCostZone(NavCostZoneComponent::default()),
         "spline" => Component::Spline(SplineComponent::default()),
         "foliage" => Component::Foliage(FoliageScatterComponent::default()),
+        "dialogue" => Component::Dialogue(DialogueComponent::default()),
+        "virtualCamera" => Component::VirtualCamera(VirtualCameraComponent::default()),
+        "boneSocket" => Component::BoneSocket(BoneSocketComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -363,6 +370,7 @@ impl EditorApp {
         let mut tex_assets: Vec<String> = Vec::new();
         let mut material_assets: Vec<String> = Vec::new();
         let mut behavior_assets: Vec<String> = Vec::new();
+        let mut dialogue_assets: Vec<String> = Vec::new();
         let mut shader_assets: Vec<(String, String)> = Vec::new();
         for (k, decl) in &self.scene_doc.assets {
             match decl.kind {
@@ -370,6 +378,7 @@ impl EditorApp {
                 AssetKind::Texture => tex_assets.push(k.clone()),
                 AssetKind::Material => material_assets.push(k.clone()),
                 AssetKind::Behavior => behavior_assets.push(k.clone()),
+                AssetKind::Dialogue => dialogue_assets.push(k.clone()),
                 AssetKind::Shader => shader_assets.push((k.clone(), decl.path.clone())),
                 _ => {}
             }
@@ -385,8 +394,11 @@ impl EditorApp {
         tex_assets.sort();
         material_assets.sort();
         behavior_assets.sort();
+        dialogue_assets.sort();
         spline_entities.sort();
         shader_assets.sort_by(|a, b| a.0.cmp(&b.0));
+        let live_dlg_node = self.world.dialogue_state.active_node.clone();
+        let live_dlg_flags_len = self.world.dialogue_state.flags.len();
         let live_bt_running = ent_snapshot
             .behavior_state
             .as_ref()
@@ -719,6 +731,27 @@ impl EditorApp {
                                         &material_assets,
                                         &spline_entities,
                                     );
+                                }
+                                Component::Dialogue(d) => {
+                                    live_changed |= draw_dialogue_editor(
+                                        ui,
+                                        &sel_id,
+                                        d,
+                                        &dialogue_assets,
+                                        live_dlg_node.as_deref(),
+                                        live_dlg_flags_len,
+                                    );
+                                }
+                                Component::VirtualCamera(vc) => {
+                                    live_changed |= draw_virtual_camera_editor(
+                                        ui,
+                                        &sel_id,
+                                        vc,
+                                        &spline_entities,
+                                    );
+                                }
+                                Component::BoneSocket(bs) => {
+                                    live_changed |= draw_bone_socket_editor(ui, &sel_id, bs);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1697,6 +1730,9 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::NavCostZone(_)
             | Component::Spline(_)
             | Component::Foliage(_)
+            | Component::Dialogue(_)
+            | Component::VirtualCamera(_)
+            | Component::BoneSocket(_)
     )
 }
 
@@ -3151,6 +3187,196 @@ fn draw_reflection_probe_editor(
     changed |= ui.checkbox(&mut rp.box_projection, "Box Projection").changed();
     changed |= slider_f32_row(ui, "Rotation", &mut rp.rotation_deg, -180.0..=180.0);
     changed |= slider_u32_row(ui, "Resolution", &mut rp.resolution, 32..=512);
+    changed
+}
+
+fn draw_dialogue_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    d: &mut DialogueComponent,
+    dialogue_assets: &[String],
+    live_active_node: Option<&str>,
+    live_flags_len: usize,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut d.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut d.auto_start, "Auto Start").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Graph").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("dlg_graph", sel_id))
+            .selected_text(if d.graph.is_empty() { "(none)" } else { &d.graph })
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                changed |= ui
+                    .selectable_value(&mut d.graph, String::new(), "(none)")
+                    .changed();
+                for a in dialogue_assets {
+                    changed |= ui.selectable_value(&mut d.graph, a.clone(), a).changed();
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Graph ID").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut d.graph).desired_width(132.0))
+            .changed();
+    });
+    ui.label(
+        RichText::new(format!(
+            "Active Node: {} | Flags: {}",
+            live_active_node.unwrap_or("idle"),
+            live_flags_len
+        ))
+        .monospace()
+        .color(TEXT_DIM)
+        .size(FONT_XS),
+    );
+    changed
+}
+
+fn draw_virtual_camera_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    vc: &mut VirtualCameraComponent,
+    spline_entities: &[String],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
+        ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut vc.priority).speed(1)).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Mode").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("vcam_mode", sel_id))
+            .selected_text(format!("{:?}", vc.mode))
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                for m in [
+                    VirtualCameraMode::Follow,
+                    VirtualCameraMode::Orbit,
+                    VirtualCameraMode::Rail,
+                    VirtualCameraMode::Dolly,
+                ] {
+                    changed |= ui.selectable_value(&mut vc.mode, m, format!("{m:?}")).changed();
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Target").color(TEXT_MUTED).size(FONT_XS));
+        let mut tgt = vc.target.clone().unwrap_or_default();
+        if ui.add(TextEdit::singleline(&mut tgt).desired_width(132.0)).changed() {
+            vc.target = (!tgt.trim().is_empty()).then(|| tgt.trim().to_string());
+            changed = true;
+        }
+    });
+    egui::Grid::new(("vcam_vecs", sel_id))
+        .num_columns(4)
+        .spacing(Vec2::new(4.0, 4.0))
+        .show(ui, |ui| {
+            changed |= vec3_grid_row(ui, "Offset", &mut vc.offset, 0.1);
+            changed |= vec3_grid_row(ui, "Target Off", &mut vc.target_offset, 0.1);
+        });
+    changed |= slider_f32_row(ui, "Distance", &mut vc.distance, 0.5..=60.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Rail Spline").color(TEXT_MUTED).size(FONT_XS));
+        let cur = vc.rail_spline.as_deref().unwrap_or("(none)");
+        egui::ComboBox::from_id_salt(("vcam_rail", sel_id))
+            .selected_text(cur)
+            .width(116.0)
+            .show_ui(ui, |ui| {
+                changed |= ui
+                    .selectable_value(&mut vc.rail_spline, None, "(none)")
+                    .changed();
+                for s in spline_entities {
+                    changed |= ui
+                        .selectable_value(&mut vc.rail_spline, Some(s.clone()), s)
+                        .changed();
+                }
+            });
+    });
+    if vc.mode == VirtualCameraMode::Rail || vc.mode == VirtualCameraMode::Dolly {
+        changed |= slider_f32_row(ui, "Rail t", &mut vc.rail_progress, 0.0..=1.0);
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Blend").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("vcam_blend", sel_id))
+            .selected_text(format!("{:?}", vc.blend_curve))
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                for c in [
+                    CameraBlendCurve::Linear,
+                    CameraBlendCurve::Cubic,
+                    CameraBlendCurve::EaseInOut,
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut vc.blend_curve, c, format!("{c:?}"))
+                        .changed();
+                }
+            });
+    });
+    changed |= slider_f32_row(ui, "Blend Dur", &mut vc.blend_duration_s, 0.0..=5.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Deadzone").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add_sized(
+                Vec2::new(48.0, 18.0),
+                egui::DragValue::new(&mut vc.deadzone[0]).speed(0.05).range(0.0..=10.0),
+            )
+            .changed();
+        changed |= ui
+            .add_sized(
+                Vec2::new(48.0, 18.0),
+                egui::DragValue::new(&mut vc.deadzone[1]).speed(0.05).range(0.0..=10.0),
+            )
+            .changed();
+    });
+    changed |= slider_f32_row(ui, "Look Ahead", &mut vc.look_ahead, 0.0..=5.0);
+    changed |= opt_slider_f32_row(ui, "FOV", &mut vc.fov, 55.0, 15.0..=120.0);
+    changed |= opt_slider_f32_row(ui, "Ortho Size", &mut vc.ortho_size, 10.0, 1.0..=80.0);
+    changed
+}
+
+fn draw_bone_socket_editor(ui: &mut Ui, sel_id: &str, bs: &mut BoneSocketComponent) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut bs.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Target Ent").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut bs.target_entity).desired_width(132.0))
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Bone").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("socket_bone", sel_id))
+            .selected_text(if bs.bone.is_empty() { "(none)" } else { &bs.bone })
+            .width(108.0)
+            .show_ui(ui, |ui| {
+                for b in [
+                    "hand_r", "hand_l", "head", "torso", "back", "foot_l", "foot_r", "hips",
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut bs.bone, b.to_string(), b)
+                        .changed();
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Bone Name").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut bs.bone).desired_width(120.0))
+            .changed();
+    });
+    egui::Grid::new(("socket_vecs", sel_id))
+        .num_columns(4)
+        .spacing(Vec2::new(4.0, 4.0))
+        .show(ui, |ui| {
+            changed |= vec3_grid_row(ui, "Offset", &mut bs.offset, 0.02);
+            changed |= vec3_grid_row(ui, "Rot Deg", &mut bs.rotation_euler_deg, 1.0);
+            changed |= vec3_grid_row(ui, "Scale", &mut bs.scale, 0.05);
+        });
     changed
 }
 

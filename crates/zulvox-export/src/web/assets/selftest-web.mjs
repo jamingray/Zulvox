@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { buildBuiltinMesh, parseGlb } from "./zulvox-meshes.js";
-import { computeSplitViewports, GLSL_PBR_FRAG, GLSL_PBR_VERT, GLSL_SHADOW_VERT, GLSL_SKY_FRAG } from "./zulvox-gpu.js";
+import { computeSplitViewports, decodeKtx2ToRgba, GLSL_PBR_FRAG, GLSL_PBR_VERT, GLSL_SHADOW_VERT, GLSL_SKY_FRAG } from "./zulvox-gpu.js";
 import { PBR_WGSL, SHADOW_WGSL, SKY_WGSL } from "./zulvox-shaders.js";
 import { ZulvoxWebSim } from "./zulvox-sim-web.js";
 import { validateUiDocument } from "./zulvox-ui-web.js";
@@ -31,6 +31,8 @@ let uiValid = false;
 let selftestResults = {};
 let glbAssetsVerified = 0;
 let glbEmissiveStrengthCount = 0;
+let ktx2VerifiedCount = 0;
+let f10DrawerPresent = false;
 let entryCount = 0;
 let archiveSha256 = "";
 let wasmRawExports = null;
@@ -62,7 +64,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 2700) errors.push(`api_version() expected 2700, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 3000) errors.push(`api_version() expected 3000, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);
@@ -163,6 +165,17 @@ try {
     errors.push("game.bundle.json missing manifest, startupScene, or startupSceneJson");
   }
   if (!Array.isArray(bundle.startupSceneJson?.entities)) errors.push("startupSceneJson missing entities array");
+  const indexPath = path.join(here, "index.html");
+  if (!fs.existsSync(indexPath)) {
+    errors.push("index.html missing from web bundle");
+  } else {
+    const html = fs.readFileSync(indexPath, "utf8");
+    if (html.includes('id="f10-drawer"')) {
+      f10DrawerPresent = true;
+    } else {
+      errors.push('index.html missing id="f10-drawer"');
+    }
+  }
   for (const rel of bundle.assets ?? []) {
     const assetPath = path.join(here, rel);
     if (!fs.existsSync(assetPath)) { errors.push(`missing bundled asset on disk: ${rel}`); continue; }
@@ -171,6 +184,17 @@ try {
       if (parsed.primitiveCount < 1) errors.push(`GLB ${rel} has zero primitives`);
       glbAssetsVerified += 1;
       if (parsed.hasEmissiveStrength) glbEmissiveStrengthCount += 1;
+    } else if (rel.toLowerCase().endsWith(".ktx2")) {
+      try {
+        const decoded = decodeKtx2ToRgba(fs.readFileSync(assetPath));
+        if (!decoded || !(decoded.width > 0) || !(decoded.height > 0) || decoded.rgba.length !== decoded.width * decoded.height * 4) {
+          errors.push(`KTX2 ${rel} decoded with invalid dimensions or buffer length`);
+        } else {
+          ktx2VerifiedCount += 1;
+        }
+      } catch (err) {
+        errors.push(`KTX2 ${rel} decode failed: ${err.message}`);
+      }
     }
   }
   bundleValid = errors.length === bundleErrorsStart;
@@ -229,6 +253,8 @@ console.log(JSON.stringify({
   selftestResults,
   glbAssetsVerified,
   glbEmissiveStrengthCount,
+  ktx2VerifiedCount,
+  f10DrawerPresent,
   entryCount,
   archiveSha256,
   wasmExports,

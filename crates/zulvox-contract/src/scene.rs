@@ -46,6 +46,7 @@ pub enum AssetKind {
     AnimGraph,
     Sequence,
     Behavior,
+    Dialogue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

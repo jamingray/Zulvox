@@ -138,7 +138,13 @@
       "hud.windowMode": "Window: {graphics.windowMode} | {graphics.renderResolution}",
       "hud.masterAudio": "Master Audio",
       "hud.skylift": "Sky-Lift Patrol",
-      "hud.controls": "WASD Move | Space Jump | Tab UI Focus"
+      "hud.controls": "WASD Move | Space Jump | Tab UI Focus",
+      "dlg.sentinel.speaker": "Terrace Sentinel",
+      "dlg.sentinel.greet": "Traveler, align the Orrery Beacon once the Sanctum Gate opens.",
+      "dlg.sentinel.choiceAccept": "I will align the beacon.",
+      "dlg.sentinel.choiceLore": "What guards the Sanctum?",
+      "dlg.sentinel.lore": "Ancient brass rings resonate only with a claimed Aether Prism.",
+      "dlg.sentinel.farewell": "Walk beneath the stars, keeper."
     }
   },
   "assets": {
@@ -233,6 +239,10 @@
     "courier_spline_seq": {
       "kind": "sequence",
       "path": "assets/courier_spline.seq.json"
+    },
+    "sentinel_dialogue": {
+      "kind": "dialogue",
+      "path": "assets/dialogue/sentinel_briefing.dialogue.json"
     }
   },
   "entities": [
@@ -1159,6 +1169,11 @@
         ]
       },
       "components": {
+        "dialogue": {
+          "graph": "sentinel_dialogue",
+          "enabled": true,
+          "autoStart": false
+        },
         "animator": {
           "autoLocomotion": true,
           "blendS": 0.15000000596046448,
@@ -3634,6 +3649,59 @@
           "randomYaw": true,
           "castShadow": false,
           "seed": 27,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "sanctum_vcam",
+      "name": "Sanctum Beacon Virtual Camera",
+      "tags": [
+        "camera"
+      ],
+      "transform": {
+        "position": [0.0, 4.8, -2.8],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "virtualCamera": {
+          "enabled": false,
+          "priority": 20,
+          "mode": "follow",
+          "target": "orrery_beacon",
+          "offset": [0.0, 3.6, 5.4],
+          "targetOffset": [0.0, 1.2, 0.0],
+          "blendCurve": "cubic",
+          "blendDurationS": 0.6
+        }
+      }
+    },
+    {
+      "id": "hero_lantern",
+      "name": "Hero Aether Lantern",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [0.22, 0.22, 0.22]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#7dd3fc",
+          "emissive": "#38bdf8",
+          "emissiveStrength": 2.5,
+          "castShadow": false,
+          "receiveShadow": false
+        },
+        "boneSocket": {
+          "targetEntity": "player",
+          "bone": "hand_r",
+          "offset": [0.08, -0.38, -0.08],
+          "scale": [0.24, 0.24, 0.24],
           "enabled": true
         }
       }

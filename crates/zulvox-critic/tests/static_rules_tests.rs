@@ -2554,3 +2554,77 @@ fn v27_behavior_nav_spline_foliage_rules_validate() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v30_dialogue_vcam_bone_socket_rules_validate() {
+    use zulvox_contract::{
+        BoneSocketComponent, DialogueComponent, VirtualCameraComponent, VirtualCameraMode,
+    };
+
+    let dir = std::env::temp_dir().join("zulvox_v30_critic_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    // Invalid dialogue: missing string keys, unreachable node, dead-end node.
+    std::fs::write(
+        dir.join("assets/bad.dialogue.json"),
+        r#"{
+            "schemaVersion": 1,
+            "id": "bad",
+            "name": "Bad",
+            "entryNode": "start",
+            "nodes": [
+                { "id": "start", "speakerKey": "@missing.s", "lineKey": "@missing.l" },
+                { "id": "island", "speakerKey": "@missing.s", "lineKey": "@missing.l", "end": true }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut scene = base_3d();
+    scene.assets.insert(
+        "bad_dlg".to_string(),
+        AssetDecl {
+            kind: AssetKind::Dialogue,
+            path: "assets/bad.dialogue.json".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("npc_dlg", "NpcDlg").with_component(Component::Dialogue(DialogueComponent {
+            graph: "missing_dlg".to_string(),
+            auto_start: false,
+            enabled: true,
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_vcam", "BadVCam").with_component(Component::VirtualCamera(
+            VirtualCameraComponent {
+                mode: VirtualCameraMode::Rail,
+                distance: -1.0,
+                fov: Some(200.0),
+                rail_spline: Some("missing_spline".to_string()),
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_sock", "BadSock").with_component(Component::BoneSocket(
+            BoneSocketComponent {
+                target_entity: "bad_sock".to_string(),
+                bone: "".to_string(),
+                scale: [0.0, 1.0, 1.0],
+                ..Default::default()
+            },
+        )),
+    );
+
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    for code in [
+        "dialogue-invalid",
+        "virtual-camera-invalid",
+        "bone-socket-invalid",
+    ] {
+        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

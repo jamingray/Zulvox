@@ -341,6 +341,108 @@ function getEnvParams(scene) {
   return { skyTop, horizon, ground, ambient, ambientIntensity: env.ambientIntensity ?? 0.45, fogCol, fogDensity, iblIntensity, exposure };
 }
 
+const KTX2_MAGIC = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+const BC7_WEIGHTS_4 = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+export function isKtx2Bytes(bytes) {
+  if (!bytes || bytes.length < 12) return false;
+  for (let i = 0; i < 12; i++) if (bytes[i] !== KTX2_MAGIC[i]) return false;
+  return true;
+}
+
+export function parseKtx2Header(raw) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (!isKtx2Bytes(bytes) || bytes.length < 104) throw new Error("Invalid KTX2 header");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vkFormat = dv.getUint32(12, true);
+  const pixelWidth = dv.getUint32(20, true);
+  const pixelHeight = dv.getUint32(24, true);
+  const levelCount = Math.max(1, dv.getUint32(40, true));
+  const supercompression = dv.getUint32(44, true);
+  const levelOffset = Number(dv.getBigUint64(80, true));
+  const levelLength = Number(dv.getBigUint64(88, true));
+  return { vkFormat, pixelWidth, pixelHeight, levelCount, supercompression, levelOffset, levelLength };
+}
+
+function readBitsLE(block, bitPos, count) {
+  let val = 0;
+  for (let i = 0; i < count; i++) {
+    const bp = bitPos + i;
+    const byte = block[bp >> 3];
+    val |= ((byte >> (bp & 7)) & 1) << i;
+  }
+  return val;
+}
+
+function decodeBc7Mode6Block(block) {
+  const out = new Uint8Array(16 * 4);
+  const r0 = readBitsLE(block, 7, 7), r1 = readBitsLE(block, 14, 7);
+  const g0 = readBitsLE(block, 21, 7), g1 = readBitsLE(block, 28, 7);
+  const b0 = readBitsLE(block, 35, 7), b1 = readBitsLE(block, 42, 7);
+  const a0 = readBitsLE(block, 49, 7), a1 = readBitsLE(block, 56, 7);
+  const p0 = readBitsLE(block, 63, 1), p1 = readBitsLE(block, 64, 1);
+  const c0 = [(r0 << 1) | p0, (g0 << 1) | p0, (b0 << 1) | p0, (a0 << 1) | p0];
+  const c1 = [(r1 << 1) | p1, (g1 << 1) | p1, (b1 << 1) | p1, (a1 << 1) | p1];
+  let bit = 65;
+  for (let i = 0; i < 16; i++) {
+    const bits = i === 0 ? 3 : 4;
+    const idx = readBitsLE(block, bit, bits);
+    bit += bits;
+    const w = BC7_WEIGHTS_4[idx & 15];
+    const off = i * 4;
+    for (let ch = 0; ch < 4; ch++) {
+      out[off + ch] = ((64 - w) * c0[ch] + w * c1[ch] + 32) >> 6;
+    }
+  }
+  return out;
+}
+
+export function decodeKtx2ToRgba(raw) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const hdr = parseKtx2Header(bytes);
+  if (hdr.supercompression !== 0) {
+    throw new Error(`Unsupported KTX2 supercompression scheme ${hdr.supercompression}`);
+  }
+  const src = bytes.subarray(hdr.levelOffset, hdr.levelOffset + hdr.levelLength);
+  if (hdr.vkFormat === 37 || hdr.vkFormat === 43) {
+    return { width: hdr.pixelWidth, height: hdr.pixelHeight, srgb: hdr.vkFormat === 43, rgba: src.slice() };
+  }
+  if (hdr.vkFormat === 145 || hdr.vkFormat === 146) {
+    const w = hdr.pixelWidth, h = hdr.pixelHeight;
+    const bxCount = Math.max(1, Math.ceil(w / 4));
+    const byCount = Math.max(1, Math.ceil(h / 4));
+    const rgba = new Uint8Array(w * h * 4);
+    for (let by = 0; by < byCount; by++) {
+      for (let bx = 0; bx < bxCount; bx++) {
+        const boff = (by * bxCount + bx) * 16;
+        const blk = src.subarray(boff, boff + 16);
+        const mode6 = blk.length === 16 && (blk[0] & 0x7f) === 0x40;
+        const pixels = mode6 ? decodeBc7Mode6Block(blk) : null;
+        for (let py = 0; py < 4; py++) {
+          const y = by * 4 + py;
+          if (y >= h) continue;
+          for (let px = 0; px < 4; px++) {
+            const x = bx * 4 + px;
+            if (x >= w) continue;
+            const dst = (y * w + x) * 4;
+            if (pixels) {
+              const s = (py * 4 + px) * 4;
+              rgba[dst] = pixels[s];
+              rgba[dst + 1] = pixels[s + 1];
+              rgba[dst + 2] = pixels[s + 2];
+              rgba[dst + 3] = pixels[s + 3];
+            } else {
+              rgba[dst] = 180; rgba[dst + 1] = 180; rgba[dst + 2] = 180; rgba[dst + 3] = 255;
+            }
+          }
+        }
+      }
+    }
+    return { width: w, height: h, srgb: hdr.vkFormat === 146, rgba };
+  }
+  throw new Error(`Unsupported KTX2 vkFormat ${hdr.vkFormat}`);
+}
+
 async function decodeImageBitmapSafe(tex) {
   if (!tex || !tex.bytes || typeof createImageBitmap !== "function") return null;
   try {
@@ -558,6 +660,35 @@ export class WebGpuRenderer {
   async uploadTexture(key, tex) {
     if (!tex) return this.whiteView;
     if (this.texMap.has(key)) return this.texMap.get(key);
+    const bytes = tex.bytes ? (tex.bytes instanceof Uint8Array ? tex.bytes : new Uint8Array(tex.bytes)) : null;
+    if (bytes && isKtx2Bytes(bytes)) {
+      const hdr = parseKtx2Header(bytes);
+      const canBc = this.device.features?.has?.("texture-compression-bc");
+      if ((hdr.vkFormat === 145 || hdr.vkFormat === 146) && canBc && hdr.supercompression === 0) {
+        const format = hdr.vkFormat === 146 ? "bc7-rgba-unorm-srgb" : "bc7-rgba-unorm";
+        const level = bytes.subarray(hdr.levelOffset, hdr.levelOffset + hdr.levelLength);
+        const gpuTex = this.device.createTexture({
+          size: [Math.max(4, hdr.pixelWidth), Math.max(4, hdr.pixelHeight)],
+          format,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        const bpr = Math.ceil(Math.max(4, hdr.pixelWidth) / 4) * 16;
+        this.device.queue.writeTexture({ texture: gpuTex }, level, { bytesPerRow: bpr }, [Math.max(4, hdr.pixelWidth), Math.max(4, hdr.pixelHeight)]);
+        const view = gpuTex.createView();
+        this.texMap.set(key, view);
+        return view;
+      }
+      const dec = decodeKtx2ToRgba(bytes);
+      const gpuTex = this.device.createTexture({
+        size: [dec.width, dec.height],
+        format: dec.srgb ? "rgba8unorm-srgb" : "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.device.queue.writeTexture({ texture: gpuTex }, dec.rgba, { bytesPerRow: dec.width * 4 }, [dec.width, dec.height]);
+      const view = gpuTex.createView();
+      this.texMap.set(key, view);
+      return view;
+    }
     const bmp = await decodeImageBitmapSafe(tex);
     if (!bmp) return this.whiteView;
     const gpuTex = this.device.createTexture({
@@ -814,6 +945,19 @@ export class WebGl2Renderer {
   async uploadTexture(key, tex) {
     if (!tex) return this.whiteTex;
     if (this.texMap.has(key)) return this.texMap.get(key);
+    const bytes = tex.bytes ? (tex.bytes instanceof Uint8Array ? tex.bytes : new Uint8Array(tex.bytes)) : null;
+    if (bytes && isKtx2Bytes(bytes)) {
+      const dec = decodeKtx2ToRgba(bytes);
+      const gl = this.gl;
+      const gt = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, gt);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dec.width, dec.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, dec.rgba);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      this.texMap.set(key, gt);
+      return gt;
+    }
     const bmp = await decodeImageBitmapSafe(tex);
     if (!bmp) return this.whiteTex;
     const gl = this.gl;

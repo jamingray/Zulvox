@@ -1,23 +1,27 @@
 {
-    "schemaVersion":  1,
-    "locale":  "es",
-    "entries":  {
-                    "goal.shrine":  "Despierta el Santuario del Dosel",
-                    "hud.title":  "Aguja Verdosa 2D",
-                    "hud.objective":  "Recoge la Semilla Solar en la cornisa",
-                    "hud.progress":  "Objetivos: {goalsReached}/{goalsTotal}",
-                    "hud.renderRes":  "Render: {graphics.renderResolution}",
-                    "hud.modeWindowed":  "Ventana",
-                    "hud.modeBorderless":  "Sin Bordes",
-                    "hud.res720":  "720p",
-                    "hud.res900":  "900p",
-                    "hud.resAuto":  "Auto",
-                    "hud.pause":  "Pausa",
-                    "hud.reset":  "Reiniciar",
-                    "hud.displayTitle":  "Pantalla, Audio y Elevador",
-                    "hud.windowMode":  "Ventana: {graphics.windowMode} | {graphics.renderResolution}",
-                    "hud.controls":  "Flechas Mover | Espacio Saltar | Tab Foco UI",
-                    "hud.masterAudio":  "Audio Maestro",
-                    "hud.stoneLift":  "Elevador de Piedra"
-                }
+  "schemaVersion": 1,
+  "locale": "es",
+  "entries": {
+    "goal.shrine": "Despierta el Santuario del Dosel",
+    "hud.title": "Aguja Verdosa 2D",
+    "hud.objective": "Recoge la Semilla Solar en la cornisa",
+    "hud.progress": "Objetivos: {goalsReached}/{goalsTotal}",
+    "hud.renderRes": "Render: {graphics.renderResolution}",
+    "hud.modeWindowed": "Ventana",
+    "hud.modeBorderless": "Sin Bordes",
+    "hud.res720": "720p",
+    "hud.res900": "900p",
+    "hud.resAuto": "Auto",
+    "hud.pause": "Pausa",
+    "hud.reset": "Reiniciar",
+    "hud.displayTitle": "Pantalla, Audio y Elevador",
+    "hud.windowMode": "Ventana: {graphics.windowMode} | {graphics.renderResolution}",
+    "hud.controls": "Flechas Mover | Espacio Saltar | Tab Foco UI",
+    "hud.masterAudio": "Audio Maestro",
+    "hud.stoneLift": "Elevador de Piedra",
+    "dlg.shrine.speaker": "Santuario del Dosel",
+    "dlg.shrine.awaken": "La Semilla Solar devuelve la luz calida al alto dosel.",
+    "dlg.shrine.choiceAccept": "Aceptar la Bendicion del Dosel.",
+    "dlg.shrine.blessed": "Que la aguja verdosa guie tus pasos."
+  }
 }

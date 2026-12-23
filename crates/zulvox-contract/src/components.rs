@@ -677,6 +677,9 @@ pub enum Component {
     NavCostZone(NavCostZoneComponent),
     Spline(SplineComponent),
     Foliage(FoliageScatterComponent),
+    Dialogue(DialogueComponent),
+    VirtualCamera(VirtualCameraComponent),
+    BoneSocket(BoneSocketComponent),
 }
 
 /// Deterministic ribbon/trail VFX component sampled per simulation tick (`v2.6.0`, `GAP-V1`).
@@ -1010,6 +1013,135 @@ impl Default for FoliageScatterComponent {
             random_yaw: true,
             cast_shadow: false,
             seed: default_foliage_seed(),
+            enabled: true,
+        }
+    }
+}
+
+/// Declarative localized Dialogue & Quest/Flag Graph component (`v3.0.0`, `GAP-N1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DialogueComponent {
+    pub graph: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for DialogueComponent {
+    fn default() -> Self {
+        Self {
+            graph: String::new(),
+            auto_start: false,
+            enabled: true,
+        }
+    }
+}
+
+/// Camera rig tracking mode for [`VirtualCameraComponent`] (`v3.0.0`, `GAP-C1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VirtualCameraMode {
+    #[default]
+    Follow,
+    Orbit,
+    Rail,
+    Dolly,
+}
+
+/// Interpolation curve used when blending between virtual cameras (`v3.0.0`, `GAP-C1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CameraBlendCurve {
+    Linear,
+    #[default]
+    Cubic,
+    EaseInOut,
+}
+
+/// Priority-ranked virtual camera rig with smooth blending, deadzone, and look-ahead (`v3.0.0`, `GAP-C1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VirtualCameraComponent {
+    #[serde(default)]
+    pub mode: VirtualCameraMode,
+    #[serde(default = "default_vcam_priority")]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default = "default_vcam_offset")]
+    pub offset: [f32; 3],
+    #[serde(default = "default_vcam_target_offset")]
+    pub target_offset: [f32; 3],
+    #[serde(default = "default_vcam_distance")]
+    pub distance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ortho_size: Option<f32>,
+    #[serde(default)]
+    pub deadzone: [f32; 2],
+    #[serde(default)]
+    pub look_ahead: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail_spline: Option<String>,
+    #[serde(default)]
+    pub rail_progress: f32,
+    #[serde(default)]
+    pub blend_curve: CameraBlendCurve,
+    #[serde(default = "default_vcam_blend_duration")]
+    pub blend_duration_s: f32,
+}
+
+impl Default for VirtualCameraComponent {
+    fn default() -> Self {
+        Self {
+            mode: VirtualCameraMode::Follow,
+            priority: default_vcam_priority(),
+            enabled: true,
+            target: None,
+            offset: default_vcam_offset(),
+            target_offset: default_vcam_target_offset(),
+            distance: default_vcam_distance(),
+            fov: None,
+            ortho_size: None,
+            deadzone: [0.0, 0.0],
+            look_ahead: 0.0,
+            rail_spline: None,
+            rail_progress: 0.0,
+            blend_curve: CameraBlendCurve::Cubic,
+            blend_duration_s: default_vcam_blend_duration(),
+        }
+    }
+}
+
+/// Skeletal socket attachment pinning an entity to a live glTF bone transform (`v3.0.0`, `GAP-G4`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoneSocketComponent {
+    pub target_entity: String,
+    pub bone: String,
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default)]
+    pub rotation_euler_deg: [f32; 3],
+    #[serde(default = "default_scale_one")]
+    pub scale: [f32; 3],
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for BoneSocketComponent {
+    fn default() -> Self {
+        Self {
+            target_entity: String::new(),
+            bone: "hand_r".to_string(),
+            offset: [0.0; 3],
+            rotation_euler_deg: [0.0; 3],
+            scale: default_scale_one(),
             enabled: true,
         }
     }
@@ -1418,6 +1550,9 @@ impl Component {
             Self::NavCostZone(_) => "navCostZone",
             Self::Spline(_) => "spline",
             Self::Foliage(_) => "foliage",
+            Self::Dialogue(_) => "dialogue",
+            Self::VirtualCamera(_) => "virtualCamera",
+            Self::BoneSocket(_) => "boneSocket",
         }
     }
 
@@ -1465,6 +1600,9 @@ impl Component {
             Self::NavCostZone(c) => serde_json::to_value(c),
             Self::Spline(c) => serde_json::to_value(c),
             Self::Foliage(c) => serde_json::to_value(c),
+            Self::Dialogue(c) => serde_json::to_value(c),
+            Self::VirtualCamera(c) => serde_json::to_value(c),
+            Self::BoneSocket(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1640,6 +1778,30 @@ fn default_foliage_scale_range() -> [f32; 2] {
 
 fn default_foliage_seed() -> u64 {
     1
+}
+
+fn default_vcam_priority() -> i32 {
+    10
+}
+
+fn default_vcam_offset() -> [f32; 3] {
+    [0.0, 2.5, 6.5]
+}
+
+fn default_vcam_target_offset() -> [f32; 3] {
+    [0.0, 1.2, 0.0]
+}
+
+fn default_vcam_distance() -> f32 {
+    7.0
+}
+
+fn default_vcam_blend_duration() -> f32 {
+    0.45
+}
+
+fn default_scale_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
 }
 
 fn default_music_bus() -> AudioBus {

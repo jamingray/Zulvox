@@ -2057,3 +2057,102 @@ export default {
     assert!(w.vfx.trail("hero").unwrap().points.len() >= 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v30_dialogue_camera_and_hit_reaction_script_api() {
+    use zulvox_contract::{Component, EntityDoc, VirtualCameraComponent, parse_dialogue_json};
+
+    let dir = temp_proj("v30-dlg-cam");
+    fs::write(
+        dir.join("scripts/v30.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state["started"] = ctx.dialogue.start("brief");
+  ctx.state["node0"] = ctx.dialogue.currentNode();
+  ctx.state["chose"] = ctx.dialogue.choose(0);
+  ctx.state["flag"] = ctx.dialogue.getFlag("briefed");
+  ctx.state["cnt"] = ctx.dialogue.addCounter("score", 5);
+  ctx.state["camOk"] = ctx.camera.activate("vcam_close");
+  ctx.state["shakeOk"] = ctx.camera.shake(0.5, 0.4);
+  ctx.state["activeCam"] = ctx.camera.activeId();
+  ctx.state["hrOk"] = ctx.anim.triggerHitReaction("hero", [0, 0, -1], 0.3);
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": {
+                "name": "V30Script",
+                "space": "3d",
+                "strings": { "s": "NPC", "g": "Hi", "c": "Yes", "d": "Bye" }
+            },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "transform": { "position": [0.0, 0.0, 0.0] },
+                    "components": { "script": { "module": "scripts/v30.ts" } }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    scene.entities.push(
+        EntityDoc::new("vcam_close", "Close").with_component(Component::VirtualCamera(
+            VirtualCameraComponent {
+                enabled: false,
+                priority: 15,
+                target: Some("hero".to_string()),
+                ..Default::default()
+            },
+        )),
+    );
+    let dlg = parse_dialogue_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "brief",
+            "name": "Brief",
+            "entryNode": "greet",
+            "nodes": [
+                {
+                    "id": "greet",
+                    "speakerKey": "@s",
+                    "lineKey": "@g",
+                    "choices": [
+                        {
+                            "id": "yes",
+                            "textKey": "@c",
+                            "next": "done",
+                            "effects": [{ "op": "set-flag", "key": "briefed", "value": true }]
+                        }
+                    ]
+                },
+                { "id": "done", "speakerKey": "@s", "lineKey": "@d", "end": true }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut w = World::from_scene(scene, None, 13);
+    w.register_dialogue("brief".to_string(), dlg);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
+    let st = &w.entities["hero"].script_state;
+    assert_eq!(st["started"], json!(true));
+    assert_eq!(st["node0"], json!("greet"));
+    assert_eq!(st["chose"], json!(true));
+    assert_eq!(st["flag"], json!(true));
+    assert_eq!(st["cnt"], json!(5));
+    assert_eq!(st["camOk"], json!(true));
+    assert_eq!(st["shakeOk"], json!(true));
+    assert_eq!(st["activeCam"], json!("vcam_close"));
+    assert_eq!(st["hrOk"], json!(true));
+    assert!(w.entities["hero"].hit_reaction.is_some());
+    let _ = fs::remove_dir_all(&dir);
+}

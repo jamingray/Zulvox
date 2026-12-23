@@ -54,6 +54,9 @@ export function onTrigger(
         rolloff: 1.0
       });
     }
+    ctx.dialogue.setFlag("prism_claimed", true);
+    ctx.camera.shake(0.25, 0.35);
+    ctx.anim.triggerHitReaction(other, [0.0, 0.0, -0.35], 0.35);
     ctx.events.emit("prism-collected", { keyId, by: other.id });
     ctx.events.emitTo(gateId, "unlock", { keyId });
     ctx.log("collected aether prism", { keyId });
@@ -74,6 +77,10 @@ export function onTrigger(
         rolloff: 1.0
       });
     }
+    ctx.dialogue.start("sentinel_dialogue");
+    ctx.dialogue.setFlag("beacon_aligned", true);
+    ctx.camera.activate("sanctum_vcam");
+    ctx.camera.shake(0.45, 0.55);
     ctx.events.emit("orrery-ignited", { by: other.id });
     ctx.log("orrery beacon aligned", { by: other.id });
   }
@@ -151,6 +158,7 @@ export function onEvent(
       rolloff: 1.0
     });
   }
+  ctx.camera.shake(0.35, 0.45);
   ctx.events.emit("gate-unlocked", { gateId: ctx.entity.id, keyId });
   ctx.audio.setMusicState("sanctum");
   ctx.log("sanctum gate unsealed", { keyId });

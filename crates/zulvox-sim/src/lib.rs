@@ -5,6 +5,7 @@
 //! while simulation stays bit-exact at the configured `meta.tickRate` (1..=240 Hz).
 
 pub mod behavior;
+pub mod dialogue;
 pub mod digest;
 pub mod replay;
 pub mod rng;
@@ -15,7 +16,8 @@ pub mod world;
 pub use behavior::{
     BehaviorRuntimeState, BtFiredEvent, BtMoveGoal, BtStatus, tick_behavior_tree,
 };
-pub use digest::{StateDigest, compute_digest, compute_digest_with_vfx};
+pub use dialogue::{DialogueRuntimeState, eval_dialogue_condition};
+pub use digest::{StateDigest, compute_digest, compute_digest_with_dialogue, compute_digest_with_vfx};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
     verify_replay_world,
@@ -29,11 +31,13 @@ pub use sequence::{
     sample_sequence_at, step_sequence,
 };
 pub use world::{
-    AudioCue, AudioDspCommand, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus,
-    ResolvedAudioZone, SimClock, SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides, World,
-    WorldSnapshot, WorldSummary,
+    AudioCue, AudioDspCommand, CameraRigState, EntityState, GraphicsCommand, InputCommand,
+    InputState, NetUiStatus, ResolvedAudioZone, SimClock, SimError, SimEvent, UiClickOutcome,
+    UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
 };
-pub use zulvox_anim::{AnimGraphState, AnimParamValue, FiredAnimEvent, IkTargetOverride};
+pub use zulvox_anim::{
+    AnimGraphState, AnimParamValue, FiredAnimEvent, HitReactionState, IkTargetOverride,
+};
 pub use zulvox_profiler::{
     DEFAULT_BUDGET_MS, DEFAULT_REGRESSION_THRESHOLD_PCT, DEFAULT_RING_CAPACITY, FlightRecorder,
     MetricDiff, ProfileDiffReport, ProfileSummary, ProfileWhyReport, SubsystemDiff, SubsystemStat,

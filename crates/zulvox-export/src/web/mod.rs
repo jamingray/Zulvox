@@ -105,7 +105,7 @@ fn push_func_body(code_vec: &mut Vec<u8>, local_groups: &[(u32, u8)], body: &[u8
 /// - `step_accumulator(accum_ms: f32, dt_ms: f32, fixed_ms: f32) -> i32`
 /// - `fnv1a_step(hash: i32, byte: i32) -> i32`
 /// - `clamp_unit(v: f32) -> f32`
-/// - `api_version() -> i32` (`2700` for `v2.7.0`)
+/// - `api_version() -> i32` (`3000` for `v3.0.0`)
 /// - `pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32`
 /// - `aces_tonemap_channel(x: f32) -> f32`
 /// - `physics_integrate_y(y: f32, vy: f32, gravity: f32, dt: f32) -> f32`
@@ -238,10 +238,10 @@ pub fn build_zulvox_core_wasm() -> Vec<u8> {
     body_clamp.push(0x96);
     push_func_body(&mut code_sec, &[], &body_clamp);
 
-    // func 4: api_version() -> 2700
+    // func 4: api_version() -> 3000
     let mut body_api = Vec::new();
     body_api.push(0x41);
-    encode_sleb128(2700, &mut body_api);
+    encode_sleb128(3000, &mut body_api);
     push_func_body(&mut code_sec, &[], &body_api);
 
     // func 5: pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32
@@ -514,6 +514,35 @@ fn load_behaviors_map(
     Ok(map)
 }
 
+fn load_dialogues_map(
+    root: &Path,
+    startup_scene_json: &Value,
+) -> Result<BTreeMap<String, Value>, ExportError> {
+    let mut rels = Vec::new();
+    collect_rel_files(root, &root.join("assets"), &mut rels)?;
+    rels.sort();
+    let mut by_path = BTreeMap::new();
+    let mut map = BTreeMap::new();
+    for rel in rels {
+        if rel.ends_with(".dialogue.json") {
+            let raw = fs::read_to_string(root.join(&rel))?;
+            let val: Value = serde_json::from_str(&raw)?;
+            by_path.insert(rel.clone(), val.clone());
+            map.insert(rel, val);
+        }
+    }
+    if let Some(assets) = startup_scene_json.get("assets").and_then(Value::as_object) {
+        for (key, decl) in assets {
+            if let Some(p) = decl.get("path").and_then(Value::as_str)
+                && let Some(dlg_val) = by_path.get(&p.replace('\\', "/"))
+            {
+                map.insert(key.clone(), dlg_val.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
 fn render_shaders_js() -> Result<String, ExportError> {
     let pbr = serde_json::to_string(PBR_WGSL)?;
     let shadow = serde_json::to_string(SHADOW_WGSL)?;
@@ -589,6 +618,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
           <select id="locale-select"></select>
         </label>
         <button id="audio-toggle" type="button">Audio: Off</button>
+        <button id="f10-drawer-toggle" type="button">Settings [F10]</button>
         <button id="reset-btn" type="button">Reset</button>
       </div>
     </header>
@@ -596,6 +626,30 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
       <div class="viewport-wrap" id="viewport-wrap">
         <canvas id="viewport" width="1280" height="720"></canvas>
         <div id="ui-overlay" class="ui-overlay"></div>
+        <aside id="f10-drawer" class="f10-drawer" hidden aria-label="Graphics, Audio and Debug Drawer">
+          <div class="f10-drawer-head">
+            <strong>Settings &amp; Debug [F10]</strong>
+            <button id="f10-drawer-close" type="button">Close</button>
+          </div>
+          <label class="f10-row">
+            <span>Render Scale</span>
+            <input id="f10-render-scale" type="range" min="0.5" max="1.0" step="0.05" value="1.0" />
+          </label>
+          <label class="f10-row">
+            <span>Master Volume</span>
+            <input id="f10-master-vol" type="range" min="0.0" max="1.0" step="0.05" value="0.85" />
+          </label>
+          <div class="f10-row">
+            <button id="f10-shadows-btn" type="button">Shadows: On</button>
+            <button id="f10-pause-btn" type="button">Pause</button>
+          </div>
+          <div class="status-grid f10-debug">
+            <span>Active Cam</span><strong id="f10-active-cam" class="mono">primary</strong>
+            <span>Dialogue</span><strong id="f10-dialogue" class="mono">idle</strong>
+            <span>KTX2 Tex</span><strong id="f10-ktx2" class="mono">0</strong>
+            <span>Draws</span><strong id="f10-draws" class="mono">0</strong>
+          </div>
+        </aside>
         <div id="badge-layer"></div>
         <div id="touch-controls" class="touch-controls" aria-label="Touch Controls">
           <div class="dpad">
@@ -637,7 +691,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     </main>
     <footer class="footer">
       <span id="status-line">Initializing Zulvox Web runtime...</span>
-      <span>Zulvox v2.7.0 WebGPU / WebGL2</span>
+      <span>Zulvox v3.0.0 WebGPU / WebGL2</span>
     </footer>
   </div>
   <script type="module" src="./zulvox-web.js"{js_sri}></script>
@@ -799,10 +853,11 @@ pub fn export_web_bundle(
     let sequences = load_sequences_map(project_root, &startup_scene_json)?;
     let materials = load_materials_map(project_root, &startup_scene_json)?;
     let behaviors = load_behaviors_map(project_root, &startup_scene_json)?;
+    let dialogues = load_dialogues_map(project_root, &startup_scene_json)?;
 
     let bundle = json!({
         "formatVersion": 1,
-        "webParityVersion": "2.7.0",
+        "webParityVersion": "3.0.0",
         "manifest": pak_manifest,
         "project": project_json,
         "distribution": distribution_val,
@@ -817,6 +872,7 @@ pub fn export_web_bundle(
         "sequences": sequences,
         "materials": materials,
         "behaviors": behaviors,
+        "dialogues": dialogues,
         "selftests": selftests,
         "assets": asset_rels,
     });

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::asset_gen::AssetGenHooksConfig;
 use crate::behavior::BehaviorTreeDocument;
 use crate::components::BUILTIN_ASSETS;
+use crate::dialogue::DialogueDocument;
 use crate::explain::list_components;
 use crate::manifest::ProjectManifest;
 use crate::material::MaterialDocument;
@@ -50,6 +51,7 @@ pub fn build_contract_freeze_snapshot() -> ContractFreezeSnapshot {
     let mut schemas = BTreeMap::new();
     insert_schema::<ProjectManifest>(&mut schemas, "ProjectManifest");
     insert_schema::<BehaviorTreeDocument>(&mut schemas, "BehaviorTreeDocument");
+    insert_schema::<DialogueDocument>(&mut schemas, "DialogueDocument");
     insert_schema::<MaterialDocument>(&mut schemas, "MaterialDocument");
     insert_schema::<SceneDocument>(&mut schemas, "SceneDocument");
     insert_schema::<PrefabDocument>(&mut schemas, "PrefabDocument");

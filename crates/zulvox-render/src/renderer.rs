@@ -2684,6 +2684,9 @@ impl WgpuRenderer {
                 zulvox_anim::solve_two_bone_ik(asset, &mut pose, model, chain, ov);
             }
         }
+        if let Some(ref hr) = ent.hit_reaction {
+            zulvox_anim::apply_hit_reaction(asset, &mut pose, hr);
+        }
         let skinned = zulvox_anim::skin_mesh_vertices(asset, &pose);
         let metallic = asset.metallic;
         let roughness = asset.roughness;
@@ -3699,6 +3702,122 @@ impl WgpuRenderer {
             9.0
         };
 
+        // Pre-resolve skeletal bone socket world transforms (`v3.0.0`, `GAP-G4`).
+        let mut socket_transforms: BTreeMap<String, Mat4> = BTreeMap::new();
+        let socket_entries: Vec<(String, zulvox_contract::BoneSocketComponent)> = world
+            .entities
+            .iter()
+            .filter_map(|(sid, sent)| {
+                if !sent.alive || !sent.visible {
+                    return None;
+                }
+                match sent.components.get("boneSocket") {
+                    Some(Component::BoneSocket(sock)) if sock.enabled => {
+                        Some((sid.clone(), sock.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for (sid, sock) in socket_entries {
+            let Some(tent) = world.entities.get(&sock.target_entity) else {
+                continue;
+            };
+            if !tent.alive {
+                continue;
+            }
+            let (tp, tr, ts) = interpolate_transform(&tent.prev_transform, &tent.transform, alpha);
+            let t_parent = match tent.parent.as_deref() {
+                Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                    let mut visiting = Vec::with_capacity(8);
+                    visiting.push(tent.id.as_str());
+                    resolve_interpolated_world_matrix(
+                        world,
+                        pid,
+                        alpha,
+                        &mut world_mat_cache,
+                        &mut visiting,
+                    )
+                }
+                _ => Mat4::IDENTITY,
+            };
+            let target_mat = t_parent * Mat4::from_scale_rotation_translation(ts, tr, tp);
+            let mut bone_mat = Mat4::IDENTITY;
+            if let Some(Component::Mesh(tmesh)) = tent.components.get("mesh")
+                && let Some(MeshAssetRef::Skinned(asset_key)) =
+                    self.ensure_mesh_asset(world, &tmesh.asset)
+                && let Some(asset) = self.skinned_assets.get(&asset_key)
+            {
+                let mut pose = if let Some(Component::Animator(anim)) =
+                    tent.components.get("animator")
+                    && let Some(ref gkey) = anim.graph
+                    && let Some(graph) = world.anim_graph(gkey)
+                    && let Some(ref gs) = tent.anim_graph_state
+                {
+                    zulvox_anim::evaluate_anim_graph_pose(asset, graph, gs)
+                } else {
+                    let (clip_name, time_s, looped) = match tent.components.get("animator") {
+                        Some(Component::Animator(anim)) => {
+                            let req = tent.anim_clip.as_deref().unwrap_or(anim.clip.as_str());
+                            let res = resolve_anim_clip_name(asset, req);
+                            (
+                                res,
+                                tent.anim_time,
+                                tent.anim_loop_override.unwrap_or(anim.looped),
+                            )
+                        }
+                        _ => {
+                            let req = tent.anim_clip.as_deref().unwrap_or("idle");
+                            let res = resolve_anim_clip_name(asset, req);
+                            (res, tent.anim_time, tent.anim_loop_override.unwrap_or(true))
+                        }
+                    };
+                    let curr_pose = zulvox_anim::evaluate_clip(asset, clip_name, time_s, looped);
+                    if let Some(ref prev_clip) = tent.anim_prev_clip
+                        && tent.anim_blend_duration > 1e-5
+                        && tent.anim_blend_elapsed < tent.anim_blend_duration
+                    {
+                        let prev_res = resolve_anim_clip_name(asset, prev_clip);
+                        let prev_pose = zulvox_anim::evaluate_clip(
+                            asset,
+                            prev_res,
+                            tent.anim_prev_time,
+                            looped,
+                        );
+                        let factor = (tent.anim_blend_elapsed / tent.anim_blend_duration)
+                            .clamp(0.0, 1.0);
+                        zulvox_anim::blend_poses(&prev_pose, &curr_pose, factor)
+                    } else {
+                        curr_pose
+                    }
+                };
+                if let Some(Component::Animator(anim)) = tent.components.get("animator") {
+                    for chain in &anim.ik_chains {
+                        let ov = tent.ik_overrides.get(&chain.name);
+                        zulvox_anim::solve_two_bone_ik(asset, &mut pose, target_mat, chain, ov);
+                    }
+                }
+                if let Some(ref hr) = tent.hit_reaction {
+                    zulvox_anim::apply_hit_reaction(asset, &mut pose, hr);
+                }
+                if let Some(jm) = zulvox_anim::joint_world_transform(asset, &pose, &sock.bone) {
+                    bone_mat = jm;
+                }
+            }
+            let local_rot = Quat::from_euler(
+                glam::EulerRot::XYZ,
+                sock.rotation_euler_deg[0].to_radians(),
+                sock.rotation_euler_deg[1].to_radians(),
+                sock.rotation_euler_deg[2].to_radians(),
+            );
+            let local_mat = Mat4::from_scale_rotation_translation(
+                Vec3::from_array(sock.scale),
+                local_rot,
+                Vec3::from_array(sock.offset),
+            );
+            socket_transforms.insert(sid, target_mat * bone_mat * local_mat);
+        }
+
         for (eid, ent) in &world.entities {
             if !ent.alive {
                 continue;
@@ -3743,8 +3862,11 @@ impl WgpuRenderer {
                 }
                 _ => Mat4::IDENTITY,
             };
-            let world_mat =
-                parent_mat * Mat4::from_scale_rotation_translation(local_scale, local_rot, local_pos);
+            let world_mat = if let Some(sock_mat) = socket_transforms.get(eid) {
+                *sock_mat
+            } else {
+                parent_mat * Mat4::from_scale_rotation_translation(local_scale, local_rot, local_pos)
+            };
             let (w_scale, w_rot, w_pos) = world_mat.to_scale_rotation_translation();
             let (mut pos, rot, scale) = (w_pos, w_rot, w_scale);
             if let Some(step) = snap_step
@@ -3773,9 +3895,21 @@ impl WgpuRenderer {
                 && let Some(asset_ref) = self.ensure_mesh_asset(world, &raw_mesh.asset)
             {
                 let mesh = self.resolve_effective_mesh_material(world, raw_mesh);
-                let vis_scale = collider_visual_scale(&mesh.asset, col_comp, local_scale);
-                let model = parent_mat
-                    * Mat4::from_scale_rotation_translation(vis_scale, local_rot, local_pos);
+                let vis_scale = collider_visual_scale(&mesh.asset, col_comp, scale);
+                let model = if let Some(sock_mat) = socket_transforms.get(eid) {
+                    if vis_scale == scale {
+                        *sock_mat
+                    } else {
+                        Mat4::from_scale_rotation_translation(vis_scale, rot, pos)
+                    }
+                } else {
+                    parent_mat
+                        * Mat4::from_scale_rotation_translation(
+                            collider_visual_scale(&mesh.asset, col_comp, local_scale),
+                            local_rot,
+                            local_pos,
+                        )
+                };
                 let normal_mat = model.inverse().transpose();
                 let custom_shader_key = mesh.shader.clone();
                 let custom_params = if custom_shader_key.is_some() {

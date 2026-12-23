@@ -54,6 +54,8 @@ export function onTrigger(
         rolloff: 1.0
       });
     }
+    ctx.dialogue.setFlag("sunseed_found", true);
+    ctx.camera.shake(0.2, 0.3);
     ctx.events.emit("sunseed-collected", { keyId, by: other.id });
     ctx.events.emitTo(gateId, "unlock", { keyId });
     ctx.log("collected sunseed key", { keyId });
@@ -74,6 +76,10 @@ export function onTrigger(
         rolloff: 1.0
       });
     }
+    ctx.dialogue.start("shrine_dialogue");
+    ctx.dialogue.setFlag("shrine_awakened", true);
+    ctx.camera.activate("shrine_focus_vcam");
+    ctx.camera.shake(0.4, 0.5);
     ctx.events.emit("shrine-awakened", { by: other.id });
     ctx.log("canopy shrine awakened", { by: other.id });
   }
@@ -128,6 +134,7 @@ export function onEvent(
       rolloff: 1.0
     });
   }
+  ctx.camera.shake(0.3, 0.4);
   ctx.events.emit("gate-unlocked", { gateId: ctx.entity.id, keyId });
   ctx.audio.setMusicState("shrine");
   ctx.log("vine gate parted", { keyId });

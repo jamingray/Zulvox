@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.0.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 In Progress (Milestones 6–7 `v2.6.0`–`v2.7.0` Complete; Milestone 8 `v3.0.0` Planned)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -422,7 +422,7 @@ Wave 2 pushes Zulvox from **feature-complete core parity** to **production autho
 
 ---
 
-### Milestone 8 (`v3.0.0`) — Dialogue & Quest Graphs, Virtual Cameras & Shake, Bone Sockets, and WebGPU Polish
+### Milestone 8 (`v3.0.0`) — Dialogue & Quest Graphs, Virtual Cameras & Shake, Bone Sockets, and WebGPU Polish *(Complete — see [M27](milestones/M27-v3.0-dialogue-vcam-sockets-webgpu-v3.md))*
 
 **Target Version:** `3.0.0`  
 **Priority:** Importance `High` (Narrative/Cameras) / `Medium` (Sockets/Web Polish) · Feasibility `High`–`Medium`  

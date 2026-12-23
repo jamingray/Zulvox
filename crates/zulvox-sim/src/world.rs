@@ -25,7 +25,7 @@ use zulvox_profiler::{
 use zulvox_terrain::HeightfieldGrid;
 use zulvox_vfx::{VfxSummary, VfxSystem};
 
-use crate::digest::{StateDigest, compute_digest_with_vfx};
+use crate::digest::{StateDigest, compute_digest_with_dialogue};
 use crate::replay::{DigestCheckpoint, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
 use crate::script_api::{
@@ -133,6 +133,24 @@ pub struct EntityState {
     pub sequence_state: Option<crate::sequence::SequenceRuntimeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior_state: Option<crate::behavior::BehaviorRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_reaction: Option<zulvox_anim::HitReactionState>,
+}
+
+/// Presentation-only virtual camera rig state (`v3.0.0`, strictly outside `StateDigest`).
+#[derive(Debug, Clone, Default)]
+pub struct CameraRigState {
+    pub priority_overrides: BTreeMap<String, i32>,
+    pub enabled_overrides: BTreeMap<String, bool>,
+    pub active_vcam: Option<String>,
+    pub prev_vcam: Option<String>,
+    pub blend_elapsed_s: f32,
+    pub blend_duration_s: f32,
+    pub blend_curve: zulvox_contract::CameraBlendCurve,
+    pub shake_trauma: f32,
+    pub shake_decay_per_s: f32,
+    pub shake_max_offset: f32,
+    pub shake_time_s: f32,
 }
 
 /// Non-digested runtime overrides for interactive UI widgets (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`).
@@ -440,6 +458,8 @@ pub struct WorldSnapshot {
     pub script_rotated_entities: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
+    #[serde(default)]
+    pub dialogue_state: crate::dialogue::DialogueRuntimeState,
     pub physics: PhysicsSnapshot,
 }
 
@@ -541,6 +561,12 @@ pub struct World {
     pub sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
     /// Loaded `*.bt.json` deterministic behavior trees keyed by asset key.
     pub behavior_trees: BTreeMap<String, zulvox_contract::BehaviorTreeDocument>,
+    /// Loaded `*.dialogue.json` localized dialogue & quest graphs keyed by asset key.
+    pub dialogues: BTreeMap<String, zulvox_contract::DialogueDocument>,
+    /// Snapshotted dialogue & quest/flag runtime state (hashed under `0xA5` only when active/non-empty).
+    pub dialogue_state: crate::dialogue::DialogueRuntimeState,
+    /// Presentation-only virtual camera rig & trauma shake state (strictly outside `StateDigest`).
+    pub camera_rig: CameraRigState,
     /// Last-seen world positions of carving `navObstacle` entities for automatic grid invalidation.
     prev_nav_obstacle_pos: BTreeMap<String, [f32; 3]>,
     /// Previous-tick world positions of kinematic rigidbodies for moving-platform carry.
@@ -676,6 +702,7 @@ impl World {
                         )),
                         _ => None,
                     }),
+                    hit_reaction: None,
                 },
             );
         }
@@ -760,6 +787,9 @@ impl World {
             anim_clip_durations: BTreeMap::new(),
             sequences: BTreeMap::new(),
             behavior_trees: BTreeMap::new(),
+            dialogues: BTreeMap::new(),
+            dialogue_state: crate::dialogue::DialogueRuntimeState::default(),
+            camera_rig: CameraRigState::default(),
             prev_nav_obstacle_pos: BTreeMap::new(),
             prev_kinematic_pos: BTreeMap::new(),
             ui_overrides: UiRuntimeOverrides::default(),
@@ -916,6 +946,7 @@ impl World {
             self.load_anim_graphs_from_root(r);
             self.load_sequences_from_root(r);
             self.load_behavior_trees_from_root(r);
+            self.load_dialogues_from_root(r);
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
@@ -955,6 +986,322 @@ impl World {
 
     pub fn register_behavior_tree(&mut self, key: String, doc: zulvox_contract::BehaviorTreeDocument) {
         self.behavior_trees.insert(key, doc);
+    }
+
+    /// Loads `dialogue` (`*.dialogue.json`) assets declared in `scene.assets` from `root`.
+    pub fn load_dialogues_from_root(&mut self, root: &std::path::Path) {
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::Dialogue {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_dialogue_json(&text)
+                {
+                    self.dialogues.insert(key.clone(), doc);
+                }
+            }
+        }
+        if self.dialogue_state.active_dialogue.is_none() {
+            let auto_id = self.entities.values().find_map(|e| match e.components.get("dialogue") {
+                Some(Component::Dialogue(d)) if e.alive && d.enabled && d.auto_start => {
+                    Some(d.graph.clone())
+                }
+                _ => None,
+            });
+            if let Some(gid) = auto_id {
+                self.dialogue_start(&gid);
+            }
+        }
+    }
+
+    pub fn register_dialogue(&mut self, key: String, doc: zulvox_contract::DialogueDocument) {
+        self.dialogues.insert(key, doc);
+    }
+
+    fn apply_dialogue_effects(&mut self, effects: &[zulvox_contract::DialogueEffect]) {
+        let mut emit_list = Vec::new();
+        for eff in effects {
+            match eff {
+                zulvox_contract::DialogueEffect::SetFlag { key, value } => {
+                    self.dialogue_state.flags.insert(key.clone(), *value);
+                }
+                zulvox_contract::DialogueEffect::SetCounter { key, value } => {
+                    self.dialogue_state.counters.insert(key.clone(), *value);
+                }
+                zulvox_contract::DialogueEffect::AddCounter { key, delta } => {
+                    let cur = self.dialogue_state.counters.entry(key.clone()).or_insert(0);
+                    *cur = cur.saturating_add(*delta);
+                }
+                zulvox_contract::DialogueEffect::EmitEvent {
+                    event,
+                    target_entity,
+                    data,
+                } => {
+                    emit_list.push((
+                        event.clone(),
+                        target_entity.clone(),
+                        data.clone().unwrap_or_else(|| serde_json::json!({})),
+                    ));
+                }
+            }
+        }
+        for (name, target, data) in emit_list {
+            self.emit_event(name, Some("dialogue".to_string()), target, data);
+        }
+    }
+
+    pub fn dialogue_start(&mut self, id: &str) -> bool {
+        let (entry_id, entry_effects) = match self.dialogues.get(id) {
+            Some(doc) => {
+                let effs = doc
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == doc.entry_node)
+                    .map(|n| n.effects.clone())
+                    .unwrap_or_default();
+                (doc.entry_node.clone(), effs)
+            }
+            None => return false,
+        };
+        self.dialogue_state.active_dialogue = Some(id.to_string());
+        self.dialogue_state.active_node = Some(entry_id.clone());
+        self.dialogue_state.visited_nodes.insert(format!("{id}:{entry_id}"));
+        self.apply_dialogue_effects(&entry_effects);
+        self.emit_event(
+            "dialogue-start",
+            Some("dialogue".to_string()),
+            None,
+            serde_json::json!({ "dialogueId": id, "nodeId": entry_id }),
+        );
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn dialogue_advance(&mut self) -> bool {
+        let (Some(dlg_id), Some(node_id)) = (
+            self.dialogue_state.active_dialogue.clone(),
+            self.dialogue_state.active_node.clone(),
+        ) else {
+            return false;
+        };
+        let (next_id, is_end, next_effects) = match self.dialogues.get(&dlg_id) {
+            Some(doc) => {
+                let Some(node) = doc.nodes.iter().find(|n| n.id == node_id) else {
+                    self.dialogue_stop();
+                    return false;
+                };
+                if node.end || node.next.is_none() {
+                    (None, true, Vec::new())
+                } else {
+                    let nxt = node.next.clone().unwrap();
+                    let effs = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == nxt)
+                        .map(|n| n.effects.clone())
+                        .unwrap_or_default();
+                    (Some(nxt), false, effs)
+                }
+            }
+            None => return false,
+        };
+        if is_end {
+            self.dialogue_stop();
+            return true;
+        }
+        let nxt = next_id.unwrap();
+        self.dialogue_state.active_node = Some(nxt.clone());
+        self.dialogue_state.visited_nodes.insert(format!("{dlg_id}:{nxt}"));
+        self.apply_dialogue_effects(&next_effects);
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn dialogue_choose(&mut self, choice_idx: usize) -> bool {
+        let (Some(dlg_id), Some(node_id)) = (
+            self.dialogue_state.active_dialogue.clone(),
+            self.dialogue_state.active_node.clone(),
+        ) else {
+            return false;
+        };
+        let (choice_effects, next_id, next_effects) = {
+            let Some(doc) = self.dialogues.get(&dlg_id) else {
+                return false;
+            };
+            let Some(node) = doc.nodes.iter().find(|n| n.id == node_id) else {
+                return false;
+            };
+            let available: Vec<_> = node
+                .choices
+                .iter()
+                .filter(|ch| {
+                    ch.condition.as_ref().is_none_or(|c| {
+                        crate::dialogue::eval_dialogue_condition(
+                            c,
+                            &self.dialogue_state.flags,
+                            &self.dialogue_state.counters,
+                        )
+                    })
+                })
+                .collect();
+            let Some(choice) = available.get(choice_idx) else {
+                return false;
+            };
+            let next_effs = choice
+                .next
+                .as_deref()
+                .and_then(|nid| doc.nodes.iter().find(|n| n.id == nid))
+                .map(|n| n.effects.clone())
+                .unwrap_or_default();
+            (choice.effects.clone(), choice.next.clone(), next_effs)
+        };
+        self.apply_dialogue_effects(&choice_effects);
+        if let Some(nxt) = next_id {
+            self.dialogue_state.active_node = Some(nxt.clone());
+            self.dialogue_state.visited_nodes.insert(format!("{dlg_id}:{nxt}"));
+            self.apply_dialogue_effects(&next_effects);
+        } else {
+            self.dialogue_stop();
+        }
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn dialogue_stop(&mut self) {
+        self.dialogue_state.active_dialogue = None;
+        self.dialogue_state.active_node = None;
+        self.state_revision += 1;
+    }
+
+    pub fn dialogue_flag(&self, key: &str) -> bool {
+        self.dialogue_state.flags.get(key).copied().unwrap_or(false)
+    }
+
+    pub fn dialogue_set_flag(&mut self, key: &str, value: bool) {
+        self.dialogue_state.flags.insert(key.to_string(), value);
+        self.state_revision += 1;
+    }
+
+    pub fn dialogue_counter(&self, key: &str) -> i32 {
+        self.dialogue_state.counters.get(key).copied().unwrap_or(0)
+    }
+
+    pub fn dialogue_set_counter(&mut self, key: &str, value: i32) {
+        self.dialogue_state.counters.insert(key.to_string(), value);
+        self.state_revision += 1;
+    }
+
+    pub fn dialogue_add_counter(&mut self, key: &str, delta: i32) -> i32 {
+        let cur = self
+            .dialogue_state
+            .counters
+            .entry(key.to_string())
+            .or_insert(0);
+        *cur = cur.saturating_add(delta);
+        let out = *cur;
+        self.state_revision += 1;
+        out
+    }
+
+    /// Sets priority override for a `virtualCamera` entity (strictly outside `StateDigest`).
+    pub fn camera_set_priority(&mut self, id: &str, priority: i32) -> bool {
+        if !self.entities.get(id).is_some_and(|e| e.components.contains_key("virtualCamera")) {
+            return false;
+        }
+        self.camera_rig.priority_overrides.insert(id.to_string(), priority);
+        true
+    }
+
+    /// Enables or disables a `virtualCamera` entity (strictly outside `StateDigest`).
+    pub fn camera_set_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if !self.entities.get(id).is_some_and(|e| e.components.contains_key("virtualCamera")) {
+            return false;
+        }
+        self.camera_rig.enabled_overrides.insert(id.to_string(), enabled);
+        true
+    }
+
+    /// Promotes `id` to be the active `virtualCamera` with smooth cross-camera blending (outside `StateDigest`).
+    pub fn camera_activate(&mut self, id: &str) -> bool {
+        let Some(Component::VirtualCamera(vc)) = self
+            .entities
+            .get(id)
+            .and_then(|e| e.components.get("virtualCamera"))
+        else {
+            return false;
+        };
+        let top_p = self
+            .entities
+            .iter()
+            .filter_map(|(eid, e)| match e.components.get("virtualCamera") {
+                Some(Component::VirtualCamera(c)) if e.alive => {
+                    Some(self.camera_rig.priority_overrides.get(eid).copied().unwrap_or(c.priority))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(vc.priority);
+        let target_p = top_p.saturating_add(1);
+        let prev = self.camera_rig.active_vcam.clone();
+        let dur = vc.blend_duration_s.max(0.0);
+        let curve = vc.blend_curve;
+        self.camera_rig.enabled_overrides.insert(id.to_string(), true);
+        self.camera_rig.priority_overrides.insert(id.to_string(), target_p);
+        if prev.as_deref() != Some(id) {
+            self.camera_rig.prev_vcam = prev;
+            self.camera_rig.active_vcam = Some(id.to_string());
+            self.camera_rig.blend_elapsed_s = 0.0;
+            self.camera_rig.blend_duration_s = dur;
+            self.camera_rig.blend_curve = curve;
+        }
+        true
+    }
+
+    /// Adds trauma-based camera shake (strictly outside `StateDigest`).
+    pub fn camera_shake(&mut self, trauma: f32, duration_s: f32) -> bool {
+        if !trauma.is_finite() || trauma <= 0.0 {
+            return false;
+        }
+        let dur = if duration_s.is_finite() && duration_s > 0.01 {
+            duration_s
+        } else {
+            0.35
+        };
+        let added = trauma.clamp(0.0, 1.0);
+        self.camera_rig.shake_trauma = (self.camera_rig.shake_trauma + added).min(1.0);
+        self.camera_rig.shake_decay_per_s = self.camera_rig.shake_trauma / dur;
+        self.camera_rig.shake_max_offset = 0.45;
+        true
+    }
+
+    pub fn active_virtual_camera_id(&self) -> Option<&str> {
+        self.camera_rig.active_vcam.as_deref()
+    }
+
+    /// Triggers a deterministic damped impulse hit-reaction on a rigged entity (`v3.0.0`, `GAP-G4`).
+    pub fn trigger_hit_reaction(&mut self, id: &str, impulse: [f32; 3], duration_s: f32) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if !ent.alive {
+            return false;
+        }
+        let clean_imp = [
+            if impulse[0].is_finite() { impulse[0] } else { 0.0 },
+            if impulse[1].is_finite() { impulse[1] } else { 0.0 },
+            if impulse[2].is_finite() { impulse[2] } else { 0.0 },
+        ];
+        let dur = if duration_s.is_finite() && duration_s > 0.01 {
+            duration_s
+        } else {
+            0.35
+        };
+        ent.hit_reaction = Some(zulvox_anim::HitReactionState {
+            impulse: clean_imp,
+            elapsed_s: 0.0,
+            duration_s: dur,
+        });
+        self.state_revision += 1;
+        true
     }
 
     /// Reads a blackboard entry on an entity carrying a `BehaviorComponent`.
@@ -1975,6 +2322,7 @@ impl World {
                 ground_entity: None,
                 sequence_state: None,
                 behavior_state,
+                hit_reaction: None,
             },
         );
         self.refresh_world_transforms_inner(true);
@@ -2523,6 +2871,17 @@ impl World {
                             });
                             builtin_handled = true;
                         }
+                    } else if act == "ui-dialogue-advance" {
+                        self.dialogue_advance();
+                        builtin_handled = true;
+                    } else if act == "ui-dialogue-close" {
+                        self.dialogue_stop();
+                        builtin_handled = true;
+                    } else if let Some(idx_s) = act.strip_prefix("ui-dialogue-choose:")
+                        && let Ok(ci) = idx_s.parse::<usize>()
+                    {
+                        self.dialogue_choose(ci);
+                        builtin_handled = true;
                     } else if let Some(rest) = act.strip_prefix("ui-audio-bus:")
                         && let Some((bus_s, val_s)) = rest.split_once(':')
                         && let Some(bus) = parse_audio_bus_str(bus_s)
@@ -2894,6 +3253,58 @@ impl World {
         }
         for (nid, t) in &self.ui_overrides.texts {
             out.insert(format!("ui.{nid}.text"), t.clone());
+        }
+        let active_dlg = self
+            .dialogue_state
+            .active_dialogue
+            .as_deref()
+            .and_then(|did| {
+                let doc = self.dialogues.get(did)?;
+                let nid = self.dialogue_state.active_node.as_deref()?;
+                doc.nodes.iter().find(|n| n.id == nid)
+            });
+        out.insert("dialogue.active".to_string(), active_dlg.is_some().to_string());
+        if let Some(node) = active_dlg {
+            let resolve = |raw: &str| {
+                let k = raw.strip_prefix('@').unwrap_or(raw);
+                self.scene
+                    .meta
+                    .strings
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| k.to_string())
+            };
+            out.insert("dialogue.nodeId".to_string(), node.id.clone());
+            out.insert("dialogue.speaker".to_string(), resolve(&node.speaker_key));
+            out.insert("dialogue.line".to_string(), resolve(&node.line_key));
+            let avail: Vec<_> = node
+                .choices
+                .iter()
+                .filter(|ch| {
+                    ch.condition.as_ref().is_none_or(|c| {
+                        crate::dialogue::eval_dialogue_condition(
+                            c,
+                            &self.dialogue_state.flags,
+                            &self.dialogue_state.counters,
+                        )
+                    })
+                })
+                .collect();
+            out.insert("dialogue.choiceCount".to_string(), avail.len().to_string());
+            for (ci, ch) in avail.iter().take(4).enumerate() {
+                out.insert(format!("dialogue.choice{ci}"), resolve(&ch.text_key));
+            }
+        } else {
+            out.insert("dialogue.nodeId".to_string(), String::new());
+            out.insert("dialogue.speaker".to_string(), String::new());
+            out.insert("dialogue.line".to_string(), String::new());
+            out.insert("dialogue.choiceCount".to_string(), "0".to_string());
+        }
+        for (k, v) in &self.dialogue_state.flags {
+            out.insert(format!("quest.{k}"), v.to_string());
+        }
+        for (k, v) in &self.dialogue_state.counters {
+            out.insert(format!("counter.{k}"), v.to_string());
         }
         out
     }
@@ -4054,6 +4465,68 @@ impl World {
                 }
             }
         }
+        // Advance deterministic impulse hit-reactions (`v3.0.0`, `GAP-G4`).
+        for ent in self.entities.values_mut() {
+            if let Some(ref mut hr) = ent.hit_reaction {
+                hr.elapsed_s += dt;
+                if hr.elapsed_s >= hr.duration_s {
+                    ent.hit_reaction = None;
+                }
+            }
+        }
+        // Advance presentation-only virtual camera rig & trauma shake (strictly outside `StateDigest`).
+        {
+            let mut best_vcam: Option<(i32, String, f32, zulvox_contract::CameraBlendCurve)> = None;
+            for (id, ent) in &self.entities {
+                if !ent.alive {
+                    continue;
+                }
+                if let Some(Component::VirtualCamera(vc)) = ent.components.get("virtualCamera") {
+                    let enabled = self
+                        .camera_rig
+                        .enabled_overrides
+                        .get(id)
+                        .copied()
+                        .unwrap_or(vc.enabled);
+                    if !enabled {
+                        continue;
+                    }
+                    let prio = self
+                        .camera_rig
+                        .priority_overrides
+                        .get(id)
+                        .copied()
+                        .unwrap_or(vc.priority);
+                    if best_vcam
+                        .as_ref()
+                        .is_none_or(|(bp, bid, _, _)| prio > *bp || (prio == *bp && id < bid))
+                    {
+                        best_vcam = Some((prio, id.clone(), vc.blend_duration_s.max(0.0), vc.blend_curve));
+                    }
+                }
+            }
+            let next_id = best_vcam.as_ref().map(|(_, id, _, _)| id.clone());
+            if next_id != self.camera_rig.active_vcam {
+                self.camera_rig.prev_vcam = self.camera_rig.active_vcam.clone();
+                self.camera_rig.active_vcam = next_id;
+                if let Some((_, _, dur, curve)) = best_vcam {
+                    self.camera_rig.blend_elapsed_s = 0.0;
+                    self.camera_rig.blend_duration_s = dur;
+                    self.camera_rig.blend_curve = curve;
+                }
+            }
+            if self.camera_rig.blend_duration_s > 0.0
+                && self.camera_rig.blend_elapsed_s < self.camera_rig.blend_duration_s
+            {
+                self.camera_rig.blend_elapsed_s =
+                    (self.camera_rig.blend_elapsed_s + dt).min(self.camera_rig.blend_duration_s);
+            }
+            if self.camera_rig.shake_trauma > 0.0 {
+                self.camera_rig.shake_time_s += dt;
+                self.camera_rig.shake_trauma =
+                    (self.camera_rig.shake_trauma - self.camera_rig.shake_decay_per_s * dt).max(0.0);
+            }
+        }
         let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 6. Emit contact, trigger, and goal events deterministically.
@@ -4279,12 +4752,13 @@ impl World {
         } else {
             Some(self.vfx.digest_hex())
         };
-        compute_digest_with_vfx(
+        compute_digest_with_dialogue(
             self.seed,
             self.clock.tick,
             &self.entities,
             &self.goals_reached,
             vfx_hex.as_deref(),
+            Some(&self.dialogue_state),
         )
     }
 
@@ -4320,6 +4794,7 @@ impl World {
             camera_orbit: self.camera_orbit.clone(),
             script_rotated_entities: self.script_rotated_entities.clone(),
             prev_kinematic_pos: self.prev_kinematic_pos.clone(),
+            dialogue_state: self.dialogue_state.clone(),
             physics,
         })
     }
@@ -4353,6 +4828,7 @@ impl World {
         self.camera_orbit = snap.camera_orbit.clone();
         self.script_rotated_entities = snap.script_rotated_entities.clone();
         self.prev_kinematic_pos = snap.prev_kinematic_pos.clone();
+        self.dialogue_state = snap.dialogue_state.clone();
         self.nav_grid = None;
         self.refresh_world_transforms_inner(true);
         if let Some(mut engine) = self.script_engine.take() {
@@ -4476,6 +4952,7 @@ impl World {
                         )),
                         _ => None,
                     }),
+                    hit_reaction: old_ent.and_then(|o| o.hit_reaction),
                 },
             );
         }

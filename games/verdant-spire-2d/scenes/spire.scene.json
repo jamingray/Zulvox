@@ -38,7 +38,11 @@
       "hud.windowMode": "Window: {graphics.windowMode} | {graphics.renderResolution}",
       "hud.masterAudio": "Master Audio",
       "hud.stoneLift": "Stone Lift Active",
-      "hud.controls": "Arrows Move | Space Jump | Tab UI Focus"
+      "hud.controls": "Arrows Move | Space Jump | Tab UI Focus",
+      "dlg.shrine.speaker": "Canopy Shrine",
+      "dlg.shrine.awaken": "The Sunseed returns warm light to the high canopy.",
+      "dlg.shrine.choiceAccept": "Accept the Canopy Blessing.",
+      "dlg.shrine.blessed": "May the verdant spire guide your step."
     }
   },
   "assets": {
@@ -129,6 +133,10 @@
     "beetle_bt": {
       "kind": "behavior",
       "path": "assets/ai/beetle_patrol.bt.json"
+    },
+    "shrine_dialogue": {
+      "kind": "dialogue",
+      "path": "assets/dialogue/shrine_whisper.dialogue.json"
     }
   },
   "entities": [
@@ -848,6 +856,11 @@
         ]
       },
       "components": {
+        "dialogue": {
+          "graph": "shrine_dialogue",
+          "enabled": true,
+          "autoStart": false
+        },
         "audio": {
           "asset": "sfx_ambient_hum",
           "attenuation": "linear",
@@ -1906,6 +1919,64 @@
           "randomYaw": false,
           "castShadow": false,
           "seed": 27,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "shrine_focus_vcam",
+      "name": "Shrine Focus Virtual Camera",
+      "tags": [
+        "camera"
+      ],
+      "transform": {
+        "position": [6.8, 1.55, 10.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "virtualCamera": {
+          "enabled": false,
+          "priority": 20,
+          "mode": "follow",
+          "target": "canopy_shrine",
+          "offset": [0.0, 0.4, 10.0],
+          "targetOffset": [0.0, 0.4, 0.0],
+          "orthoSize": 8.5,
+          "blendCurve": "cubic",
+          "blendDurationS": 0.5
+        }
+      }
+    },
+    {
+      "id": "explorer_charm",
+      "name": "Explorer Sunseed Charm",
+      "tags": [
+        "decor"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.05],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "sprite": {
+          "anchor": [0.5, 0.5],
+          "asset": "sunseed_tex",
+          "flipX": false,
+          "flipY": false,
+          "opacity": 0.95,
+          "order": 1,
+          "size": [0.42, 0.42],
+          "sortLayer": 3,
+          "visible": true,
+          "lit": false
+        },
+        "boneSocket": {
+          "targetEntity": "player",
+          "bone": "hand_r",
+          "offset": [0.46, 0.14, 0.05],
+          "scale": [1.0, 1.0, 1.0],
           "enabled": true
         }
       }
