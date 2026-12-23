@@ -1,6 +1,6 @@
-# Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.0.0`)
+# Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.4.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 Planned (`v3.1.0`–`v3.4.0`, Milestones 9–12)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -445,3 +445,157 @@ Wave 2 pushes Zulvox from **feature-complete core parity** to **production autho
 - Virtual camera blends and trauma shake produce smooth unlocked-FPS framing without touching `StateDigest`.
 - `boneSocket` props track animated hero limbs seamlessly across idle/walk/jump/IK states.
 - Both `games/aether-observatory-3d` and `games/verdant-spire-2d` feature interactive NPC/shrine dialogue, blended virtual camera transitions + goal shake, socketed lantern/staff props, and full `v3.0.0` WebGPU exports passing `export-verify` and `selftest-web.mjs`.
+
+---
+
+## 7. Wave 3 Modern Engine Parity Roadmap (`v3.1.0` → `v3.4.0`, Milestones 9–12)
+
+Starting from the committed **`v3.0.0` baseline** (**23 Rust crates**, **37 components**, **92 static rules**, **11 frozen schemas**, **438 passing tests**, `zulvox_core.wasm` `api_version() == 3000`), Wave 3 targets the highest-leverage production gaps remaining across **multi-scene streaming, 2D sprite animation, input/game-feel, RPG/combat/physics gameplay frameworks, GPU compute VFX & terrain/post-FX craft, visual Studio Editor authoring, and online lobby polish**.
+
+Every Wave 3 milestone preserves Zulvox's core invariants:
+- **100% Pure-Rust & Offline-Buildable:** Zero new proprietary SDKs or mandatory external CLI tools.
+- **Additive `schemaVersion: 1` Compatibility:** All new component, manifest, and scene fields use `#[serde(default)]` and `#[serde(skip_serializing_if = "Option::is_none")]`.
+- **Strict `StateDigest` Isolation:** Presentation, haptics, VFX compute, terrain splatting, post-FX volumes, editor graphs/gizmos, and networking transport stay strictly outside `World::digest()`. New deterministic simulation state tags (`0xA7`–`0xAB`) are hashed *only* when present/non-empty so every existing golden benchmark hash remains bit-exact.
+- **Clean Headless Compilation:** `zulvox-player --no-default-features` remains free of GPU, windowing, audio device, and `tokio` dependencies.
+- **Multi-Scene Showcase Expansion:** Both flagship showcases (`games/aether-observatory-3d` and `games/verdant-spire-2d`) expand into multi-scene experiences (adding a **Title Screen** scene and a **second connected biome/chamber** scene) while keeping their primary-scene `solve.json` baselines intact (`236` ticks 3D / `191` ticks 2D).
+
+### 7.1 Wave 3 Prioritized Gap Matrix
+
+| Gap ID | Pillar | Capability / Feature | UE 5.5 / Godot 4.3–4.4 / Unity 6 Reference | Importance | Feasibility | Assigned Milestone |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`GAP-W2`** | World & Scenes | Multi-scene worlds: runtime scene transitions (`ctx.world.loadScene`), `persistent: true` entity/state carryover, transition fades & multi-scene WebGPU bundles | UE5 `OpenLevel` / Godot `change_scene_to_file` / Unity `SceneManager.LoadScene` | **High** | **High** | **Milestone 9 (`v3.1.0`)** |
+| **`GAP-W3`** | World & Scenes | Additive sub-scene / chunk streaming: `streamVolume` proximity volumes, `ctx.world.loadSubScene`/`unloadSubScene` with deterministic ID prefixing at tick boundaries | UE5 Level Streaming & World Partition / Godot Additive Subscenes / Unity `LoadSceneMode.Additive` | **High** | **High** | **Milestone 9 (`v3.1.0`)** |
+| **`GAP-2D1`** | 2D Animation | 2D sprite sheet animation & flipbooks: `*.spritesheet.json` (`SpriteSheetDocument`, `"kind": "spritesheet"`), `spriteAnimator` with grid/atlas clips, FPS, auto-locomotion/`flipX`, frame events & `ctx.spriteAnim.*` | Godot `AnimatedSprite2D` + `SpriteFrames` / Unity `Animator` 2D Sprite Clips / Paper2D Flipbooks | **High** | **High** | **Milestone 9 (`v3.1.0`)** |
+| **`GAP-I1`** | Input & Feel | Enhanced input, runtime key/button rebinding persisted to `settings.json` (`ui-input-rebind:*`), hold/chord/double-tap triggers, deterministic `coyoteTimeS`/`jumpBufferS` on `ControllerComponent` & non-digested `ctx.input.rumble` | UE5 Enhanced Input / Godot `InputMap` / Unity Input System | **High** | **High** | **Milestone 9 (`v3.1.0`)** |
+| **`GAP-RPG1`** | Gameplay & Combat | Declarative stats/attributes (`stats`), timed status effects (buffs/DoT/regen), `hitbox`/`hurtbox` volumes with i-frames, team/layer filtering & knockback auto-triggering `hitReaction` + `cameraShake` (`ctx.combat.*`) | UE5 Gameplay Ability System (core) / Unity Action/RPG kits / Godot Hurtbox patterns | **High** | **High** | **Milestone 10 (`v3.2.0`)** |
+| **`GAP-RPG2`** | Gameplay & Economy | Inventory, item database (`*.items.json`, `ItemDatabaseDocument`, `"kind": "items"`), `inventory` component, stacking, equip slots auto-binding into `boneSocket`s, ChaCha8 loot tables, dialogue `has-item`/`give-item`/`take-item`, `ctx.inventory.*` & `{stats.*}`/`{inventory.*}` UI bindings | UE5 DataTables & Inventory / Unity ScriptableObject Items / Godot Resource Inventories | **High** | **High** | **Milestone 10 (`v3.2.0`)** |
+| **`GAP-PH1`** | Physics | Physics force/buoyancy volumes (`forceVolume`: buoyancy, wind, gravity, jump pads), deterministic raycast suspension vehicles (`vehicle` in Rapier 3D/2D) & fracture-swap destructibles (`destructible`) | UE5 Physics Volumes, Chaos Vehicles & Destruction / Godot `Area3D` Gravity & `VehicleBody3D` / Unity Buoyancy & `WheelCollider` | **High** | **Medium** | **Milestone 10 (`v3.2.0`)** |
+| **`GAP-V2`** | Rendering & VFX | GPU compute particles (`gpuParticles`): 10k–65k emit/integrate particles with curl-noise turbulence, weather presets, flipbook frames, soft depth fade & depth collision (outside `StateDigest`, WebGPU compute/fallback parity) | UE5 Niagara GPU Sim / Godot `GPUParticles3D` / Unity VFX Graph | **High** | **Medium** | **Milestone 11 (`v3.3.0`)** |
+| **`GAP-R6`** | Terrain & Materials | Multi-layer PBR terrain texture splatting (4-layer albedo/normal/roughness on `TerrainComponent`) blended by height, slope & painted splat weights + triplanar steep-cliff projection + editor splat brushes | UE5 Landscape Layer Blend / Unity Terrain Layers / Godot Terrain3D | **High** | **Medium** | **Milestone 11 (`v3.3.0`)** |
+| **`GAP-R7`** | Rendering & Post-FX | Localized `postFxVolume` (priority box/sphere blending exposure, bloom, vignette, color temp & `.cube` 3D LUT) + screen-space silhouette `outline` pass for interactables & editor selection (outside `StateDigest`) | UE5 `PostProcessVolume` & Custom Depth Outlines / Unity URP Volume / Godot `Environment` | **Medium** | **High** | **Milestone 11 (`v3.3.0`)** |
+| **`GAP-E4`** | Editor & Tooling | Interactive visual node graph & timeline dock in `zulvox-editor`: pan/zoom `egui` canvas for `*.bt.json` (live running-node highlight), `*.dialogue.json` & `*.anim.json`, plus multi-track keyframe Timeline scrubber for `*.seq.json` committing atomic RFC 6902 revisions | UE5 BT/Anim/Sequencer Editors / Godot GraphEdit & AnimationPlayer / Unity GraphView & Timeline | **High** | **Medium** | **Milestone 12 (`v3.4.0`)** |
+| **`GAP-E5`** | Editor & Debugging | Viewport debug wireframes (`Show` toggles for colliders, joints, nav grid/obstacles/links/paths, splines, force/audio/fog/postfx volumes, light frustums, bone socket axes) + live Entity Watch / EventBus / QuickJS REPL console tab | UE5 `Show` Flags & Visual Logger / Godot Visible Collision & Debug / Unity Gizmos & Console | **High** | **High** | **Milestone 12 (`v3.4.0`)** |
+| **`GAP-N2`** | Multiplayer & Web | Multiplayer lobby UI actions (`ui-net-host`/`ui-net-join`/`ui-net-ready`), UDP LAN discovery, deterministic mid-match `WorldSnapshot` late-join & spectator slot, and WebSocket relay bridge for WebGPU exports | Unity Netcode Lobby & Relay / Godot `MultiplayerPeer` & WebRTC/WS / UE5 Session Browser | **Medium** | **Medium** | **Milestone 12 (`v3.4.0`)** |
+
+---
+
+### 7.2 Detailed Milestones 9–12 (`v3.1.0` → `v3.4.0`)
+
+#### Milestone 9 (`v3.1.0`) — Multi-Scene Streaming, 2D Sprite Sheet Animation & Enhanced Input / Game Feel
+
+- **Target Version:** `3.1.0`
+- **Priority:** Importance `High` · Feasibility `High`
+- **Gaps Addressed:** `GAP-W2`, `GAP-W3`, `GAP-2D1`, `GAP-I1`
+- **Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-workspace`, `zulvox-sim`, `zulvox-script`, `zulvox-ui`, `zulvox-render`, `zulvox-export`, `zulvox-editor`, `zulvox-mcp`
+- **Contract Additions:**
+  - **Schemas (+1 → 12):** `SpriteSheetDocument` (`*.spritesheet.json`, `"kind": "spritesheet"`).
+  - **Components (+2 → 39):** `streamVolume` (`StreamVolumeComponent`), `spriteAnimator` (`SpriteAnimatorComponent`).
+  - **Additive Fields:** `EntityDoc.persistent: bool`, `ControllerComponent.{coyoteTimeS, jumpBufferS}`, `InputMapConfig` trigger specs (hold/chord/double-tap), `SettingsDocument.inputBindings`, built-in UI action `ui-input-rebind:<action>`.
+  - **Static Rules (+4 → 96):** `#93 scene-ref-invalid`, `#94 stream-volume-invalid`, `#95 spritesheet-invalid`, `#96 input-binding-invalid`.
+  - **WASM API:** `api_version() == 3100` (multi-scene bundle map + `spritesheets` map + runtime scene transitions in `zulvox-sim-web.js`).
+- **Scope & Design:**
+  1. **Multi-Scene Transitions (`GAP-W2`):** Queue deterministic scene transitions executed cleanly at tick boundaries via `ctx.world.loadScene(scenePath, opts)` (with optional spawn entity ID and fade duration handled presentation-side). Entities tagged `persistent: true` plus dialogue flags/counters carry across scenes while non-persistent physics/render caches reset cleanly. `zulvox export --target web` bundles all scenes referenced by `scene.meta` or `zulvox.project.json`.
+  2. **Additive Sub-Scene / Chunk Streaming (`GAP-W3`):** `streamVolume` (`box`/`sphere`, `subScene`, `prefix`, `loadRadius`/`unloadRadius`) and `ctx.world.loadSubScene`/`unloadSubScene` merge or remove sub-scene entity graphs atomically at tick boundaries using deterministic ID prefixing (`<prefix>::<id>`) so cross-machine replays stay bit-exact.
+  3. **2D Sprite Sheet Animation & Flipbooks (`GAP-2D1`):** Pure-JSON `*.spritesheet.json` atlases define grid dimensions or pixel rects, named clips (`fps`, `loop`, frames), and frame event markers emitted deterministically onto the `EventBus`. `spriteAnimator` selects clips automatically from velocity (`autoLocomotion` + `flipX`) or script calls (`ctx.spriteAnim.{play, stop, setSpeed, currentClip}`).
+  4. **Enhanced Input, Rebinding, Game-Feel Timers & Haptics (`GAP-I1`):** Runtime keyboard/gamepad rebinding persists inside `settings.json` (`ui-input-rebind:*`), supports hold/chord/double-tap action triggers, adds deterministic `coyoteTimeS` and `jumpBufferS` timers directly on `ControllerComponent` (defaults `0.0` so existing benchmarks remain unchanged), and exposes non-digested `ctx.input.rumble(playerIdx, low, high, durationS)`.
+- **Multi-Scene Showcase Evolution:**
+  - **`games/aether-observatory-3d`:** Add `scenes/title.scene.json` (orbiting observatory hero shot + `Play` / `Controls` UI with live key rebinding) and a connected `scenes/astral_vault.scene.json` chamber streamed/entered through the unsealed Sanctum Gate (`persistent: true` quest flags + coyote/jump-buffer tuning). Primary `scenes/observatory.scene.json` `solve.json` stays exact at **236 ticks**.
+  - **`games/verdant-spire-2d`:** Add `scenes/title.scene.json` (parallax canopy title screen + `Play` / `Controls` UI) and a connected `scenes/upper_canopy.scene.json` sub-scene streamed via `streamVolume`, plus animated `*.spritesheet.json` flipbook clips (`idle`/`run`/`jump`) for the explorer and scarab beetle. Primary `scenes/spire.scene.json` `solve.json` stays exact at **191 ticks**.
+- **Exit Gates:**
+  - Scene transitions and additive sub-scene load/unload round-trip deterministically across `WorldSnapshot`/`restore` and replay with zero leaked entity IDs or Rapier handles.
+  - `spriteAnimator` frame events fire on exact deterministic ticks; `coyoteTimeS`/`jumpBufferS` pass targeted ledge-jump unit tests while preserving all golden digests.
+  - Both showcases pass full native + WebGPU multi-scene verification (`validate`, `strings check`, `build --require-tsc`, `ui-check`, `solve` 236t/191t, `export-verify`, `selftest-web.mjs`, 5 DX12 smokes, visual screenshot inspection).
+
+---
+
+#### Milestone 10 (`v3.2.0`) — Combat, Stats, Inventory/Loot & Physics Volumes / Vehicles / Destructibles
+
+- **Target Version:** `3.2.0`
+- **Priority:** Importance `High` · Feasibility `High`–`Medium`
+- **Gaps Addressed:** `GAP-RPG1`, `GAP-RPG2`, `GAP-PH1`
+- **Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-physics`, `zulvox-sim`, `zulvox-script`, `zulvox-ui`, `zulvox-render`, `zulvox-export`, `zulvox-editor`, `zulvox-mcp`
+- **Contract Additions:**
+  - **Schemas (+1 → 13):** `ItemDatabaseDocument` (`*.items.json`, `"kind": "items"`).
+  - **Components (+7 → 46):** `stats` (`StatsComponent`), `hitbox` (`HitboxComponent`), `hurtbox` (`HurtboxComponent`), `inventory` (`InventoryComponent`), `forceVolume` (`ForceVolumeComponent`), `vehicle` (`VehicleComponent`), `destructible` (`DestructibleComponent`).
+  - **Dialogue Extensions:** Guard conditions `has-item` and effects `give-item` / `take-item`.
+  - **Static Rules (+5 → 101):** `#97 stats-invalid`, `#98 combat-box-invalid`, `#99 items-inventory-invalid`, `#100 force-volume-invalid`, `#101 vehicle-destructible-invalid`.
+  - **WASM API:** `api_version() == 3200`.
+- **Scope & Design:**
+  1. **Stats, Status Effects & Hitbox/Hurtbox Combat (`GAP-RPG1`):** `stats` stores deterministic attributes (`hp`, `maxHp`, `stamina`, `mana`, custom named stats) plus timed status modifiers (additive/multiplicative buffs, DoT, regen ticking deterministically). `hitbox` and `hurtbox` reuse Rapier sensor groups with team/layer filtering, per-attack hit-ID deduping, invulnerability windows (`iFramesS`), and automatic knockback impulse triggering `hitReaction` (`0xA6`) + non-digested `cameraShake`. Exposed via `ctx.combat.*` and `{stats.<key>}` UI bindings.
+  2. **Inventory, Item Database & Loot Tables (`GAP-RPG2`):** `*.items.json` defines stackable/unique items, equip slot metadata (`hand_r`, `hand_l`, `back`, `head`), stat modifiers, and ChaCha8-seeded loot tables. `inventory` tracks slots, stacks, and equipped items (auto-binding equipped meshes/sprites onto matching `boneSocket`s). Adds dialogue `has-item`/`give-item`/`take-item`, `ctx.inventory.*`, and `{inventory.*}` UI bindings.
+  3. **Force/Buoyancy Volumes, Raycast Vehicles & Destructibles (`GAP-PH1`):** `forceVolume` applies deterministic buoyancy, directional wind, local gravity override, or jump-pad impulses inside Rapier 3D/2D `box`/`sphere` triggers. `vehicle` implements deterministic raycast spring-damper wheel suspension (throttle, steering, braking, wheel pose query for visual wheel meshes) in Rapier 3D/2D. `destructible` tracks structural health and atomically swaps intact entities for ChaCha8-scattered rigidbody shard prefabs on fracture thresholds.
+- **Multi-Scene Showcase Evolution:**
+  - **`games/aether-observatory-3d`:** In `scenes/astral_vault.scene.json`, add a courtyard wind/updraft `forceVolume`, destructible crystal urns dropping loot into `inventory` (equippable Aether Lantern/Relic bound to `hand_r` `boneSocket`), a drivable brass sky-skiff (`vehicle`), and a Sentinel sparring/hazard `hitbox`/`hurtbox` encounter with HUD health/inventory bindings.
+  - **`games/verdant-spire-2d`:** In `scenes/upper_canopy.scene.json`, add canopy updraft/jump-pad `forceVolume`s, destructible moss crates with ChaCha8 loot drops, a collectible Sunseed charm item equipping via `inventory` + dialogue `has-item` blessing check, and beetle `hitbox`/`hurtbox` combat with i-frames and hit-reaction recoil.
+- **Exit Gates:**
+  - Combat hits, i-frames, timed buffs/DoT, loot drops, vehicle suspension ticks, and destructible fracture swaps match bit-for-bit across `WorldSnapshot`/`restore` and multi-seed replay.
+  - `validate`, `critic`, `inventory`/`dialogue` cross-asset checks, golden digests, native DX12 smokes, and both showcases (native + WebGPU) pass cleanly.
+
+---
+
+#### Milestone 11 (`v3.3.0`) — GPU Compute Particles, PBR Terrain Splatting & Post-FX Volumes / Outlines
+
+- **Target Version:** `3.3.0`
+- **Priority:** Importance `High` (VFX/Terrain) / `Medium` (Post-FX/Outlines) · Feasibility `Medium`–`High`
+- **Gaps Addressed:** `GAP-V2`, `GAP-R6`, `GAP-R7`
+- **Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-terrain`, `zulvox-render`, `zulvox-editor`, `zulvox-export`, `zulvox-mcp`
+- **Contract Additions:**
+  - **Components (+2 → 48):** `gpuParticles` (`GpuParticlesComponent`), `postFxVolume` (`PostFxVolumeComponent`).
+  - **Additive Fields:** 4-layer splat textures/scales/blend rules & triplanar cliff settings on `TerrainComponent`; optional `outline` config (`color`, `widthPx`, `enabled`) on `MeshComponent`/`SpriteComponent`.
+  - **Static Rules (+3 → 104):** `#102 gpu-particles-invalid`, `#103 terrain-splat-invalid`, `#104 postfx-volume-invalid`.
+  - **WASM API:** `api_version() == 3300` (WebGPU compute/fallback particle path + `.cube` LUT/volume support).
+- **Scope & Design:**
+  1. **GPU Compute Particles & Soft/Flipbook VFX (`GAP-V2`):** New `gpu_particles.rs` compute emit/integrate/compact pipeline supporting **10k–65k** particles with 3D curl-noise turbulence, weather presets (`rain`, `snow`, `embers`, `spores`, `dust`), sprite flipbook sheet animation, soft depth fade against scene depth, and depth-buffer collision bounce. Strictly outside `StateDigest`; automatic WebGL2/CPU-limited fallback in Web exports when compute shaders are unavailable.
+  2. **Multi-Layer PBR Terrain Texture Splatting & Triplanar Cliffs (`GAP-R6`):** Extend `TerrainComponent` and terrain rendering with 4-layer albedo/normal/roughness arrays blended by height, slope angle, and editable splat-weight maps, plus triplanar UV projection on steep cliffs (`slope > threshold`) to eliminate vertical texture stretching. Add splat-layer brush painting directly in `zulvox-editor`'s existing Terrain painter.
+  3. **Localized `postFxVolume`, 3D LUT Color Grading & Outlines (`GAP-R7`):** Priority-ranked box/sphere `postFxVolume` blends exposure, bloom intensity, vignette, saturation/temperature, and pure-Rust `.cube` 3D LUT color grading smoothly from camera position (strictly outside `StateDigest`). Add a silhouette `outline` pass driven by entity ID/depth mask for interactable highlights and active `zulvox-editor` selection.
+- **Multi-Scene Showcase Evolution:**
+  - **`games/aether-observatory-3d`:** Add swirling 16k GPU sky-ember/star-dust `gpuParticles` drifting over the island, a painted 4-layer PBR cliff/marble/moss terrain outcrop in `astral_vault.scene.json`, a warm-to-cool `postFxVolume` with `.cube` LUT grading inside the Sanctum, and crisp selection/interactable silhouette outlines on the Aether Prism & Beacon.
+  - **`games/verdant-spire-2d`:** Add drifting canopy spore/rain `gpuParticles` (soft-faded atmospheric layer), a cavern-to-canopy `postFxVolume` color-grade transition, and silhouette outlines highlighting the Sunseed Key and Canopy Shrine when approached.
+- **Exit Gates:**
+  - `gpuParticles`, terrain splatting, `postFxVolume`, `.cube` LUTs, and silhouette outlines produce zero `wgpu` validation errors on DX12 and **zero `StateDigest` impact** (verified by toggling all three on/off on identical replays).
+  - Measurable frame budget headroom on 16k–65k particles (`zulvox profile`); `terrain` splat brushes commit atomic reversible revisions in `zulvox-editor`; visual screenshots reviewed directly.
+
+---
+
+#### Milestone 12 (`v3.4.0`) — Studio Visual Node Graph / Timeline Dock, Debug Wireframes & Lobby / Relay Polish
+
+- **Target Version:** `3.4.0`
+- **Priority:** Importance `High` (Editor/Debug) / `Medium` (Multiplayer/Relay) · Feasibility `Medium`–`High`
+- **Gaps Addressed:** `GAP-E4`, `GAP-E5`, `GAP-N2`
+- **Primary Crates:** `zulvox-editor`, `zulvox-render`, `zulvox-net`, `zulvox-query`, `zulvox-sim`, `zulvox-contract`, `zulvox-critic`, `zulvox-runtime`, `zulvox-export`, `zulvox-mcp`
+- **Contract Additions:**
+  - **UI Actions:** `ui-net-host`, `ui-net-join:<addr>`, `ui-net-ready`, `ui-net-leave`.
+  - **Query/Service API:** Live watch/REPL eval route (`POST /debug/eval`, loopback-only) and net lobby state routes (`GET /net/lobby`, `POST /net/lobby/action`).
+  - **Static Rules (+1 → 105):** `#105 net-lobby-config-invalid`.
+  - **WASM API:** `api_version() == 3400` (WebSocket relay transport client in `zulvox-web.js`).
+- **Scope & Design:**
+  1. **Visual Node Graph & Timeline Dock (`GAP-E4`):** Add a pan/zoom `egui` node-graph canvas in `zulvox-editor` supporting bidirectional editing of `*.bt.json` (with live running-node glow during Play mode), `*.dialogue.json` (reachability error badges from rule `#90`), and `*.anim.json` (states, transitions, blend parameters), plus a multi-track keyframe Timeline scrubber for `*.seq.json`. Every drag/edit commits atomic RFC 6902 workspace revisions compatible with `Ctrl+Z`/`Ctrl+Y` Undo/Redo and live MCP co-editing.
+  2. **Viewport Debug Wireframes & Live Watch/Event Console (`GAP-E5`):** Add a viewport `Show` dropdown toggling wireframe/translucent overlays for colliders, joints, nav grid/obstacles/links/active paths, splines, `forceVolume`/`audioZone`/`fogVolume`/`postFxVolume` bounds, light frustums, and `boneSocket` RGB axes. Add a bottom deck `Watch & Console` tab showing live entity properties, streaming `EventBus` log, and a sandboxed QuickJS REPL evaluator.
+  3. **Multiplayer Lobby, Late-Join Sync, Spectator Mode & WebSocket Relay (`GAP-N2`):** Extend `zulvox-net` with UDP LAN session broadcast/discovery, in-game `ui-net-*` lobby actions, deterministic mid-match `WorldSnapshot` late-join synchronization, read-only spectator slots (`playerIndex: null`), and a lightweight pure-Rust loopback/hosted WebSocket relay bridge (`zulvox net relay`) enabling WebGPU browser clients to join native/web rollback sessions.
+- **Multi-Scene Showcase Evolution:**
+  - **`games/aether-observatory-3d`:** Add an optional 2P co-op / spectator Lobby panel on `scenes/title.scene.json` backed by `ui-net-*` actions, and showcase `sentinel_patrol.bt.json` + `sentinel_briefing.dialogue.json` + `skylift_patrol.seq.json` live in the new `zulvox-editor` node graph, timeline dock, and debug wireframes.
+  - **`games/verdant-spire-2d`:** Add optional 2P co-op / spectator launch entry on `scenes/title.scene.json` and showcase `beetle_patrol.bt.json`, `shrine_whisper.dialogue.json`, `light2d` bounds, `navObstacle`/`navLink` overlays, and `forceVolume` debug gizmos in `zulvox-editor`.
+- **Exit Gates:**
+  - Node-graph and timeline edits round-trip cleanly through `.zulvox/service.json` revisions, undo/redo, and `zulvox validate` (0 errors, 0 warnings).
+  - Debug wireframe overlays incur zero cost when hidden and zero `StateDigest` impact when toggled on.
+  - Late-join snapshot sync & spectator loopback tests match bit-exact final `StateDigest`s across host, late-joiner, and WebSocket relay peers; all 48 components, 105 static rules, and 13 frozen schemas pass `contract-freeze --check`, `docgen` idempotency, DX12 smokes, clippy, and full workspace tests.
+
+---
+
+### 7.3 Wave 3 `StateDigest` & Contract Governance
+
+| System / Feature | Milestone | Digest Treatment | Tag / Note |
+| :--- | :--- | :--- | :--- |
+| Multi-scene transition fades & loading UI | M9 (`v3.1.0`) | Outside `StateDigest` | Presentation-only; entity graph swap occurs cleanly at tick boundary |
+| Additive sub-scene / chunk entity graphs | M9 (`v3.1.0`) | Digested via entity maps | Deterministic `<prefix>::<id>` keys keep `BTreeMap` iteration identical |
+| `spriteAnimator` clip/frame/event state | M9 (`v3.1.0`) | **Digested when present** | Tag `0xA7` (omitted if no entity carries `spriteAnimator`) |
+| `ControllerComponent` coyote & jump buffer | M9 (`v3.1.0`) | **Digested when active** | Tag `0xA8` (omitted when both timers are `0.0`) |
+| Controller rumble haptics (`ctx.input.rumble`) | M9 (`v3.1.0`) | Outside `StateDigest` | Hardware feedback only |
+| `stats` / timed effects / `hitbox` / `hurtbox` | M10 (`v3.2.0`) | **Digested when present** | Tag `0xA9` (omitted when no combat/stats components exist) |
+| `inventory` stacks, equip slots & loot RNG | M10 (`v3.2.0`) | **Digested when present** | Tag `0xAA` (ChaCha8-seeded; omitted when absent) |
+| `forceVolume` / `vehicle` / `destructible` | M10 (`v3.2.0`) | **Digested when present** | Tag `0xAB` (wheel suspension/fracture state; omitted when absent) |
+| `gpuParticles` compute simulation | M11 (`v3.3.0`) | Outside `StateDigest` | GPU visual VFX only (10k–65k particles) |
+| PBR terrain splatting & triplanar cliffs | M11 (`v3.3.0`) | Outside `StateDigest` | Visual material blending over existing heightfield collider |
+| `postFxVolume`, `.cube` 3D LUT & outlines | M11 (`v3.3.0`) | Outside `StateDigest` | Camera-space post-processing & selection silhouettes |
+| Visual node graphs, timeline dock & gizmos | M12 (`v3.4.0`) | Outside `StateDigest` | Editor authoring/inspection tooling only |
+| Lobby UI, LAN discovery & WS relay transport | M12 (`v3.4.0`) | Outside `StateDigest` | Transport layer; synced simulation verified via `StateDigest` |
