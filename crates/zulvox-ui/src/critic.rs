@@ -232,6 +232,21 @@ fn is_overlap_leaf_kind(kind: UiNodeKind) -> bool {
             | UiNodeKind::Badge
             | UiNodeKind::ProgressBar
             | UiNodeKind::Image
+            | UiNodeKind::Slider
+            | UiNodeKind::Toggle
+            | UiNodeKind::Dropdown
+            | UiNodeKind::TextInput
+    )
+}
+
+fn is_interactive_widget_kind(kind: UiNodeKind) -> bool {
+    matches!(
+        kind,
+        UiNodeKind::Button
+            | UiNodeKind::Slider
+            | UiNodeKind::Toggle
+            | UiNodeKind::Dropdown
+            | UiNodeKind::TextInput
     )
 }
 
@@ -255,17 +270,114 @@ pub fn audit_ui_layout(
         &mut metas,
     );
 
-    // Viewport-independent rules: duplicate IDs, missing text keys, and WCAG contrast.
+    // Viewport-independent rules: duplicate IDs, missing text keys, WCAG contrast, widget validity, focus neighbors.
+    let mut all_ids = BTreeSet::new();
+    for meta in &metas {
+        all_ids.insert(meta.node.id.as_str());
+    }
     let mut seen_ids = BTreeSet::new();
     for meta in &metas {
-        if !seen_ids.insert(meta.node.id.as_str()) {
+        let n = meta.node;
+        if !seen_ids.insert(n.id.as_str()) {
             push_finding(
                 &mut findings,
                 "ui-duplicate-id",
-                Some(&meta.node.id),
+                Some(&n.id),
                 "all",
-                format!("duplicate UI node id '{}'", meta.node.id),
+                format!("duplicate UI node id '{}'", n.id),
             );
+        }
+        // Rule #76: ui-widget-invalid
+        match n.kind {
+            UiNodeKind::Slider => {
+                let mn = n.min.unwrap_or(0.0);
+                let mx = n.max.unwrap_or(1.0);
+                if !mn.is_finite() || !mx.is_finite() || mn >= mx {
+                    push_finding(
+                        &mut findings,
+                        "ui-widget-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!("slider '{}' requires finite min < max (got {mn}..{mx})", n.id),
+                    );
+                }
+                if let Some(step) = n.step
+                    && (!step.is_finite() || step <= 0.0)
+                {
+                    push_finding(
+                        &mut findings,
+                        "ui-widget-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!("slider '{}' step {step} must be finite and > 0", n.id),
+                    );
+                }
+            }
+            UiNodeKind::Dropdown => {
+                if n.options.is_empty() {
+                    push_finding(
+                        &mut findings,
+                        "ui-widget-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!("dropdown '{}' requires non-empty options", n.id),
+                    );
+                } else if let Some(idx) = n.selected_index
+                    && idx >= n.options.len()
+                {
+                    push_finding(
+                        &mut findings,
+                        "ui-widget-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!(
+                            "dropdown '{}' selectedIndex {idx} out of bounds (len={})",
+                            n.id,
+                            n.options.len()
+                        ),
+                    );
+                }
+            }
+            UiNodeKind::ScrollView => {
+                if let Some(sy) = n.scroll_y
+                    && (!sy.is_finite() || sy < 0.0)
+                {
+                    push_finding(
+                        &mut findings,
+                        "ui-widget-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!("scroll-view '{}' scrollY {sy} must be finite and >= 0", n.id),
+                    );
+                }
+            }
+            _ => {}
+        }
+        // Rule #77: ui-focus-neighbor-invalid
+        if let Some(ref nb) = n.focus_neighbors {
+            for (dir, target_opt) in [
+                ("up", nb.up.as_deref()),
+                ("down", nb.down.as_deref()),
+                ("left", nb.left.as_deref()),
+                ("right", nb.right.as_deref()),
+                ("next", nb.next.as_deref()),
+                ("prev", nb.prev.as_deref()),
+            ] {
+                if let Some(tid) = target_opt
+                    && !all_ids.contains(tid)
+                {
+                    push_finding(
+                        &mut findings,
+                        "ui-focus-neighbor-invalid",
+                        Some(&n.id),
+                        "all",
+                        format!(
+                            "node '{}' focusNeighbors.{dir} references missing id '{tid}'",
+                            n.id
+                        ),
+                    );
+                }
+            }
         }
         if let Some(ref key) = meta.node.text_key
             && !strings.contains_key(key)
@@ -332,10 +444,11 @@ pub fn audit_ui_layout(
                         ),
                     );
                 }
-                if cnode.x < -1.0
-                    || cnode.y < -1.0
-                    || cnode.x + cnode.width > vw + 1.0
-                    || cnode.y + cnode.height > vh + 1.0
+                if cnode.clip_rect.is_none()
+                    && (cnode.x < -1.0
+                        || cnode.y < -1.0
+                        || cnode.x + cnode.width > vw + 1.0
+                        || cnode.y + cnode.height > vh + 1.0)
                 {
                     push_finding(
                         &mut findings,
@@ -350,7 +463,7 @@ pub fn audit_ui_layout(
                 }
             }
 
-            if (cnode.kind == UiNodeKind::Button || cnode.action.is_some())
+            if (is_interactive_widget_kind(cnode.kind) || cnode.action.is_some())
                 && (cnode.width < 32.0 || cnode.height < 24.0)
             {
                 push_finding(
@@ -367,6 +480,7 @@ pub fn audit_ui_layout(
 
             if let Some(ref text) = cnode.text
                 && !text.is_empty()
+                && !matches!(cnode.kind, UiNodeKind::Toggle | UiNodeKind::Dropdown | UiNodeKind::TextInput)
             {
                 let pad = style.padding.unwrap_or([0.0; 4]);
                 let pad_x = (if pad[1].is_finite() {
@@ -422,7 +536,23 @@ pub fn audit_ui_layout(
                 }
                 let overlap_w = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
                 let overlap_h = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
-                if overlap_w > 2.0 && overlap_h > 2.0 {
+                let clip_allows = match (a.clip_rect, b.clip_rect) {
+                    (Some(ca), Some(cb)) => {
+                        let ox0 = a.x.max(b.x).max(ca[0]).max(cb[0]);
+                        let oy0 = a.y.max(b.y).max(ca[1]).max(cb[1]);
+                        let ox1 = (a.x + a.width)
+                            .min(b.x + b.width)
+                            .min(ca[0] + ca[2])
+                            .min(cb[0] + cb[2]);
+                        let oy1 = (a.y + a.height)
+                            .min(b.y + b.height)
+                            .min(ca[1] + ca[3])
+                            .min(cb[1] + cb[3]);
+                        ox1 - ox0 > 2.0 && oy1 - oy0 > 2.0
+                    }
+                    _ => true,
+                };
+                if overlap_w > 2.0 && overlap_h > 2.0 && clip_allows {
                     push_finding(
                         &mut findings,
                         "ui-overlap",
@@ -468,12 +598,6 @@ mod tests {
             root: UiNode {
                 id: "root".to_string(),
                 kind: UiNodeKind::Container,
-                visible: true,
-                text: None,
-                text_key: None,
-                action: None,
-                value: None,
-                max: None,
                 style: UiStyle {
                     display: Some("flex".to_string()),
                     ..UiStyle::default()
@@ -481,20 +605,16 @@ mod tests {
                 children: vec![UiNode {
                     id: "lbl".to_string(),
                     kind: UiNodeKind::Text,
-                    visible: true,
                     text: Some(txt.to_string()),
-                    text_key: None,
-                    action: None,
-                    value: None,
-                    max: None,
                     style: UiStyle {
                         width: Some(36.0),
                         height: Some(24.0),
                         font_size: Some(16.0),
                         ..UiStyle::default()
                     },
-                    children: Vec::new(),
+                    ..UiNode::default()
                 }],
+                ..UiNode::default()
             },
         };
         let empty = BTreeMap::new();

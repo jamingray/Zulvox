@@ -676,11 +676,13 @@ impl Physics2D {
 
         let desired = Vec2::new(desired_delta[0], desired_delta[1]);
         let mut ground_normal = None;
+        let mut ground_entity = None;
         let movement =
             controller.move_shape(dt, &qp, shape_clone.as_ref(), &char_pos, desired, |c| {
                 if c.hit.normal1.y > 0.5 {
                     let n = c.hit.normal1;
                     ground_normal = Some([n.x, n.y, 0.0]);
+                    ground_entity = self.collider_to_entity.get(&handle_key(c.handle)).cloned();
                 }
             });
 
@@ -710,6 +712,7 @@ impl Physics2D {
             velocity: [v.x, v.y, 0.0],
             grounded: movement.grounded,
             ground_normal,
+            ground_entity: if movement.grounded { ground_entity } else { None },
         })
     }
 

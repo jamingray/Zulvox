@@ -663,3 +663,62 @@ fn v17_shader_environment_and_remove_component_revisions_revert_cleanly() {
             .contains_key("mesh")
     );
 }
+
+#[test]
+fn rename_asset_updates_scenes_prefabs_and_commits_revision() {
+    let mut proj = TempProject::create("rename_asset");
+    let old_rel = "assets/textures/panel_old.png";
+    let new_rel = "assets/textures/panel_new.png";
+    proj.ws
+        .write_binary_asset(old_rel, b"\x89PNG\r\n\x1a\n", "human", "seed texture")
+        .expect("write old asset");
+
+    // Reference in active scene and in a prefab.
+    let patch = json!([
+        { "op": "add", "path": "/assets/panel_tex", "value": { "kind": "texture", "path": old_rel } }
+    ]);
+    proj.ws
+        .apply_scene_patch("human", None, &patch, "declare panel texture", false)
+        .expect("patch scene asset");
+
+    let prefab_rel = "prefabs/panel.prefab.json";
+    let mut prefab_assets = BTreeMap::new();
+    prefab_assets.insert(
+        "panel_tex".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: old_rel.to_string(),
+        },
+    );
+    let prefab = PrefabDocument {
+        schema_version: SCHEMA_VERSION,
+        id: "panel".to_string(),
+        name: "Panel".to_string(),
+        description: None,
+        assets: prefab_assets,
+        entities: vec![EntityDoc::new("panel_root", "Panel")],
+    };
+    proj.ws
+        .write_prefab(prefab_rel, &prefab, "human", "write panel prefab")
+        .expect("write prefab");
+
+    let report = proj
+        .ws
+        .rename_asset("human", old_rel, new_rel)
+        .expect("rename asset");
+    assert_eq!(report.old_path, old_rel);
+    assert_eq!(report.new_path, new_rel);
+    assert!(!proj.dir.join(old_rel).exists());
+    assert!(proj.dir.join(new_rel).is_file());
+    assert_eq!(report.updated_scenes.len(), 1);
+    assert_eq!(report.updated_prefabs, vec![prefab_rel.to_string()]);
+
+    let scene = proj.ws.read_scene(None).expect("read renamed scene");
+    assert_eq!(scene.assets["panel_tex"].path, new_rel);
+    let prefab_after = proj.ws.read_prefab(prefab_rel).expect("read renamed prefab");
+    assert_eq!(prefab_after.assets["panel_tex"].path, new_rel);
+
+    let activity = proj.ws.activity(5, None).expect("activity");
+    assert_eq!(activity[0].action, "asset_rename");
+    assert_eq!(activity[0].revision_id, report.revision_id);
+}

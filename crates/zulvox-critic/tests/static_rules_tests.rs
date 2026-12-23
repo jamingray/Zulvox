@@ -306,6 +306,7 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
             turn_speed_deg: None,
             face_movement: None,
             movement_space: None,
+            carry_on_moving_platforms: true,
         })),
     );
     s.entities.push(

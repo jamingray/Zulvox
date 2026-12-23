@@ -83,6 +83,15 @@ export function onEvent(
   ctx: ScriptContext<SpireState, SpireProps>,
   event: SimEventData
 ): void {
+  if (ctx.props.role === "shrine" && event.name === "toggle-stone-lift") {
+    const playing = ctx.sequence.isPlaying("stone_lift_2d") ?? true;
+    if (playing) {
+      ctx.sequence.pause("stone_lift_2d");
+    } else {
+      ctx.sequence.play("stone_lift_2d");
+    }
+    return;
+  }
   if (ctx.props.role === "shrine" && event.name === "ui-click") {
     const clickAsset = ctx.props.uiClickAsset ?? "assets/sfx/ui_click.wav";
     ctx.events.emit("audio-play", {

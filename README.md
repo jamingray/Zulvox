@@ -1,6 +1,6 @@
-# Zulvox (`v2.3.0`)
+# Zulvox (`v2.4.0`)
 
-**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v2.3.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
+**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v2.4.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
 
 ---
 
@@ -8,14 +8,15 @@
 
 - **Deterministic Simulation + Unlocked Rendering:** Fixed-tick simulation is configurable per game (`1..=240` Hz, default `60` Hz) with Rapier 3D/2D `enhanced-determinism`, `WorldSnapshot`, and SHA-256 `StateDigest` verification. GPU rendering runs independently with interpolated transforms and unlocked frame pacing (`vsync`, `mailbox`, `immediate`, or optional FPS cap).
 - **Agent-Native MCP + Human Supervision:** Coding agents work through the native `zulvox-mcp` server (MCP `2025-03-26`) over `stdio` or Streamable HTTP. Humans work in the native `zulvox-editor` GUI. Both share the loopback Workspace Service (`.zulvox/service.json`) so every edit is atomic, validated, visible live, and revertible.
-- **Canonical Contract & Cross-Platform Export:** A single project validates against 75 static rules, 23 components, and 8 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
+- **Canonical Contract & Cross-Platform Export:** A single project validates against 78 static rules, 24 components, and 8 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
 
 ---
 
-## Features (`v2.3.0`)
+## Features (`v2.4.0`)
 
 ### 3D & 2D Rendering, Display Modes, HD Tier & NVIDIA RTX / Streamline
 - Unified `wgpu` renderer (DX12 on Windows, Metal on macOS, Vulkan on Linux) covering **3D PBR meshes** and **2D sprites/tilemaps**.
+- **Rich Runtime UI, Studio Editor, Moving Platforms & Sequencer (`v2.4.0`):** `Slider`, `Toggle`, `ScrollView`, `Dropdown`, and `TextInput` widgets with generalized keyboard/gamepad focus navigation (`focusNeighbors`), CSS `transition` interpolation, `ui-audio-bus:*` controls, `controller.carryOnMovingPlatforms`, deterministic `*.seq.json` keyframe tracks (`ctx.sequence`), plus Studio Editor multi-scene tabs, isolated Prefab Stage, Terrain/TileMap brush painters, `Ctrl+Z`/`Ctrl+Y` revision-backed Undo/Redo, `48×48` asset thumbnails, and safe `rename_asset` refactoring.
 - **GPU-Driven Culling, Projected Decals & Reflection Probes (`v2.3.0`):** Compute frustum + Hi-Z occlusion culling into `draw_indexed_indirect` buffers with hardware instancing for static `(mesh, material)` batches and `VirtualMesh` clusters; depth-reconstructed `decal` projection boxes across forward and deferred-hybrid paths; localized `reflectionProbe` (`box`/`sphere`, parallax box projection) `texture_cube_array` blending over global IBL.
 - **Animation State Machines, Blend Trees & 2-Bone IK (`v2.3.0`):** Deterministic `*.anim.json` state machines (`1d`/`2d` blend trees, guarded transitions, `exitTime`, `crossfadeS`, timeline `events` emitted to `EventBus`), analytical 2-bone IK chains (with 1-bone `tipOffset` fallback), and `@zulvox/api` `ctx.anim` controls.
 - **2D Dynamic Lighting, Normal Maps & Parallax (`v2.2.0`):** `light2d` (`point`, `spot`, `directional`) sources with virtual Z height for linear tangent-space normal maps (`sprite.normalMap`, `tilemap.normalTileset`), merged analytical 2D AABB shadow casting (`tilemap.occluders`, `sprite.occluder`), and `parallax2d` camera-relative scrolling/tiling/autoscroll layers.
@@ -52,7 +53,7 @@
 - **Signing Helpers:** `zulvox export-sign` probes host signing toolchains, generates dry-run signing/notarization plans by default (opt in with `--execute`), and verifies release checksums.
 
 ### Automated QA, Critics & Profiling
-- 75-rule static contract validator and UI layout auditor.
+- 78-rule static contract validator and UI layout auditor.
 - Headless deterministic playtesting (`zulvox playtest`), character-feel probes (`zulvox feel`), and `StateDigest` self-tests.
 - Offscreen GPU rendering with `R32Uint` entity ID + linearized `R32Float` depth inspection buffers for automated visual QA.
 - Deterministic tick profiler with spike diagnostics, baseline diffing, and Chrome Trace export.

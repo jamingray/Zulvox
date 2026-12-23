@@ -482,6 +482,10 @@ pub fn create_wgpu_instance() -> wgpu::Instance {
         // Prefer DX12 on Windows to avoid third-party Vulkan overlay loader errors and
         // mailbox swapchain flicker; explicit WGPU_BACKEND env var still overrides this.
         desc.backends = wgpu::Backends::DX12;
+        // Use DirectComposition visual swapchains (`CreateSwapChainForComposition`) by default so
+        // `Fullscreen::Exclusive` transitions do not fail with `DXGI_ERROR_INVALID_CALL (0x887A0001)`
+        // in `CreateSwapChainForHwnd`; `WGPU_DX12_PRESENTATION_SYSTEM=Hwnd` still overrides via `.with_env()`.
+        desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         // Enable DXC automatically when dxcompiler.dll + dxil.dll are available so DX12 unlocks
         // Shader Model 6.5+ and hardware DXR 1.1 inline ray queries (EXPERIMENTAL_RAY_QUERY).
         if std::env::var_os("WGPU_DX12_COMPILER").is_none()
@@ -1455,6 +1459,19 @@ impl WgpuRenderer {
 
     pub fn set_external_frame_id(&mut self, frame_id: Option<u64>) {
         self.external_frame_id = frame_id;
+    }
+
+    pub fn set_ui_focus_state(
+        &mut self,
+        focused_id: Option<String>,
+        open_dropdown_id: Option<String>,
+        active_text_input_id: Option<String>,
+        render_dt_s: f32,
+    ) {
+        self.ui_pass.focused_id = focused_id;
+        self.ui_pass.open_dropdown_id = open_dropdown_id;
+        self.ui_pass.active_text_input_id = active_text_input_id;
+        self.ui_pass.render_dt_s = render_dt_s;
     }
 
     pub fn set_frame_gen_mvec_enabled(&mut self, enabled: bool) {

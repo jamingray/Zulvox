@@ -44,6 +44,7 @@ pub enum AssetKind {
     Tileset,
     #[serde(rename = "animgraph", alias = "anim_graph")]
     AnimGraph,
+    Sequence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

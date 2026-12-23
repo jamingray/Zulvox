@@ -1,21 +1,23 @@
 {
-  "schemaVersion": 1,
-  "locale": "es",
-  "entries": {
-    "goal.orrery": "Alinea el Faro del Planetario",
-    "hud.title": "Observatorio Eter 3D",
-    "hud.objective": "Obten el Prisma de Eter para abrir la Puerta",
-    "hud.progress": "Objetivos: {goalsReached}/{goalsTotal}",
-    "hud.displayTitle": "Pantalla y Resolucion",
-    "hud.windowMode": "Modo: {graphics.windowMode}",
-    "hud.renderRes": "Render: {graphics.renderResolution}",
-    "hud.modeWindowed": "Ventana",
-    "hud.modeBorderless": "Sin Bordes",
-    "hud.res720": "720p",
-    "hud.res1080": "1080p",
-    "hud.resAuto": "Auto",
-    "hud.controls": "WASD Mover | Espacio Saltar | Raton Mirar",
-    "hud.pause": "Pausa",
-    "hud.reset": "Reiniciar"
-  }
+    "schemaVersion":  1,
+    "locale":  "es",
+    "entries":  {
+                    "goal.orrery":  "Alinea el Faro del Planetario",
+                    "hud.title":  "Observatorio Eter 3D",
+                    "hud.objective":  "Obten el Prisma de Eter para abrir la Puerta",
+                    "hud.progress":  "Objetivos: {goalsReached}/{goalsTotal}",
+                    "hud.renderRes":  "Render: {graphics.renderResolution}",
+                    "hud.modeWindowed":  "Ventana",
+                    "hud.modeBorderless":  "Sin Bordes",
+                    "hud.res720":  "720p",
+                    "hud.res1080":  "1080p",
+                    "hud.resAuto":  "Auto",
+                    "hud.pause":  "Pausa",
+                    "hud.reset":  "Reiniciar",
+                    "hud.displayTitle":  "Pantalla, Audio y Elevador",
+                    "hud.windowMode":  "Ventana: {graphics.windowMode} | {graphics.renderResolution}",
+                    "hud.controls":  "WASD Mover | Espacio Saltar | Tab Foco UI",
+                    "hud.masterAudio":  "Audio Maestro",
+                    "hud.skylift":  "Patrulla Elevador"
+                }
 }

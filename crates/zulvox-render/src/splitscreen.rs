@@ -208,7 +208,9 @@ pub fn build_player_badges_doc(
                         ..UiStyle::default()
                     },
                     children: Vec::new(),
+                    ..UiNode::default()
                 }],
+                ..UiNode::default()
             }
         })
         .collect();
@@ -232,6 +234,7 @@ pub fn build_player_badges_doc(
                 ..UiStyle::default()
             },
             children,
+                    ..UiNode::default()
         },
     }
 }

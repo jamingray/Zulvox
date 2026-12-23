@@ -63,6 +63,8 @@ pub struct CharacterStepResult {
     pub velocity: [f32; 3],
     pub grounded: bool,
     pub ground_normal: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_entity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

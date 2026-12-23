@@ -97,6 +97,7 @@ fn mp_arena_scene(players: u8) -> SceneDocument {
                     turn_speed_deg: None,
                     face_movement: None,
                     movement_space: None,
+                    carry_on_moving_platforms: true,
                 })),
         );
     }

@@ -62,6 +62,10 @@ declare module "@zulvox/ui" {
     color?: string;
     fontSize?: number | string;
     opacity?: number;
+    overflowY?: "visible" | "scroll" | "auto";
+    transition?: string;
+    offsetX?: number;
+    offsetY?: number;
   }
 
   export type BuiltinUiAction =
@@ -77,7 +81,9 @@ declare module "@zulvox/ui" {
     | `ui-graphics-ui-scale:${"auto" | "0.75" | "1.0" | "1.25" | "1.5" | "1.75" | "2.0" | "2.5" | "3.0"}`
     | `ui-graphics-window-mode:${"windowed" | "windowed_fullscreen" | "fullscreen"}`
     | `ui-graphics-resolution:${string}`
-    | `ui-graphics-render-res:${string}`;
+    | `ui-graphics-render-res:${string}`
+    | `ui-audio-bus:${"master" | "music" | "sfx" | "ambient" | "ui"}`
+    | `ui-audio-bus:${"master" | "music" | "sfx" | "ambient" | "ui"}:${number}`;
 
   /** Built-in engine UI action or custom action name delivered to script `onEvent(ctx, event)`. */
   export type UiAction = BuiltinUiAction | (string & {});
@@ -90,7 +96,22 @@ declare module "@zulvox/ui" {
     textKey?: string;
     action?: UiAction;
     value?: number;
+    min?: number;
     max?: number;
+    step?: number;
+    checked?: boolean;
+    options?: string[];
+    selectedIndex?: number;
+    placeholder?: string;
+    maxLength?: number;
+    scrollY?: number;
+    focusable?: boolean;
+    focusUp?: string;
+    focusDown?: string;
+    focusLeft?: string;
+    focusRight?: string;
+    focusNext?: string;
+    focusPrev?: string;
     visible?: boolean;
     children?: unknown;
   }
@@ -103,6 +124,11 @@ declare module "@zulvox/ui" {
   export function ProgressBar(props: UiProps): unknown;
   export function Image(props: UiProps): unknown;
   export function Spacer(props: UiProps): unknown;
+  export function Slider(props: UiProps): unknown;
+  export function Toggle(props: UiProps): unknown;
+  export function ScrollView(props: UiProps): unknown;
+  export function Dropdown(props: UiProps): unknown;
+  export function TextInput(props: UiProps): unknown;
 }
 "#;
 
@@ -167,14 +193,9 @@ pub fn compile_tsx_ui(
             UiNode {
                 id,
                 kind: UiNodeKind::Container,
-                visible: true,
-                text: None,
-                text_key: None,
-                action: None,
-                value: None,
-                max: None,
                 style,
                 children,
+                ..UiNode::default()
             }
         }
     };
@@ -418,6 +439,11 @@ fn map_tag_kind(tag: &str) -> Result<UiNodeKind, TsxUiError> {
         "ProgressBar" | "progress" => Ok(UiNodeKind::ProgressBar),
         "Image" | "img" => Ok(UiNodeKind::Image),
         "Spacer" => Ok(UiNodeKind::Spacer),
+        "Slider" => Ok(UiNodeKind::Slider),
+        "Toggle" => Ok(UiNodeKind::Toggle),
+        "ScrollView" => Ok(UiNodeKind::ScrollView),
+        "Dropdown" => Ok(UiNodeKind::Dropdown),
+        "TextInput" => Ok(UiNodeKind::TextInput),
         _ => Err(TsxUiError::UnknownTag {
             tag: tag.to_string(),
         }),
@@ -769,6 +795,26 @@ fn apply_inline_style_prop(
                 style.opacity = Some(n);
             }
         }
+        "overflowY" => {
+            if let Some(s) = str_val() {
+                style.overflow_y = Some(s.to_ascii_lowercase());
+            }
+        }
+        "transition" => {
+            if let Some(s) = str_val() {
+                crate::css::parse_css_transitions(&s, &mut style.transitions);
+            }
+        }
+        "transform" => {
+            if let Some(s) = str_val()
+                && let Some((ox, oy)) = crate::css::parse_css_translate(&s)
+            {
+                style.offset_x = Some(ox);
+                style.offset_y = Some(oy);
+            }
+        }
+        "offsetX" => style.offset_x = extract_style_px(expr, vars).or(style.offset_x),
+        "offsetY" => style.offset_y = extract_style_px(expr, vars).or(style.offset_y),
         _ => {}
     }
 }
@@ -841,14 +887,9 @@ fn flush_text_child(
         children.push(UiNode {
             id,
             kind: UiNodeKind::Text,
-            visible: true,
             text: Some(trimmed.to_string()),
-            text_key: None,
-            action: None,
-            value: None,
-            max: None,
             style,
-            children: Vec::new(),
+            ..UiNode::default()
         });
     }
     pending_text.clear();
@@ -953,7 +994,18 @@ fn convert_element(
     let mut text_key: Option<String> = None;
     let mut action: Option<String> = None;
     let mut value: Option<f32> = None;
+    let mut min: Option<f32> = None;
     let mut max: Option<f32> = None;
+    let mut step: Option<f32> = None;
+    let mut checked: Option<bool> = None;
+    let mut options: Vec<String> = Vec::new();
+    let mut selected_index: Option<usize> = None;
+    let mut placeholder: Option<String> = None;
+    let mut max_length: Option<usize> = None;
+    let mut scroll_y: Option<f32> = None;
+    let mut focusable: Option<bool> = None;
+    let mut focus_neighbors = zulvox_contract::UiFocusNeighbors::default();
+    let mut has_focus_neighbors = false;
     let mut visible = true;
 
     for attr_item in &elem.opening_element.attributes {
@@ -974,7 +1026,64 @@ fn convert_element(
             "action" => action = Some(attr_string(&tag, prop_name, prop_val)?),
             "text" => text_prop = Some(attr_string(&tag, prop_name, prop_val)?),
             "value" => value = Some(attr_number(&tag, prop_name, prop_val)?),
+            "min" => min = Some(attr_number(&tag, prop_name, prop_val)?),
             "max" => max = Some(attr_number(&tag, prop_name, prop_val)?),
+            "step" => step = Some(attr_number(&tag, prop_name, prop_val)?),
+            "checked" => checked = Some(attr_bool(&tag, prop_name, prop_val)?),
+            "options" => {
+                if let Some(JSXAttributeValue::ExpressionContainer(ec)) = prop_val
+                    && let Some(Expression::ArrayExpression(arr)) =
+                        ec.expression.as_expression().map(unwrap_expr)
+                {
+                    options.clear();
+                    for el in &arr.elements {
+                        if let Some(ex) = el.as_expression()
+                            && let Some(s) = extract_string_expr(ex)
+                        {
+                            options.push(s);
+                        }
+                    }
+                }
+            }
+            "selectedIndex" => {
+                let n = attr_number(&tag, prop_name, prop_val)?;
+                if n >= 0.0 {
+                    selected_index = Some(n.round() as usize);
+                }
+            }
+            "placeholder" => placeholder = Some(attr_string(&tag, prop_name, prop_val)?),
+            "maxLength" => {
+                let n = attr_number(&tag, prop_name, prop_val)?;
+                if n >= 0.0 {
+                    max_length = Some(n.round() as usize);
+                }
+            }
+            "scrollY" => scroll_y = Some(attr_number(&tag, prop_name, prop_val)?),
+            "focusable" => focusable = Some(attr_bool(&tag, prop_name, prop_val)?),
+            "focusUp" => {
+                focus_neighbors.up = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
+            "focusDown" => {
+                focus_neighbors.down = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
+            "focusLeft" => {
+                focus_neighbors.left = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
+            "focusRight" => {
+                focus_neighbors.right = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
+            "focusNext" => {
+                focus_neighbors.next = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
+            "focusPrev" => {
+                focus_neighbors.prev = Some(attr_string(&tag, prop_name, prop_val)?);
+                has_focus_neighbors = true;
+            }
             "visible" => visible = attr_bool(&tag, prop_name, prop_val)?,
             _ => {}
         }
@@ -1020,6 +1129,16 @@ fn convert_element(
         action,
         value,
         max,
+        min,
+        step,
+        checked,
+        options,
+        selected_index,
+        placeholder,
+        max_length,
+        scroll_y,
+        focusable,
+        focus_neighbors: has_focus_neighbors.then_some(focus_neighbors),
         style,
         children,
     })

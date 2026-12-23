@@ -12,7 +12,8 @@ use zulvox_contract::{
     LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, OceanConfig,
     Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
     ReflectionProbeShape, RigidBodyComponent, RigidBodyKind, RtGiConfig, ScriptComponent,
-    ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig, SsrConfig, TransformDoc,
+    SequencerComponent, ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig, SsrConfig,
+    TransformDoc,
     UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig,
     VolumetricCloudsConfig,
 };
@@ -38,6 +39,7 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "joint",
     "decal",
     "reflectionProbe",
+    "sequencer",
     "collider",
     "rigidbody",
     "controller",
@@ -189,6 +191,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             turn_speed_deg: None,
             face_movement: None,
             movement_space: None,
+            carry_on_moving_platforms: true,
         }),
         "light2d" => Component::Light2d(Light2dComponent {
             kind: Light2dKind::Point,
@@ -247,6 +250,13 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             rotation_deg: 0.0,
             resolution: 128,
             enabled: true,
+        }),
+        "sequencer" => Component::Sequencer(SequencerComponent {
+            sequence: String::new(),
+            playing: true,
+            looped: false,
+            speed: 1.0,
+            start_time_s: 0.0,
         }),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
@@ -612,6 +622,9 @@ impl EditorApp {
                                 }
                                 Component::ReflectionProbe(rp) => {
                                     live_changed |= draw_reflection_probe_editor(ui, &sel_id, rp);
+                                }
+                                Component::Sequencer(seq) => {
+                                    live_changed |= draw_sequencer_editor(ui, &sel_id, seq);
                                 }
                                 Component::Animator(a) => {
                                     live_changed |= draw_animator_editor(ui, &sel_id, a);
@@ -1581,10 +1594,12 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::Joint(_)
             | Component::Decal(_)
             | Component::ReflectionProbe(_)
+            | Component::Sequencer(_)
             | Component::Animator(_)
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mesh_editor(
     ui: &mut Ui,
     sel_id: &str,
@@ -2076,7 +2091,29 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
             changed = true;
         }
     });
+    changed |= ui
+        .checkbox(&mut c.carry_on_moving_platforms, "Carry on Moving Platforms")
+        .changed();
     changed |= draw_player_index_row(ui, ("ctrl_pidx", sel_id), &mut c.player_index);
+    changed
+}
+
+fn draw_sequencer_editor(ui: &mut Ui, sel_id: &str, s: &mut SequencerComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Sequence").color(TEXT_MUTED).size(FONT_XS));
+        let resp = ui.add(
+            TextEdit::singleline(&mut s.sequence)
+                .id(egui::Id::unique(("seq_asset", sel_id)))
+                .hint_text("asset key (e.g. skylift_seq)")
+                .desired_width(145.0),
+        );
+        changed |= resp.changed();
+    });
+    changed |= ui.checkbox(&mut s.playing, "Playing").changed();
+    changed |= ui.checkbox(&mut s.looped, "Looped").changed();
+    changed |= slider_f32_row(ui, "Speed", &mut s.speed, -4.0..=4.0);
+    changed |= slider_f32_row(ui, "Start s", &mut s.start_time_s, 0.0..=60.0);
     changed
 }
 
@@ -2395,7 +2432,13 @@ fn draw_joint_editor(ui: &mut Ui, sel_id: &str, j: &mut JointComponent) -> bool 
             changed = true;
         }
         changed |= opt_slider_f32_row(ui, "Motor Vel", &mut j.motor_target_velocity, 0.0, -20.0..=20.0);
-        changed |= opt_slider_f32_row(ui, "Motor Pos", &mut j.motor_target_position, 0.0, -3.14..=3.14);
+        changed |= opt_slider_f32_row(
+            ui,
+            "Motor Pos",
+            &mut j.motor_target_position,
+            0.0,
+            -std::f32::consts::PI..=std::f32::consts::PI,
+        );
         changed |= opt_slider_f32_row(ui, "Max Force", &mut j.motor_max_force, 50.0, 0.0..=500.0);
     }
     if j.kind == JointKind::Spring {

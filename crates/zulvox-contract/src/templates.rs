@@ -462,6 +462,7 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             turn_speed_deg: None,
             face_movement: None,
             movement_space: None,
+            carry_on_moving_platforms: true,
         }))
 }
 
@@ -662,6 +663,7 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             turn_speed_deg: None,
             face_movement: None,
             movement_space: None,
+            carry_on_moving_platforms: true,
         }))
 }
 

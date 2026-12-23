@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "stone_lift",
+  "durationS": 6.0,
+  "loop": true,
+  "tracks": [
+    {
+      "targetEntity": "stone_lift_2d",
+      "property": "position",
+      "keyframes": [
+        {
+          "timeS": 0.0,
+          "vec3": [-8.4, 2.6, 0.0],
+          "easing": "ease-in-out"
+        },
+        {
+          "timeS": 3.0,
+          "vec3": [-8.4, 4.4, 0.0],
+          "easing": "ease-in-out"
+        },
+        {
+          "timeS": 6.0,
+          "vec3": [-8.4, 2.6, 0.0],
+          "easing": "linear"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "timeS": 3.0,
+      "name": "lift-docked",
+      "targetEntity": "stone_lift_2d"
+    }
+  ]
+}

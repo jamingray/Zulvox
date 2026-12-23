@@ -1246,6 +1246,51 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "sequencePlay",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.sequence_play(&id))
+        })?,
+    )?;
+    host.set(
+        "sequencePause",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.sequence_pause(&id))
+        })?,
+    )?;
+    host.set(
+        "sequenceStop",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.sequence_stop(&id))
+        })?,
+    )?;
+    host.set(
+        "sequenceSeek",
+        Function::new(
+            ctx.clone(),
+            |id: String, time_s: f32| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.sequence_seek(&id, time_s))
+            },
+        )?,
+    )?;
+    host.set(
+        "sequenceTime",
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<f32>> {
+                with_host(|_, w| w.sequence_time(&id))
+            },
+        )?,
+    )?;
+    host.set(
+        "sequenceIsPlaying",
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<bool>> {
+                with_host(|_, w| w.sequence_is_playing(&id))
+            },
+        )?,
+    )?;
+    host.set(
         "saveListJson",
         Function::new(ctx.clone(), || -> rquickjs::Result<String> {
             with_host(|_, w| {
@@ -1462,6 +1507,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       },
       clearIkTarget(chain) { return host.animClearIkTarget(id, String(chain)); },
       setIkWeight(chain, weight) { return host.animSetIkWeight(id, String(chain), Number(weight)); },
+      sequencePlay() { return host.sequencePlay(id); },
+      sequencePause() { return host.sequencePause(id); },
+      sequenceStop() { return host.sequenceStop(id); },
+      sequenceSeek(timeS) { return host.sequenceSeek(id, Number(timeS)); },
+      sequenceTime() { const t = host.sequenceTime(id); return t === undefined ? null : t; },
+      sequenceIsPlaying() { const p = host.sequenceIsPlaying(id); return p === undefined ? null : p; },
       setColliderEnabled(enabled) { return host.setColliderEnabled(id, !!enabled); },
       setSensor(sensor) { return host.setSensor(id, !!sensor); },
       setCollisionGroups(layer, mask) { return host.setCollisionGroups(id, layer >>> 0, mask >>> 0); },
@@ -1720,6 +1771,15 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     },
   };
 
+  const sequence = {
+    play(entity) { return host.sequencePlay(unwrapId(entity)); },
+    pause(entity) { return host.sequencePause(unwrapId(entity)); },
+    stop(entity) { return host.sequenceStop(unwrapId(entity)); },
+    seek(entity, timeS) { return host.sequenceSeek(unwrapId(entity), Number(timeS)); },
+    time(entity) { const t = host.sequenceTime(unwrapId(entity)); return t === undefined ? null : t; },
+    isPlaying(entity) { const p = host.sequenceIsPlaying(unwrapId(entity)); return p === undefined ? null : p; },
+  };
+
   const rng = {
     next() { return host.random(); },
   };
@@ -1742,6 +1802,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       graphics,
       save,
       anim,
+      sequence,
       time,
       rng,
       get state() { return ensureState(id); },

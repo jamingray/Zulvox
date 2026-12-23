@@ -31,7 +31,7 @@ use zulvox_workspace::{
 };
 
 use crate::browser::{
-    AssetCatalogEntry, AssetCategory, BrowserDragPayload, viewport_uv_to_world_pos,
+    AssetCatalogEntry, AssetCategory, BrowserDragPayload, ThumbnailCache, viewport_uv_to_world_pos,
 };
 use crate::code_editor::CodeEditorState;
 use crate::dialogs::{FileDialogProvider, NativeFileDialogProvider};
@@ -41,7 +41,12 @@ use crate::gizmo::{
     project_gizmo,
 };
 use crate::menus::{EntityCreateKind, HelpModalKind, NewProjectModalState};
+use crate::painter::{
+    PainterState, ViewportToolMode, apply_terrain_brush_op, apply_tilemap_brush_cell,
+    draw_painter_toolbar,
+};
 use crate::settings::{EditorPreferences, ProjectSettingsModalState, SettingsModalKind};
+use crate::tabs::{EditorDocumentTab, EditorTabsState, TabBarAction, draw_document_tabs};
 pub use crate::theme::apply_studio_theme;
 use crate::theme::{
     ACCENT, ACCENT_DIM, AMBER, BG_BASE, BG_CARD, BG_CARD_ALT, BG_ELEVATED, BG_INPUT, BG_OVERLAY,
@@ -262,6 +267,13 @@ pub struct EditorApp {
     pub(crate) asset_folder_filter: String,
     pub(crate) asset_search: String,
     pub asset_catalog: Vec<AssetCatalogEntry>,
+    pub thumbnail_cache: ThumbnailCache,
+    pub renaming_asset: Option<String>,
+    pub asset_rename_buffer: String,
+    pub tabs: EditorTabsState,
+    pub painter: PainterState,
+    pub undo_stack: Vec<String>,
+    pub redo_stack: Vec<String>,
     pub(crate) active_drag: Option<BrowserDragPayload>,
     pub(crate) import_panel_open: bool,
     pub(crate) import_source_path: String,
@@ -529,6 +541,13 @@ impl EditorApp {
             asset_folder_filter: String::new(),
             asset_search: String::new(),
             asset_catalog: Vec::new(),
+            thumbnail_cache: ThumbnailCache::default(),
+            renaming_asset: None,
+            asset_rename_buffer: String::new(),
+            tabs: EditorTabsState::default(),
+            painter: PainterState::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             active_drag: None,
             import_panel_open: false,
             import_source_path: String::new(),
@@ -849,6 +868,13 @@ impl EditorApp {
         self.refresh_supervisor_caches();
         self.refresh_asset_browser();
         self.sync_inspector_draft();
+        if let Some(ws) = self.workspace.as_ref() {
+            self.tabs.sync_initial_scene(ws.active_scene_path());
+        }
+        self.thumbnail_cache.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.renaming_asset = None;
 
         if save_recent {
             self.prefs.push_recent(project_dir);
@@ -1103,6 +1129,7 @@ impl EditorApp {
         };
         match res {
             Ok(outcome) => {
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Committed {key} ({})", outcome.revision_id), false);
@@ -1128,6 +1155,7 @@ impl EditorApp {
         let res = ws.entity_remove_component("human", None, entity_id, key, Some(&summary));
         match res {
             Ok(outcome) => {
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Removed {key} ({})", outcome.revision_id), false);
@@ -1148,6 +1176,7 @@ impl EditorApp {
         let res = ws.set_scene_environment("human", None, env, Some("Updated scene environment"));
         match res {
             Ok(outcome) => {
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.env_dirty = false;
                 self.reload_scene_from_disk();
@@ -1631,6 +1660,7 @@ impl EditorApp {
                 if let Some(ws_ref) = self.workspace.as_ref() {
                     self.validation_report = compute_validation(&self.scene_doc, ws_ref, &self.world);
                 }
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.refresh_supervisor_caches();
                 self.force_sync_draft_from_world();
@@ -1667,6 +1697,7 @@ impl EditorApp {
         };
         match res {
             Ok(outcome) => {
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 if self.selected_entity.as_deref() == Some(id) {
                     self.selected_entity = None;
@@ -1696,10 +1727,29 @@ impl EditorApp {
         self.supervisor_tab = SupervisorTab::Diagnostics;
     }
 
-    pub(crate) fn revert_revision(&mut self, rev_id: &str) {
-        let Some(ws) = self.workspace.as_mut() else {
-            return;
-        };
+    pub fn record_undo_rev(&mut self, rev_id: String) {
+        if self.undo_stack.last().map(String::as_str) != Some(rev_id.as_str()) {
+            self.undo_stack.push(rev_id);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn perform_undo(&mut self) -> Option<String> {
+        let rev_id = self.undo_stack.pop()?;
+        let new_rev = self.revert_revision_returning_id(&rev_id)?;
+        self.redo_stack.push(new_rev.clone());
+        Some(new_rev)
+    }
+
+    pub fn perform_redo(&mut self) -> Option<String> {
+        let rev_id = self.redo_stack.pop()?;
+        let new_rev = self.revert_revision_returning_id(&rev_id)?;
+        self.undo_stack.push(new_rev.clone());
+        Some(new_rev)
+    }
+
+    fn revert_revision_returning_id(&mut self, rev_id: &str) -> Option<String> {
+        let ws = self.workspace.as_mut()?;
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
@@ -1713,8 +1763,183 @@ impl EditorApp {
                 self.selected_revision = Some(new_rev.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Reverted {rev_id} -> {new_rev}"), false);
+                Some(new_rev)
             }
-            Err(e) => self.set_status(format!("Revert failed: {e}"), true),
+            Err(e) => {
+                self.set_status(format!("Revert failed: {e}"), true);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn revert_revision(&mut self, rev_id: &str) {
+        let _ = self.revert_revision_returning_id(rev_id);
+    }
+
+    pub fn open_scene_in_tab(&mut self, rel_path: &str) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        match ws.set_active_scene(rel_path) {
+            Ok(_) => {
+                self.tabs.open_scene_tab(rel_path);
+                self.reload_scene_from_disk();
+                self.set_status(format!("Opened scene tab: {rel_path}"), false);
+            }
+            Err(e) => self.set_status(format!("Open scene failed: {e}"), true),
+        }
+    }
+
+    pub fn open_prefab_in_stage(&mut self, rel_path: &str) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        match ws.read_prefab(rel_path) {
+            Ok(prefab_doc) => {
+                let preview_scene =
+                    EditorTabsState::build_prefab_preview_scene(&prefab_doc, self.is_2d);
+                self.tabs.open_prefab_stage(rel_path, prefab_doc);
+                self.scene_doc = preview_scene;
+                self.world = build_world(ws, &self.scene_doc);
+                self.selected_entity = pick_default_selection(&self.scene_doc, None);
+                self.draft_entity_id = None;
+                self.sync_inspector_draft();
+                self.dirty_temporal_reset = true;
+                self.set_status(format!("Opened Prefab Stage: {rel_path}"), false);
+            }
+            Err(e) => self.set_status(format!("Open prefab failed: {e}"), true),
+        }
+    }
+
+    fn handle_tab_bar_action(&mut self, action: TabBarAction) {
+        match action {
+            TabBarAction::None => {}
+            TabBarAction::SwitchTo(idx) => {
+                if idx < self.tabs.tabs.len() {
+                    self.tabs.active_index = idx;
+                    match self.tabs.tabs[idx].clone() {
+                        EditorDocumentTab::Scene { rel_path, .. } => {
+                            if let Some(ws) = self.workspace.as_mut() {
+                                let _ = ws.set_active_scene(&rel_path);
+                            }
+                            self.reload_scene_from_disk();
+                        }
+                        EditorDocumentTab::PrefabStage { prefab_doc, .. } => {
+                            if let Some(ws) = self.workspace.as_ref() {
+                                self.scene_doc = EditorTabsState::build_prefab_preview_scene(
+                                    &prefab_doc,
+                                    self.is_2d,
+                                );
+                                self.world = build_world(ws, &self.scene_doc);
+                                self.selected_entity = pick_default_selection(&self.scene_doc, None);
+                                self.draft_entity_id = None;
+                                self.sync_inspector_draft();
+                                self.dirty_temporal_reset = true;
+                            }
+                        }
+                    }
+                }
+            }
+            TabBarAction::Close(idx) => {
+                if let Some(next_idx) = self.tabs.close_tab(idx) {
+                    self.handle_tab_bar_action(TabBarAction::SwitchTo(next_idx));
+                }
+            }
+            TabBarAction::SaveActivePrefab => {
+                if let Some(ws) = self.workspace.as_mut() {
+                    match self.tabs.save_active_prefab(ws, &self.scene_doc) {
+                        Ok((rel, rev)) => {
+                            self.record_undo_rev(rev.clone());
+                            self.refresh_supervisor_caches();
+                            self.refresh_asset_browser();
+                            self.set_status(format!("Saved prefab '{rel}' ({rev})"), false);
+                        }
+                        Err(e) => self.set_status(format!("Save prefab failed: {e}"), true),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_viewport_brush_at_uv(&mut self, uv: [f32; 2]) -> Result<Option<String>, String> {
+        let cam_override = self.active_camera_override();
+        let cam_basis = resolve_camera_basis(&self.world, 1.0, cam_override.as_ref());
+        let world_pos = viewport_uv_to_world_pos(&cam_basis, uv, self.is_2d, 0.0, false);
+
+        match self.painter.tool_mode {
+            ViewportToolMode::TerrainBrush => {
+                let target_id = self
+                    .selected_entity
+                    .clone()
+                    .filter(|id| {
+                        self.scene_doc
+                            .entity(id)
+                            .is_some_and(|e| e.components.contains_key("terrain"))
+                    })
+                    .or_else(|| {
+                        self.scene_doc
+                            .entities
+                            .iter()
+                            .find(|e| e.components.contains_key("terrain"))
+                            .map(|e| e.id.clone())
+                    })
+                    .ok_or_else(|| "No entity with a 'terrain' component in scene".to_string())?;
+                let ent = self.scene_doc.entity(&target_id).unwrap();
+                let Some(Component::Terrain(mut terrain)) = ent.components.get("terrain").cloned()
+                else {
+                    return Ok(None);
+                };
+                let local_xz = [
+                    world_pos[0] - ent.transform.position[0],
+                    world_pos[2] - ent.transform.position[2],
+                ];
+                if apply_terrain_brush_op(&mut terrain, local_xz, &self.painter) {
+                    let rev = self.commit_entity_component(
+                        &target_id,
+                        "terrain",
+                        Component::Terrain(terrain),
+                    )?;
+                    return Ok(Some(rev));
+                }
+                Ok(None)
+            }
+            ViewportToolMode::TilemapBrush => {
+                let target_id = self
+                    .selected_entity
+                    .clone()
+                    .filter(|id| {
+                        self.scene_doc
+                            .entity(id)
+                            .is_some_and(|e| e.components.contains_key("tilemap"))
+                    })
+                    .or_else(|| {
+                        self.scene_doc
+                            .entities
+                            .iter()
+                            .find(|e| e.components.contains_key("tilemap"))
+                            .map(|e| e.id.clone())
+                    })
+                    .ok_or_else(|| "No entity with a 'tilemap' component in scene".to_string())?;
+                let ent = self.scene_doc.entity(&target_id).unwrap();
+                let Some(Component::Tilemap(mut tilemap)) = ent.components.get("tilemap").cloned()
+                else {
+                    return Ok(None);
+                };
+                let local_xy = [
+                    world_pos[0] - ent.transform.position[0],
+                    world_pos[1] - ent.transform.position[1],
+                ];
+                if apply_tilemap_brush_cell(&mut tilemap, local_xy, &self.painter) {
+                    let rev = self.commit_entity_component(
+                        &target_id,
+                        "tilemap",
+                        Component::Tilemap(tilemap),
+                    )?;
+                    return Ok(Some(rev));
+                }
+                Ok(None)
+            }
+            ViewportToolMode::SelectGizmo => Ok(None),
         }
     }
 
@@ -1873,6 +2098,8 @@ impl EditorApp {
             s,
             i_key,
             z,
+            y,
+            shift,
             d,
             del,
             f_key,
@@ -1894,6 +2121,8 @@ impl EditorApp {
                 i.key_pressed(Key::S),
                 i.key_pressed(Key::I),
                 i.key_pressed(Key::Z),
+                i.key_pressed(Key::Y),
+                i.modifiers.shift,
                 i.key_pressed(Key::D),
                 i.key_pressed(Key::Delete),
                 i.key_pressed(Key::F),
@@ -1965,8 +2194,16 @@ impl EditorApp {
             return;
         }
 
+        if ctrl && (y || (z && shift)) {
+            if self.perform_redo().is_none() {
+                self.set_status("Nothing to redo", false);
+            }
+            return;
+        }
         if ctrl && z {
-            if let Some(rev) = self.selected_revision.clone() {
+            if self.perform_undo().is_none()
+                && let Some(rev) = self.selected_revision.clone()
+            {
                 self.revert_revision(&rev);
             }
             return;
@@ -2092,10 +2329,25 @@ impl EditorApp {
             self.panel_rects.inspector = Some(insp_resp.response.rect);
         }
 
-        // Center Live Viewport.
+        // Center Live Viewport with Document Tabs & Painter Toolbar.
         let vp_resp = egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_BASE).inner_margin(Margin::same(0)))
-            .show(ui, |ui| self.draw_viewport_panel(ui));
+            .show(ui, |ui| {
+                let tab_action = draw_document_tabs(ui, &self.tabs);
+                if tab_action != TabBarAction::None {
+                    self.handle_tab_bar_action(tab_action);
+                }
+                if self.mode == EditorMode::Edit {
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            draw_painter_toolbar(ui, &mut self.painter);
+                        });
+                }
+                self.draw_viewport_panel(ui);
+            });
         self.panel_rects.viewport = Some(vp_resp.response.rect);
 
         // Modals rendered above panels.
@@ -2140,6 +2392,26 @@ impl EditorApp {
             }
             if ui.button(RichText::new("Step").size(FONT_SM)).clicked() {
                 self.step_once();
+            }
+            if ui
+                .add_enabled(
+                    !self.undo_stack.is_empty(),
+                    egui::Button::new(RichText::new("Undo").size(FONT_SM)),
+                )
+                .on_hover_text("Undo last workspace revision (Ctrl+Z)")
+                .clicked()
+            {
+                let _ = self.perform_undo();
+            }
+            if ui
+                .add_enabled(
+                    !self.redo_stack.is_empty(),
+                    egui::Button::new(RichText::new("Redo").size(FONT_SM)),
+                )
+                .on_hover_text("Redo reverted revision (Ctrl+Y)")
+                .clicked()
+            {
+                let _ = self.perform_redo();
             }
             ui.separator();
 
@@ -2678,7 +2950,11 @@ impl EditorApp {
             {
                 let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                 let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                self.pending_pick = Some([nx, ny]);
+                if self.painter.tool_mode == ViewportToolMode::SelectGizmo {
+                    self.pending_pick = Some([nx, ny]);
+                } else if let Err(e) = self.apply_viewport_brush_at_uv([nx, ny]) {
+                    self.set_status(e, true);
+                }
             }
         } else if self.mode == EditorMode::Play {
             // Play mode R2 look & movement input inside viewport.

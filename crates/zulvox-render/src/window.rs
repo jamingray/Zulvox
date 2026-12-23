@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
@@ -20,13 +20,14 @@ use zulvox_audio::{
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, CameraComponent, CameraKind, Component, GraphicsCapabilities,
     GraphicsQualityPreset, GraphicsSettings, InputMapConfig, LowLatencyMode, PresentMode,
-    ProjectUiConfig, RayTracingMode, SettingsDocument, SplitScreenConfig, UpscalerMode, WindowMode,
+    ProjectUiConfig, RayTracingMode, SettingsDocument, SplitScreenConfig, UiNodeKind, UpscalerMode,
+    WindowMode,
 };
 use zulvox_net::{
     BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
 };
 use zulvox_sim::{GraphicsCommand, InputCommand, World};
-use zulvox_ui::{hit_test_ui, layout_ui};
+use zulvox_ui::{UiFocusNavDir, UiFocusState, hit_test_ui, layout_ui, move_focus};
 
 use crate::camera::resolve_camera;
 use crate::graphics_ui::{
@@ -378,10 +379,95 @@ fn pick_present_mode(
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+fn configure_surface_checked(
+    device: &wgpu::Device,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), wgpu::Error> {
+    if config.width == 0 || config.height == 0 {
+        return Ok(());
+    }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    match pollster::block_on(scope.pop()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Configures a `wgpu::Surface` safely without panicking on DXGI/swapchain errors.
+/// If exclusive fullscreen fails, falls back once to borderless fullscreen (`Fullscreen::Borderless`).
+/// Returns `true` if a fallback to `WindowMode::WindowedFullscreen` occurred.
+fn configure_wgpu_surface_with_fallback(
+    window: &Window,
+    renderer: &mut WgpuRenderer,
+    surface: &wgpu::Surface<'_>,
+    config: &mut wgpu::SurfaceConfiguration,
+    configured: &mut bool,
+    applied_mode: WindowMode,
+) -> bool {
+    if config.width == 0 || config.height == 0 {
+        *configured = false;
+        return false;
+    }
+    let _ = renderer.notify_streamline_resize_pre(Some(surface), config.width, config.height);
+    match configure_surface_checked(&renderer.device, surface, config) {
+        Ok(()) => {
+            *configured = true;
+            false
+        }
+        Err(err) => {
+            *configured = false;
+            tracing::warn!(
+                mode = ?applied_mode,
+                width = config.width,
+                height = config.height,
+                error = %err,
+                "Surface::configure failed"
+            );
+            if applied_mode == WindowMode::Fullscreen {
+                let monitor = window
+                    .current_monitor()
+                    .or_else(|| window.primary_monitor())
+                    .or_else(|| window.available_monitors().next());
+                window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                let sz = window.inner_size();
+                config.width = sz.width.max(1);
+                config.height = sz.height.max(1);
+                let _ = renderer.notify_streamline_resize_pre(
+                    Some(surface),
+                    config.width,
+                    config.height,
+                );
+                match configure_surface_checked(&renderer.device, surface, config) {
+                    Ok(()) => {
+                        *configured = true;
+                        tracing::warn!(
+                            width = config.width,
+                            height = config.height,
+                            "Fell back from exclusive fullscreen to borderless fullscreen"
+                        );
+                    }
+                    Err(fb_err) => {
+                        *configured = false;
+                        tracing::warn!(
+                            error = %fb_err,
+                            "Borderless fullscreen fallback Surface::configure also failed"
+                        );
+                    }
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
 enum WindowSurfaceBackend {
     Wgpu {
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
+        configured: bool,
     },
     Streamline {
         swapchain: StreamlineSwapchain,
@@ -500,6 +586,8 @@ struct PlayApp {
     cursor_pos: (f32, f32),
     hovered_ui: Option<String>,
     active_ui: Option<String>,
+    ui_focus: UiFocusState,
+    dragging_slider_id: Option<String>,
     overlay_state: GraphicsOverlayState,
     overlay_hovered: Option<String>,
     overlay_active: Option<String>,
@@ -893,10 +981,15 @@ impl PlayApp {
             gpu.renderer.overlay_is_modal = self.overlay_state.open;
         }
 
+        let mut fell_back = false;
         if reconfigure_surface
             && let Some(ref mut gpu) = self.gpu
             && let Some(ref scaps) = self.surface_caps
-            && let WindowSurfaceBackend::Wgpu { surface, config } = &mut gpu.backend
+            && let WindowSurfaceBackend::Wgpu {
+                surface,
+                config,
+                configured,
+            } = &mut gpu.backend
         {
             let new_pm = pick_present_mode(gfx.present_mode, scaps);
             let new_latency = if gfx.low_latency == LowLatencyMode::Off {
@@ -908,14 +1001,28 @@ impl PlayApp {
             {
                 config.present_mode = new_pm;
                 config.desired_maximum_frame_latency = new_latency;
-                let _ = gpu.renderer.notify_streamline_resize_pre(
-                    Some(surface),
-                    config.width,
-                    config.height,
+                fell_back = configure_wgpu_surface_with_fallback(
+                    &gpu.window,
+                    &mut gpu.renderer,
+                    surface,
+                    config,
+                    configured,
+                    self.applied_window_mode,
                 );
-                surface.configure(&gpu.renderer.device, config);
-                gpu.recreate_depth();
+                if *configured {
+                    gpu.recreate_depth();
+                }
             }
+        }
+        if fell_back {
+            self.applied_window_mode = WindowMode::WindowedFullscreen;
+            self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+            let mut w = self.world.blocking_lock();
+            w.sync_display_presentation(
+                WindowMode::WindowedFullscreen,
+                self.overlay_state.window_width,
+                self.overlay_state.window_height,
+            );
         }
         self.sync_world_graphics(Some(caps));
     }
@@ -1136,9 +1243,10 @@ impl PlayApp {
             return;
         }
         let w = self.world.blocking_lock();
-        self.hovered_ui = w.scene.ui.as_ref().and_then(|doc| {
+        self.hovered_ui = w.scene.ui.as_ref().and_then(|raw_doc| {
+            let doc = w.apply_ui_overrides(raw_doc);
             let bindings = w.ui_bindings();
-            let layout = layout_ui(doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+            let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
             hit_test_ui(&layout, cx, cy).map(|n| n.id.clone())
         });
     }
@@ -1146,11 +1254,97 @@ impl PlayApp {
     fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
         let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
-        let doc = w.scene.ui.as_ref()?;
+        let raw_doc = w.scene.ui.as_ref()?;
+        let doc = w.apply_ui_overrides(raw_doc);
         let bindings = w.ui_bindings();
-        let layout = layout_ui(doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+        let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
         let hit = hit_test_ui(&layout, cx, cy)?;
         Some((hit.id.clone(), hit.action.clone()))
+    }
+
+    fn hit_test_open_dropdown(&self) -> Option<(String, Option<String>, usize, String)> {
+        let open_id = self.ui_focus.open_dropdown_id.as_deref()?;
+        let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
+        let w = self.world.blocking_lock();
+        let raw_doc = w.scene.ui.as_ref()?;
+        let doc = w.apply_ui_overrides(raw_doc);
+        let bindings = w.ui_bindings();
+        let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+        let dd = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == open_id && n.kind == UiNodeKind::Dropdown)?;
+        if dd.options.is_empty() {
+            return None;
+        }
+        let row_h = (dd.font_size * 1.75).max(26.0);
+        let popup_h = row_h * dd.options.len() as f32;
+        let popup_y = if dd.y + dd.height + popup_h <= vh {
+            dd.y + dd.height + 2.0
+        } else {
+            (dd.y - popup_h - 2.0).max(0.0)
+        };
+        if cx >= dd.x && cx <= dd.x + dd.width && cy >= popup_y && cy <= popup_y + popup_h {
+            let idx = (((cy - popup_y) / row_h).floor() as usize).min(dd.options.len() - 1);
+            return Some((
+                dd.id.clone(),
+                dd.action.clone(),
+                idx,
+                dd.options[idx].clone(),
+            ));
+        }
+        None
+    }
+
+    fn drain_world_audio_bus_volumes(&mut self) {
+        let vols = {
+            let mut w = self.world.blocking_lock();
+            w.drain_audio_bus_volumes()
+        };
+        for (bus, vol) in vols {
+            self.audio.set_bus_volume(bus, vol);
+        }
+    }
+
+    fn apply_slider_at_cursor(&mut self, slider_id: &str) {
+        let Some((vw, vh, cx, _cy)) = self.logical_viewport_and_cursor() else {
+            return;
+        };
+        let (gfx_cmds, audio_vols) = {
+            let mut w = self.world.blocking_lock();
+            let Some(raw_doc) = w.scene.ui.as_ref() else {
+                return;
+            };
+            let doc = w.apply_ui_overrides(raw_doc);
+            let bindings = w.ui_bindings();
+            let Ok(layout) = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings) else {
+                return;
+            };
+            let Some(node) = layout.nodes.iter().find(|n| n.id == slider_id) else {
+                return;
+            };
+            let min = node.min.unwrap_or(0.0);
+            let max = node.max.unwrap_or(1.0);
+            let span = (max - min).max(1e-6);
+            let t = ((cx - node.x) / node.width.max(1.0)).clamp(0.0, 1.0);
+            let mut val = min + t * span;
+            if let Some(step) = node.step
+                && step.is_finite()
+                && step > 0.0
+            {
+                val = (min + ((val - min) / step).round() * step).clamp(min, max);
+            }
+            let action = node.action.clone();
+            let id = node.id.clone();
+            w.dispatch_ui_widget_change(&id, action.as_deref(), Some(val), None, None, None, None);
+            (w.drain_graphics_commands(), w.drain_audio_bus_volumes())
+        };
+        if !gfx_cmds.is_empty() {
+            self.apply_queued_graphics_commands(gfx_cmds);
+        }
+        for (bus, vol) in audio_vols {
+            self.audio.set_bus_volume(bus, vol);
+        }
     }
 
     fn handle_ui_click(
@@ -1159,7 +1353,7 @@ impl PlayApp {
         action: Option<String>,
         event_loop: &ActiveEventLoop,
     ) {
-        let (outcome, gfx_cmds) = {
+        let (outcome, gfx_cmds, audio_vols) = {
             let mut w = self.world.blocking_lock();
             w.was_paused_before_overlay = self.was_paused_before_overlay;
             w.builtin_overlay_open = self.overlay_state.open;
@@ -1170,8 +1364,12 @@ impl PlayApp {
                 self.last_event_seq = w.latest_event_seq();
             }
             let gfx_cmds = w.drain_graphics_commands();
-            (outcome, gfx_cmds)
+            let audio_vols = w.drain_audio_bus_volumes();
+            (outcome, gfx_cmds, audio_vols)
         };
+        for (bus, vol) in audio_vols {
+            self.audio.set_bus_volume(bus, vol);
+        }
         if action.as_deref() == Some("ui-open-graphics-settings") {
             self.set_mouse_look_captured(false);
             self.rmb_held = false;
@@ -1346,9 +1544,10 @@ impl PlayApp {
         self.last_frame = now;
         self.accum_s += frame_dt;
 
-        let (alpha, tick_rate, tick, listener, new_events, cues, gfx_cmds) = {
+        let (alpha, tick_rate, tick, listener, new_events, cues, gfx_cmds, audio_vols) = {
             let mut w = self.world.blocking_lock();
             let gfx_cmds = w.drain_graphics_commands();
+            let audio_vols = w.drain_audio_bus_volumes();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
                 let mut applied_look = false;
@@ -1415,10 +1614,14 @@ impl PlayApp {
                 new_events,
                 cues,
                 gfx_cmds,
+                audio_vols,
             )
         };
         if !gfx_cmds.is_empty() {
             self.apply_queued_graphics_commands(gfx_cmds);
+        }
+        for (bus, vol) in audio_vols {
+            self.audio.set_bus_volume(bus, vol);
         }
 
         self.audio.set_listener(listener);
@@ -1523,6 +1726,12 @@ impl PlayApp {
                 gpu.renderer.pressed_ui = self.active_ui.clone();
                 gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
                 gpu.renderer.overlay_pressed = self.overlay_active.clone();
+                gpu.renderer.set_ui_focus_state(
+                    self.ui_focus.focused_id.clone(),
+                    self.ui_focus.open_dropdown_id.clone(),
+                    self.ui_focus.active_text_input_id.clone(),
+                    frame_dt as f32,
+                );
                 let _ = gpu
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
@@ -1576,7 +1785,61 @@ impl PlayApp {
                 let caps = gpu.renderer.graphics_capabilities();
                 self.caps_cache = Some(caps);
             }
-            WindowSurfaceBackend::Wgpu { surface, config } => {
+            WindowSurfaceBackend::Wgpu {
+                surface,
+                config,
+                configured,
+            } => {
+                if !*configured {
+                    let sz = gpu.window.inner_size();
+                    if sz.width == 0 || sz.height == 0 {
+                        return;
+                    }
+                    config.width = sz.width;
+                    config.height = sz.height;
+                    let fell_back = configure_wgpu_surface_with_fallback(
+                        &gpu.window,
+                        &mut gpu.renderer,
+                        surface,
+                        config,
+                        configured,
+                        self.applied_window_mode,
+                    );
+                    if *configured {
+                        let depth_tex =
+                            gpu.renderer.device.create_texture(&wgpu::TextureDescriptor {
+                                label: Some("zulvox-window-depth"),
+                                size: wgpu::Extent3d {
+                                    width: config.width.max(1),
+                                    height: config.height.max(1),
+                                    depth_or_array_layers: 1,
+                                },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Depth32Float,
+                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                                view_formats: &[],
+                                texture_binding_view_dimension: None,
+                            });
+                        gpu.depth_view =
+                            depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    }
+                    if fell_back {
+                        self.applied_window_mode = WindowMode::WindowedFullscreen;
+                        self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                        let mut w = self.world.blocking_lock();
+                        w.sync_display_presentation(
+                            WindowMode::WindowedFullscreen,
+                            self.overlay_state.window_width,
+                            self.overlay_state.window_height,
+                        );
+                    }
+                    if !*configured {
+                        return;
+                    }
+                }
                 let mut need_reconfigure = false;
                 let frame_tex = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) => t,
@@ -1585,13 +1848,27 @@ impl PlayApp {
                         t
                     }
                     wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                        let _ = gpu.renderer.notify_streamline_resize_pre(
-                            Some(surface),
-                            config.width,
-                            config.height,
+                        let fell_back = configure_wgpu_surface_with_fallback(
+                            &gpu.window,
+                            &mut gpu.renderer,
+                            surface,
+                            config,
+                            configured,
+                            self.applied_window_mode,
                         );
-                        surface.configure(&gpu.renderer.device, config);
-                        gpu.recreate_depth();
+                        if *configured {
+                            gpu.recreate_depth();
+                        }
+                        if fell_back {
+                            self.applied_window_mode = WindowMode::WindowedFullscreen;
+                            self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                            let mut w = self.world.blocking_lock();
+                            w.sync_display_presentation(
+                                WindowMode::WindowedFullscreen,
+                                self.overlay_state.window_width,
+                                self.overlay_state.window_height,
+                            );
+                        }
                         return;
                     }
                     wgpu::CurrentSurfaceTexture::Timeout
@@ -1606,6 +1883,12 @@ impl PlayApp {
                     gpu.renderer.pressed_ui = self.active_ui.clone();
                     gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
                     gpu.renderer.overlay_pressed = self.overlay_active.clone();
+                    gpu.renderer.set_ui_focus_state(
+                        self.ui_focus.focused_id.clone(),
+                        self.ui_focus.open_dropdown_id.clone(),
+                        self.ui_focus.active_text_input_id.clone(),
+                        frame_dt as f32,
+                    );
                     let _ = gpu
                         .renderer
                         .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
@@ -1633,13 +1916,27 @@ impl PlayApp {
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, frame_id);
                 if need_reconfigure {
-                    let _ = gpu.renderer.notify_streamline_resize_pre(
-                        Some(surface),
-                        config.width,
-                        config.height,
+                    let fell_back = configure_wgpu_surface_with_fallback(
+                        &gpu.window,
+                        &mut gpu.renderer,
+                        surface,
+                        config,
+                        configured,
+                        self.applied_window_mode,
                     );
-                    surface.configure(&gpu.renderer.device, config);
-                    gpu.recreate_depth();
+                    if *configured {
+                        gpu.recreate_depth();
+                    }
+                    if fell_back {
+                        self.applied_window_mode = WindowMode::WindowedFullscreen;
+                        self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                        let mut w = self.world.blocking_lock();
+                        w.sync_display_presentation(
+                            WindowMode::WindowedFullscreen,
+                            self.overlay_state.window_width,
+                            self.overlay_state.window_height,
+                        );
+                    }
                 }
             }
         }
@@ -1904,7 +2201,7 @@ impl ApplicationHandler for PlayApp {
                 .copied()
                 .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
                 .unwrap_or(caps.alpha_modes[0]);
-            let config = wgpu::SurfaceConfiguration {
+            let mut config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
                 color_space: wgpu::SurfaceColorSpace::Srgb,
@@ -1915,9 +2212,37 @@ impl ApplicationHandler for PlayApp {
                 view_formats: vec![],
                 desired_maximum_frame_latency: desired_latency,
             };
-            surface.configure(&renderer.device, &config);
+            let mut configured = false;
+            let fell_back = configure_wgpu_surface_with_fallback(
+                &window,
+                &mut renderer,
+                &surface,
+                &mut config,
+                &mut configured,
+                self.applied_window_mode,
+            );
+            if fell_back {
+                self.applied_window_mode = WindowMode::WindowedFullscreen;
+                self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                let mut w = self.world.blocking_lock();
+                w.sync_display_presentation(
+                    WindowMode::WindowedFullscreen,
+                    self.overlay_state.window_width,
+                    self.overlay_state.window_height,
+                );
+            }
+            let final_w = config.width.max(1);
+            let final_h = config.height.max(1);
             self.surface_caps = Some(caps);
-            (WindowSurfaceBackend::Wgpu { surface, config }, win_w, win_h)
+            (
+                WindowSurfaceBackend::Wgpu {
+                    surface,
+                    config,
+                    configured,
+                },
+                final_w,
+                final_h,
+            )
         };
 
         let depth_tex = renderer.device.create_texture(&wgpu::TextureDescriptor {
@@ -2005,20 +2330,28 @@ impl ApplicationHandler for PlayApp {
                         let _ = gpu.window.request_inner_size(LogicalSize::new(tw, th));
                     }
                 }
+                let mut fell_back = false;
                 if let Some(ref mut gpu) = self.gpu
                     && new_size.width > 0
                     && new_size.height > 0
                 {
-                    match &mut gpu.backend {
-                        WindowSurfaceBackend::Wgpu { surface, config } => {
+                    let should_recreate_depth = match &mut gpu.backend {
+                        WindowSurfaceBackend::Wgpu {
+                            surface,
+                            config,
+                            configured,
+                        } => {
                             config.width = new_size.width;
                             config.height = new_size.height;
-                            let _ = gpu.renderer.notify_streamline_resize_pre(
-                                Some(surface),
-                                config.width,
-                                config.height,
+                            fell_back = configure_wgpu_surface_with_fallback(
+                                &gpu.window,
+                                &mut gpu.renderer,
+                                surface,
+                                config,
+                                configured,
+                                self.applied_window_mode,
                             );
-                            surface.configure(&gpu.renderer.device, config);
+                            *configured
                         }
                         WindowSurfaceBackend::Streamline {
                             swapchain,
@@ -2042,9 +2375,22 @@ impl ApplicationHandler for PlayApp {
                                 *width = new_size.width;
                                 *height = new_size.height;
                             }
+                            true
                         }
+                    };
+                    if should_recreate_depth {
+                        gpu.recreate_depth();
                     }
-                    gpu.recreate_depth();
+                }
+                if fell_back {
+                    self.applied_window_mode = WindowMode::WindowedFullscreen;
+                    self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                    let mut w = self.world.blocking_lock();
+                    w.sync_display_presentation(
+                        WindowMode::WindowedFullscreen,
+                        self.overlay_state.window_width,
+                        self.overlay_state.window_height,
+                    );
                 }
                 self.sync_ui_scale();
                 self.update_hover_ui();
@@ -2069,7 +2415,51 @@ impl ApplicationHandler for PlayApp {
                         1.0
                     };
                     self.cursor_pos = (position.x as f32 * sx, position.y as f32 * sy);
+                    if let Some(slider_id) = self.dragging_slider_id.clone() {
+                        self.apply_slider_at_cursor(&slider_id);
+                    }
                     self.update_hover_ui();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.overlay_state.open || self.mouse_look_captured {
+                    return;
+                }
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 28.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                let Some((vw, vh, cx, cy)) = self.logical_viewport_and_cursor() else {
+                    return;
+                };
+                let mut w = self.world.blocking_lock();
+                if let Some(raw_doc) = w.scene.ui.as_ref() {
+                    let doc = w.apply_ui_overrides(raw_doc);
+                    let bindings = w.ui_bindings();
+                    if let Ok(layout) = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings)
+                        && let Some(sv) = layout.nodes.iter().rev().find(|n| {
+                            n.kind == UiNodeKind::ScrollView
+                                && n.visible
+                                && cx >= n.x
+                                && cx <= n.x + n.width
+                                && cy >= n.y
+                                && cy <= n.y + n.height
+                        })
+                    {
+                        let sv_id = sv.id.clone();
+                        let cur = w
+                            .ui_overrides
+                            .scroll_y
+                            .get(&sv_id)
+                            .copied()
+                            .or(sv.scroll_y)
+                            .unwrap_or(0.0);
+                        let next = (cur - dy).max(0.0);
+                        w.ui_overrides.scroll_y.insert(sv_id, next);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -2100,15 +2490,122 @@ impl ApplicationHandler for PlayApp {
                         self.active_ui = None;
                     } else {
                         self.overlay_active = None;
-                        let hit_ui = self.hit_test_cursor();
-                        if hit_ui.is_none() && self.mouse_policy.capture_on_click {
-                            self.set_mouse_look_captured(true);
+                        if let Some((dd_id, dd_act, opt_idx, opt_label)) =
+                            self.hit_test_open_dropdown()
+                        {
+                            let gfx_cmds = {
+                                let mut w = self.world.blocking_lock();
+                                w.dispatch_ui_widget_change(
+                                    &dd_id,
+                                    dd_act.as_deref(),
+                                    None,
+                                    None,
+                                    Some(opt_idx),
+                                    Some(&opt_label),
+                                    None,
+                                );
+                                w.drain_graphics_commands()
+                            };
+                            if !gfx_cmds.is_empty() {
+                                self.apply_queued_graphics_commands(gfx_cmds);
+                            }
+                            self.drain_world_audio_bus_volumes();
+                            self.ui_focus.open_dropdown_id = None;
+                            self.ui_focus.focused_id = Some(dd_id);
+                            self.active_ui = None;
                             return;
                         }
-                        self.active_ui = hit_ui.map(|(id, _)| id);
+                        let hit_ui = self.hit_test_cursor();
+                        if hit_ui.is_none() {
+                            self.ui_focus.open_dropdown_id = None;
+                            self.ui_focus.active_text_input_id = None;
+                            if self.mouse_policy.capture_on_click {
+                                self.set_mouse_look_captured(true);
+                                return;
+                            }
+                            self.active_ui = None;
+                            return;
+                        }
+                        let (hit_id, hit_act) = hit_ui.unwrap();
+                        let widget_info = {
+                            let Some((vw, vh, _, _)) = self.logical_viewport_and_cursor() else {
+                                self.active_ui = Some(hit_id);
+                                return;
+                            };
+                            let w = self.world.blocking_lock();
+                            w.scene.ui.as_ref().and_then(|raw_doc| {
+                                let doc = w.apply_ui_overrides(raw_doc);
+                                let bindings = w.ui_bindings();
+                                let layout =
+                                    layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings)
+                                        .ok()?;
+                                layout
+                                    .nodes
+                                    .iter()
+                                    .find(|n| n.id == hit_id)
+                                    .map(|n| (n.kind, n.checked.unwrap_or(false)))
+                            })
+                        };
+                        if let Some((kind, cur_checked)) = widget_info {
+                            self.ui_focus.focused_id = Some(hit_id.clone());
+                            if kind != UiNodeKind::Dropdown {
+                                self.ui_focus.open_dropdown_id = None;
+                            }
+                            if kind != UiNodeKind::TextInput {
+                                self.ui_focus.active_text_input_id = None;
+                            }
+                            match kind {
+                                UiNodeKind::Slider => {
+                                    self.dragging_slider_id = Some(hit_id.clone());
+                                    self.active_ui = Some(hit_id.clone());
+                                    self.apply_slider_at_cursor(&hit_id);
+                                    return;
+                                }
+                                UiNodeKind::Toggle => {
+                                    let gfx_cmds = {
+                                        let mut w = self.world.blocking_lock();
+                                        w.dispatch_ui_widget_change(
+                                            &hit_id,
+                                            hit_act.as_deref(),
+                                            None,
+                                            Some(!cur_checked),
+                                            None,
+                                            None,
+                                            None,
+                                        );
+                                        w.drain_graphics_commands()
+                                    };
+                                    if !gfx_cmds.is_empty() {
+                                        self.apply_queued_graphics_commands(gfx_cmds);
+                                    }
+                                    self.drain_world_audio_bus_volumes();
+                                    self.active_ui = None;
+                                    return;
+                                }
+                                UiNodeKind::Dropdown => {
+                                    if self.ui_focus.open_dropdown_id.as_deref()
+                                        == Some(hit_id.as_str())
+                                    {
+                                        self.ui_focus.open_dropdown_id = None;
+                                    } else {
+                                        self.ui_focus.open_dropdown_id = Some(hit_id);
+                                    }
+                                    self.active_ui = None;
+                                    return;
+                                }
+                                UiNodeKind::TextInput => {
+                                    self.ui_focus.active_text_input_id = Some(hit_id);
+                                    self.active_ui = None;
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.active_ui = Some(hit_id);
                     }
                 }
                 ElementState::Released => {
+                    self.dragging_slider_id = None;
                     if self.mouse_look_captured && !self.overlay_state.open {
                         self.active_ui = None;
                         self.overlay_active = None;
@@ -2145,8 +2642,9 @@ impl ApplicationHandler for PlayApp {
                             && (self.mouse_policy.capture_on_click
                                 || self.mouse_policy.auto_capture_on_start)
                             && !self.overlay_state.open
+                            && self.mouse_look_captured
                         {
-                            self.set_mouse_look_captured(!self.mouse_look_captured);
+                            self.set_mouse_look_captured(false);
                             return;
                         }
                         if code == KeyCode::Escape
@@ -2156,6 +2654,294 @@ impl ApplicationHandler for PlayApp {
                             self.set_mouse_look_captured(false);
                             self.rmb_held = false;
                             return;
+                        }
+                        if !self.overlay_state.open && !self.mouse_look_captured {
+                            if let Some(txt_id) = self.ui_focus.active_text_input_id.clone() {
+                                if matches!(code, KeyCode::Escape | KeyCode::Enter) {
+                                    self.ui_focus.active_text_input_id = None;
+                                    return;
+                                }
+                                let gfx_cmds = {
+                                    let mut w = self.world.blocking_lock();
+                                    let (cur_text, action, max_len) =
+                                        if let Some(raw_doc) = w.scene.ui.as_ref() {
+                                            let doc = w.apply_ui_overrides(raw_doc);
+                                            let bindings = w.ui_bindings();
+                                            layout_ui(&doc, 1280.0, 720.0, &w.scene.meta.strings, &bindings)
+                                                .ok()
+                                                .and_then(|l| {
+                                                    l.nodes.iter().find(|n| n.id == txt_id).map(|n| {
+                                                        (
+                                                            n.text.clone().unwrap_or_default(),
+                                                            n.action.clone(),
+                                                            n.max_length,
+                                                        )
+                                                    })
+                                                })
+                                                .unwrap_or_default()
+                                        } else {
+                                            (String::new(), None, None)
+                                        };
+                                    let mut next = cur_text;
+                                    let mut changed = false;
+                                    if code == KeyCode::Backspace {
+                                        if next.pop().is_some() {
+                                            changed = true;
+                                        }
+                                    } else if let Some(ref txt) = event.text {
+                                        for ch in txt.chars() {
+                                            if !ch.is_control()
+                                                && max_len.is_none_or(|m| next.chars().count() < m)
+                                            {
+                                                next.push(ch);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        w.dispatch_ui_widget_change(
+                                            &txt_id,
+                                            action.as_deref(),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(&next),
+                                        );
+                                    }
+                                    w.drain_graphics_commands()
+                                };
+                                if !gfx_cmds.is_empty() {
+                                    self.apply_queued_graphics_commands(gfx_cmds);
+                                }
+                                return;
+                            }
+                            if code == KeyCode::Tab {
+                                let shift = self.pressed_keys.contains("ShiftLeft")
+                                    || self.pressed_keys.contains("ShiftRight");
+                                let dir = if shift {
+                                    UiFocusNavDir::Prev
+                                } else {
+                                    UiFocusNavDir::Next
+                                };
+                                let next_focus = {
+                                    let (vw, vh) = self
+                                        .logical_viewport_and_cursor()
+                                        .map(|(w, h, _, _)| (w, h))
+                                        .unwrap_or((1280.0, 720.0));
+                                    let w = self.world.blocking_lock();
+                                    w.scene.ui.as_ref().and_then(|raw_doc| {
+                                        let doc = w.apply_ui_overrides(raw_doc);
+                                        let bindings = w.ui_bindings();
+                                        let layout = layout_ui(
+                                            &doc,
+                                            vw,
+                                            vh,
+                                            &w.scene.meta.strings,
+                                            &bindings,
+                                        )
+                                        .ok()?;
+                                        move_focus(
+                                            &layout,
+                                            self.ui_focus.focused_id.as_deref(),
+                                            dir,
+                                        )
+                                    })
+                                };
+                                if next_focus.is_some() {
+                                    self.ui_focus.focused_id = next_focus;
+                                    self.ui_focus.open_dropdown_id = None;
+                                    return;
+                                } else if self.mouse_policy.capture_on_click
+                                    || self.mouse_policy.auto_capture_on_start
+                                {
+                                    self.set_mouse_look_captured(true);
+                                    return;
+                                }
+                            } else if let Some(focused_id) = self.ui_focus.focused_id.clone() {
+                                if code == KeyCode::Escape {
+                                    self.ui_focus.open_dropdown_id = None;
+                                    self.ui_focus.focused_id = None;
+                                    return;
+                                }
+                                let (vw, vh) = self
+                                    .logical_viewport_and_cursor()
+                                    .map(|(w, h, _, _)| (w, h))
+                                    .unwrap_or((1280.0, 720.0));
+                                let nav_res = match code {
+                                    KeyCode::ArrowUp => Some(UiFocusNavDir::Up),
+                                    KeyCode::ArrowDown => Some(UiFocusNavDir::Down),
+                                    KeyCode::ArrowLeft => Some(UiFocusNavDir::Left),
+                                    KeyCode::ArrowRight => Some(UiFocusNavDir::Right),
+                                    _ => None,
+                                };
+                                if let Some(dir) = nav_res {
+                                    let handled = {
+                                        let mut w = self.world.blocking_lock();
+                                        let mut out_cmds = Vec::new();
+                                        let mut out_focus: Option<String> = None;
+                                        let mut consumed = false;
+                                        if let Some(raw_doc) = w.scene.ui.as_ref() {
+                                            let doc = w.apply_ui_overrides(raw_doc);
+                                            let bindings = w.ui_bindings();
+                                            if let Ok(layout) = layout_ui(
+                                                &doc,
+                                                vw,
+                                                vh,
+                                                &w.scene.meta.strings,
+                                                &bindings,
+                                            ) && let Some(cur) =
+                                                layout.nodes.iter().find(|n| n.id == focused_id)
+                                            {
+                                                if cur.kind == UiNodeKind::Slider
+                                                    && matches!(
+                                                        dir,
+                                                        UiFocusNavDir::Left | UiFocusNavDir::Right
+                                                    )
+                                                {
+                                                    let min = cur.min.unwrap_or(0.0);
+                                                    let max = cur.max.unwrap_or(1.0);
+                                                    let step = cur
+                                                        .step
+                                                        .filter(|s| s.is_finite() && *s > 0.0)
+                                                        .unwrap_or((max - min) * 0.05);
+                                                    let cur_val = cur.value.unwrap_or(min);
+                                                    let delta = if dir == UiFocusNavDir::Right {
+                                                        step
+                                                    } else {
+                                                        -step
+                                                    };
+                                                    let next_val = (cur_val + delta).clamp(min, max);
+                                                    w.dispatch_ui_widget_change(
+                                                        &cur.id,
+                                                        cur.action.as_deref(),
+                                                        Some(next_val),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                    out_cmds = w.drain_graphics_commands();
+                                                    consumed = true;
+                                                } else if cur.kind == UiNodeKind::Dropdown
+                                                    && matches!(
+                                                        dir,
+                                                        UiFocusNavDir::Up | UiFocusNavDir::Down
+                                                    )
+                                                    && self.ui_focus.open_dropdown_id.as_deref()
+                                                        == Some(cur.id.as_str())
+                                                    && !cur.options.is_empty()
+                                                {
+                                                    let nopt = cur.options.len();
+                                                    let idx = cur.selected_index.unwrap_or(0);
+                                                    let next_idx = if dir == UiFocusNavDir::Down {
+                                                        (idx + 1) % nopt
+                                                    } else {
+                                                        (idx + nopt - 1) % nopt
+                                                    };
+                                                    let opt = cur.options[next_idx].clone();
+                                                    w.dispatch_ui_widget_change(
+                                                        &cur.id,
+                                                        cur.action.as_deref(),
+                                                        None,
+                                                        None,
+                                                        Some(next_idx),
+                                                        Some(&opt),
+                                                        None,
+                                                    );
+                                                    out_cmds = w.drain_graphics_commands();
+                                                    consumed = true;
+                                                } else if let Some(next_id) =
+                                                    move_focus(&layout, Some(&focused_id), dir)
+                                                {
+                                                    out_focus = Some(next_id);
+                                                    consumed = true;
+                                                }
+                                            }
+                                        }
+                                        (consumed, out_focus, out_cmds)
+                                    };
+                                    if !handled.2.is_empty() {
+                                        self.apply_queued_graphics_commands(handled.2);
+                                    }
+                                    self.drain_world_audio_bus_volumes();
+                                    if let Some(nf) = handled.1 {
+                                        self.ui_focus.focused_id = Some(nf);
+                                    }
+                                    if handled.0 {
+                                        return;
+                                    }
+                                } else if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                                    let activated = {
+                                        let w = self.world.blocking_lock();
+                                        w.scene.ui.as_ref().and_then(|raw_doc| {
+                                            let doc = w.apply_ui_overrides(raw_doc);
+                                            let bindings = w.ui_bindings();
+                                            let layout = layout_ui(
+                                                &doc,
+                                                vw,
+                                                vh,
+                                                &w.scene.meta.strings,
+                                                &bindings,
+                                            )
+                                            .ok()?;
+                                            layout.nodes.iter().find(|n| n.id == focused_id).map(
+                                                |n| {
+                                                    (
+                                                        n.id.clone(),
+                                                        n.kind,
+                                                        n.action.clone(),
+                                                        n.checked.unwrap_or(false),
+                                                    )
+                                                },
+                                            )
+                                        })
+                                    };
+                                    if let Some((aid, kind, act, cur_chk)) = activated {
+                                        match kind {
+                                            UiNodeKind::Button => {
+                                                self.handle_ui_click(aid, act, event_loop);
+                                                return;
+                                            }
+                                            UiNodeKind::Toggle => {
+                                                let gfx_cmds = {
+                                                    let mut w = self.world.blocking_lock();
+                                                    w.dispatch_ui_widget_change(
+                                                        &aid,
+                                                        act.as_deref(),
+                                                        None,
+                                                        Some(!cur_chk),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                    );
+                                                    w.drain_graphics_commands()
+                                                };
+                                                if !gfx_cmds.is_empty() {
+                                                    self.apply_queued_graphics_commands(gfx_cmds);
+                                                }
+                                                self.drain_world_audio_bus_volumes();
+                                                return;
+                                            }
+                                            UiNodeKind::Dropdown => {
+                                                if self.ui_focus.open_dropdown_id.as_deref()
+                                                    == Some(aid.as_str())
+                                                {
+                                                    self.ui_focus.open_dropdown_id = None;
+                                                } else {
+                                                    self.ui_focus.open_dropdown_id = Some(aid);
+                                                }
+                                                return;
+                                            }
+                                            UiNodeKind::TextInput => {
+                                                self.ui_focus.active_text_input_id = Some(aid);
+                                                return;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let overlay_disabled = !self.overlay_state.open
                             && self.opts.builtin_graphics_overlay
@@ -2485,6 +3271,8 @@ pub fn run_play_window(
         cursor_pos: (-1.0, -1.0),
         hovered_ui: None,
         active_ui: None,
+        ui_focus: UiFocusState::default(),
+        dragging_slider_id: None,
         overlay_state,
         overlay_hovered: None,
         overlay_active: None,

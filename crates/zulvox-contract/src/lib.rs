@@ -15,6 +15,7 @@ pub mod persistence;
 pub mod prefab;
 pub mod rules;
 pub mod scene;
+pub mod sequence;
 pub mod shader;
 pub mod templates;
 pub mod ui;
@@ -35,8 +36,9 @@ pub use components::{
     IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
     LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode,
     Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, RigidBodyComponent,
-    RigidBodyKind, ScriptComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
-    TilemapComponent, TilemapLayer, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
+    RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent, SpriteComponent,
+    TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer, TriggerComponent,
+    VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
@@ -65,6 +67,10 @@ pub use scene::{
     ShadowConfig, SplitScreenConfig, SplitScreenLayout, SsaoConfig, SsrConfig, TransformDoc,
     VirtualGeometryConfig, VolumetricCloudsConfig, parse_manifest_json, parse_scene_json,
 };
+pub use sequence::{
+    SequenceDocument, SequenceEasing, SequenceEventMarker, SequenceKeyframe, SequenceTrack,
+    parse_sequence_json,
+};
 pub use shader::{
     SURFACE_INPUT_WGSL, ShaderTemplateMeta, compose_custom_pbr_wgsl, list_shader_templates,
     pack_shader_params, render_shader_wgsl_docs, shader_template_source,
@@ -72,7 +78,7 @@ pub use shader::{
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
 pub use ui::{
     BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, BuiltinUiActionMeta, RuntimeEventMeta, UiDocument,
-    UiNode, UiNodeKind, UiStyle, is_builtin_ui_action,
+    UiFocusNeighbors, UiNode, UiNodeKind, UiStyle, UiTransitionSpec, is_builtin_ui_action,
 };
 
 /// Current canonical schema version for manifests and scenes.
@@ -85,7 +91,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.3.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "2.4.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

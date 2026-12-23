@@ -74,6 +74,7 @@ fn terrain_test_scene(offset: [f32; 3]) -> SceneDocument {
                 turn_speed_deg: None,
                 face_movement: None,
                 movement_space: None,
+                carry_on_moving_platforms: true,
             }));
     }
     s
@@ -273,6 +274,7 @@ fn animator_auto_locomotion_idle_walk_jump() {
                 turn_speed_deg: None,
                 face_movement: None,
                 movement_space: None,
+                carry_on_moving_platforms: true,
             }));
     }
 

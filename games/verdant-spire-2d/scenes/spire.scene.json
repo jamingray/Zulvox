@@ -23,8 +23,6 @@
                                  },
                  "strings":  {
                                  "goal.shrine":  "Awaken the Canopy Shrine",
-                                 "hud.controls":  "Arrows Move | Space Jump",
-                                 "hud.displayTitle":  "Display \u0026 Render Target",
                                  "hud.modeBorderless":  "Borderless",
                                  "hud.modeWindowed":  "Windowed",
                                  "hud.objective":  "Gather the Sunseed Key on the spire ledge",
@@ -36,7 +34,11 @@
                                  "hud.resAuto":  "Auto",
                                  "hud.reset":  "Reset",
                                  "hud.title":  "Verdant Spire 2D",
-                                 "hud.windowMode":  "Window: {graphics.windowMode}"
+                                 "hud.displayTitle":  "Display, Audio \u0026 Lift",
+                                 "hud.windowMode":  "Window: {graphics.windowMode} | {graphics.renderResolution}",
+                                 "hud.masterAudio":  "Master Audio",
+                                 "hud.stoneLift":  "Stone Lift Active",
+                                 "hud.controls":  "Arrows Move | Space Jump | Tab UI Focus"
                              }
              },
     "assets":  {
@@ -107,7 +109,11 @@
                    "canopy_parallax_mid":  {
                                                "kind":  "texture",
                                                "path":  "assets/canopy_parallax_mid.png"
-                                           }
+                                           },
+                   "stone_lift_seq":  {
+                                          "kind":  "sequence",
+                                          "path":  "assets/stone_lift.seq.json"
+                                      }
                },
     "entities":  [
                      {
@@ -1596,12 +1602,66 @@
                                                           "enabled":  true
                                                       }
                                         }
+                     },
+                     {
+                         "id":  "stone_lift_2d",
+                         "name":  "Stone Lift Platform",
+                         "tags":  [
+                                      "platform",
+                                      "moving"
+                                  ],
+                         "transform":  {
+                                           "position":  [
+                                                            -8.4,
+                                                            2.6,
+                                                            0
+                                                        ],
+                                           "rotation":  [
+                                                            0,
+                                                            0,
+                                                            0,
+                                                            1
+                                                        ],
+                                           "scale":  [
+                                                         1,
+                                                         1,
+                                                         1
+                                                     ]
+                                       },
+                         "components":  {
+                                            "sprite":  {
+                                                           "color":  "#34d399",
+                                                           "size":  [
+                                                                        1.8,
+                                                                        0.36
+                                                                    ],
+                                                           "sortLayer":  1,
+                                                           "order":  2
+                                                       },
+                                            "rigidbody":  {
+                                                              "kind":  "kinematic"
+                                                          },
+                                            "collider":  {
+                                                             "shape":  "rect2d",
+                                                             "size":  [
+                                                                          1.8,
+                                                                          0.36,
+                                                                          0
+                                                                      ]
+                                                         },
+                                            "sequencer":  {
+                                                              "sequence":  "stone_lift_seq",
+                                                              "playing":  true,
+                                                              "loop":  true,
+                                                              "speed":  1
+                                                          }
+                                        }
                      }
                  ],
     "ui":  {
                "schemaVersion":  1,
                "id":  "spire_hud",
-               "name":  "Verdant Spire 2D HUD",
+               "name":  "Verdant Spire HUD",
                "root":  {
                             "id":  "hud_root",
                             "kind":  "container",
@@ -1621,7 +1681,7 @@
                                                                "position":  "absolute",
                                                                "top":  14.0,
                                                                "left":  14.0,
-                                                               "width":  340.0,
+                                                               "width":  310.0,
                                                                "padding":  [
                                                                                10.0,
                                                                                14.0,
@@ -1632,7 +1692,14 @@
                                                                "background":  "#081c18e2",
                                                                "borderColor":  "#34d39999",
                                                                "borderWidth":  1.0,
-                                                               "borderRadius":  10.0
+                                                               "borderRadius":  10.0,
+                                                               "transitions":  [
+                                                                                   {
+                                                                                       "property":  "opacity",
+                                                                                       "durationMs":  180.0,
+                                                                                       "easing":  "ease-out"
+                                                                                   }
+                                                                               ]
                                                            },
                                                  "children":  [
                                                                   {
@@ -1643,7 +1710,7 @@
                                                                       "textKey":  "hud.title",
                                                                       "style":  {
                                                                                     "color":  "#fbbf24",
-                                                                                    "fontSize":  16.0
+                                                                                    "fontSize":  15.0
                                                                                 },
                                                                       "children":  [
 
@@ -1686,7 +1753,7 @@
                                                                       "value":  0.0,
                                                                       "max":  1.0,
                                                                       "style":  {
-                                                                                    "width":  310.0,
+                                                                                    "width":  280.0,
                                                                                     "height":  10.0,
                                                                                     "background":  "#132a24",
                                                                                     "borderColor":  "#34d39999",
@@ -1709,7 +1776,7 @@
                                                                "position":  "absolute",
                                                                "top":  52.0,
                                                                "right":  14.0,
-                                                               "width":  320.0,
+                                                               "width":  268.0,
                                                                "padding":  [
                                                                                10.0,
                                                                                12.0,
@@ -1720,18 +1787,30 @@
                                                                "background":  "#081c18e2",
                                                                "borderColor":  "#f59e0baa",
                                                                "borderWidth":  1.0,
-                                                               "borderRadius":  10.0
+                                                               "borderRadius":  10.0,
+                                                               "transitions":  [
+                                                                                   {
+                                                                                       "property":  "opacity",
+                                                                                       "durationMs":  180.0,
+                                                                                       "easing":  "ease-out"
+                                                                                   },
+                                                                                   {
+                                                                                       "property":  "background",
+                                                                                       "durationMs":  150.0,
+                                                                                       "easing":  "ease-out"
+                                                                                   }
+                                                                               ]
                                                            },
                                                  "children":  [
                                                                   {
                                                                       "id":  "lbl_display_title",
                                                                       "kind":  "text",
                                                                       "visible":  true,
-                                                                      "text":  "Display \u0026amp; Render Target",
+                                                                      "text":  "Display, Audio \u0026amp; Lift",
                                                                       "textKey":  "hud.displayTitle",
                                                                       "style":  {
                                                                                     "color":  "#fbbf24",
-                                                                                    "fontSize":  13.0
+                                                                                    "fontSize":  12.0
                                                                                 },
                                                                       "children":  [
 
@@ -1741,100 +1820,52 @@
                                                                       "id":  "lbl_window_mode",
                                                                       "kind":  "text",
                                                                       "visible":  true,
-                                                                      "text":  "Window: {graphics.windowMode}",
+                                                                      "text":  "Window: {graphics.windowMode} | {graphics.renderResolution}",
                                                                       "textKey":  "hud.windowMode",
                                                                       "style":  {
-                                                                                    "height":  17.0,
+                                                                                    "height":  16.0,
                                                                                     "color":  "#f8fafc",
-                                                                                    "fontSize":  12.0
+                                                                                    "fontSize":  11.0
                                                                                 },
                                                                       "children":  [
 
                                                                                    ]
                                                                   },
                                                                   {
-                                                                      "id":  "lbl_render_res",
-                                                                      "kind":  "text",
+                                                                      "id":  "dd_window_mode",
+                                                                      "kind":  "dropdown",
                                                                       "visible":  true,
-                                                                      "text":  "Render: {graphics.renderResolution}",
-                                                                      "textKey":  "hud.renderRes",
+                                                                      "action":  "ui-graphics-window-mode",
+                                                                      "options":  [
+                                                                                      "Windowed",
+                                                                                      "Borderless",
+                                                                                      "Fullscreen"
+                                                                                  ],
+                                                                      "selectedIndex":  0,
+                                                                      "focusNeighbors":  {
+                                                                                             "down":  "sld_master_vol",
+                                                                                             "next":  "sld_master_vol",
+                                                                                             "prev":  "btn_reset"
+                                                                                         },
                                                                       "style":  {
-                                                                                    "height":  17.0,
+                                                                                    "width":  242.0,
+                                                                                    "height":  28.0,
+                                                                                    "background":  "#0f2e27ec",
+                                                                                    "borderColor":  "#34d39999",
                                                                                     "color":  "#f8fafc",
-                                                                                    "fontSize":  12.0
+                                                                                    "borderWidth":  1.0,
+                                                                                    "borderRadius":  6.0,
+                                                                                    "fontSize":  12.0,
+                                                                                    "transitions":  [
+                                                                                                        {
+                                                                                                            "property":  "background",
+                                                                                                            "durationMs":  120.0,
+                                                                                                            "easing":  "ease-out"
+                                                                                                        }
+                                                                                                    ]
                                                                                 },
                                                                       "children":  [
 
-                                                                                   ]
-                                                                  },
-                                                                  {
-                                                                      "id":  "row_window_modes",
-                                                                      "kind":  "container",
-                                                                      "visible":  true,
-                                                                      "style":  {
-                                                                                    "direction":  "row",
-                                                                                    "width":  294.0,
-                                                                                    "gap":  6.0
-                                                                                },
-                                                                      "children":  [
-                                                                                       {
-                                                                                           "id":  "btn_mode_windowed",
-                                                                                           "kind":  "button",
-                                                                                           "visible":  true,
-                                                                                           "text":  "Windowed",
-                                                                                           "textKey":  "hud.modeWindowed",
-                                                                                           "action":  "ui-graphics-window-mode:windowed",
-                                                                                           "style":  {
-                                                                                                         "alignItems":  "center",
-                                                                                                         "justifyContent":  "center",
-                                                                                                         "width":  144.0,
-                                                                                                         "height":  28.0,
-                                                                                                         "padding":  [
-                                                                                                                         4.0,
-                                                                                                                         8.0,
-                                                                                                                         4.0,
-                                                                                                                         8.0
-                                                                                                                     ],
-                                                                                                         "background":  "#0f2e27ec",
-                                                                                                         "borderColor":  "#34d39999",
-                                                                                                         "color":  "#f8fafc",
-                                                                                                         "borderWidth":  1.0,
-                                                                                                         "borderRadius":  6.0,
-                                                                                                         "fontSize":  12.0
-                                                                                                     },
-                                                                                           "children":  [
-
-                                                                                                        ]
-                                                                                       },
-                                                                                       {
-                                                                                           "id":  "btn_mode_borderless",
-                                                                                           "kind":  "button",
-                                                                                           "visible":  true,
-                                                                                           "text":  "Borderless",
-                                                                                           "textKey":  "hud.modeBorderless",
-                                                                                           "action":  "ui-graphics-window-mode:windowed_fullscreen",
-                                                                                           "style":  {
-                                                                                                         "alignItems":  "center",
-                                                                                                         "justifyContent":  "center",
-                                                                                                         "width":  144.0,
-                                                                                                         "height":  28.0,
-                                                                                                         "padding":  [
-                                                                                                                         4.0,
-                                                                                                                         8.0,
-                                                                                                                         4.0,
-                                                                                                                         8.0
-                                                                                                                     ],
-                                                                                                         "background":  "#0f2e27ec",
-                                                                                                         "borderColor":  "#34d39999",
-                                                                                                         "color":  "#f8fafc",
-                                                                                                         "borderWidth":  1.0,
-                                                                                                         "borderRadius":  6.0,
-                                                                                                         "fontSize":  12.0
-                                                                                                     },
-                                                                                           "children":  [
-
-                                                                                                        ]
-                                                                                       }
                                                                                    ]
                                                                   },
                                                                   {
@@ -1843,8 +1874,8 @@
                                                                       "visible":  true,
                                                                       "style":  {
                                                                                     "direction":  "row",
-                                                                                    "width":  294.0,
-                                                                                    "gap":  6.0
+                                                                                    "width":  242.0,
+                                                                                    "gap":  5.0
                                                                                 },
                                                                       "children":  [
                                                                                        {
@@ -1854,15 +1885,19 @@
                                                                                            "text":  "720p",
                                                                                            "textKey":  "hud.res720",
                                                                                            "action":  "ui-graphics-render-res:1280x720",
+                                                                                           "focusNeighbors":  {
+                                                                                                                  "down":  "sld_master_vol",
+                                                                                                                  "right":  "btn_res_900p"
+                                                                                                              },
                                                                                            "style":  {
                                                                                                          "alignItems":  "center",
                                                                                                          "justifyContent":  "center",
-                                                                                                         "width":  94.0,
-                                                                                                         "height":  28.0,
+                                                                                                         "width":  77.0,
+                                                                                                         "height":  26.0,
                                                                                                          "padding":  [
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0,
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0
                                                                                                                      ],
                                                                                                          "background":  "#0f2e27ec",
@@ -1870,7 +1905,14 @@
                                                                                                          "color":  "#f8fafc",
                                                                                                          "borderWidth":  1.0,
                                                                                                          "borderRadius":  6.0,
-                                                                                                         "fontSize":  12.0
+                                                                                                         "fontSize":  11.0,
+                                                                                                         "transitions":  [
+                                                                                                                             {
+                                                                                                                                 "property":  "background",
+                                                                                                                                 "durationMs":  120.0,
+                                                                                                                                 "easing":  "ease-out"
+                                                                                                                             }
+                                                                                                                         ]
                                                                                                      },
                                                                                            "children":  [
 
@@ -1883,15 +1925,20 @@
                                                                                            "text":  "900p",
                                                                                            "textKey":  "hud.res900",
                                                                                            "action":  "ui-graphics-render-res:1600x900",
+                                                                                           "focusNeighbors":  {
+                                                                                                                  "down":  "sld_master_vol",
+                                                                                                                  "left":  "btn_res_720p",
+                                                                                                                  "right":  "btn_res_auto"
+                                                                                                              },
                                                                                            "style":  {
                                                                                                          "alignItems":  "center",
                                                                                                          "justifyContent":  "center",
-                                                                                                         "width":  94.0,
-                                                                                                         "height":  28.0,
+                                                                                                         "width":  77.0,
+                                                                                                         "height":  26.0,
                                                                                                          "padding":  [
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0,
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0
                                                                                                                      ],
                                                                                                          "background":  "#0f2e27ec",
@@ -1899,7 +1946,14 @@
                                                                                                          "color":  "#f8fafc",
                                                                                                          "borderWidth":  1.0,
                                                                                                          "borderRadius":  6.0,
-                                                                                                         "fontSize":  12.0
+                                                                                                         "fontSize":  11.0,
+                                                                                                         "transitions":  [
+                                                                                                                             {
+                                                                                                                                 "property":  "background",
+                                                                                                                                 "durationMs":  120.0,
+                                                                                                                                 "easing":  "ease-out"
+                                                                                                                             }
+                                                                                                                         ]
                                                                                                      },
                                                                                            "children":  [
 
@@ -1912,15 +1966,19 @@
                                                                                            "text":  "Auto",
                                                                                            "textKey":  "hud.resAuto",
                                                                                            "action":  "ui-graphics-render-res:auto",
+                                                                                           "focusNeighbors":  {
+                                                                                                                  "down":  "sld_master_vol",
+                                                                                                                  "left":  "btn_res_900p"
+                                                                                                              },
                                                                                            "style":  {
                                                                                                          "alignItems":  "center",
                                                                                                          "justifyContent":  "center",
-                                                                                                         "width":  94.0,
-                                                                                                         "height":  28.0,
+                                                                                                         "width":  77.0,
+                                                                                                         "height":  26.0,
                                                                                                          "padding":  [
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0,
-                                                                                                                         4.0,
+                                                                                                                         3.0,
                                                                                                                          6.0
                                                                                                                      ],
                                                                                                          "background":  "#0f2e27ec",
@@ -1928,12 +1986,77 @@
                                                                                                          "color":  "#f8fafc",
                                                                                                          "borderWidth":  1.0,
                                                                                                          "borderRadius":  6.0,
-                                                                                                         "fontSize":  12.0
+                                                                                                         "fontSize":  11.0,
+                                                                                                         "transitions":  [
+                                                                                                                             {
+                                                                                                                                 "property":  "background",
+                                                                                                                                 "durationMs":  120.0,
+                                                                                                                                 "easing":  "ease-out"
+                                                                                                                             }
+                                                                                                                         ]
                                                                                                      },
                                                                                            "children":  [
 
                                                                                                         ]
                                                                                        }
+                                                                                   ]
+                                                                  },
+                                                                  {
+                                                                      "id":  "sld_master_vol",
+                                                                      "kind":  "slider",
+                                                                      "visible":  true,
+                                                                      "text":  "Master Audio",
+                                                                      "textKey":  "hud.masterAudio",
+                                                                      "action":  "ui-audio-bus:master",
+                                                                      "value":  0.85,
+                                                                      "max":  1.0,
+                                                                      "min":  0.0,
+                                                                      "step":  0.05,
+                                                                      "focusNeighbors":  {
+                                                                                             "up":  "dd_window_mode",
+                                                                                             "down":  "tog_stone_lift",
+                                                                                             "next":  "tog_stone_lift",
+                                                                                             "prev":  "dd_window_mode"
+                                                                                         },
+                                                                      "style":  {
+                                                                                    "width":  242.0,
+                                                                                    "height":  28.0,
+                                                                                    "color":  "#f8fafc",
+                                                                                    "fontSize":  11.0
+                                                                                },
+                                                                      "children":  [
+
+                                                                                   ]
+                                                                  },
+                                                                  {
+                                                                      "id":  "tog_stone_lift",
+                                                                      "kind":  "toggle",
+                                                                      "visible":  true,
+                                                                      "text":  "Stone Lift Active",
+                                                                      "textKey":  "hud.stoneLift",
+                                                                      "action":  "toggle-stone-lift",
+                                                                      "checked":  true,
+                                                                      "focusNeighbors":  {
+                                                                                             "up":  "sld_master_vol",
+                                                                                             "down":  "btn_pause",
+                                                                                             "next":  "btn_pause",
+                                                                                             "prev":  "sld_master_vol"
+                                                                                         },
+                                                                      "style":  {
+                                                                                    "width":  242.0,
+                                                                                    "height":  26.0,
+                                                                                    "color":  "#f8fafc",
+                                                                                    "fontSize":  12.0,
+                                                                                    "transitions":  [
+                                                                                                        {
+                                                                                                            "property":  "opacity",
+                                                                                                            "durationMs":  120.0,
+                                                                                                            "easing":  "ease-out"
+                                                                                                        }
+                                                                                                    ]
+                                                                                },
+                                                                      "children":  [
+
                                                                                    ]
                                                                   }
                                                               ]
@@ -1955,24 +2078,24 @@
                                                                       "id":  "badge_controls",
                                                                       "kind":  "badge",
                                                                       "visible":  true,
-                                                                      "text":  "Arrows Move | Space Jump",
+                                                                      "text":  "Arrows Move | Space Jump | Tab UI Focus",
                                                                       "textKey":  "hud.controls",
                                                                       "style":  {
                                                                                     "alignItems":  "center",
                                                                                     "justifyContent":  "center",
-                                                                                    "height":  32.0,
+                                                                                    "height":  30.0,
                                                                                     "padding":  [
                                                                                                     6.0,
-                                                                                                    12.0,
+                                                                                                    10.0,
                                                                                                     6.0,
-                                                                                                    12.0
+                                                                                                    10.0
                                                                                                 ],
                                                                                     "background":  "#081c18e2",
                                                                                     "borderColor":  "#34d39999",
                                                                                     "color":  "#f8fafc",
                                                                                     "borderWidth":  1.0,
                                                                                     "borderRadius":  8.0,
-                                                                                    "fontSize":  12.0
+                                                                                    "fontSize":  11.0
                                                                                 },
                                                                       "children":  [
 
@@ -1994,23 +2117,36 @@
                                                                                            "text":  "Pause",
                                                                                            "textKey":  "hud.pause",
                                                                                            "action":  "ui-toggle-pause",
+                                                                                           "focusNeighbors":  {
+                                                                                                                  "up":  "tog_stone_lift",
+                                                                                                                  "right":  "btn_reset",
+                                                                                                                  "next":  "btn_reset",
+                                                                                                                  "prev":  "tog_stone_lift"
+                                                                                                              },
                                                                                            "style":  {
                                                                                                          "alignItems":  "center",
                                                                                                          "justifyContent":  "center",
-                                                                                                         "height":  32.0,
-                                                                                                         "minWidth":  80.0,
+                                                                                                         "height":  30.0,
+                                                                                                         "minWidth":  76.0,
                                                                                                          "padding":  [
-                                                                                                                         6.0,
-                                                                                                                         12.0,
-                                                                                                                         6.0,
-                                                                                                                         12.0
+                                                                                                                         5.0,
+                                                                                                                         10.0,
+                                                                                                                         5.0,
+                                                                                                                         10.0
                                                                                                                      ],
                                                                                                          "background":  "#0f2e27ec",
                                                                                                          "borderColor":  "#34d39999",
                                                                                                          "color":  "#f8fafc",
                                                                                                          "borderWidth":  1.0,
                                                                                                          "borderRadius":  8.0,
-                                                                                                         "fontSize":  12.0
+                                                                                                         "fontSize":  12.0,
+                                                                                                         "transitions":  [
+                                                                                                                             {
+                                                                                                                                 "property":  "background",
+                                                                                                                                 "durationMs":  120.0,
+                                                                                                                                 "easing":  "ease-out"
+                                                                                                                             }
+                                                                                                                         ]
                                                                                                      },
                                                                                            "children":  [
 
@@ -2023,23 +2159,36 @@
                                                                                            "text":  "Reset",
                                                                                            "textKey":  "hud.reset",
                                                                                            "action":  "ui-reset",
+                                                                                           "focusNeighbors":  {
+                                                                                                                  "up":  "tog_stone_lift",
+                                                                                                                  "left":  "btn_pause",
+                                                                                                                  "next":  "dd_window_mode",
+                                                                                                                  "prev":  "btn_pause"
+                                                                                                              },
                                                                                            "style":  {
                                                                                                          "alignItems":  "center",
                                                                                                          "justifyContent":  "center",
-                                                                                                         "height":  32.0,
-                                                                                                         "minWidth":  80.0,
+                                                                                                         "height":  30.0,
+                                                                                                         "minWidth":  76.0,
                                                                                                          "padding":  [
-                                                                                                                         6.0,
-                                                                                                                         12.0,
-                                                                                                                         6.0,
-                                                                                                                         12.0
+                                                                                                                         5.0,
+                                                                                                                         10.0,
+                                                                                                                         5.0,
+                                                                                                                         10.0
                                                                                                                      ],
                                                                                                          "background":  "#0f2e27ec",
                                                                                                          "borderColor":  "#f59e0baa",
                                                                                                          "color":  "#f8fafc",
                                                                                                          "borderWidth":  1.0,
                                                                                                          "borderRadius":  8.0,
-                                                                                                         "fontSize":  12.0
+                                                                                                         "fontSize":  12.0,
+                                                                                                         "transitions":  [
+                                                                                                                             {
+                                                                                                                                 "property":  "background",
+                                                                                                                                 "durationMs":  120.0,
+                                                                                                                                 "easing":  "ease-out"
+                                                                                                                             }
+                                                                                                                         ]
                                                                                                      },
                                                                                            "children":  [
 

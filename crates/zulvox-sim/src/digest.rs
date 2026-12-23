@@ -146,6 +146,14 @@ pub fn compute_digest_with_vfx(
                 }]);
             }
         }
+        if let Some(ref seq) = ent.sequence_state {
+            h_sc.update([0xA3]);
+            h_sc.update((seq.sequence_id.len() as u64).to_le_bytes());
+            h_sc.update(seq.sequence_id.as_bytes());
+            hash_f32(&mut h_sc, seq.time_s);
+            h_sc.update([u8::from(seq.playing), u8::from(seq.looped)]);
+            hash_f32(&mut h_sc, seq.speed);
+        }
     }
 
     if let Some(vd) = vfx_digest {

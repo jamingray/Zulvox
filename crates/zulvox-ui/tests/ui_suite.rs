@@ -9,14 +9,9 @@ fn node(id: &str, kind: UiNodeKind, style: UiStyle, children: Vec<UiNode>) -> Ui
     UiNode {
         id: id.to_string(),
         kind,
-        visible: true,
-        text: None,
-        text_key: None,
-        action: None,
-        value: None,
-        max: None,
         style,
         children,
+        ..UiNode::default()
     }
 }
 

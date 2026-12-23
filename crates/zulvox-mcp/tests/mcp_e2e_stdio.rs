@@ -584,7 +584,7 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
     );
     assert!(init.get("result").is_some(), "initialize failed: {init}");
     assert_eq!(init["result"]["serverInfo"]["name"], "zulvox-mcp");
-    assert_eq!(init["result"]["serverInfo"]["version"], "2.3.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "2.4.0");
     mcp.notify("notifications/initialized");
 
     mcp.call_tool("project_open", json!({ "dir": kd3d }));

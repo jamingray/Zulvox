@@ -91,6 +91,9 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
                     out.insert(tex.clone());
                 }
             }
+            Component::Sequencer(seq) => {
+                out.insert(seq.sequence.clone());
+            }
             Component::Camera(_)
             | Component::Collider(_)
             | Component::RigidBody(_)

@@ -19,6 +19,43 @@ pub enum UiNodeKind {
     ProgressBar,
     Image,
     Spacer,
+    Slider,
+    Toggle,
+    ScrollView,
+    Dropdown,
+    TextInput,
+}
+
+fn default_ease_out() -> String {
+    "ease-out".to_string()
+}
+
+/// Explicit directional or tab-order focus targets for keyboard/gamepad UI navigation (`v2.4.0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiFocusNeighbors {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
+}
+
+/// Declarative CSS-style property transition interpolated at render time (`v2.4.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiTransitionSpec {
+    pub property: String,
+    pub duration_ms: f32,
+    #[serde(default = "default_ease_out")]
+    pub easing: String,
 }
 
 /// Flexbox layout and visual styling properties for a [`UiNode`].
@@ -82,6 +119,18 @@ pub struct UiStyle {
     pub font_size: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
+    /// Vertical overflow handling for scroll views (`"visible"` or `"scroll"`/`"auto"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_y: Option<String>,
+    /// Render-time CSS-style property transitions (`opacity`, `background`, `color`, `offset-x`, `offset-y`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<UiTransitionSpec>,
+    /// Horizontal visual translation offset in logical pixels (from CSS `transform: translate(...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f32>,
+    /// Vertical visual translation offset in logical pixels (from CSS `transform: translate(...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f32>,
 }
 
 /// Single node in a declarative UI tree.
@@ -102,10 +151,57 @@ pub struct UiNode {
     pub value: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focusable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_neighbors: Option<UiFocusNeighbors>,
     #[serde(default)]
     pub style: UiStyle,
     #[serde(default)]
     pub children: Vec<UiNode>,
+}
+
+impl Default for UiNode {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: UiNodeKind::Container,
+            visible: true,
+            text: None,
+            text_key: None,
+            action: None,
+            value: None,
+            max: None,
+            min: None,
+            step: None,
+            checked: None,
+            options: Vec::new(),
+            selected_index: None,
+            placeholder: None,
+            max_length: None,
+            scroll_y: None,
+            focusable: None,
+            focus_neighbors: None,
+            style: UiStyle::default(),
+            children: Vec::new(),
+        }
+    }
 }
 
 /// Canonical declarative UI document optionally embedded in `SceneDocument.ui`.
@@ -193,6 +289,11 @@ pub const BUILTIN_UI_ACTIONS: &[BuiltinUiActionMeta] = &[
         pattern: "ui-graphics-render-res:<auto|W>x<H>",
         summary: "Switch decoupled internal render resolution (`auto` or `<W>x<H>` with `W` in `64..=7680`, `H` in `64..=4320`).",
     },
+    BuiltinUiActionMeta {
+        action: "ui-audio-bus:*",
+        pattern: "ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]",
+        summary: "Set volume on an audio mixer bus directly (`ui-audio-bus:master:0.8`) or bind a `slider` widget (`ui-audio-bus:master`).",
+    },
 ];
 
 fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
@@ -258,6 +359,21 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
     if let Some(res) = action.strip_prefix("ui-graphics-render-res:") {
         return res == "auto" || parse_strict_resolution_pair(res).is_some();
     }
+    if let Some(rest) = action.strip_prefix("ui-audio-bus:") {
+        let (bus, val_opt) = match rest.split_once(':') {
+            Some((b, v)) => (b, Some(v)),
+            None => (rest, None),
+        };
+        if !matches!(bus, "master" | "music" | "sfx" | "ambient" | "ui") {
+            return false;
+        }
+        if let Some(v_str) = val_opt {
+            return v_str
+                .parse::<f32>()
+                .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+        return true;
+    }
     false
 }
 
@@ -283,6 +399,18 @@ pub const BUILTIN_RUNTIME_EVENTS: &[RuntimeEventMeta] = &[
         source: "ui",
         payload_schema: r#"{}"#,
         summary: "Emitted when Escape is pressed and `window.builtinGraphicsOverlay` is `\"disabled\"`.",
+    },
+    RuntimeEventMeta {
+        name: "ui-change",
+        source: "ui",
+        payload_schema: r#"{ "nodeId": string, "action": string | null, "value"?: number, "checked"?: boolean, "selectedIndex"?: number, "option"?: string, "text"?: string }"#,
+        summary: "Emitted when an interactive widget (`slider`, `toggle`, `dropdown`, `text-input`) changes value.",
+    },
+    RuntimeEventMeta {
+        name: "ui-focus",
+        source: "ui",
+        payload_schema: r#"{ "nodeId": string | null }"#,
+        summary: "Emitted when keyboard or gamepad UI focus moves to a widget.",
     },
     RuntimeEventMeta {
         name: "mouse-look-state",

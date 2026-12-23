@@ -1532,6 +1532,49 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r##"{"shape":"box","extents":[8,4,8],"preset":"studio","tint":"#ffe4b5","boxProjection":true}"##,
     },
+    ComponentMeta {
+        name: "sequencer",
+        space: "both",
+        summary: "Deterministic timeline sequencer player referencing a `*.seq.json` asset (`v2.4.0`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "sequence",
+                field_type: "string",
+                required: true,
+                default: "",
+                description: "Asset key declared in `scene.assets` with `kind: \"sequence\"`.",
+            },
+            ComponentFieldMeta {
+                name: "playing",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Whether the sequence advances automatically each fixed tick.",
+            },
+            ComponentFieldMeta {
+                name: "loop",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Loop back to `0.0s` when reaching `durationS`.",
+            },
+            ComponentFieldMeta {
+                name: "speed",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Playback speed multiplier (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "startTimeS",
+                field_type: "number",
+                required: false,
+                default: "0.0",
+                description: "Initial timeline cursor position in seconds.",
+            },
+        ],
+        example_json: r#"{"sequence":"skylift_patrol","playing":true,"loop":true,"speed":1.0}"#,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2290,6 +2333,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **GPU-Driven Indirect Culling & Instancing (`environment.virtualGeometry.{gpuCull, hiZOcclusion}`):** Compute frustum + Hi-Z occlusion culling compacts surviving static instances into `culled_draws` + `DrawIndexedIndirectArgs` batches and culls `VirtualMesh` clusters into indirect draw buffers.\n\
 - **Projected Decals & Localized Reflection Probes (`decal`, `reflectionProbe`):** Depth-reconstructed oriented box decals stamp onto 3D surfaces in both deferred G-buffer and forward passes (rule #74 `decal-config-invalid`). Box/sphere localized cubemap reflection probes (`texture_cube_array`) blend parallax-corrected reflections over global IBL (rule #75 `reflection-probe-invalid`).\n\
 - **`@zulvox/api` additions:** `ctx.anim.{setParam, getParam, state, setIkTarget, clearIkTarget, setIkWeight}` and matching `EntityHandle` helpers (`animState`, `setAnimParam`, `getAnimParam`, `setIkTarget`, `clearIkTarget`, `setIkWeight`).\n\n",
+    );
+
+    out.push_str("## v2.4.0 Rich UI Widgets, Focus Navigation, Studio Editor, Moving Platforms & Sequencer\n\n");
+    out.push_str(
+        "Zulvox `v2.4.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding interactive runtime UI widgets, generalized keyboard/gamepad focus navigation, CSS transitions, Studio Editor upgrades, automatic moving-platform carry, and a deterministic timeline sequencer:\n\n\
+- **Rich UI Widgets & Focus (`UiNodeKind`, `UiFocusNeighbors`, `UiTransitionSpec`):** Added `slider`, `toggle`, `scroll-view`, `dropdown`, and `text-input` widgets with `{ui.<nodeId>.value|checked|option|text}` bindings, built-in `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` actions, `ui-change`/`ui-focus` events, `focusNeighbors` navigation, and render-time CSS `transition` interpolation (rules #76 `ui-widget-invalid` and #77 `ui-focus-neighbor-invalid`).\n\
+- **Moving-Platform Carry (`controller.carryOnMovingPlatforms`):** Grounded `character3d`/`character2d` controllers inherit per-tick kinematic displacement from their supporting `groundEntity` automatically (default `true`).\n\
+- **Deterministic Sequencer (`*.seq.json`, `sequencer`):** `SequenceDocument` (`kind: \"sequence\"`) animates `position`, `rotation`, `scale`, `visible`, and `fov` tracks with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out` easing and fires deterministic `EventBus` markers (rule #78 `sequence-invalid`). Controlled via `@zulvox/api` `ctx.sequence.{play, pause, stop, seek, time, isPlaying}`.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

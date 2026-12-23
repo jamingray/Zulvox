@@ -1,21 +1,23 @@
 {
-  "schemaVersion": 1,
-  "locale": "en",
-  "entries": {
-    "goal.orrery": "Align the Orrery Beacon",
-    "hud.title": "Aether Observatory 3D",
-    "hud.objective": "Claim the Aether Prism to unseal the Sanctum Gate",
-    "hud.progress": "Goals: {goalsReached}/{goalsTotal}",
-    "hud.displayTitle": "Display & Render Target",
-    "hud.windowMode": "Window: {graphics.windowMode}",
-    "hud.renderRes": "Render: {graphics.renderResolution}",
-    "hud.modeWindowed": "Windowed",
-    "hud.modeBorderless": "Borderless",
-    "hud.res720": "720p",
-    "hud.res1080": "1080p",
-    "hud.resAuto": "Auto",
-    "hud.controls": "WASD Move | Space Jump | Mouse Look",
-    "hud.pause": "Pause",
-    "hud.reset": "Reset"
-  }
+    "schemaVersion":  1,
+    "locale":  "en",
+    "entries":  {
+                    "goal.orrery":  "Align the Orrery Beacon",
+                    "hud.title":  "Aether Observatory 3D",
+                    "hud.objective":  "Claim the Aether Prism to unseal the Sanctum Gate",
+                    "hud.progress":  "Goals: {goalsReached}/{goalsTotal}",
+                    "hud.renderRes":  "Render: {graphics.renderResolution}",
+                    "hud.modeWindowed":  "Windowed",
+                    "hud.modeBorderless":  "Borderless",
+                    "hud.res720":  "720p",
+                    "hud.res1080":  "1080p",
+                    "hud.resAuto":  "Auto",
+                    "hud.pause":  "Pause",
+                    "hud.reset":  "Reset",
+                    "hud.displayTitle":  "Display, Audio \u0026 Sky-Lift",
+                    "hud.windowMode":  "Window: {graphics.windowMode} | {graphics.renderResolution}",
+                    "hud.controls":  "WASD Move | Space Jump | Tab UI Focus",
+                    "hud.masterAudio":  "Master Audio",
+                    "hud.skylift":  "Sky-Lift Patrol"
+                }
 }

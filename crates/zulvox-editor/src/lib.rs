@@ -8,14 +8,18 @@ pub mod egui_wgpu;
 pub mod gizmo;
 pub mod inspector;
 pub mod menus;
+pub mod painter;
 pub mod settings;
+pub mod tabs;
 pub mod theme;
 
 pub use app::{
     EditorApp, EditorConfig, EditorMode, EditorPanelRects, HierarchyFilter, InspectorTab,
     SupervisorTab, WorkspaceSlot, capture_app_screenshot, capture_editor_screenshot,
 };
-pub use browser::{AssetCatalogEntry, AssetCategory, BrowserDragPayload, viewport_uv_to_world_pos};
+pub use browser::{
+    AssetCatalogEntry, AssetCategory, BrowserDragPayload, ThumbnailCache, viewport_uv_to_world_pos,
+};
 pub use code_editor::{CodeDiagnostic, CodeEditorState, CodeFileKind};
 pub use dialogs::{
     DialogCallKind, DialogFilter, FileDialogProvider, MockFileDialogProvider,
@@ -27,6 +31,11 @@ pub use gizmo::{
     project_gizmo,
 };
 pub use menus::{EntityCreateKind, HelpModalKind, NewProjectModalState};
+pub use painter::{
+    PainterState, TerrainBrushKind, ViewportToolMode, apply_terrain_brush_op,
+    apply_tilemap_brush_cell, draw_painter_toolbar,
+};
 pub use settings::{
     EditorPreferences, ProjectSettingsModalState, ProjectSettingsTab, SettingsModalKind,
 };
+pub use tabs::{EditorDocumentTab, EditorTabsState, TabBarAction, draw_document_tabs};

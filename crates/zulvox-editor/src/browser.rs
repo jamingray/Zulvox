@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use egui::{
-    Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    Color32, ColorImage, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, TextureHandle, TextureId, TextureOptions, Ui, Vec2,
 };
 use zulvox_contract::{
     AssetDecl, AssetKind, BUILTIN_ASSETS, Component, EntityDoc, LightComponent, LightKind,
@@ -26,9 +27,174 @@ pub enum AssetCategory {
     Prefabs,
     Meshes,
     Textures,
+    Sequences,
     Shaders,
     Scripts,
     Audio,
+}
+
+/// Caches `48×48` RGBA preview thumbnails for the Asset Browser (`v2.4.0`).
+#[derive(Default)]
+pub struct ThumbnailCache {
+    handles: BTreeMap<String, TextureHandle>,
+}
+
+impl ThumbnailCache {
+    pub fn clear(&mut self) {
+        self.handles.clear();
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.handles.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    /// Generates a deterministic `48×48` RGBA `ColorImage` from raw image bytes (when decodable)
+    /// or a crisp shaded procedural category preview icon.
+    pub fn build_thumbnail_image(kind: AssetCategory, file_bytes: Option<&[u8]>) -> ColorImage {
+        const SZ: u32 = 48;
+        if let Some(bytes) = file_bytes
+            && let Ok(img) = image::load_from_memory(bytes)
+        {
+            let thumb = img
+                .resize_exact(SZ, SZ, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            return ColorImage::from_rgba_unmultiplied(
+                [SZ as usize, SZ as usize],
+                thumb.as_raw(),
+            );
+        }
+
+        let (_, accent) = category_style(kind);
+        let mut pixels = vec![0u8; (SZ * SZ * 4) as usize];
+        for y in 0..SZ {
+            for x in 0..SZ {
+                let fx = x as f32 / (SZ - 1) as f32;
+                let fy = y as f32 / (SZ - 1) as f32;
+                let dx = fx - 0.5;
+                let dy = fy - 0.5;
+                let border = x == 0 || y == 0 || x == SZ - 1 || y == SZ - 1;
+                let mut r = 14.0 + fy * 12.0;
+                let mut g = 20.0 + fy * 18.0;
+                let mut b = 34.0 + fy * 26.0;
+                let ar = accent.r() as f32;
+                let ag = accent.g() as f32;
+                let ab = accent.b() as f32;
+
+                let shape = match kind {
+                    AssetCategory::Meshes => {
+                        let rad = (dx * dx + dy * dy).sqrt();
+                        if rad < 0.30 {
+                            let nz = (0.30 * 0.30 - dx * dx - dy * dy).max(0.0).sqrt() / 0.30;
+                            let shade = (0.35 + 0.65 * (dx * -0.5 + dy * -0.6 + nz * 0.9)).clamp(0.15, 1.2);
+                            Some(shade)
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Prefabs => {
+                        if dx.abs() < 0.24 && dy.abs() < 0.24 {
+                            let shade = if (dx + dy) < 0.0 { 1.05 } else { 0.72 };
+                            Some(shade)
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Scenes => {
+                        if fy > 0.62 || (dx.abs() < 0.22 && (fy - 0.42).abs() < 0.16) {
+                            Some(if fy > 0.62 { 0.55 } else { 0.95 })
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Sequences => {
+                        let bar = (fy > 0.24 && fy < 0.36 && fx > 0.12 && fx < 0.78)
+                            || (fy > 0.46 && fy < 0.58 && fx > 0.24 && fx < 0.90)
+                            || (fy > 0.68 && fy < 0.80 && fx > 0.14 && fx < 0.64);
+                        if bar { Some(0.95) } else { None }
+                    }
+                    AssetCategory::Audio => {
+                        let wave = (fx * 18.0).sin().abs() * 0.32;
+                        if dy.abs() < wave.max(0.04) && fx > 0.1 && fx < 0.9 {
+                            Some(0.92)
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Shaders => {
+                        let checker = ((fx * 4.0) as u32 + (fy * 4.0) as u32).is_multiple_of(2);
+                        if dx.abs() < 0.34 && dy.abs() < 0.34 {
+                            Some(if checker { 1.0 } else { 0.58 })
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Scripts => {
+                        let line = (y % 8 < 3) && fx > 0.16 && fx < (0.86 - ((y / 8) % 3) as f32 * 0.16);
+                        if line && fy > 0.16 && fy < 0.84 {
+                            Some(0.92)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => {
+                        if dx.abs() < 0.28 && dy.abs() < 0.28 {
+                            Some(0.8)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some(s) = shape {
+                    r = (r * 0.18 + ar * s).clamp(0.0, 255.0);
+                    g = (g * 0.18 + ag * s).clamp(0.0, 255.0);
+                    b = (b * 0.18 + ab * s).clamp(0.0, 255.0);
+                } else if border {
+                    r = (ar * 0.48).clamp(0.0, 255.0);
+                    g = (ag * 0.48).clamp(0.0, 255.0);
+                    b = (ab * 0.48).clamp(0.0, 255.0);
+                }
+                let off = ((y * SZ + x) * 4) as usize;
+                pixels[off] = r as u8;
+                pixels[off + 1] = g as u8;
+                pixels[off + 2] = b as u8;
+                pixels[off + 3] = 255;
+            }
+        }
+        ColorImage::from_rgba_unmultiplied([SZ as usize, SZ as usize], &pixels)
+    }
+
+    pub fn get_or_load(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        kind: AssetCategory,
+        abs_path: Option<&Path>,
+    ) -> TextureId {
+        if let Some(handle) = self.handles.get(key) {
+            return handle.id();
+        }
+        let bytes = abs_path
+            .filter(|p| kind == AssetCategory::Textures && p.is_file())
+            .and_then(|p| std::fs::read(p).ok());
+        let image = Self::build_thumbnail_image(kind, bytes.as_deref());
+        let handle = ctx.load_texture(
+            format!("thumb:{key}"),
+            image,
+            TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.handles.insert(key.to_string(), handle);
+        id
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +329,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Prefabs => ("PFB", AMBER),
         AssetCategory::Meshes => ("GLB", TEAL),
         AssetCategory::Textures => ("TEX", PURPLE),
+        AssetCategory::Sequences => ("SEQ", Color32::from_rgb(0xc0, 0x84, 0xfc)),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         AssetCategory::Audio => ("AUD", GREEN),
@@ -302,6 +469,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: detail.to_string(),
+                    });
+                } else if lower.ends_with(".seq.json") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Sequences,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "sequence".to_string(),
                     });
                 }
             }
@@ -741,7 +922,7 @@ impl EditorApp {
         let mut trigger_native_import = false;
         let mut trigger_manual_import = false;
         let mut trigger_open_code: Option<String> = None;
-        let mut trigger_open_scene: Option<String> = None;
+        let trigger_open_scene: Option<String> = None;
         let mut trigger_quick_drop: Option<BrowserDragPayload> = None;
 
         // Gather distinct folder groups present in the catalog.
@@ -757,6 +938,7 @@ impl EditorApp {
                 (AssetCategory::Prefabs, "Prefabs"),
                 (AssetCategory::Meshes, "Meshes"),
                 (AssetCategory::Textures, "Textures"),
+                (AssetCategory::Sequences, "Sequences"),
                 (AssetCategory::Shaders, "Shaders"),
                 (AssetCategory::Scripts, "Scripts"),
                 (AssetCategory::Audio, "Audio"),
@@ -878,14 +1060,28 @@ impl EditorApp {
                     );
                     return;
                 }
-                let card_w = 176.0;
+                let card_w = 188.0;
                 let cols = ((ui.available_width() + 6.0) / (card_w + 22.0))
                     .floor()
                     .max(1.0) as usize;
+                let ws_root = self.workspace.as_ref().map(|w| w.root().to_path_buf());
+                let mut trigger_rename_commit: Option<(String, String)> = None;
+                let mut trigger_open_scene_tab: Option<String> = None;
+                let mut trigger_open_prefab_stage: Option<String> = None;
                 for row in filtered.chunks(cols) {
                     ui.horizontal(|ui| {
                         for entry in row.iter().cloned() {
                             let (badge, col) = category_style(entry.kind);
+                            let thumb_abs = ws_root
+                                .as_ref()
+                                .filter(|_| !entry.rel_path.starts_with("builtin:"))
+                                .map(|r| r.join(&entry.rel_path));
+                            let thumb_id = self.thumbnail_cache.get_or_load(
+                                ui.ctx(),
+                                &entry.rel_path,
+                                entry.kind,
+                                thumb_abs.as_deref(),
+                            );
                             Frame::new()
                                 .fill(BG_CARD_ALT)
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -896,41 +1092,51 @@ impl EditorApp {
                                     // Keep drag interaction strictly on the upper header/body area
                                     // so egui hit-testing never drops clicks on the action buttons below.
                                     let drag_resp = ui
-                                        .vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                let bg = Color32::from_rgba_unmultiplied(
-                                                    col.r(),
-                                                    col.g(),
-                                                    col.b(),
-                                                    36,
-                                                );
-                                                pill(ui, badge, bg, col, col);
+                                        .horizontal(|ui| {
+                                            ui.image((thumb_id, Vec2::splat(48.0)));
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let bg = Color32::from_rgba_unmultiplied(
+                                                        col.r(),
+                                                        col.g(),
+                                                        col.b(),
+                                                        36,
+                                                    );
+                                                    pill(ui, badge, bg, col, col);
+                                                    ui.label(
+                                                        RichText::new(&entry.detail)
+                                                            .color(TEXT_DIM)
+                                                            .size(FONT_XS),
+                                                    );
+                                                });
                                                 ui.label(
-                                                    RichText::new(&entry.detail)
+                                                    RichText::new(&entry.label)
+                                                        .color(TEXT_PRIMARY)
+                                                        .strong()
+                                                        .size(FONT_SM),
+                                                );
+                                                ui.label(
+                                                    RichText::new(entry_folder_prefix(&entry.rel_path))
+                                                        .monospace()
                                                         .color(TEXT_DIM)
                                                         .size(FONT_XS),
                                                 );
                                             });
-                                            ui.label(
-                                                RichText::new(&entry.label)
-                                                    .color(TEXT_PRIMARY)
-                                                    .strong()
-                                                    .size(FONT_SM),
-                                            );
-                                            ui.label(
-                                                RichText::new(entry_folder_prefix(&entry.rel_path))
-                                                    .monospace()
-                                                    .color(TEXT_DIM)
-                                                    .size(FONT_XS),
-                                            );
                                         })
                                         .response
-                                        .interact(Sense::drag())
+                                        .interact(Sense::click_and_drag())
                                         .on_hover_cursor(egui::CursorIcon::Grab)
                                         .on_hover_text(format!(
                                             "{}\nDrag into viewport to place/assign",
                                             entry.rel_path
                                         ));
+                                    if drag_resp.double_clicked() {
+                                        if entry.kind == AssetCategory::Scenes {
+                                            trigger_open_scene_tab = Some(entry.rel_path.clone());
+                                        } else if entry.kind == AssetCategory::Prefabs {
+                                            trigger_open_prefab_stage = Some(entry.rel_path.clone());
+                                        }
+                                    }
                                     if drag_resp.drag_started() {
                                         self.active_drag = match entry.kind {
                                             AssetCategory::Prefabs => {
@@ -971,9 +1177,27 @@ impl EditorApp {
                                                 })
                                             }
                                             AssetCategory::Audio
+                                            | AssetCategory::Sequences
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };
+                                    }
+                                    if self.renaming_asset.as_deref() == Some(entry.rel_path.as_str()) {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.asset_rename_buffer)
+                                                    .desired_width(115.0),
+                                            );
+                                            if ui.small_button("OK").clicked() {
+                                                trigger_rename_commit = Some((
+                                                    entry.rel_path.clone(),
+                                                    self.asset_rename_buffer.trim().to_string(),
+                                                ));
+                                            }
+                                            if ui.small_button("X").clicked() {
+                                                self.renaming_asset = None;
+                                            }
+                                        });
                                     }
                                     ui.add_space(2.0);
                                     ui.horizontal(|ui| {
@@ -986,7 +1210,19 @@ impl EditorApp {
                                                 )
                                                 .clicked()
                                         {
-                                            trigger_open_scene = Some(entry.rel_path.clone());
+                                            trigger_open_scene_tab = Some(entry.rel_path.clone());
+                                        }
+                                        if entry.kind == AssetCategory::Prefabs
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Stage")
+                                                        .color(AMBER)
+                                                        .size(FONT_XS),
+                                                )
+                                                .clicked()
+                                        {
+                                            trigger_open_prefab_stage =
+                                                Some(entry.rel_path.clone());
                                         }
                                         let payload = match entry.kind {
                                             AssetCategory::Prefabs => {
@@ -1027,6 +1263,7 @@ impl EditorApp {
                                                 })
                                             }
                                             AssetCategory::Audio
+                                            | AssetCategory::Sequences
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };
@@ -1061,10 +1298,53 @@ impl EditorApp {
                                         {
                                             trigger_open_code = Some(entry.rel_path.clone());
                                         }
+                                        if !entry.rel_path.starts_with("builtin:")
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Rename")
+                                                        .color(TEXT_MUTED)
+                                                        .size(FONT_XS),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.renaming_asset = Some(entry.rel_path.clone());
+                                            self.asset_rename_buffer = entry.rel_path.clone();
+                                        }
                                     });
                                 });
                         }
                     });
+                }
+                if let Some((old_rel, new_rel)) = trigger_rename_commit {
+                    self.renaming_asset = None;
+                    if let Some(ws) = self.workspace.as_mut() {
+                        match ws.rename_asset("human", &old_rel, &new_rel) {
+                            Ok(rep) => {
+                                self.thumbnail_cache.remove(&old_rel);
+                                self.record_undo_rev(rep.revision_id.clone());
+                                self.selected_revision = Some(rep.revision_id.clone());
+                                self.reload_scene_from_disk();
+                                self.set_status(
+                                    format!(
+                                        "Renamed -> {} ({} scenes, {} prefabs)",
+                                        rep.new_path,
+                                        rep.updated_scenes.len(),
+                                        rep.updated_prefabs.len()
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Rename failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                if let Some(scene_rel) = trigger_open_scene_tab {
+                    self.open_scene_in_tab(&scene_rel);
+                }
+                if let Some(prefab_rel) = trigger_open_prefab_stage {
+                    self.open_prefab_in_stage(&prefab_rel);
                 }
             });
 

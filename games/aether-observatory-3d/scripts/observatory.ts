@@ -93,6 +93,15 @@ export function onEvent(
     }
     return;
   }
+  if (ctx.props.role === "beacon" && event.name === "toggle-skylift") {
+    const playing = ctx.sequence.isPlaying("aether_skylift") ?? true;
+    if (playing) {
+      ctx.sequence.pause("aether_skylift");
+    } else {
+      ctx.sequence.play("aether_skylift");
+    }
+    return;
+  }
   if (ctx.props.role === "beacon" && event.name === "ui-click") {
     const clickAsset = ctx.props.uiClickAsset ?? "assets/sfx/ui_click.wav";
     ctx.events.emit("audio-play", {

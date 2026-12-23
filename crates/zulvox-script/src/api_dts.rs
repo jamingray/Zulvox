@@ -79,6 +79,12 @@ declare module "@zulvox/api" {
     setIkTarget(chain: string, target: Vec3, weight?: number): boolean;
     clearIkTarget(chain: string): boolean;
     setIkWeight(chain: string, weight: number): boolean;
+    sequencePlay(): boolean;
+    sequencePause(): boolean;
+    sequenceStop(): boolean;
+    sequenceSeek(timeS: number): boolean;
+    sequenceTime(): number | null;
+    sequenceIsPlaying(): boolean | null;
     setColliderEnabled(enabled: boolean): boolean;
     setSensor(sensor: boolean): boolean;
     setCollisionGroups(layer: number, mask: number): boolean;
@@ -300,7 +306,17 @@ declare module "@zulvox/api" {
     state: S;
     readonly props: P;
     readonly anim: AnimView;
+    readonly sequence: SequenceView;
     log(message: string, data?: unknown): void;
+  }
+
+  export interface SequenceView {
+    play(entity: string | EntityHandle): boolean;
+    pause(entity: string | EntityHandle): boolean;
+    stop(entity: string | EntityHandle): boolean;
+    seek(entity: string | EntityHandle, timeS: number): boolean;
+    time(entity: string | EntityHandle): number | null;
+    isPlaying(entity: string | EntityHandle): boolean | null;
   }
 
   export interface AnimView {

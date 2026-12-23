@@ -665,7 +665,9 @@ pub fn build_settings_overlay_doc(
                         ..UiStyle::default()
                     },
                     children: Vec::new(),
+                    ..UiNode::default()
                 }],
+                ..UiNode::default()
             },
         };
     }
@@ -701,6 +703,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
+            ..UiNode::default()
     });
     children.push(UiNode {
         id: "gfx_subtitle".to_string(),
@@ -719,6 +722,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
+            ..UiNode::default()
     });
 
     for row in 0..SETTINGS_ROW_COUNT {
@@ -767,6 +771,7 @@ pub fn build_settings_overlay_doc(
                         ..UiStyle::default()
                     },
                     children: Vec::new(),
+                    ..UiNode::default()
                 },
                 UiNode {
                     id: format!("gfx_row_{row}_ctrl"),
@@ -807,6 +812,7 @@ pub fn build_settings_overlay_doc(
                                 ..UiStyle::default()
                             },
                             children: Vec::new(),
+                            ..UiNode::default()
                         },
                         UiNode {
                             id: format!("gfx_row_{row}_val"),
@@ -831,6 +837,7 @@ pub fn build_settings_overlay_doc(
                                 ..UiStyle::default()
                             },
                             children: Vec::new(),
+                            ..UiNode::default()
                         },
                         UiNode {
                             id: format!("gfx_row_{row}_next"),
@@ -853,10 +860,13 @@ pub fn build_settings_overlay_doc(
                                 ..UiStyle::default()
                             },
                             children: Vec::new(),
+                            ..UiNode::default()
                         },
                     ],
+                    ..UiNode::default()
                 },
             ],
+            ..UiNode::default()
         });
     }
 
@@ -888,6 +898,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
+            ..UiNode::default()
     });
 
     let footer_btn = |id: &str, label: &str, action: &str, bg: &str, border: &str| UiNode {
@@ -911,6 +922,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
+            ..UiNode::default()
     };
 
     children.push(UiNode {
@@ -937,6 +949,7 @@ pub fn build_settings_overlay_doc(
             footer_btn("gfx_close_btn", "Resume", "gfx-close", "#1e293b", "#38bdf8"),
             footer_btn("gfx_quit_btn", "Quit", "gfx-quit", "#7f1d1d", "#ef4444"),
         ],
+            ..UiNode::default()
     });
 
     UiDocument {
@@ -985,7 +998,9 @@ pub fn build_settings_overlay_doc(
                     ..UiStyle::default()
                 },
                 children,
+                ..UiNode::default()
             }],
+            ..UiNode::default()
         },
     }
 }

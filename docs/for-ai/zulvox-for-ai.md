@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v2.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v2.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -77,6 +77,7 @@ Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`
 | `ui-graphics-window-mode:<windowed|windowed_fullscreen|fullscreen>` | Switch native window presentation mode (`windowed`, `windowed_fullscreen` / `borderless_fullscreen`, or `fullscreen`). |
 | `ui-graphics-resolution:<W>x<H>` | Switch display window resolution (`W` in `64..=7680`, `H` in `64..=4320`). |
 | `ui-graphics-render-res:<auto|W>x<H>` | Switch decoupled internal render resolution (`auto` or `<W>x<H>` with `W` in `64..=7680`, `H` in `64..=4320`). |
+| `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` | Set volume on an audio mixer bus directly (`ui-audio-bus:master:0.8`) or bind a `slider` widget (`ui-audio-bus:master`). |
 
 Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
 
@@ -84,6 +85,8 @@ Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
 | :--- | :--- | :--- | :--- |
 | `ui-click` | `ui` | `{ "nodeId": string, "action": string | null }` | Emitted when an interactive UI node is clicked (followed by an event named `<action>` when `action` is set). Preserved across ticks for QuickJS `onEvent`. |
 | `ui-escape` | `ui` | `{}` | Emitted when Escape is pressed and `window.builtinGraphicsOverlay` is `"disabled"`. |
+| `ui-change` | `ui` | `{ "nodeId": string, "action": string | null, "value"?: number, "checked"?: boolean, "selectedIndex"?: number, "option"?: string, "text"?: string }` | Emitted when an interactive widget (`slider`, `toggle`, `dropdown`, `text-input`) changes value. |
+| `ui-focus` | `ui` | `{ "nodeId": string | null }` | Emitted when keyboard or gamepad UI focus moves to a widget. |
 | `mouse-look-state` | `window` | `{ "captured": boolean }` | Emitted when pointer-lock / mouse-look capture changes state. |
 | `trigger-enter` | `physics` | `{ "isSensor": true }` | Emitted when a body enters a sensor/trigger collider (also invokes `onTrigger(ctx, other, "enter")`). |
 | `trigger-exit` | `physics` | `{ "isSensor": true }` | Emitted when a body exits a sensor/trigger collider (also invokes `onTrigger(ctx, other, "exit")`). |
@@ -260,6 +263,14 @@ Zulvox `v2.3.0` keeps `schemaVersion: 1` strictly backwards-compatible while add
 - **GPU-Driven Indirect Culling & Instancing (`environment.virtualGeometry.{gpuCull, hiZOcclusion}`):** Compute frustum + Hi-Z occlusion culling compacts surviving static instances into `culled_draws` + `DrawIndexedIndirectArgs` batches and culls `VirtualMesh` clusters into indirect draw buffers.
 - **Projected Decals & Localized Reflection Probes (`decal`, `reflectionProbe`):** Depth-reconstructed oriented box decals stamp onto 3D surfaces in both deferred G-buffer and forward passes (rule #74 `decal-config-invalid`). Box/sphere localized cubemap reflection probes (`texture_cube_array`) blend parallax-corrected reflections over global IBL (rule #75 `reflection-probe-invalid`).
 - **`@zulvox/api` additions:** `ctx.anim.{setParam, getParam, state, setIkTarget, clearIkTarget, setIkWeight}` and matching `EntityHandle` helpers (`animState`, `setAnimParam`, `getAnimParam`, `setIkTarget`, `clearIkTarget`, `setIkWeight`).
+
+## v2.4.0 Rich UI Widgets, Focus Navigation, Studio Editor, Moving Platforms & Sequencer
+
+Zulvox `v2.4.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding interactive runtime UI widgets, generalized keyboard/gamepad focus navigation, CSS transitions, Studio Editor upgrades, automatic moving-platform carry, and a deterministic timeline sequencer:
+
+- **Rich UI Widgets & Focus (`UiNodeKind`, `UiFocusNeighbors`, `UiTransitionSpec`):** Added `slider`, `toggle`, `scroll-view`, `dropdown`, and `text-input` widgets with `{ui.<nodeId>.value|checked|option|text}` bindings, built-in `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` actions, `ui-change`/`ui-focus` events, `focusNeighbors` navigation, and render-time CSS `transition` interpolation (rules #76 `ui-widget-invalid` and #77 `ui-focus-neighbor-invalid`).
+- **Moving-Platform Carry (`controller.carryOnMovingPlatforms`):** Grounded `character3d`/`character2d` controllers inherit per-tick kinematic displacement from their supporting `groundEntity` automatically (default `true`).
+- **Deterministic Sequencer (`*.seq.json`, `sequencer`):** `SequenceDocument` (`kind: "sequence"`) animates `position`, `rotation`, `scale`, `visible`, and `fov` tracks with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out` easing and fires deterministic `EventBus` markers (rule #78 `sequence-invalid`). Controlled via `@zulvox/api` `ctx.sequence.{play, pause, stop, seek, time, isPlaying}`.
 
 ## Scene Components
 
@@ -684,9 +695,24 @@ Example:
 {"shape":"box","extents":[8,4,8],"preset":"studio","tint":"#ffe4b5","boxProjection":true}
 ```
 
+### `sequencer` (both)
+
+Deterministic timeline sequencer player referencing a `*.seq.json` asset (`v2.4.0`).
+
+- `sequence*`: `string` (default ``) — Asset key declared in `scene.assets` with `kind: "sequence"`.
+- `playing`: `boolean` (default `true`) — Whether the sequence advances automatically each fixed tick.
+- `loop`: `boolean` (default `false`) — Loop back to `0.0s` when reaching `durationS`.
+- `speed`: `number` (default `1.0`) — Playback speed multiplier (`>= 0`).
+- `startTimeS`: `number` (default `0.0`) — Initial timeline cursor position in seconds.
+
+Example:
+```json
+{"sequence":"skylift_patrol","playing":true,"loop":true,"speed":1.0}
+```
+
 ## Validation Rule Codes
 
-### Error (66)
+### Error (69)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -754,6 +780,9 @@ Example:
 - `ik-chain-invalid`: An `animator.ikChains` entry specifies an empty/duplicate name, empty joint reference, invalid weight, or non-finite vector. Fix: Provide a unique non-empty `name`, non-empty `rootJoint`/`tipJoint`, finite `weight` in `[0, 1]`, and finite `tipOffset`/`poleVector`/`target` arrays.
 - `decal-config-invalid`: A `decal` component is used in a 2D scene or specifies an invalid color, opacity, PBR override, angle fade, or missing texture asset. Fix: Use `decal` only in `3d` scenes with a valid hex `color`, `opacity` in `[0, 1]`, `normalAngleFadeDeg` in `(0, 180]`, optional `metallic`/`roughness` in `[0, 1]`, and a declared `texture` asset key.
 - `reflection-probe-invalid`: A `reflectionProbe` component is used in a 2D scene or specifies invalid volume dimensions, blend distance, intensity, tint, rotation, or resolution. Fix: Use `reflectionProbe` only in `3d` scenes with positive finite `extents`/`radius`, non-negative `blendDistance`/`intensity`, valid hex `tint`, finite `rotationDeg`, and `resolution` in `16..=256`.
+- `ui-widget-invalid`: An interactive UI widget (`slider`, `toggle`, `scroll-view`, `dropdown`, `text-input`) specifies invalid numeric bounds, step, options, or selected index. Fix: Ensure `slider` has finite `min < max` and positive `step`, `dropdown` has non-empty `options` with `selectedIndex` in bounds, and `scroll-view` has non-negative `scrollY`.
+- `ui-focus-neighbor-invalid`: A UI node's `focusNeighbors` references a target node ID that does not exist in the UI tree. Fix: Point `up`/`down`/`left`/`right`/`next`/`prev` to valid node IDs in the same `UiDocument`, or omit them for automatic geometric navigation.
+- `sequence-invalid`: A `sequencer` component references a missing or malformed `*.seq.json` asset, or declares invalid duration/speed/tracks/keyframes. Fix: Register a valid `*.seq.json` (`kind: "sequence"`) with positive finite `durationS`, non-negative `speed`, supported properties (`position`/`rotation`/`scale`/`visible`/`fov`), and non-decreasing keyframe times in `[0, durationS]`.
 
 ### Warning (9)
 

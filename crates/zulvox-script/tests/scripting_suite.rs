@@ -1733,3 +1733,83 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v24_sequence_script_api() {
+    use zulvox_contract::{SequencerComponent, parse_sequence_json};
+
+    let dir = temp_proj("v24-seq");
+    fs::write(
+        dir.join("scripts/seq_ctrl.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+export function init(ctx: ScriptContext): void {
+  const lift = ctx.world.find("lift");
+  if (!lift) throw new Error("missing lift");
+  ctx.state.wasPlaying = ctx.sequence.isPlaying(lift);
+  ctx.state.seekOk = ctx.sequence.seek(lift, 1.0);
+  ctx.state.tAfterSeek = ctx.sequence.time(lift);
+  ctx.state.pauseOk = lift.sequencePause();
+  ctx.state.isPlayingAfterPause = lift.sequenceIsPlaying();
+  ctx.state.playOk = ctx.sequence.play(lift);
+  ctx.state.stopOk = lift.sequenceStop();
+  ctx.state.tAfterStop = lift.sequenceTime();
+}
+"#,
+    )
+    .unwrap();
+    let seq = parse_sequence_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "s1",
+            "durationS": 2.0,
+            "loop": true,
+            "tracks": [{
+                "targetEntity": "lift",
+                "property": "position",
+                "keyframes": [
+                    { "timeS": 0.0, "vec3": [0.0, 0.0, 0.0] },
+                    { "timeS": 2.0, "vec3": [0.0, 4.0, 0.0] }
+                ]
+            }]
+        }"#,
+    )
+    .unwrap();
+    let mut scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "V24Seq", "space": "3d" },
+            "assets": {},
+            "entities": []
+        }"#,
+    )
+    .unwrap();
+    scene.entities.push(
+        EntityDoc::new("lift", "Lift")
+            .with_component(Component::Sequencer(SequencerComponent {
+                sequence: "s1".to_string(),
+                playing: true,
+                looped: true,
+                speed: 1.0,
+                start_time_s: 0.0,
+            }))
+            .with_component(Component::Script(ScriptComponent {
+                module: "scripts/seq_ctrl.ts".to_string(),
+                props: Default::default(),
+            })),
+    );
+    let mut world = World::from_scene(scene, None, 21);
+    world.register_sequence("s1".to_string(), seq);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(world.script_errors.is_empty(), "{:?}", world.script_errors);
+    let st = &world.entities["lift"].script_state;
+    assert_eq!(st["wasPlaying"], json!(true));
+    assert_eq!(st["seekOk"], json!(true));
+    assert_eq!(st["tAfterSeek"], json!(1));
+    assert_eq!(st["pauseOk"], json!(true));
+    assert_eq!(st["isPlayingAfterPause"], json!(false));
+    assert_eq!(st["playOk"], json!(true));
+    assert_eq!(st["stopOk"], json!(true));
+    assert_eq!(st["tAfterStop"], json!(0));
+    let _ = fs::remove_dir_all(&dir);
+}

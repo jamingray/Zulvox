@@ -209,6 +209,7 @@ fn generate_room_3d(
                 turn_speed_deg: None,
                 face_movement: None,
                 movement_space: None,
+                carry_on_moving_platforms: true,
             })),
     );
 
@@ -422,6 +423,7 @@ fn generate_room_2d(
                 turn_speed_deg: None,
                 face_movement: None,
                 movement_space: None,
+                carry_on_moving_platforms: true,
             })),
     );
 

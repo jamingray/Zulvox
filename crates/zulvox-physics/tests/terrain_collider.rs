@@ -185,6 +185,7 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
                         turn_speed_deg: None,
                         face_movement: None,
                         movement_space: None,
+                        carry_on_moving_platforms: true,
                     },
                 ))
                 .with_component(Component::Collider(ColliderComponent {

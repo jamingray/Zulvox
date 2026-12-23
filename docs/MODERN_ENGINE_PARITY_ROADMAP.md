@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v2.5.0`)
 
-**Status:** Active Engineering Roadmap (Current: Zulvox `v2.3.0` — Milestones 1–3 Complete → Next Wave: `v2.4.0` Milestone 4)  
+**Status:** Active Engineering Roadmap (Current: Zulvox `v2.4.0` — Milestones 1–4 Complete → Next Wave: `v2.5.0` Milestone 5)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -284,7 +284,7 @@ Modern engines decouple **display presentation** (window mode and output swapcha
 
 ---
 
-### Milestone 4 (`v2.4.0`) — Rich Runtime UI Widgets, Focus Navigation & Transitions + Complete Studio Editor
+### Milestone 4 (`v2.4.0`) — Rich Runtime UI Widgets, Focus Navigation & Transitions + Complete Studio Editor *(Complete — see [M23](milestones/M23-v2.4-rich-ui-studio-editor-moving-platforms-sequencer.md))*
 
 **Target Version:** `2.4.0`  
 **Priority:** Importance `High` (UI) / `Medium` (Editor/Sequencer) · Feasibility `Medium`–`High`  

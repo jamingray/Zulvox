@@ -393,6 +393,8 @@ pub struct ControllerComponent {
     pub face_movement: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement_space: Option<MovementSpace>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub carry_on_moving_platforms: bool,
 }
 
 impl Default for ControllerComponent {
@@ -411,6 +413,7 @@ impl Default for ControllerComponent {
             turn_speed_deg: None,
             face_movement: None,
             movement_space: None,
+            carry_on_moving_platforms: true,
         }
     }
 }
@@ -663,6 +666,22 @@ pub enum Component {
     Joint(JointComponent),
     Decal(DecalComponent),
     ReflectionProbe(ReflectionProbeComponent),
+    Sequencer(SequencerComponent),
+}
+
+/// Deterministic timeline sequencer player referencing a `*.seq.json` asset (`v2.4.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SequencerComponent {
+    pub sequence: String,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(rename = "loop", default)]
+    pub looped: bool,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+    #[serde(default)]
+    pub start_time_s: f32,
 }
 
 /// Declarative 2-bone analytical IK chain (with 1-bone fallback when `midJoint` is omitted) (`v2.3.0`).
@@ -927,6 +946,7 @@ impl Component {
             Self::Joint(_) => "joint",
             Self::Decal(_) => "decal",
             Self::ReflectionProbe(_) => "reflectionProbe",
+            Self::Sequencer(_) => "sequencer",
         }
     }
 
@@ -963,6 +983,7 @@ impl Component {
             Self::Joint(c) => serde_json::to_value(c),
             Self::Decal(c) => serde_json::to_value(c),
             Self::ReflectionProbe(c) => serde_json::to_value(c),
+            Self::Sequencer(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -970,6 +991,10 @@ impl Component {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 fn is_false(v: &bool) -> bool {

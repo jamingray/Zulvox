@@ -1,4 +1,4 @@
-/* Aether Observatory 3D HUD tokens */
+/* Aether Observatory 3D HUD tokens (v2.4.0) */
 :root {
   --obs-bg: #0f172ae0;
   --obs-surface: #1e293bec;
@@ -21,17 +21,18 @@
   position: absolute;
   top: 14px;
   left: 14px;
-  width: 340px;
+  width: 310px;
   flex-direction: column;
   gap: 5px;
   padding: 10px 14px;
   background: var(--obs-bg);
   border: 1px solid var(--obs-gold-border);
   border-radius: 10px;
+  transition: opacity 180ms ease-out;
 }
 
 .title {
-  font-size: 16px;
+  font-size: 15px;
   color: var(--obs-gold);
 }
 
@@ -48,7 +49,7 @@
 }
 
 .progress-track {
-  width: 310px;
+  width: 280px;
   height: 10px;
   background: var(--obs-track);
   border: 1px solid var(--obs-cyan-border);
@@ -60,56 +61,71 @@
   position: absolute;
   top: 52px;
   right: 14px;
-  width: 320px;
+  width: 268px;
   flex-direction: column;
   gap: 6px;
   padding: 10px 12px;
   background: var(--obs-bg);
   border: 1px solid var(--obs-cyan-border);
   border-radius: 10px;
+  transition: opacity 180ms ease-out, background 150ms ease-out;
 }
 
 .display-title {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--obs-gold);
 }
 
 .display-stat {
-  font-size: 12px;
-  height: 17px;
+  font-size: 11px;
+  height: 16px;
   color: var(--obs-text);
 }
 
-.ctrl-row {
-  width: 294px;
-  flex-direction: row;
-  gap: 6px;
-}
-
-.btn-display {
-  width: 144px;
+.widget-dropdown {
+  width: 242px;
   height: 28px;
-  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--obs-text);
   background: var(--obs-surface);
   border: 1px solid var(--obs-cyan-border);
   border-radius: 6px;
-  font-size: 12px;
-  color: var(--obs-text);
-  align-items: center;
-  justify-content: center;
+  transition: background 120ms ease-out;
+}
+
+.ctrl-row {
+  width: 242px;
+  flex-direction: row;
+  gap: 5px;
 }
 
 .btn-res {
-  width: 94px;
-  height: 28px;
-  padding: 4px 6px;
+  width: 77px;
+  height: 26px;
+  padding: 3px 6px;
   background: var(--obs-surface);
   border: 1px solid var(--obs-gold-border);
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--obs-text);
   align-items: center;
   justify-content: center;
+  transition: background 120ms ease-out;
+}
+
+.widget-slider {
+  width: 242px;
+  height: 28px;
+  font-size: 11px;
+  color: var(--obs-text);
+}
+
+.widget-toggle {
+  width: 242px;
+  height: 26px;
+  font-size: 12px;
+  color: var(--obs-text);
+  transition: opacity 120ms ease-out;
 }
 
 .footer-left {
@@ -122,12 +138,12 @@
 }
 
 .controls-badge {
-  height: 32px;
-  padding: 6px 12px;
+  height: 30px;
+  padding: 6px 10px;
   background: var(--obs-bg);
   border: 1px solid var(--obs-cyan-border);
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--obs-text);
   align-items: center;
   justify-content: center;
@@ -140,9 +156,9 @@
 
 .btn-pause,
 .btn-reset {
-  min-width: 80px;
-  height: 32px;
-  padding: 6px 12px;
+  min-width: 76px;
+  height: 30px;
+  padding: 5px 10px;
   background: var(--obs-surface);
   border-width: 1px;
   border-radius: 8px;
@@ -150,6 +166,7 @@
   color: var(--obs-text);
   align-items: center;
   justify-content: center;
+  transition: background 120ms ease-out;
 }
 
 .btn-pause {

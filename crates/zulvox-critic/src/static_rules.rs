@@ -3012,6 +3012,89 @@ pub fn validate_scene(
                         );
                     }
                 }
+                Component::Sequencer(seq) => {
+                    let base = format!("/entities/{idx}/components/sequencer");
+                    if !seq.speed.is_finite() || seq.speed < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!("sequencer speed {} must be finite and >= 0", seq.speed),
+                            Some(eid),
+                            Some(format!("{base}/speed")),
+                        );
+                    }
+                    if !seq.start_time_s.is_finite() || seq.start_time_s < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!(
+                                "sequencer startTimeS {} must be finite and >= 0",
+                                seq.start_time_s
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/startTimeS")),
+                        );
+                    }
+                    match doc.assets.get(&seq.sequence) {
+                        None => push_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!("sequencer asset '{}' is not declared in scene.assets", seq.sequence),
+                            Some(eid),
+                            Some(format!("{base}/sequence")),
+                        ),
+                        Some(decl) if decl.kind != zulvox_contract::AssetKind::Sequence => {
+                            push_finding(
+                                &mut findings,
+                                "sequence-invalid",
+                                format!(
+                                    "sequencer asset '{}' must have kind 'sequence' (got {:?})",
+                                    seq.sequence, decl.kind
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/sequence")),
+                            );
+                        }
+                        Some(decl) => {
+                            if let Some(root) = project_root {
+                                let seq_path = root.join(&decl.path);
+                                match std::fs::read_to_string(&seq_path) {
+                                    Err(err) => push_finding(
+                                        &mut findings,
+                                        "sequence-invalid",
+                                        format!(
+                                            "failed to read sequence file '{}': {err}",
+                                            decl.path
+                                        ),
+                                        Some(eid),
+                                        Some(format!("{base}/sequence")),
+                                    ),
+                                    Ok(raw) => match zulvox_contract::parse_sequence_json(&raw) {
+                                        Err(err) => push_finding(
+                                            &mut findings,
+                                            "sequence-invalid",
+                                            format!(
+                                                "malformed sequence JSON '{}': {err}",
+                                                decl.path
+                                            ),
+                                            Some(eid),
+                                            Some(format!("{base}/sequence")),
+                                        ),
+                                        Ok(sdoc) => {
+                                            validate_sequence_doc(
+                                                &mut findings,
+                                                eid,
+                                                &base,
+                                                &sdoc,
+                                                doc,
+                                            );
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3463,6 +3546,96 @@ pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationRepo
         );
     }
     ValidationReport::from_findings(findings)
+}
+
+fn validate_sequence_doc(
+    findings: &mut Vec<Finding>,
+    eid: &str,
+    path: &str,
+    seq: &zulvox_contract::SequenceDocument,
+    scene: &SceneDocument,
+) {
+    if !seq.duration_s.is_finite() || seq.duration_s <= 0.0 {
+        push_finding(
+            findings,
+            "sequence-invalid",
+            format!("sequence '{}' durationS {} must be finite and > 0", seq.id, seq.duration_s),
+            Some(eid),
+            Some(format!("{path}/sequence")),
+        );
+    }
+    for (ti, track) in seq.tracks.iter().enumerate() {
+        if scene.entity(&track.target_entity).is_none() {
+            push_finding(
+                findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' track[{ti}] targets missing entity '{}'",
+                    seq.id, track.target_entity
+                ),
+                Some(eid),
+                Some(format!("{path}/sequence")),
+            );
+        }
+        if !matches!(
+            track.property.as_str(),
+            "position" | "rotation" | "scale" | "visible" | "fov"
+        ) {
+            push_finding(
+                findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' track[{ti}] unsupported property '{}'",
+                    seq.id, track.property
+                ),
+                Some(eid),
+                Some(format!("{path}/sequence")),
+            );
+        }
+        let mut prev_t = -1.0_f32;
+        for (ki, kf) in track.keyframes.iter().enumerate() {
+            if !kf.time_s.is_finite() || kf.time_s < 0.0 || kf.time_s > seq.duration_s + 1e-4 {
+                push_finding(
+                    findings,
+                    "sequence-invalid",
+                    format!(
+                        "sequence '{}' track[{ti}] keyframe[{ki}] timeS {} out of [0, {}]",
+                        seq.id, kf.time_s, seq.duration_s
+                    ),
+                    Some(eid),
+                    Some(format!("{path}/sequence")),
+                );
+            }
+            if kf.time_s < prev_t - 1e-5 {
+                push_finding(
+                    findings,
+                    "sequence-invalid",
+                    format!(
+                        "sequence '{}' track[{ti}] keyframe[{ki}] timeS {} decreases from {prev_t}",
+                        seq.id, kf.time_s
+                    ),
+                    Some(eid),
+                    Some(format!("{path}/sequence")),
+                );
+            }
+            prev_t = kf.time_s;
+        }
+    }
+    for (ei, ev) in seq.events.iter().enumerate() {
+        if ev.name.trim().is_empty()
+            || !ev.time_s.is_finite()
+            || ev.time_s < 0.0
+            || ev.time_s > seq.duration_s + 1e-4
+        {
+            push_finding(
+                findings,
+                "sequence-invalid",
+                format!("sequence '{}' event[{ei}] has invalid name or timeS {}", seq.id, ev.time_s),
+                Some(eid),
+                Some(format!("{path}/sequence")),
+            );
+        }
+    }
 }
 
 fn validate_anim_graph_doc(

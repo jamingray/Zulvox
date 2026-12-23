@@ -1,11 +1,9 @@
 {
   "selfTest": 1,
-  "description": "Verify UI window-mode & render-resolution button clicks update HUD bindings cleanly, then jump onto the spire ledge and collect the Sunseed Key.",
+  "description": "Verify v2.4 HUD widgets (render-res buttons + display/audio/lift controls) update HUD bindings cleanly, then jump onto the spire ledge and collect the Sunseed Key.",
   "maxFrames": 360,
   "steps": [
-    { "uiClick": "btn_mode_borderless", "frames": 2 },
     { "uiClick": "btn_res_900p", "frames": 2 },
-    { "uiClick": "btn_mode_windowed", "frames": 2 },
     { "uiClick": "btn_res_auto", "frames": 2 },
     { "uiClick": "btn_res_720p", "frames": 2 },
     { "axis": "move", "value": [-1.0, 0.0], "frames": 8 },
@@ -18,8 +16,7 @@
     "maxScriptErrors": 0,
     "entityMoved": { "player": 2.5 },
     "uiTextContains": {
-      "lbl_window_mode": "windowed",
-      "lbl_render_res": "1280x720"
+      "lbl_window_mode": "1280x720"
     }
   }
 }

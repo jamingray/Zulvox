@@ -28,12 +28,6 @@ fn validate_scene_ui_passes_when_absent_or_clean() {
         root: UiNode {
             id: "root".to_string(),
             kind: UiNodeKind::Container,
-            visible: true,
-            text: None,
-            text_key: None,
-            action: None,
-            value: None,
-            max: None,
             style: UiStyle {
                 padding: Some([16.0, 16.0, 16.0, 16.0]),
                 ..UiStyle::default()
@@ -41,19 +35,15 @@ fn validate_scene_ui_passes_when_absent_or_clean() {
             children: vec![UiNode {
                 id: "banner".to_string(),
                 kind: UiNodeKind::Text,
-                visible: true,
-                text: None,
                 text_key: Some("hud.banner".to_string()),
-                action: None,
-                value: None,
-                max: None,
                 style: UiStyle {
                     color: Some("#f8fafc".to_string()),
                     font_size: Some(18.0),
                     ..UiStyle::default()
                 },
-                children: vec![],
+                ..UiNode::default()
             }],
+            ..UiNode::default()
         },
     });
 
@@ -74,35 +64,18 @@ fn validate_scene_ui_and_validate_ui_report_errors_and_warnings() {
         root: UiNode {
             id: "root".to_string(),
             kind: UiNodeKind::Container,
-            visible: true,
-            text: None,
-            text_key: None,
-            action: None,
-            value: None,
-            max: None,
-            style: UiStyle::default(),
             children: vec![
                 UiNode {
                     id: "missing_lbl".to_string(),
                     kind: UiNodeKind::Text,
-                    visible: true,
-                    text: None,
                     text_key: Some("no.such.key".to_string()),
-                    action: None,
-                    value: None,
-                    max: None,
-                    style: UiStyle::default(),
-                    children: vec![],
+                    ..UiNode::default()
                 },
                 UiNode {
                     id: "tiny_btn".to_string(),
                     kind: UiNodeKind::Button,
-                    visible: true,
                     text: Some("x".to_string()),
-                    text_key: None,
                     action: Some("go".to_string()),
-                    value: None,
-                    max: None,
                     style: UiStyle {
                         position: Some("absolute".to_string()),
                         left: Some(2000.0),
@@ -113,9 +86,10 @@ fn validate_scene_ui_and_validate_ui_report_errors_and_warnings() {
                         background: Some("#181c24".to_string()),
                         ..UiStyle::default()
                     },
-                    children: vec![],
+                    ..UiNode::default()
                 },
             ],
+            ..UiNode::default()
         },
     };
 
@@ -187,12 +161,8 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
     let make_btn = |id: &str, text: &str, action: &str| UiNode {
         id: id.to_string(),
         kind: UiNodeKind::Button,
-        visible: true,
         text: Some(text.to_string()),
-        text_key: None,
         action: Some(action.to_string()),
-        value: None,
-        max: None,
         style: UiStyle {
             width: Some(140.0),
             height: Some(40.0),
@@ -200,7 +170,7 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
             color: Some("#f8fafc".to_string()),
             ..UiStyle::default()
         },
-        children: vec![],
+        ..UiNode::default()
     };
     scene.ui = Some(UiDocument {
         schema_version: 1,
@@ -209,12 +179,6 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
         root: UiNode {
             id: "root".to_string(),
             kind: UiNodeKind::Container,
-            visible: true,
-            text: None,
-            text_key: None,
-            action: None,
-            value: None,
-            max: None,
             style: UiStyle {
                 direction: Some("row".to_string()),
                 gap: Some(12.0),
@@ -227,6 +191,7 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
                 make_btn("btn_handled", "Handled", "handled-action"),
                 make_btn("btn_dead", "Dead", "do-nothing"),
             ],
+            ..UiNode::default()
         },
     });
 

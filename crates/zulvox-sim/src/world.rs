@@ -126,6 +126,21 @@ pub struct EntityState {
     pub anim_graph_state: Option<zulvox_anim::AnimGraphState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ik_overrides: BTreeMap<String, zulvox_anim::IkTargetOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_entity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_state: Option<crate::sequence::SequenceRuntimeState>,
+}
+
+/// Non-digested runtime overrides for interactive UI widgets (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiRuntimeOverrides {
+    pub values: BTreeMap<String, f32>,
+    pub checked: BTreeMap<String, bool>,
+    pub selected_index: BTreeMap<String, usize>,
+    pub texts: BTreeMap<String, String>,
+    pub scroll_y: BTreeMap<String, f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -383,6 +398,8 @@ pub struct WorldSnapshot {
     pub camera_orbit: BTreeMap<String, [f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub script_rotated_entities: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -480,6 +497,14 @@ pub struct World {
     pub anim_graphs: BTreeMap<String, zulvox_contract::AnimGraphDocument>,
     /// Optional per-asset clip duration tables keyed by asset key (populated from `.glb` or host).
     pub anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
+    /// Loaded `*.seq.json` deterministic timeline sequences keyed by asset key.
+    pub sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
+    /// Previous-tick world positions of kinematic rigidbodies for moving-platform carry.
+    prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
+    /// Non-digested interactive UI widget value overrides (`v2.4.0`).
+    pub ui_overrides: UiRuntimeOverrides,
+    /// Pending audio bus volume updates queued by `ui-audio-bus:*` widgets (outside `StateDigest`).
+    pending_audio_bus_volumes: Vec<(AudioBus, f32)>,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -582,6 +607,17 @@ impl World {
                     }),
                     anim_graph_state: None,
                     ik_overrides: BTreeMap::new(),
+                    ground_entity: None,
+                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
+                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
+                            sq.sequence.clone(),
+                            sq.start_time_s,
+                            sq.playing,
+                            sq.looped,
+                            sq.speed,
+                        )),
+                        _ => None,
+                    }),
                 },
             );
         }
@@ -664,6 +700,10 @@ impl World {
             save_disk_enabled: false,
             anim_graphs: BTreeMap::new(),
             anim_clip_durations: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            prev_kinematic_pos: BTreeMap::new(),
+            ui_overrides: UiRuntimeOverrides::default(),
+            pending_audio_bus_volumes: Vec::new(),
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -813,9 +853,158 @@ impl World {
     pub fn set_project_save_root(&mut self, root: Option<PathBuf>, disk_enabled: bool) {
         if let Some(ref r) = root {
             self.load_anim_graphs_from_root(r);
+            self.load_sequences_from_root(r);
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
+    }
+
+    /// Loads `sequence` (`*.seq.json`) assets declared in `scene.assets` from `root`.
+    pub fn load_sequences_from_root(&mut self, root: &std::path::Path) {
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::Sequence {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_sequence_json(&text)
+                {
+                    self.sequences.insert(key.clone(), doc);
+                }
+            }
+        }
+    }
+
+    pub fn register_sequence(&mut self, key: String, doc: zulvox_contract::SequenceDocument) {
+        self.sequences.insert(key, doc);
+    }
+
+    pub fn sequence_play(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.sequence_state else {
+            return false;
+        };
+        st.playing = true;
+        true
+    }
+
+    pub fn sequence_pause(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.sequence_state else {
+            return false;
+        };
+        st.playing = false;
+        true
+    }
+
+    pub fn sequence_stop(&mut self, id: &str) -> bool {
+        let seq_id = {
+            let Some(ent) = self.entities.get_mut(id) else {
+                return false;
+            };
+            let Some(ref mut st) = ent.sequence_state else {
+                return false;
+            };
+            st.playing = false;
+            st.time_s = 0.0;
+            st.last_fired_time_s = -1.0;
+            st.sequence_id.clone()
+        };
+        if let Some(doc) = self.sequences.get(&seq_id).cloned() {
+            let samples = crate::sequence::sample_sequence_at(&doc, 0.0);
+            self.apply_sequence_samples(&samples);
+        }
+        true
+    }
+
+    pub fn sequence_seek(&mut self, id: &str, time_s: f32) -> bool {
+        if !time_s.is_finite() {
+            return false;
+        }
+        let (seq_id, clamped_t) = {
+            let Some(ent) = self.entities.get_mut(id) else {
+                return false;
+            };
+            let Some(ref mut st) = ent.sequence_state else {
+                return false;
+            };
+            let dur = self
+                .sequences
+                .get(&st.sequence_id)
+                .map(|d| d.duration_s.max(0.0))
+                .unwrap_or(f32::MAX);
+            let t = time_s.clamp(0.0, dur);
+            st.time_s = canonical_zero_f32(t);
+            st.last_fired_time_s = st.time_s;
+            (st.sequence_id.clone(), st.time_s)
+        };
+        if let Some(doc) = self.sequences.get(&seq_id).cloned() {
+            let samples = crate::sequence::sample_sequence_at(&doc, clamped_t);
+            self.apply_sequence_samples(&samples);
+        }
+        true
+    }
+
+    pub fn sequence_time(&self, id: &str) -> Option<f32> {
+        self.entities.get(id)?.sequence_state.as_ref().map(|s| s.time_s)
+    }
+
+    pub fn sequence_is_playing(&self, id: &str) -> Option<bool> {
+        self.entities.get(id)?.sequence_state.as_ref().map(|s| s.playing)
+    }
+
+    fn apply_sequence_samples(
+        &mut self,
+        samples: &[(String, String, crate::sequence::SequenceSample)],
+    ) {
+        let mut any_tx = false;
+        for (target_id, prop, sample) in samples {
+            let Some(ent) = self.entities.get_mut(target_id) else {
+                continue;
+            };
+            if !ent.alive {
+                continue;
+            }
+            let mut sync_physics = false;
+            match (prop.as_str(), sample) {
+                ("position", crate::sequence::SequenceSample::Vec3(v)) => {
+                    ent.transform.position = *v;
+                    sync_physics = true;
+                    any_tx = true;
+                }
+                ("rotation", crate::sequence::SequenceSample::Quat(q)) => {
+                    ent.transform.rotation = *q;
+                    sync_physics = true;
+                    any_tx = true;
+                }
+                ("scale", crate::sequence::SequenceSample::Vec3(s)) => {
+                    ent.transform.scale = *s;
+                    any_tx = true;
+                }
+                ("visible", crate::sequence::SequenceSample::Bool(vis)) => {
+                    ent.visible = *vis;
+                }
+                ("fov", crate::sequence::SequenceSample::Float(fov)) => {
+                    if let Some(Component::Camera(cam)) = ent.components.get_mut("camera") {
+                        cam.fov = Some(*fov);
+                    }
+                }
+                _ => {}
+            }
+            if sync_physics
+                && (ent.components.contains_key("collider")
+                    || ent.components.contains_key("rigidbody"))
+            {
+                let pos = ent.transform.position;
+                let rot = ent.transform.rotation;
+                self.physics.set_pose(target_id, pos, rot);
+            }
+        }
+        if any_tx {
+            self.refresh_world_transforms_inner(false);
+        }
     }
 
     /// Loads any `animgraph` assets declared in `scene.assets` (or entity `animator.graph` paths) from `root`.
@@ -1537,6 +1726,8 @@ impl World {
                 joint_motor_target,
                 anim_graph_state: None,
                 ik_overrides: BTreeMap::new(),
+                ground_entity: None,
+                sequence_state: None,
             },
         );
         self.refresh_world_transforms_inner(true);
@@ -2084,6 +2275,14 @@ impl World {
                             });
                             builtin_handled = true;
                         }
+                    } else if let Some(rest) = act.strip_prefix("ui-audio-bus:")
+                        && let Some((bus_s, val_s)) = rest.split_once(':')
+                        && let Some(bus) = parse_audio_bus_str(bus_s)
+                        && let Ok(v) = val_s.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        self.pending_audio_bus_volumes.push((bus, v.clamp(0.0, 1.0)));
+                        builtin_handled = true;
                     }
                 }
             }
@@ -2096,6 +2295,129 @@ impl World {
             overlay_open: self.builtin_overlay_open,
             paused: self.clock.paused,
         }
+    }
+
+    /// Dispatches a value change from an interactive widget (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_ui_widget_change(
+        &mut self,
+        node_id: &str,
+        action: Option<&str>,
+        value: Option<f32>,
+        checked: Option<bool>,
+        selected_index: Option<usize>,
+        option: Option<&str>,
+        text: Option<&str>,
+    ) {
+        if let Some(v) = value
+            && v.is_finite()
+        {
+            self.ui_overrides.values.insert(node_id.to_string(), v);
+        }
+        if let Some(c) = checked {
+            self.ui_overrides.checked.insert(node_id.to_string(), c);
+        }
+        if let Some(idx) = selected_index {
+            self.ui_overrides
+                .selected_index
+                .insert(node_id.to_string(), idx);
+        }
+        if let Some(t) = text {
+            self.ui_overrides
+                .texts
+                .insert(node_id.to_string(), t.to_string());
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("nodeId".to_string(), serde_json::json!(node_id));
+        payload.insert("action".to_string(), serde_json::json!(action));
+        if let Some(v) = value {
+            payload.insert("value".to_string(), serde_json::json!(v));
+        }
+        if let Some(c) = checked {
+            payload.insert("checked".to_string(), serde_json::json!(c));
+        }
+        if let Some(idx) = selected_index {
+            payload.insert("selectedIndex".to_string(), serde_json::json!(idx));
+        }
+        if let Some(o) = option {
+            payload.insert("option".to_string(), serde_json::json!(o));
+        }
+        if let Some(t) = text {
+            payload.insert("text".to_string(), serde_json::json!(t));
+        }
+        let payload_val = serde_json::Value::Object(payload);
+        self.emit_event(
+            "ui-change",
+            Some("ui".to_string()),
+            Some(node_id.to_string()),
+            payload_val.clone(),
+        );
+        if let Some(act) = action {
+            if let Some(bus_s) = act.strip_prefix("ui-audio-bus:")
+                && let Some(bus) = parse_audio_bus_str(bus_s)
+                && let Some(v) = value
+                && v.is_finite()
+            {
+                self.pending_audio_bus_volumes.push((bus, v.clamp(0.0, 1.0)));
+            } else if act == "ui-graphics-window-mode"
+                && let Some(opt) = option
+            {
+                let mode = match opt.to_ascii_lowercase().as_str() {
+                    "windowed" => Some(WindowMode::Windowed),
+                    "borderless" | "windowed_fullscreen" | "borderless_fullscreen" => {
+                        Some(WindowMode::WindowedFullscreen)
+                    }
+                    "fullscreen" => Some(WindowMode::Fullscreen),
+                    _ => None,
+                };
+                if let Some(m) = mode {
+                    self.enqueue_graphics_command(GraphicsCommand::SetWindowMode(m));
+                }
+            } else {
+                self.emit_event(
+                    act.to_string(),
+                    Some("ui".to_string()),
+                    Some(node_id.to_string()),
+                    payload_val,
+                );
+            }
+        }
+    }
+
+    pub fn drain_audio_bus_volumes(&mut self) -> Vec<(AudioBus, f32)> {
+        std::mem::take(&mut self.pending_audio_bus_volumes)
+    }
+
+    /// Clones `doc` with live non-digested widget value overrides applied for layout and rendering.
+    pub fn apply_ui_overrides(
+        &self,
+        doc: &zulvox_contract::UiDocument,
+    ) -> zulvox_contract::UiDocument {
+        fn patch_node(n: &mut zulvox_contract::UiNode, ov: &UiRuntimeOverrides) {
+            if let Some(&v) = ov.values.get(&n.id) {
+                n.value = Some(v);
+            }
+            if let Some(&c) = ov.checked.get(&n.id) {
+                n.checked = Some(c);
+            }
+            if let Some(&idx) = ov.selected_index.get(&n.id)
+                && idx < n.options.len()
+            {
+                n.selected_index = Some(idx);
+            }
+            if let Some(t) = ov.texts.get(&n.id) {
+                n.text = Some(t.clone());
+            }
+            if let Some(&sy) = ov.scroll_y.get(&n.id) {
+                n.scroll_y = Some(sy);
+            }
+            for child in &mut n.children {
+                patch_node(child, ov);
+            }
+        }
+        let mut out = doc.clone();
+        patch_node(&mut out.root, &self.ui_overrides);
+        out
     }
 
     pub fn drain_graphics_commands(&mut self) -> Vec<GraphicsCommand> {
@@ -2236,6 +2558,15 @@ impl World {
                 };
                 out.insert(format!("state.{id}.{key}"), rendered);
             }
+        }
+        for (nid, v) in &self.ui_overrides.values {
+            out.insert(format!("ui.{nid}.value"), format!("{v:.2}"));
+        }
+        for (nid, c) in &self.ui_overrides.checked {
+            out.insert(format!("ui.{nid}.checked"), c.to_string());
+        }
+        for (nid, t) in &self.ui_overrides.texts {
+            out.insert(format!("ui.{nid}.text"), t.clone());
         }
         out
     }
@@ -2567,6 +2898,69 @@ impl World {
         // 2b. Step active FirstPerson / ThirdPerson / Orbit / Follow cameras from look input.
         self.step_cameras(dt);
 
+        // 2c. Advance deterministic Sequencer tracks BEFORE character controllers and record kinematic deltas.
+        let mut kinematic_deltas: BTreeMap<String, [f32; 3]> = BTreeMap::new();
+        let seq_ids: Vec<String> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| (e.alive && e.sequence_state.is_some()).then_some(id.clone()))
+            .collect();
+        if !seq_ids.is_empty() {
+            let mut all_events = Vec::new();
+            let mut all_samples = Vec::new();
+            for sid in seq_ids {
+                let res = {
+                    let Some(ent) = self.entities.get_mut(&sid) else {
+                        continue;
+                    };
+                    let Some(ref mut st) = ent.sequence_state else {
+                        continue;
+                    };
+                    let Some(doc) = self.sequences.get(&st.sequence_id) else {
+                        continue;
+                    };
+                    crate::sequence::step_sequence(st, doc, dt)
+                };
+                all_samples.extend(res.0);
+                for ev in res.1 {
+                    all_events.push((sid.clone(), ev));
+                }
+            }
+            if !all_samples.is_empty() {
+                self.apply_sequence_samples(&all_samples);
+            }
+            for (sid, ev) in all_events {
+                self.emit_event(
+                    ev.name,
+                    Some(sid),
+                    ev.target_entity,
+                    ev.data.unwrap_or_else(|| serde_json::json!({})),
+                );
+            }
+        }
+        for (eid, ent) in &self.entities {
+            if !ent.alive {
+                continue;
+            }
+            let is_kinematic = matches!(
+                ent.components.get("rigidbody"),
+                Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Kinematic
+            );
+            if is_kinematic {
+                let prev = self
+                    .prev_kinematic_pos
+                    .get(eid)
+                    .copied()
+                    .unwrap_or(ent.prev_transform.position);
+                let dx = ent.transform.position[0] - prev[0];
+                let dy = ent.transform.position[1] - prev[1];
+                let dz = ent.transform.position[2] - prev[2];
+                if dx.abs() > 1e-6 || dy.abs() > 1e-6 || dz.abs() > 1e-6 {
+                    kinematic_deltas.insert(eid.clone(), [dx, dy, dz]);
+                }
+            }
+        }
+
         // 3. Drive built-in character controllers from InputState (works before M2 scripting).
         let t_physics = std::time::Instant::now();
         let controller_ids: Vec<(String, zulvox_contract::ControllerComponent)> = self
@@ -2600,7 +2994,7 @@ impl World {
             let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
 
             let mut facing_rot_to_apply: Option<[f32; 4]> = None;
-            let desired_delta = match ctrl.kind {
+            let mut desired_delta = match ctrl.kind {
                 ControllerKind::Character3d => {
                     if grounded_before && jump_pressed && ctrl.jump > 0.0 {
                         vy = ctrl.jump;
@@ -2734,6 +3128,19 @@ impl World {
                 }
             };
 
+            if grounded_before
+                && ctrl.carry_on_moving_platforms
+                && let Some(ref plat_id) = self
+                    .entities
+                    .get(&cid)
+                    .and_then(|e| e.ground_entity.clone())
+                && let Some(plat_delta) = kinematic_deltas.get(plat_id)
+            {
+                desired_delta[0] += plat_delta[0];
+                desired_delta[1] += plat_delta[1];
+                desired_delta[2] += plat_delta[2];
+            }
+
             if let Some(res) =
                 self.physics
                     .move_character(&cid, desired_delta, dt, step_h, slope_deg)
@@ -2751,6 +3158,7 @@ impl World {
                     }
                     ent.linear_velocity = clean_vel;
                     ent.grounded = res.grounded;
+                    ent.ground_entity = res.ground_entity;
                 }
                 if res.grounded && vy < 0.0 {
                     vy = 0.0;
@@ -2761,6 +3169,20 @@ impl World {
 
         // 4. Step physics pipeline and collect sorted contact/sensor events.
         let physics_events = self.physics.step(dt);
+
+        // Record current kinematic positions for next tick's moving-platform carry delta.
+        self.prev_kinematic_pos.clear();
+        for (eid, ent) in &self.entities {
+            if ent.alive
+                && matches!(
+                    ent.components.get("rigidbody"),
+                    Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Kinematic
+                )
+            {
+                self.prev_kinematic_pos
+                    .insert(eid.clone(), ent.transform.position);
+            }
+        }
 
         // 5. Sync body poses back to EntityState (preserving controller-computed velocity).
         for (id, pose) in self.physics.read_all_poses() {
@@ -3390,6 +3812,7 @@ impl World {
             nav_agent_states: self.nav_agent_states.clone(),
             camera_orbit: self.camera_orbit.clone(),
             script_rotated_entities: self.script_rotated_entities.clone(),
+            prev_kinematic_pos: self.prev_kinematic_pos.clone(),
             physics,
         })
     }
@@ -3422,6 +3845,7 @@ impl World {
         self.nav_agent_states = snap.nav_agent_states.clone();
         self.camera_orbit = snap.camera_orbit.clone();
         self.script_rotated_entities = snap.script_rotated_entities.clone();
+        self.prev_kinematic_pos = snap.prev_kinematic_pos.clone();
         self.nav_grid = None;
         self.refresh_world_transforms_inner(true);
         if let Some(mut engine) = self.script_engine.take() {
@@ -3522,6 +3946,17 @@ impl World {
                     }),
                     anim_graph_state: None,
                     ik_overrides: BTreeMap::new(),
+                    ground_entity: None,
+                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
+                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
+                            sq.sequence.clone(),
+                            sq.start_time_s,
+                            sq.playing,
+                            sq.looped,
+                            sq.speed,
+                        )),
+                        _ => None,
+                    }),
                 },
             );
         }
@@ -4323,6 +4758,17 @@ fn quat_to_yxz(q: [f32; 4]) -> (f32, f32) {
 
 fn yaw_from_quat(q: [f32; 4]) -> f32 {
     quat_to_yxz(q).0
+}
+
+fn parse_audio_bus_str(s: &str) -> Option<AudioBus> {
+    match s.to_ascii_lowercase().as_str() {
+        "master" => Some(AudioBus::Master),
+        "music" => Some(AudioBus::Music),
+        "sfx" => Some(AudioBus::Sfx),
+        "ambient" => Some(AudioBus::Ambient),
+        "ui" => Some(AudioBus::Ui),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

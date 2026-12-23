@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.3.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.4.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v2.3.0`)
+# Zulvox Game Development Workflow (`v2.4.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **75** static rules, **23** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **78** static rules, **24** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -126,3 +126,15 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 - **Projected decals & localized reflection probes (presentation-only, outside `StateDigest`):**
   - `decal` (`texture`, `color`, `opacity`, optional `metallic`/`roughness`, `normalAngleFadeDeg`, `sortOrder`) stamps oriented box decals via depth reconstruction across forward and deferred-hybrid paths (rule #74 `decal-config-invalid`).
   - `reflectionProbe` (`shape`: `box` | `sphere`, `extents`/`radius`, `blendDistance`, `intensity`, `priority`, `preset`, `tint`, `boxProjection`, `rotationDeg`, `resolution`, `enabled`) blends localized `texture_cube_array` IBL cubemaps over global IBL (rule #75 `reflection-probe-invalid`).
+
+## Rich Runtime UI, Studio Editor Upgrades, Moving Platforms & Sequencer (`v2.4.0`)
+
+- **Rich UI widgets, focus graph & CSS transitions:**
+  - `UiNodeKind` adds `slider`, `toggle`, `scroll-view`, `dropdown`, and `text-input` (`<Slider>`, `<Toggle>`, `<ScrollView>`, `<Dropdown>`, `<TextInput>` in `@zulvox/ui`), plus built-in `ui-audio-bus:<bus>[:<0..1>]` action, `ui-change` / `ui-focus` events, and `{ui.<nodeId>.value|checked|text}` bindings.
+  - Generalized keyboard (`Tab`/`Shift+Tab`/Arrows/`Enter`/`Space`/`Esc`) and gamepad focus routing via `focusable` and `focusNeighbors` (`focusUp`/`focusDown`/`focusLeft`/`focusRight`/`focusNext`/`focusPrev` in TSX), plus render-time CSS `transition` interpolation (`opacity`, `background`, `color`, `offset-x`/`offset-y`).
+  - Validated by rules #76 `ui-widget-invalid` and #77 `ui-focus-neighbor-invalid` across `800×600`, `1280×720`, and `1920×1080`.
+- **Moving-platform carry & deterministic Sequencer (`*.seq.json`):**
+  - `controller.carryOnMovingPlatforms` (default `true`) automatically carries grounded `character3d`/`character2d` passengers on moving kinematic platforms.
+  - Declare `*.seq.json` (`SequenceDocument`) assets with `"kind": "sequence"` (`durationS`, `loop`, `tracks` animating `position`/`rotation`/`scale`/`visible`/`fov` with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out`, and deterministic `events` markers), attach the `sequencer` component (`sequence`, `playing`, `loop`, `speed`, `startTimeS`; rule #78 `sequence-invalid`), and control playback via TypeScript `ctx.sequence.{play, pause, stop, seek, time, isPlaying}` and matching `EntityHandle` methods.
+- **Studio Editor (`zulvox-editor`):**
+  - Multi-scene tabs & isolated Prefab Stage (`*.prefab.json` preview + `Save Prefab`), interactive viewport Terrain sculpt & 2D TileMap brush painters committing atomic workspace revisions, revision-backed `Ctrl+Z`/`Ctrl+Y` Undo/Redo stack, `48×48` RGBA thumbnail previews in `Assets & Prefabs`, safe `Workspace::rename_asset` reference refactoring, and `sequencer` / `Carry on Moving Platforms` Inspector controls.

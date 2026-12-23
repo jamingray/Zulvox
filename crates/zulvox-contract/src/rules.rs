@@ -546,6 +546,27 @@ static RULES: &[RuleMeta] = &[
         remediation: "Use `reflectionProbe` only in `3d` scenes with positive finite `extents`/`radius`, non-negative `blendDistance`/`intensity`, valid hex `tint`, finite `rotationDeg`, and `resolution` in `16..=256`.",
         since: "2.3.0",
     },
+    RuleMeta {
+        code: "ui-widget-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An interactive UI widget (`slider`, `toggle`, `scroll-view`, `dropdown`, `text-input`) specifies invalid numeric bounds, step, options, or selected index.",
+        remediation: "Ensure `slider` has finite `min < max` and positive `step`, `dropdown` has non-empty `options` with `selectedIndex` in bounds, and `scroll-view` has non-negative `scrollY`.",
+        since: "2.4.0",
+    },
+    RuleMeta {
+        code: "ui-focus-neighbor-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A UI node's `focusNeighbors` references a target node ID that does not exist in the UI tree.",
+        remediation: "Point `up`/`down`/`left`/`right`/`next`/`prev` to valid node IDs in the same `UiDocument`, or omit them for automatic geometric navigation.",
+        since: "2.4.0",
+    },
+    RuleMeta {
+        code: "sequence-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `sequencer` component references a missing or malformed `*.seq.json` asset, or declares invalid duration/speed/tracks/keyframes.",
+        remediation: "Register a valid `*.seq.json` (`kind: \"sequence\"`) with positive finite `durationS`, non-negative `speed`, supported properties (`position`/`rotation`/`scale`/`visible`/`fov`), and non-decreasing keyframe times in `[0, durationS]`.",
+        since: "2.4.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

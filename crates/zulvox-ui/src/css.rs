@@ -729,8 +729,83 @@ fn apply_declaration(
                 style.opacity = Some(v);
             }
         }
+        "overflow-y" | "overflow" => {
+            style.overflow_y = Some(val.to_ascii_lowercase());
+        }
+        "transition" => {
+            parse_css_transitions(val, &mut style.transitions);
+        }
+        "transform" => {
+            if let Some((ox, oy)) = parse_css_translate(val) {
+                style.offset_x = Some(ox);
+                style.offset_y = Some(oy);
+            }
+        }
         _ => {}
     }
+}
+
+pub(crate) fn parse_css_transitions(val: &str, out: &mut Vec<zulvox_contract::UiTransitionSpec>) {
+    for part in val.split(',') {
+        let toks: Vec<&str> = part.split_ascii_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let prop = toks[0].to_ascii_lowercase();
+        let dur_ms = toks
+            .get(1)
+            .and_then(|s| parse_duration_ms(s))
+            .unwrap_or(180.0);
+        let easing = toks
+            .get(2)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "ease-out".to_string());
+        if dur_ms.is_finite() && dur_ms >= 0.0 && !prop.is_empty() {
+            out.push(zulvox_contract::UiTransitionSpec {
+                property: prop,
+                duration_ms: dur_ms,
+                easing,
+            });
+        }
+    }
+}
+
+fn parse_duration_ms(s: &str) -> Option<f32> {
+    let lower = s.trim().to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms") {
+        ms.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    } else if let Some(sec) = lower.strip_suffix('s') {
+        sec.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v * 1000.0)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_css_translate(val: &str) -> Option<(f32, f32)> {
+    let lower = val.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("translate(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        let mut parts = inner.split(',').map(str::trim);
+        let x = parts.next().and_then(parse_px_value).unwrap_or(0.0);
+        let y = parts.next().and_then(parse_px_value).unwrap_or(0.0);
+        return Some((x, y));
+    }
+    if let Some(rest) = lower.strip_prefix("translatex(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return Some((parse_px_value(inner.trim()).unwrap_or(0.0), 0.0));
+    }
+    if let Some(rest) = lower.strip_prefix("translatey(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return Some((0.0, parse_px_value(inner.trim()).unwrap_or(0.0)));
+    }
+    None
 }
 
 fn merge_inline_style(target: &mut UiStyle, inline: &UiStyle) {
@@ -812,6 +887,18 @@ fn merge_inline_style(target: &mut UiStyle, inline: &UiStyle) {
     }
     if inline.opacity.is_some() {
         target.opacity = inline.opacity;
+    }
+    if inline.overflow_y.is_some() {
+        target.overflow_y.clone_from(&inline.overflow_y);
+    }
+    if !inline.transitions.is_empty() {
+        target.transitions.clone_from(&inline.transitions);
+    }
+    if inline.offset_x.is_some() {
+        target.offset_x = inline.offset_x;
+    }
+    if inline.offset_y.is_some() {
+        target.offset_y = inline.offset_y;
     }
 }
 

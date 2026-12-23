@@ -8,6 +8,7 @@ pub mod digest;
 pub mod replay;
 pub mod rng;
 pub mod script_api;
+pub mod sequence;
 pub mod world;
 
 pub use digest::{StateDigest, compute_digest, compute_digest_with_vfx};
@@ -19,9 +20,13 @@ pub use rng::DeterministicRng;
 pub use script_api::{
     ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
 };
+pub use sequence::{
+    FiredSequenceEvent, SequenceRuntimeState, SequenceSample, evaluate_sequence_track,
+    sample_sequence_at, step_sequence,
+};
 pub use world::{
     AudioCue, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus, SimClock,
-    SimError, SimEvent, UiClickOutcome, World, WorldSnapshot, WorldSummary,
+    SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
 };
 pub use zulvox_anim::{AnimGraphState, AnimParamValue, FiredAnimEvent, IkTargetOverride};
 pub use zulvox_profiler::{

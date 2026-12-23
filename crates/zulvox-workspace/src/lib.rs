@@ -169,6 +169,16 @@ pub struct EditOutcome {
     pub validation: ValidationReport,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRenameReport {
+    pub old_path: String,
+    pub new_path: String,
+    pub updated_scenes: Vec<String>,
+    pub updated_prefabs: Vec<String>,
+    pub revision_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScriptWriteOutcome {
@@ -1024,6 +1034,141 @@ impl Workspace {
             }
         }
         Ok(records)
+    }
+
+    /// Safely renames a project asset relative path (`old_rel` -> `new_rel`), updating matching
+    /// path references across every `scenes/**/*.scene.json` and `prefabs/**/*.prefab.json`
+    /// and committing an atomic revision with a `"asset_rename"` journal entry.
+    pub fn rename_asset(
+        &mut self,
+        actor: &str,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<AssetRenameReport, WorkspaceError> {
+        let old_norm = old_rel.trim().replace('\\', "/");
+        let new_norm = new_rel.trim().replace('\\', "/");
+        let validate_rel = |p: &str| -> Result<(), WorkspaceError> {
+            if p.is_empty()
+                || p.starts_with('/')
+                || p.starts_with(".zulvox")
+                || p.contains(':')
+                || p.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+            {
+                return Err(WorkspaceError::InvalidPath(p.to_string()));
+            }
+            Ok(())
+        };
+        validate_rel(&old_norm)?;
+        validate_rel(&new_norm)?;
+        if old_norm == new_norm {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "source and destination are identical: '{old_norm}'"
+            )));
+        }
+
+        let old_abs = self.root.join(&old_norm);
+        let new_abs = self.root.join(&new_norm);
+        if !old_abs.is_file() {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "asset does not exist: '{old_norm}'"
+            )));
+        }
+        if new_abs.exists() {
+            return Err(WorkspaceError::InvalidPath(format!(
+                "destination already exists: '{new_norm}'"
+            )));
+        }
+        if let Some(parent) = new_abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        fn replace_json_refs(val: &mut serde_json::Value, old_s: &str, new_s: &str) -> bool {
+            let mut changed = false;
+            match val {
+                serde_json::Value::String(s) => {
+                    if s == old_s {
+                        *s = new_s.to_string();
+                        changed = true;
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        changed |= replace_json_refs(item, old_s, new_s);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (_, v) in map.iter_mut() {
+                        changed |= replace_json_refs(v, old_s, new_s);
+                    }
+                }
+                _ => {}
+            }
+            changed
+        }
+
+        fs::rename(&old_abs, &new_abs)?;
+
+        let mut changed_files = vec![new_norm.clone()];
+        let mut prev_text_files = BTreeMap::new();
+        let mut updated_scenes = Vec::new();
+        let mut updated_prefabs = Vec::new();
+
+        for rel in self.list_scenes().unwrap_or_default() {
+            let full = self.root.join(&rel);
+            let Ok(raw) = fs::read_to_string(&full) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if replace_json_refs(&mut val, &old_norm, &new_norm) {
+                let updated = serde_json::to_string_pretty(&val)?;
+                write_atomic(&full, format!("{updated}\n").as_bytes())?;
+                prev_text_files.insert(rel.clone(), Some(raw));
+                changed_files.push(rel.clone());
+                updated_scenes.push(rel);
+            }
+        }
+
+        for rel in self.list_prefabs().unwrap_or_default() {
+            let full = self.root.join(&rel);
+            let Ok(raw) = fs::read_to_string(&full) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if replace_json_refs(&mut val, &old_norm, &new_norm) {
+                let updated = serde_json::to_string_pretty(&val)?;
+                write_atomic(&full, format!("{updated}\n").as_bytes())?;
+                prev_text_files.insert(rel.clone(), Some(raw));
+                changed_files.push(rel.clone());
+                updated_prefabs.push(rel);
+            }
+        }
+
+        let summary = format!(
+            "Renamed asset '{old_norm}' -> '{new_norm}' ({} scenes, {} prefabs updated)",
+            updated_scenes.len(),
+            updated_prefabs.len()
+        );
+        let revision_id = self.commit_revision(
+            actor,
+            "asset_rename",
+            summary,
+            changed_files,
+            BTreeMap::new(),
+            prev_text_files,
+            None,
+        )?;
+
+        Ok(AssetRenameReport {
+            old_path: old_norm,
+            new_path: new_norm,
+            updated_scenes,
+            updated_prefabs,
+            revision_id,
+        })
     }
 
     /// Reverts a previous revision by applying its stored inverse patches as a NEW revert revision.

@@ -435,6 +435,79 @@ fn collect_paddings(node: &UiNode, out: &mut Vec<[f32; 4]>) {
     }
 }
 
+/// Per-node render-time CSS transition state interpolated smoothly over `render_dt` (`v2.4.0`).
+#[derive(Debug, Clone)]
+struct NodeTransitionState {
+    opacity: f32,
+    offset_x: f32,
+    offset_y: f32,
+    bg_srgb: Option<[f32; 4]>,
+    fg_srgb: Option<[f32; 4]>,
+}
+
+fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 {
+    a + (b - a) * alpha
+}
+
+fn lerp_rgba(a: [f32; 4], b: [f32; 4], alpha: f32) -> [f32; 4] {
+    [
+        lerp_f32(a[0], b[0], alpha),
+        lerp_f32(a[1], b[1], alpha),
+        lerp_f32(a[2], b[2], alpha),
+        lerp_f32(a[3], b[3], alpha),
+    ]
+}
+
+fn transition_alpha(transitions: &[zulvox_contract::UiTransitionSpec], prop: &str, dt_ms: f32) -> f32 {
+    let Some(spec) = transitions
+        .iter()
+        .find(|t| t.property == prop || t.property == "all")
+    else {
+        return 1.0;
+    };
+    if spec.duration_ms <= 0.5 || dt_ms <= 0.0 {
+        return 1.0;
+    }
+    let ratio = (dt_ms / spec.duration_ms).clamp(0.0, 1.0);
+    // Smooth exponential approach tuned so ~95% completes inside duration_ms.
+    1.0 - (-3.5 * ratio).exp()
+}
+
+type ClippedQuad = (f32, f32, f32, f32, [f32; 2], [f32; 2]);
+
+fn clip_quad_to_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    clip: Option<[f32; 4]>,
+) -> Option<ClippedQuad> {
+    let Some(c) = clip else {
+        return Some((x, y, w, h, uv0, uv1));
+    };
+    let nx0 = x.max(c[0]);
+    let ny0 = y.max(c[1]);
+    let nx1 = (x + w).min(c[0] + c[2]);
+    let ny1 = (y + h).min(c[1] + c[3]);
+    if nx1 <= nx0 || ny1 <= ny0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let tx0 = (nx0 - x) / w;
+    let ty0 = (ny0 - y) / h;
+    let tx1 = (nx1 - x) / w;
+    let ty1 = (ny1 - y) / h;
+    Some((
+        nx0,
+        ny0,
+        nx1 - nx0,
+        ny1 - ny0,
+        [lerp_f32(uv0[0], uv1[0], tx0), lerp_f32(uv0[1], uv1[1], ty0)],
+        [lerp_f32(uv0[0], uv1[0], tx1), lerp_f32(uv0[1], uv1[1], ty1)],
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ui_geometry(
     doc: &UiDocument,
@@ -445,26 +518,101 @@ fn build_ui_geometry(
     bindings: &BTreeMap<String, String>,
     hovered_id: Option<&str>,
     pressed_id: Option<&str>,
+    focused_id: Option<&str>,
+    open_dropdown_id: Option<&str>,
+    active_text_input_id: Option<&str>,
+    transitions: Option<&mut HashMap<String, NodeTransitionState>>,
+    render_dt_s: f32,
 ) -> (Vec<UiVertex>, Vec<u32>) {
     let Ok(layout) = layout_ui(doc, logical_width, logical_height, strings, bindings) else {
         return (Vec::new(), Vec::new());
     };
     let aa_width = 0.75 / ui_scale.max(0.5);
+    let dt_ms = (render_dt_s.clamp(0.0, 0.25)) * 1000.0;
 
     let mut paddings = Vec::with_capacity(layout.nodes.len());
     collect_paddings(&doc.root, &mut paddings);
 
     let mut verts = Vec::new();
     let mut indices = Vec::new();
+    let mut deferred_dropdown: Option<&ComputedUiNode> = None;
+    let mut trans_map = transitions;
 
     for (idx, node) in layout.nodes.iter().enumerate() {
-        if !node.visible || node.opacity <= 0.001 || node.width <= 0.0 || node.height <= 0.0 {
+        if !node.visible || node.width <= 0.0 || node.height <= 0.0 {
             continue;
         }
+        let target_opacity = node.opacity;
+        let target_bg = node.background.as_deref().and_then(parse_hex_rgba);
+        let target_fg = node.color.as_deref().and_then(parse_hex_rgba);
+        let (eff_opacity, eff_off_x, eff_off_y, eff_bg_opt, eff_fg_opt) =
+            if let Some(ref mut tm) = trans_map {
+                let st = tm
+                    .entry(node.id.clone())
+                    .or_insert_with(|| NodeTransitionState {
+                        opacity: target_opacity,
+                        offset_x: node.offset_x,
+                        offset_y: node.offset_y,
+                        bg_srgb: target_bg,
+                        fg_srgb: target_fg,
+                    });
+                let ao = transition_alpha(&node.transitions, "opacity", dt_ms);
+                st.opacity = lerp_f32(st.opacity, target_opacity, ao);
+                let ax = transition_alpha(&node.transitions, "offset-x", dt_ms);
+                st.offset_x = lerp_f32(st.offset_x, node.offset_x, ax);
+                let ay = transition_alpha(&node.transitions, "offset-y", dt_ms);
+                st.offset_y = lerp_f32(st.offset_y, node.offset_y, ay);
+                if let Some(tbg) = target_bg {
+                    let ab = transition_alpha(&node.transitions, "background", dt_ms);
+                    st.bg_srgb = Some(match st.bg_srgb {
+                        Some(cur) => lerp_rgba(cur, tbg, ab),
+                        None => tbg,
+                    });
+                }
+                if let Some(tfg) = target_fg {
+                    let ac = transition_alpha(&node.transitions, "color", dt_ms);
+                    st.fg_srgb = Some(match st.fg_srgb {
+                        Some(cur) => lerp_rgba(cur, tfg, ac),
+                        None => tfg,
+                    });
+                }
+                (st.opacity, st.offset_x, st.offset_y, st.bg_srgb, st.fg_srgb)
+            } else {
+                (target_opacity, 0.0, 0.0, target_bg, target_fg)
+            };
+        if eff_opacity <= 0.001 {
+            continue;
+        }
+        let mut node_local = node.clone();
+        node_local.opacity = eff_opacity;
+        if trans_map.is_some() {
+            node_local.x += eff_off_x - node.offset_x;
+            node_local.y += eff_off_y - node.offset_y;
+        }
+        let node = &node_local;
+
+        // Clip check for descendants of ScrollView.
+        if let Some(c) = node.clip_rect
+            && (node.x + node.width <= c[0]
+                || node.x >= c[0] + c[2]
+                || node.y + node.height <= c[1]
+                || node.y >= c[1] + c[3])
+        {
+            continue;
+        }
+
         let padding = paddings.get(idx).copied().unwrap_or([0.0; 4]);
-        let is_interactive = node.kind == UiNodeKind::Button || node.action.is_some();
+        let is_interactive = matches!(
+            node.kind,
+            UiNodeKind::Button
+                | UiNodeKind::Slider
+                | UiNodeKind::Toggle
+                | UiNodeKind::Dropdown
+                | UiNodeKind::TextInput
+        ) || node.action.is_some();
         let is_hovered = is_interactive && hovered_id == Some(node.id.as_str());
         let is_pressed = is_interactive && pressed_id == Some(node.id.as_str());
+        let is_focused = is_interactive && focused_id == Some(node.id.as_str());
         let bw = node.border_width.max(0.0);
         let br = node.border_radius.max(0.0);
 
@@ -476,11 +624,7 @@ fn build_ui_geometry(
                     UiNodeKind::Button => [0.145, 0.388, 0.922, 1.0], // #2563eb
                     _ => [0.0, 0.0, 0.0, 0.0],
                 };
-                let mut bg_srgb = node
-                    .background
-                    .as_deref()
-                    .and_then(parse_hex_rgba)
-                    .unwrap_or(default_bg);
+                let mut bg_srgb = eff_bg_opt.unwrap_or(default_bg);
                 if is_pressed {
                     bg_srgb = tint_srgb(bg_srgb, -0.14);
                 } else if is_hovered {
@@ -493,12 +637,16 @@ fn build_ui_geometry(
                     (bg_srgb[3] * node.opacity).clamp(0.0, 1.0),
                 ];
 
-                let border_fallback = if is_hovered && node.kind == UiNodeKind::Button {
+                let border_fallback = if is_focused {
+                    [0.220, 0.741, 0.973, 1.0] // #38bdf8
+                } else if is_hovered && node.kind == UiNodeKind::Button {
                     [0.576, 0.773, 0.992, 1.0] // #93c5fd
                 } else {
                     [0.278, 0.333, 0.412, 1.0] // #475569
                 };
-                let eff_bw = if bw > 0.0 {
+                let eff_bw = if is_focused {
+                    bw.max(2.0)
+                } else if bw > 0.0 {
                     bw
                 } else if is_hovered && node.kind == UiNodeKind::Button {
                     2.0
@@ -506,7 +654,7 @@ fn build_ui_geometry(
                     0.0
                 };
                 let border = if eff_bw > 0.0 {
-                    let b_hex = if is_hovered && node.kind == UiNodeKind::Button {
+                    let b_hex = if is_focused || (is_hovered && node.kind == UiNodeKind::Button) {
                         None
                     } else {
                         node.border_color.as_deref()
@@ -658,6 +806,392 @@ fn build_ui_geometry(
                     push_text(&mut verts, &mut indices, text, node, padding, fg, false);
                 }
             }
+            UiNodeKind::Slider => {
+                let mn = node.min.unwrap_or(0.0);
+                let mx = node.max.unwrap_or(1.0);
+                let val = node.value.unwrap_or(mn);
+                let ratio = if mx > mn && val.is_finite() {
+                    ((val - mn) / (mx - mn)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let track_h = 6.0_f32.min(node.height * 0.4);
+                let track_y = node.y + (node.height - track_h) * 0.5;
+                let track_bg = parse_ui_color_linear(
+                    node.background.as_deref(),
+                    [0.118, 0.161, 0.231, 0.95],
+                    node.opacity,
+                );
+                let focus_col = if is_focused {
+                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                } else {
+                    [0.0; 4]
+                };
+                if is_focused {
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: node.x - 2.0,
+                            y: node.y - 2.0,
+                            w: node.width + 4.0,
+                            h: node.height + 4.0,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.0; 4],
+                            border_color: focus_col,
+                            border_width: 1.5,
+                            border_radius: 6.0,
+                            is_glyph: false,
+                            aa_width,
+                        },
+                    );
+                }
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: node.x,
+                        y: track_y,
+                        w: node.width,
+                        h: track_h,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: track_bg,
+                        border_color: [0.278, 0.333, 0.412, node.opacity],
+                        border_width: 1.0,
+                        border_radius: track_h * 0.5,
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+                let fill_col = parse_ui_color_linear(
+                    node.color.as_deref(),
+                    [0.22, 0.74, 0.97, 1.0],
+                    node.opacity,
+                );
+                let fill_w = (node.width * ratio).max(0.0);
+                if fill_w > 0.5 {
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: node.x,
+                            y: track_y,
+                            w: fill_w,
+                            h: track_h,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: fill_col,
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: track_h * 0.5,
+                            is_glyph: false,
+                            aa_width,
+                        },
+                    );
+                }
+                let knob_s = 14.0_f32.min(node.height);
+                let knob_x = (node.x + fill_w - knob_s * 0.5)
+                    .clamp(node.x, (node.x + node.width - knob_s).max(node.x));
+                let knob_y = node.y + (node.height - knob_s) * 0.5;
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: knob_x,
+                        y: knob_y,
+                        w: knob_s,
+                        h: knob_s,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: [0.95, 0.97, 0.99, node.opacity],
+                        border_color: if is_focused || is_hovered {
+                            [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                        } else {
+                            [0.15, 0.20, 0.28, node.opacity]
+                        },
+                        border_width: 1.5,
+                        border_radius: knob_s * 0.5,
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+            }
+            UiNodeKind::Toggle => {
+                let checked = node.checked.unwrap_or(false);
+                let pill_w = 36.0_f32.min(node.width);
+                let pill_h = 20.0_f32.min(node.height);
+                let pill_y = node.y + (node.height - pill_h) * 0.5;
+                let bg_srgb = if checked {
+                    [0.008, 0.518, 0.780, 1.0] // #0284c7
+                } else {
+                    [0.200, 0.255, 0.333, 1.0] // #334155
+                };
+                let bg = [
+                    srgb_to_linear(bg_srgb[0]),
+                    srgb_to_linear(bg_srgb[1]),
+                    srgb_to_linear(bg_srgb[2]),
+                    node.opacity,
+                ];
+                let border = if is_focused {
+                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                } else if is_hovered {
+                    [srgb_to_linear(0.58), srgb_to_linear(0.77), srgb_to_linear(0.99), node.opacity]
+                } else {
+                    [0.278, 0.333, 0.412, node.opacity]
+                };
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: node.x,
+                        y: pill_y,
+                        w: pill_w,
+                        h: pill_h,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: bg,
+                        border_color: border,
+                        border_width: if is_focused { 2.0 } else { 1.0 },
+                        border_radius: pill_h * 0.5,
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+                let knob_s = (pill_h - 4.0).max(6.0);
+                let knob_x = if checked {
+                    node.x + pill_w - knob_s - 2.0
+                } else {
+                    node.x + 2.0
+                };
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: knob_x,
+                        y: pill_y + 2.0,
+                        w: knob_s,
+                        h: knob_s,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: [0.95, 0.97, 0.99, node.opacity],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        border_radius: knob_s * 0.5,
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+                if let Some(ref text) = node.text {
+                    let fg = parse_ui_color_linear(
+                        eff_fg_opt.and(node.color.as_deref()),
+                        [0.95, 0.96, 0.98, 1.0],
+                        node.opacity,
+                    );
+                    let mut lbl_node = node.clone();
+                    lbl_node.x = node.x + pill_w + 8.0;
+                    lbl_node.width = (node.width - pill_w - 8.0).max(0.0);
+                    push_text(&mut verts, &mut indices, text, &lbl_node, [0.0; 4], fg, false);
+                }
+            }
+            UiNodeKind::Dropdown => {
+                let bg = parse_ui_color_linear(
+                    node.background.as_deref(),
+                    [0.094, 0.133, 0.204, 0.96],
+                    node.opacity,
+                );
+                let border = if is_focused || open_dropdown_id == Some(node.id.as_str()) {
+                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                } else {
+                    parse_ui_color_linear(
+                        node.border_color.as_deref(),
+                        [0.278, 0.333, 0.412, 1.0],
+                        node.opacity,
+                    )
+                };
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: node.x,
+                        y: node.y,
+                        w: node.width,
+                        h: node.height,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: bg,
+                        border_color: border,
+                        border_width: if is_focused { 2.0 } else { bw.max(1.0) },
+                        border_radius: br.max(4.0),
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+                let cur_label = node
+                    .selected_index
+                    .and_then(|i| node.options.get(i))
+                    .or_else(|| node.options.first())
+                    .map(String::as_str)
+                    .or(node.text.as_deref())
+                    .unwrap_or("...");
+                let fg = parse_ui_color_linear(
+                    node.color.as_deref(),
+                    [0.95, 0.96, 0.98, 1.0],
+                    node.opacity,
+                );
+                push_text(
+                    &mut verts,
+                    &mut indices,
+                    cur_label,
+                    node,
+                    [padding[0], (padding[1]).max(18.0), padding[2], (padding[3]).max(8.0)],
+                    fg,
+                    false,
+                );
+                let mut chev_node = node.clone();
+                chev_node.x = node.x + (node.width - 16.0).max(0.0);
+                chev_node.width = 14.0;
+                push_text(&mut verts, &mut indices, "v", &chev_node, [0.0; 4], fg, true);
+                if open_dropdown_id == Some(node.id.as_str()) {
+                    deferred_dropdown = layout.nodes.iter().find(|n| n.id == node.id);
+                }
+            }
+            UiNodeKind::TextInput => {
+                let is_typing = active_text_input_id == Some(node.id.as_str());
+                let bg = parse_ui_color_linear(
+                    node.background.as_deref(),
+                    [0.059, 0.086, 0.145, 0.96],
+                    node.opacity,
+                );
+                let border = if is_typing || is_focused {
+                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                } else {
+                    parse_ui_color_linear(
+                        node.border_color.as_deref(),
+                        [0.278, 0.333, 0.412, 1.0],
+                        node.opacity,
+                    )
+                };
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: node.x,
+                        y: node.y,
+                        w: node.width,
+                        h: node.height,
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: bg,
+                        border_color: border,
+                        border_width: if is_typing || is_focused { 2.0 } else { bw.max(1.0) },
+                        border_radius: br.max(4.0),
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+                let raw_txt = node.text.as_deref().unwrap_or("");
+                let (shown, fg) = if !raw_txt.is_empty() {
+                    (
+                        raw_txt,
+                        parse_ui_color_linear(node.color.as_deref(), [0.96, 0.97, 0.99, 1.0], node.opacity),
+                    )
+                } else {
+                    (
+                        node.placeholder.as_deref().unwrap_or(""),
+                        [0.32, 0.38, 0.46, node.opacity],
+                    )
+                };
+                let pad_l = padding[3].max(8.0);
+                if !shown.is_empty() {
+                    push_text(&mut verts, &mut indices, shown, node, [0.0, 4.0, 0.0, pad_l], fg, false);
+                }
+                if is_typing {
+                    let tw: f32 = raw_txt.chars().map(|c| glyph_advance_em(c) * node.font_size).sum();
+                    let cx = (node.x + pad_l + tw + 1.0).min(node.x + node.width - 4.0);
+                    let ch = (node.font_size * 1.15).min(node.height - 6.0).max(8.0);
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: cx,
+                            y: node.y + (node.height - ch) * 0.5,
+                            w: 1.5,
+                            h: ch,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 0.0,
+                            is_glyph: false,
+                            aa_width,
+                        },
+                    );
+                }
+            }
+            UiNodeKind::ScrollView => {
+                let draw_bg = node.background.is_some();
+                let draw_border = bw > 0.0 && node.border_color.is_some();
+                if draw_bg || draw_border {
+                    let bg = parse_ui_color_linear(
+                        node.background.as_deref(),
+                        [0.0, 0.0, 0.0, 0.0],
+                        node.opacity,
+                    );
+                    let border = parse_ui_color_linear(
+                        node.border_color.as_deref(),
+                        [0.278, 0.333, 0.412, 1.0],
+                        node.opacity,
+                    );
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: node.x,
+                            y: node.y,
+                            w: node.width,
+                            h: node.height,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: bg,
+                            border_color: border,
+                            border_width: if draw_border { bw } else { 0.0 },
+                            border_radius: br,
+                            is_glyph: false,
+                            aa_width,
+                        },
+                    );
+                }
+                if let Some(ch) = node.content_height
+                    && ch > node.height + 1.0
+                {
+                    let sy = node.scroll_y.unwrap_or(0.0);
+                    let bar_w = 4.0;
+                    let thumb_h = (node.height * (node.height / ch)).clamp(16.0, node.height);
+                    let max_s = (ch - node.height).max(1.0);
+                    let thumb_y = node.y + (sy / max_s) * (node.height - thumb_h);
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: node.x + node.width - bar_w - 2.0,
+                            y: thumb_y,
+                            w: bar_w,
+                            h: thumb_h,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.45, 0.52, 0.62, 0.65 * node.opacity],
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 2.0,
+                            is_glyph: false,
+                            aa_width,
+                        },
+                    );
+                }
+            }
             UiNodeKind::Container | UiNodeKind::Spacer | UiNodeKind::Image => {
                 let draw_bg = node.background.is_some();
                 let draw_border = bw > 0.0 && node.border_color.is_some();
@@ -699,6 +1233,71 @@ fn build_ui_geometry(
         }
     }
 
+    if let Some(dd) = deferred_dropdown {
+        let row_h = (dd.font_size * 1.75).max(26.0);
+        let popup_h = row_h * dd.options.len() as f32;
+        let popup_y = if dd.y + dd.height + popup_h <= logical_height {
+            dd.y + dd.height + 2.0
+        } else {
+            (dd.y - popup_h - 2.0).max(0.0)
+        };
+        push_quad(
+            &mut verts,
+            &mut indices,
+            QuadSpec {
+                x: dd.x,
+                y: popup_y,
+                w: dd.width,
+                h: popup_h,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 1.0],
+                color: [srgb_to_linear(0.06), srgb_to_linear(0.09), srgb_to_linear(0.16), 0.98],
+                border_color: [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), 1.0],
+                border_width: 1.5,
+                border_radius: 4.0,
+                is_glyph: false,
+                aa_width,
+            },
+        );
+        for (oi, opt) in dd.options.iter().enumerate() {
+            let oy = popup_y + oi as f32 * row_h;
+            let sel = dd.selected_index == Some(oi);
+            if sel {
+                push_quad(
+                    &mut verts,
+                    &mut indices,
+                    QuadSpec {
+                        x: dd.x + 2.0,
+                        y: oy + 2.0,
+                        w: (dd.width - 4.0).max(0.0),
+                        h: (row_h - 4.0).max(0.0),
+                        uv0: [0.0, 0.0],
+                        uv1: [1.0, 1.0],
+                        color: [srgb_to_linear(0.10), srgb_to_linear(0.25), srgb_to_linear(0.45), 0.95],
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        border_radius: 3.0,
+                        is_glyph: false,
+                        aa_width,
+                    },
+                );
+            }
+            let mut onode = dd.clone();
+            onode.y = oy;
+            onode.height = row_h;
+            push_text(
+                &mut verts,
+                &mut indices,
+                opt,
+                &onode,
+                [0.0, 6.0, 0.0, 8.0],
+                [0.95, 0.97, 0.99, 1.0],
+                false,
+            );
+        }
+    }
+
+    let _ = clip_quad_to_rect;
     (verts, indices)
 }
 
@@ -784,6 +1383,11 @@ pub struct UiPass {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     font_bg: wgpu::BindGroup,
     layers: Vec<UiLayerBuffers>,
+    pub focused_id: Option<String>,
+    pub open_dropdown_id: Option<String>,
+    pub active_text_input_id: Option<String>,
+    pub render_dt_s: f32,
+    transitions: HashMap<String, NodeTransitionState>,
 }
 
 impl UiPass {
@@ -933,6 +1537,11 @@ impl UiPass {
             pipelines: HashMap::new(),
             font_bg,
             layers,
+            focused_id: None,
+            open_dropdown_id: None,
+            active_text_input_id: None,
+            render_dt_s: 1.0 / 60.0,
+            transitions: HashMap::new(),
         }
     }
 
@@ -1043,7 +1652,19 @@ impl UiPass {
         let logical_w = (width as f32 / eff_scale).max(1.0);
         let logical_h = (height as f32 / eff_scale).max(1.0);
         let (verts, indices) = build_ui_geometry(
-            doc, logical_w, logical_h, eff_scale, strings, bindings, hovered_id, pressed_id,
+            doc,
+            logical_w,
+            logical_h,
+            eff_scale,
+            strings,
+            bindings,
+            hovered_id,
+            pressed_id,
+            self.focused_id.as_deref(),
+            self.open_dropdown_id.as_deref(),
+            self.active_text_input_id.as_deref(),
+            Some(&mut self.transitions),
+            self.render_dt_s,
         );
         if indices.is_empty() {
             return false;
@@ -1131,9 +1752,10 @@ impl UiPass {
         hovered_id: Option<&str>,
         pressed_id: Option<&str>,
     ) -> bool {
-        let Some(ref doc) = world.scene.ui else {
+        let Some(ref raw_doc) = world.scene.ui else {
             return false;
         };
+        let doc = world.apply_ui_overrides(raw_doc);
         let bindings = world.ui_bindings();
         self.encode_document_slot_scaled(
             device,
@@ -1144,7 +1766,7 @@ impl UiPass {
             width,
             height,
             ui_scale,
-            doc,
+            &doc,
             &world.scene.meta.strings,
             &bindings,
             hovered_id,
@@ -1185,6 +1807,21 @@ mod tests {
             action: None,
             value: None,
             max: None,
+            min: None,
+            step: None,
+            checked: None,
+            options: Vec::new(),
+            selected_index: None,
+            placeholder: None,
+            max_length: None,
+            scroll_y: None,
+            content_height: None,
+            clip_rect: None,
+            focusable: None,
+            focus_neighbors: None,
+            transitions: Vec::new(),
+            offset_x: 0.0,
+            offset_y: 0.0,
             font_size: 20.0,
             background: None,
             border_color: None,

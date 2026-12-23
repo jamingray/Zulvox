@@ -636,3 +636,213 @@ fn v23_anim_graph_events_and_ik_determinism() {
     w1.step_n(2);
     assert_eq!(w1.anim_state_name("actor").as_deref(), Some("jump"));
 }
+
+#[test]
+fn v24_sequencer_and_moving_platform_carry_3d_and_2d() {
+    use zulvox_contract::{
+        ColliderComponent, ColliderShape, Component, ControllerComponent, ControllerKind,
+        EntityDoc, RigidBodyComponent, RigidBodyKind, SequencerComponent, parse_sequence_json,
+    };
+
+    // 3D horizontal moving platform carrying a grounded character3d passenger.
+    let seq_3d = parse_sequence_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "plat_3d",
+            "durationS": 2.0,
+            "loop": true,
+            "tracks": [{
+                "targetEntity": "lift",
+                "property": "position",
+                "keyframes": [
+                    { "timeS": 0.0, "vec3": [0.0, 0.0, 0.0], "easing": "linear" },
+                    { "timeS": 1.0, "vec3": [4.0, 0.0, 0.0], "easing": "linear" },
+                    { "timeS": 2.0, "vec3": [0.0, 0.0, 0.0], "easing": "linear" }
+                ]
+            }],
+            "events": [{ "timeS": 0.5, "name": "halfway" }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut s3 = zulvox_contract::parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "Carry3D", "space": "3d", "tickRate": 60 },
+            "assets": {},
+            "entities": []
+        }"#,
+    )
+    .unwrap();
+    s3.entities.push(
+        EntityDoc::new("lift", "Lift")
+            .with_position([0.0, 0.0, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Kinematic,
+                mass: None,
+                gravity_scale: 0.0,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+                ccd: false,
+                lock_axes: Default::default(),
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([4.0, 0.5, 4.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Sequencer(SequencerComponent {
+                sequence: "plat_3d".to_string(),
+                playing: true,
+                looped: true,
+                speed: 1.0,
+                start_time_s: 0.0,
+            })),
+    );
+    s3.entities.push(
+        EntityDoc::new("hero", "Hero")
+            .with_position([0.0, 0.77, 0.0])
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Capsule,
+                size: None,
+                radius: Some(0.35),
+                height: Some(1.0),
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Controller(ControllerComponent {
+                kind: ControllerKind::Character3d,
+                speed: 5.0,
+                jump: 6.0,
+                ..Default::default()
+            })),
+    );
+
+    let mut w1 = World::from_scene(s3.clone(), None, 7);
+    w1.register_sequence("plat_3d".to_string(), seq_3d.clone());
+    w1.step_n(20);
+    let snap = w1.snapshot().unwrap();
+    w1.step_n(30);
+
+    let lift_x = w1.entities["lift"].transform.position[0];
+    let hero_x = w1.entities["hero"].transform.position[0];
+    assert!(lift_x > 2.5, "expected lift moved > 2.5m, got {lift_x}");
+    assert!(
+        (hero_x - lift_x).abs() < 0.25,
+        "expected hero carried with lift (lift_x={lift_x}, hero_x={hero_x})"
+    );
+    assert!(
+        w1.events_since(0, None, 100).iter().any(|e| e.name == "halfway"),
+        "expected 'halfway' sequence marker event"
+    );
+
+    // Mid-ride snapshot/restore produces bit-exact StateDigest.
+    let mut w2 = World::from_scene(s3, None, 7);
+    w2.register_sequence("plat_3d".to_string(), seq_3d);
+    w2.restore(&snap).unwrap();
+    w2.step_n(30);
+    assert_eq!(w1.digest(), w2.digest());
+
+    // 2D horizontal moving platform carry.
+    let seq_2d = parse_sequence_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "plat_2d",
+            "durationS": 2.0,
+            "loop": true,
+            "tracks": [{
+                "targetEntity": "lift2d",
+                "property": "position",
+                "keyframes": [
+                    { "timeS": 0.0, "vec3": [0.0, 0.0, 0.0], "easing": "linear" },
+                    { "timeS": 1.0, "vec3": [3.0, 0.0, 0.0], "easing": "linear" }
+                ]
+            }]
+        }"#,
+    )
+    .unwrap();
+    let mut s2 = zulvox_contract::parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "Carry2D", "space": "2d", "tickRate": 60 },
+            "assets": {},
+            "entities": []
+        }"#,
+    )
+    .unwrap();
+    s2.entities.push(
+        EntityDoc::new("lift2d", "Lift2D")
+            .with_position([0.0, 0.0, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Kinematic,
+                mass: None,
+                gravity_scale: 0.0,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+                ccd: false,
+                lock_axes: Default::default(),
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([4.0, 0.5, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Sequencer(SequencerComponent {
+                sequence: "plat_2d".to_string(),
+                playing: true,
+                looped: true,
+                speed: 1.0,
+                start_time_s: 0.0,
+            })),
+    );
+    s2.entities.push(
+        EntityDoc::new("hero2d", "Hero2D")
+            .with_position([0.0, 0.76, 0.0])
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([0.6, 1.0, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Controller(ControllerComponent {
+                kind: ControllerKind::Character2d,
+                speed: 5.0,
+                jump: 6.0,
+                ..Default::default()
+            })),
+    );
+    let mut w2d = World::from_scene(s2, None, 11);
+    w2d.register_sequence("plat_2d".to_string(), seq_2d);
+    w2d.step_n(45);
+    let lx2 = w2d.entities["lift2d"].transform.position[0];
+    let hx2 = w2d.entities["hero2d"].transform.position[0];
+    assert!(lx2 > 1.8, "expected 2D lift moved > 1.8m, got {lx2}");
+    assert!(
+        (hx2 - lx2).abs() < 0.25,
+        "expected 2D hero carried with lift (lift={lx2}, hero={hx2})"
+    );
+}

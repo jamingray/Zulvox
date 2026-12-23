@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use taffy::prelude::*;
 use taffy::{AlignItems, Display, FlexDirection, JustifyContent, NodeId, Position, TaffyTree};
 use thiserror::Error;
-use zulvox_contract::{UiDocument, UiNode, UiNodeKind, UiStyle};
+use zulvox_contract::{UiDocument, UiFocusNeighbors, UiNode, UiNodeKind, UiStyle, UiTransitionSpec};
 
 /// Default logical font size when `UiStyle.font_size` is omitted.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
@@ -77,6 +77,37 @@ pub struct ComputedUiNode {
     pub value: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_height: Option<f32>,
+    /// Active ancestor clip rectangle `[x, y, w, h]` when inside a `ScrollView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_rect: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focusable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_neighbors: Option<UiFocusNeighbors>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<UiTransitionSpec>,
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
     pub font_size: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
@@ -101,6 +132,7 @@ pub struct UiLayoutResult {
 }
 
 struct LeafMeasureContext {
+    kind: UiNodeKind,
     resolved_text: Option<String>,
     font_size: f32,
 }
@@ -426,6 +458,7 @@ fn build_tree<'a>(
         tree.new_leaf_with_context(
             style,
             LeafMeasureContext {
+                kind: node.kind,
                 resolved_text,
                 font_size,
             },
@@ -440,20 +473,58 @@ fn build_tree<'a>(
     Ok(entry_idx)
 }
 
+fn intersect_clip(a: Option<[f32; 4]>, b: [f32; 4]) -> [f32; 4] {
+    let Some(a) = a else {
+        return b;
+    };
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
 fn collect_layout(
     tree: &TaffyTree<LeafMeasureContext>,
     entries: &[BuildEntry<'_>],
     entry_idx: usize,
     parent_x: f32,
     parent_y: f32,
+    parent_clip: Option<[f32; 4]>,
     out: &mut Vec<ComputedUiNode>,
 ) -> Result<(), UiError> {
     let entry = &entries[entry_idx];
     let layout = tree
         .layout(entry.taffy_id)
         .map_err(|e| UiError::Layout(format!("{e}")))?;
-    let abs_x = parent_x + layout.location.x;
-    let abs_y = parent_y + layout.location.y;
+    let abs_x = parent_x + layout.location.x + entry.node.style.offset_x.unwrap_or(0.0);
+    let abs_y = parent_y + layout.location.y + entry.node.style.offset_y.unwrap_or(0.0);
+
+    let is_scroll = entry.node.kind == UiNodeKind::ScrollView
+        || matches!(
+            entry.node.style.overflow_y.as_deref(),
+            Some("scroll") | Some("auto")
+        );
+    let mut content_height: Option<f32> = None;
+    let mut scroll_y_val = entry.node.scroll_y;
+    let child_clip = if is_scroll {
+        let mut max_child_bottom = 0.0_f32;
+        for &cid in &entry.children {
+            if let Ok(cl) = tree.layout(entries[cid].taffy_id) {
+                max_child_bottom = max_child_bottom.max(cl.location.y + cl.size.height);
+            }
+        }
+        let ch = max_child_bottom.max(layout.size.height);
+        content_height = Some(ch);
+        let max_scroll = (ch - layout.size.height).max(0.0);
+        scroll_y_val = Some(entry.node.scroll_y.unwrap_or(0.0).clamp(0.0, max_scroll));
+        Some(intersect_clip(
+            parent_clip,
+            [abs_x, abs_y, layout.size.width, layout.size.height],
+        ))
+    } else {
+        parent_clip
+    };
 
     out.push(ComputedUiNode {
         id: entry.node.id.clone(),
@@ -468,6 +539,21 @@ fn collect_layout(
         action: entry.node.action.clone(),
         value: entry.node.value,
         max: entry.node.max,
+        min: entry.node.min,
+        step: entry.node.step,
+        checked: entry.node.checked,
+        options: entry.node.options.clone(),
+        selected_index: entry.node.selected_index,
+        placeholder: entry.node.placeholder.clone(),
+        max_length: entry.node.max_length,
+        scroll_y: scroll_y_val,
+        content_height,
+        clip_rect: parent_clip,
+        focusable: entry.node.focusable,
+        focus_neighbors: entry.node.focus_neighbors.clone(),
+        transitions: entry.node.style.transitions.clone(),
+        offset_x: entry.node.style.offset_x.unwrap_or(0.0),
+        offset_y: entry.node.style.offset_y.unwrap_or(0.0),
         font_size: entry.font_size,
         background: entry.node.style.background.clone(),
         border_color: entry.node.style.border_color.clone(),
@@ -478,8 +564,21 @@ fn collect_layout(
         depth: entry.depth,
     });
 
+    let child_scroll_off = if is_scroll {
+        scroll_y_val.unwrap_or(0.0)
+    } else {
+        0.0
+    };
     for &child_idx in &entry.children {
-        collect_layout(tree, entries, child_idx, abs_x, abs_y, out)?;
+        collect_layout(
+            tree,
+            entries,
+            child_idx,
+            abs_x,
+            abs_y - child_scroll_off,
+            child_clip,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -531,9 +630,21 @@ pub fn layout_ui(
                 let Some(leaf) = ctx else {
                     return Size::ZERO;
                 };
-                let (tw, th) = match leaf.resolved_text.as_deref() {
-                    Some(text) => measure_text_lines(text, leaf.font_size),
-                    None => (0.0, 0.0),
+                let (tw, th) = match leaf.kind {
+                    UiNodeKind::Slider => (140.0, 24.0),
+                    UiNodeKind::Toggle => {
+                        let (lw, lh) = match leaf.resolved_text.as_deref() {
+                            Some(t) => measure_text_lines(t, leaf.font_size),
+                            None => (0.0, 0.0),
+                        };
+                        (40.0 + if lw > 0.0 { 8.0 + lw } else { 0.0 }, lh.max(24.0))
+                    }
+                    UiNodeKind::Dropdown => (150.0, (leaf.font_size * 1.9).max(28.0)),
+                    UiNodeKind::TextInput => (160.0, (leaf.font_size * 1.9).max(28.0)),
+                    _ => match leaf.resolved_text.as_deref() {
+                        Some(text) => measure_text_lines(text, leaf.font_size),
+                        None => (0.0, 0.0),
+                    },
                 };
                 Size {
                     width: known.width.unwrap_or(tw),
@@ -545,7 +656,7 @@ pub fn layout_ui(
     .map_err(|e| UiError::Layout(format!("{e}")))?;
 
     let mut nodes = Vec::with_capacity(entries.len());
-    collect_layout(&tree, &entries, root_idx, 0.0, 0.0, &mut nodes)?;
+    collect_layout(&tree, &entries, root_idx, 0.0, 0.0, None, &mut nodes)?;
 
     Ok(UiLayoutResult {
         viewport_width: viewport_w,
@@ -555,14 +666,27 @@ pub fn layout_ui(
     })
 }
 
-/// Returns the deepest/topmost visible interactive node (`Button` or `action.is_some()`) containing `(px, py)`.
+/// Returns the deepest/topmost visible interactive node containing `(px, py)`.
 pub fn hit_test_ui(layout: &UiLayoutResult, px: f32, py: f32) -> Option<&ComputedUiNode> {
     if !px.is_finite() || !py.is_finite() {
         return None;
     }
     layout.nodes.iter().rev().find(|n| {
+        let interactive = matches!(
+            n.kind,
+            UiNodeKind::Button
+                | UiNodeKind::Slider
+                | UiNodeKind::Toggle
+                | UiNodeKind::Dropdown
+                | UiNodeKind::TextInput
+        ) || n.action.is_some();
+        let in_clip = match n.clip_rect {
+            Some(c) => px >= c[0] && px <= c[0] + c[2] && py >= c[1] && py <= c[1] + c[3],
+            None => true,
+        };
         n.visible
-            && (n.kind == UiNodeKind::Button || n.action.is_some())
+            && interactive
+            && in_clip
             && n.width > 0.0
             && n.height > 0.0
             && px >= n.x

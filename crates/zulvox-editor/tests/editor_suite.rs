@@ -1243,3 +1243,158 @@ fn v21_project_window_settings_audio_bus_and_native_editor_viewport() {
         (1000, 600, false, false)
     );
 }
+
+#[test]
+fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
+    use zulvox_contract::{
+        Component, EntityDoc, PrefabDocument, SCHEMA_VERSION, TerrainComponent, TilemapComponent,
+        TilemapLayer,
+    };
+    use zulvox_editor::{
+        AssetCategory, EditorTabsState, PainterState, TerrainBrushKind, ThumbnailCache,
+        ViewportToolMode, apply_terrain_brush_op, apply_tilemap_brush_cell,
+    };
+
+    let guard = TempDirGuard::new("v24_editor");
+    let mut ws = Workspace::create(&guard.0, "3d-starter", Some("V24EditorTest")).expect("create");
+
+    // 1. Multi-scene tabs + isolated Prefab Stage save-back.
+    let prefab = PrefabDocument {
+        schema_version: SCHEMA_VERSION,
+        id: "tower".to_string(),
+        name: "Tower".to_string(),
+        description: None,
+        assets: Default::default(),
+        entities: vec![EntityDoc::new("tower_root", "Tower Root")],
+    };
+    ws.write_prefab("prefabs/tower.prefab.json", &prefab, "human", "seed prefab")
+        .expect("write prefab");
+
+    let mut tabs = EditorTabsState::default();
+    tabs.sync_initial_scene(ws.active_scene_path());
+    assert_eq!(tabs.tabs.len(), 1);
+    tabs.open_prefab_stage("prefabs/tower.prefab.json", prefab.clone());
+    assert_eq!(tabs.tabs.len(), 2);
+    assert!(tabs.active_tab().unwrap().is_prefab_stage());
+    let mut preview = EditorTabsState::build_prefab_preview_scene(&prefab, false);
+    assert!(preview.entity("__prefab_stage_cam").is_some());
+    assert!(preview.entity("__prefab_stage_sun").is_some());
+    preview.entities.push(EntityDoc::new("tower_beacon", "Beacon"));
+    let (saved_rel, _rev) = tabs
+        .save_active_prefab(&mut ws, &preview)
+        .expect("save prefab stage");
+    assert_eq!(saved_rel, "prefabs/tower.prefab.json");
+    let saved_prefab = ws.read_prefab(&saved_rel).expect("read saved prefab");
+    assert_eq!(saved_prefab.entities.len(), 2);
+    assert!(!saved_prefab.entities.iter().any(|e| e.id.starts_with("__prefab_stage_")));
+
+    // 2. Terrain & TileMap painter atomic helpers.
+    let mut terrain = TerrainComponent {
+        width: 16,
+        depth: 16,
+        size: [20.0, 20.0],
+        height_scale: 1.0,
+        seed: 7,
+        ops: Vec::new(),
+        low_color: None,
+        mid_color: None,
+        high_color: None,
+    };
+    let mut pstate = PainterState {
+        tool_mode: ViewportToolMode::TerrainBrush,
+        terrain_brush: TerrainBrushKind::Raise,
+        terrain_radius: 4.0,
+        terrain_strength: 0.75,
+        ..PainterState::default()
+    };
+    assert!(apply_terrain_brush_op(&mut terrain, [1.5, -2.0], &pstate));
+    assert_eq!(terrain.ops.len(), 1);
+
+    let mut tilemap = TilemapComponent {
+        tileset: "builtin:box".to_string(),
+        cell_size: [1.0, 1.0],
+        legend: Default::default(),
+        layers: vec![TilemapLayer {
+            name: "main".to_string(),
+            sort_layer: 0,
+            rows: vec!["....".to_string(), "....".to_string(), "....".to_string()],
+            solid: true,
+        }],
+        normal_tileset: None,
+        lit: false,
+        occluders: false,
+    };
+    pstate.tool_mode = ViewportToolMode::TilemapBrush;
+    pstate.tilemap_glyph = '#';
+    assert!(apply_tilemap_brush_cell(&mut tilemap, [0.0, 0.0], &pstate));
+    assert!(tilemap.layers[0].rows[1].contains('#'));
+
+    // 3. Revision-backed Undo/Redo stack + safe asset rename.
+    let mut app = EditorApp::open(EditorConfig::for_project(guard.0.clone())).expect("editor app");
+    let before_pos = app.scene_doc.entities[0].transform.position;
+    let first_id = app.scene_doc.entities[0].id.clone();
+    let mut moved_ent = app.scene_doc.entities[0].clone();
+    moved_ent.transform.position[0] += 3.0;
+    let moved_t = moved_ent.transform;
+    app.commit_entity_component(
+        &first_id,
+        "mesh",
+        moved_ent
+            .components
+            .get("mesh")
+            .cloned()
+            .unwrap_or_else(|| {
+                Component::Mesh(zulvox_contract::MeshComponent {
+                    asset: "builtin:box".to_string(),
+                    material: None,
+                    color: Some("#38bdf8".to_string()),
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    shader: None,
+                    shader_params: Default::default(),
+                    albedo_map: None,
+                    normal_map: None,
+                    metallic_roughness_map: None,
+                    emissive_map: None,
+                    ao_map: None,
+                    metallic: None,
+                    roughness: None,
+                    normal_scale: None,
+                    emissive: None,
+                    emissive_strength: None,
+                    alpha_mode: None,
+                    alpha_cutoff: None,
+                    opacity: None,
+                    transmission: None,
+                    ior: None,
+                    double_sided: None,
+                })
+            }),
+    )
+    .expect("commit mesh");
+    let _ = (before_pos, moved_t);
+    assert_eq!(app.undo_stack.len(), 1);
+    assert!(app.redo_stack.is_empty());
+    assert!(app.perform_undo().is_some());
+    assert!(app.undo_stack.is_empty());
+    assert_eq!(app.redo_stack.len(), 1);
+    assert!(app.perform_redo().is_some());
+    assert_eq!(app.undo_stack.len(), 1);
+    assert!(app.redo_stack.is_empty());
+
+    // 4. ThumbnailCache generates 48x48 RGBA images for every category.
+    for cat in [
+        AssetCategory::Scenes,
+        AssetCategory::Prefabs,
+        AssetCategory::Meshes,
+        AssetCategory::Textures,
+        AssetCategory::Sequences,
+        AssetCategory::Shaders,
+        AssetCategory::Scripts,
+        AssetCategory::Audio,
+    ] {
+        let img = ThumbnailCache::build_thumbnail_image(cat, None);
+        assert_eq!(img.resolution(), [48, 48]);
+        assert_eq!(img.pixels().len(), 48 * 48);
+    }
+}

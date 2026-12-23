@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "skylift_patrol",
+  "durationS": 8.0,
+  "loop": true,
+  "tracks": [
+    {
+      "targetEntity": "aether_skylift",
+      "property": "position",
+      "keyframes": [
+        {
+          "timeS": 0.0,
+          "vec3": [8.4, 0.25, 5.4],
+          "easing": "ease-in-out"
+        },
+        {
+          "timeS": 4.0,
+          "vec3": [8.4, 0.25, 0.4],
+          "easing": "ease-in-out"
+        },
+        {
+          "timeS": 8.0,
+          "vec3": [8.4, 0.25, 5.4],
+          "easing": "linear"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "timeS": 4.0,
+      "name": "skylift-docked",
+      "targetEntity": "aether_skylift"
+    }
+  ]
+}
