@@ -129,6 +129,11 @@ pub fn instantiate_prefab(
         {
             nav.target = Some(mapped.clone());
         }
+        if let Some(Component::Joint(joint)) = ent.components.0.get_mut("joint")
+            && let Some(mapped) = id_map.get(&joint.target_entity)
+        {
+            joint.target_entity = mapped.clone();
+        }
 
         entities.push(ent);
     }

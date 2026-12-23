@@ -614,7 +614,7 @@ fn svgf_mirror_reflection_denoises_non_emissive_and_keeps_neon_sharp() {
                 "id": "key",
                 "name": "KeyLight",
                 "transform": { "position": [2.8, 4.6, 2.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
-                "components": { "light": { "kind": "point", "color": "#e0f2fe", "intensity": 4.2, "range": 24.0, "castShadow": false } }
+                "components": { "light": { "kind": "point", "color": "#e0f2fe", "intensity": 1.4, "range": 24.0, "castShadow": false } }
             },
             {
                 "id": "floor",
@@ -711,6 +711,64 @@ fn streamline_live_dlss_sr_and_rr_evaluate_when_available() {
     }
 
     let world = build_svgf_showcase_world(true, 4, 2);
+
+    // Verify Frame 1 (fresh Upscaler / reset == true, !has_history) on the Streamline-bound
+    // renderer with RayTracingMode::Off produces bright, non-black 3D output on the very first DLSS SR frame.
+    if st.dlss_sr_supported {
+        let mut gfx_f1 = GraphicsSettings::from_preset(GraphicsQualityPreset::High);
+        gfx_f1.ray_tracing = RayTracingMode::Off;
+        gfx_f1.upscaler = UpscalerMode::Dlss;
+        gfx_f1.upscaler_quality = UpscalerQuality::Quality;
+        let _ = renderer.set_graphics_settings(Some(gfx_f1));
+        let frame1 = renderer
+            .render_png(
+                &world,
+                &RenderFrameRequest {
+                    width: Some(640),
+                    height: Some(360),
+                    ..Default::default()
+                },
+            )
+            .expect("render frame 1 DLSS SR");
+        let caps_f1 = renderer.graphics_capabilities();
+        assert!(
+            caps_f1.active_upscaler.starts_with("NVIDIA DLSS SR"),
+            "expected Frame 1 DLSS SR active, got {}",
+            caps_f1.active_upscaler
+        );
+        let img_f1 = image::load_from_memory(&frame1.png_bytes)
+            .expect("decode frame1")
+            .to_rgba8();
+        let center_f1 = avg_rgb_rect(&img_f1, 160, 90, 480, 270);
+        let luma_f1 =
+            0.2126 * center_f1[0] + 0.7152 * center_f1[1] + 0.0722 * center_f1[2];
+
+        let frame2 = renderer
+            .render_png(
+                &world,
+                &RenderFrameRequest {
+                    width: Some(640),
+                    height: Some(360),
+                    ..Default::default()
+                },
+            )
+            .expect("render frame 2 DLSS SR");
+        let img_f2 = image::load_from_memory(&frame2.png_bytes)
+            .expect("decode frame2")
+            .to_rgba8();
+        let center_f2 = avg_rgb_rect(&img_f2, 160, 90, 480, 270);
+        let luma_f2 =
+            0.2126 * center_f2[0] + 0.7152 * center_f2[1] + 0.0722 * center_f2[2];
+
+        println!(
+            "FRAME1_DLSS_SR center={center_f1:?} luma={luma_f1:.2} | FRAME2 center={center_f2:?} luma={luma_f2:.2}"
+        );
+        assert!(
+            luma_f1 > 12.0 && (luma_f1 - luma_f2).abs() < 5.0,
+            "Frame 1 DLSS SR 3D viewport must match Frame 2 brightness and not be black: f1={center_f1:?} ({luma_f1:.2}), f2={center_f2:?} ({luma_f2:.2})"
+        );
+    }
+
     let mut gfx_sr = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
     gfx_sr.ray_tracing = RayTracingMode::RtxLighting;
     gfx_sr.upscaler = UpscalerMode::Dlss;
@@ -762,4 +820,52 @@ fn streamline_live_dlss_sr_and_rr_evaluate_when_available() {
             caps_rr.active_upscaler
         );
     }
+}
+
+#[cfg(all(target_os = "windows", feature = "nvidia-streamline"))]
+#[test]
+fn streamline_common_present_prevents_missing_present_warning_over_65_frames() {
+    let _sl_guard = LIVE_SL_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
+    let st = renderer.streamline_status().clone();
+    if !st.interposer_loaded || !st.initialized || !st.d3d12_device_bound || !st.dlss_sr_supported {
+        println!("Skipping 65-frame presentCommon regression test (DLSS SR inactive)");
+        return;
+    }
+
+    let world = build_svgf_showcase_world(true, 4, 2);
+    let mut gfx = GraphicsSettings::from_preset(GraphicsQualityPreset::High);
+    gfx.ray_tracing = RayTracingMode::Off;
+    gfx.upscaler = UpscalerMode::Dlss;
+    gfx.upscaler_quality = UpscalerQuality::Quality;
+    let _ = renderer.set_graphics_settings(Some(gfx));
+
+    let before_count = renderer.streamline_common_present_count();
+    let before_warns = renderer.streamline_present_common_missing_warnings();
+    for i in 0..65 {
+        let _ = renderer
+            .render_png(
+                &world,
+                &RenderFrameRequest {
+                    width: Some(160),
+                    height: Some(90),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("render DLSS SR frame {i} failed: {e}"));
+    }
+    let after_count = renderer.streamline_common_present_count();
+    let after_warns = renderer.streamline_present_common_missing_warnings();
+    println!(
+        "PRESENT_COMMON_65 before_count={before_count} after_count={after_count} before_warns={before_warns} after_warns={after_warns}"
+    );
+    assert!(
+        after_count >= before_count + 65,
+        "expected >= 65 slHookPresent calls, got delta={}",
+        after_count.saturating_sub(before_count)
+    );
+    assert_eq!(
+        after_warns, before_warns,
+        "unexpected 'presentCommon() was not observed' warning(s) emitted"
+    );
 }

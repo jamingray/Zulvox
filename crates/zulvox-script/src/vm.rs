@@ -12,7 +12,7 @@ use rquickjs::{
 };
 use serde_json::{Value as JsonValue, json};
 use zulvox_contract::{
-    Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, TransformDoc,
+    Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, TransformDoc, WindowMode,
 };
 use zulvox_sim::{
     GraphicsCommand, ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
@@ -263,7 +263,7 @@ fn host_world_positions<'js>(
         let mut out = Vec::with_capacity(ids.len() * 3);
         for id in &ids {
             if let Some(e) = w.entities.get(id) {
-                let p = e.transform.position;
+                let p = e.world_transform.position;
                 out.push(p[0]);
                 out.push(p[1]);
                 out.push(p[2]);
@@ -323,6 +323,7 @@ fn host_world_raycast_many<'js>(
     dir_val: Value<'js>,
     max_dist: f32,
     exclude: String,
+    mask: i64,
 ) -> rquickjs::Result<TypedArray<'js, f32>> {
     let from = read_f32_arg(&from_val);
     let dir = read_f32_arg(&dir_val);
@@ -332,14 +333,20 @@ fn host_world_raycast_many<'js>(
     } else {
         Some(exclude)
     };
+    let mask_opt = if mask >= 0 {
+        Some(mask as u32)
+    } else {
+        None
+    };
     let dists = with_host(|_, w| {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let hit = w.raycast(
+            let hit = w.raycast_with_mask(
                 [from[i * 3], from[i * 3 + 1], from[i * 3 + 2]],
                 [dir[i * 3], dir[i * 3 + 1], dir[i * 3 + 2]],
                 max_dist,
                 ex_opt.as_deref(),
+                mask_opt,
             );
             out.push(hit.map(|h| h.distance).unwrap_or(-1.0));
         }
@@ -507,6 +514,76 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "setCollisionGroups",
+        Function::new(
+            ctx.clone(),
+            |id: String, layer: u32, mask: u32| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_collision_groups(&id, layer, mask))
+            },
+        )?,
+    )?;
+    host.set(
+        "setJointEnabled",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_joint_enabled(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
+        "setJointMotor",
+        Function::new(
+            ctx.clone(),
+            |id: String,
+             target_vel: f32,
+             max_force: f64,
+             damping: f64|
+             -> rquickjs::Result<bool> {
+                let mf = if max_force.is_finite() && max_force >= 0.0 {
+                    Some(max_force as f32)
+                } else {
+                    None
+                };
+                let dp = if damping.is_finite() && damping >= 0.0 {
+                    Some(damping as f32)
+                } else {
+                    None
+                };
+                with_host(|_, w| w.set_joint_motor(&id, target_vel, mf, dp))
+            },
+        )?,
+    )?;
+    host.set(
+        "setJointMotorPosition",
+        Function::new(
+            ctx.clone(),
+            |id: String,
+             target_pos: f32,
+             stiffness: f64,
+             damping: f64,
+             max_force: f64|
+             -> rquickjs::Result<bool> {
+                let st = if stiffness.is_finite() && stiffness >= 0.0 {
+                    Some(stiffness as f32)
+                } else {
+                    None
+                };
+                let dp = if damping.is_finite() && damping >= 0.0 {
+                    Some(damping as f32)
+                } else {
+                    None
+                };
+                let mf = if max_force.is_finite() && max_force >= 0.0 {
+                    Some(max_force as f32)
+                } else {
+                    None
+                };
+                with_host(|_, w| w.set_joint_motor_position(&id, target_pos, st, dp, mf))
+            },
+        )?,
+    )?;
+    host.set(
         "despawn",
         Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
             with_host(|_, w| w.despawn_entity(&id))
@@ -615,7 +692,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
             |from_json: String,
              dir_json: String,
              max_dist: f32,
-             exclude: String|
+             exclude: String,
+             mask: i64|
              -> rquickjs::Result<String> {
                 with_host(|_, w| {
                     let Ok(from) = serde_json::from_str::<[f32; 3]>(&from_json) else {
@@ -629,7 +707,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                     } else {
                         Some(exclude.as_str())
                     };
-                    match w.raycast(from, dir, max_dist, ex) {
+                    let mask_opt = if mask >= 0 {
+                        Some(mask as u32)
+                    } else {
+                        None
+                    };
+                    match w.raycast_with_mask(from, dir, max_dist, ex, mask_opt) {
                         Some(hit) => {
                             serde_json::to_string(&hit).unwrap_or_else(|_| "null".to_string())
                         }
@@ -641,9 +724,17 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "worldOverlaps",
-        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Vec<String>> {
-            with_host(|_, w| w.overlaps(&id))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, mask: i64| -> rquickjs::Result<Vec<String>> {
+                let mask_opt = if mask >= 0 {
+                    Some(mask as u32)
+                } else {
+                    None
+                };
+                with_host(|_, w| w.overlaps_with_mask(&id, mask_opt))
+            },
+        )?,
     )?;
     host.set(
         "worldReachGoal",
@@ -906,10 +997,106 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                     {
                         return false;
                     }
+                    if merged.render_width.is_some() != merged.render_height.is_some() {
+                        return false;
+                    }
+                    if let Some(rw) = merged.render_width
+                        && !(64..=7680).contains(&rw)
+                    {
+                        return false;
+                    }
+                    if let Some(rh) = merged.render_height
+                        && !(64..=4320).contains(&rh)
+                    {
+                        return false;
+                    }
                     if !has_quality_preset {
                         merged.quality_preset = GraphicsQualityPreset::Custom;
                     }
                     w.enqueue_graphics_command(GraphicsCommand::Apply(merged));
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "graphicsGetDisplaySettingsJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| {
+                let gs = w.graphics_settings();
+                let (rw, rh) = match (gs.render_width, gs.render_height) {
+                    (Some(rw), Some(rh)) => (Some(rw), Some(rh)),
+                    _ => match (w.manifest_render_width, w.manifest_render_height) {
+                        (Some(rw), Some(rh)) => (Some(rw), Some(rh)),
+                        _ => (None, None),
+                    },
+                };
+                json!({
+                    "windowMode": w.window_mode,
+                    "width": w.window_width,
+                    "height": w.window_height,
+                    "renderWidth": rw,
+                    "renderHeight": rh,
+                })
+                .to_string()
+            })
+        })?,
+    )?;
+    host.set(
+        "graphicsSetWindowMode",
+        Function::new(ctx.clone(), |mode: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                let parsed = match mode.as_str() {
+                    "windowed" => WindowMode::Windowed,
+                    "windowed_fullscreen" | "borderless_fullscreen" => {
+                        WindowMode::WindowedFullscreen
+                    }
+                    "fullscreen" => WindowMode::Fullscreen,
+                    _ => return false,
+                };
+                w.enqueue_graphics_command(GraphicsCommand::SetWindowMode(parsed));
+                true
+            })
+        })?,
+    )?;
+    host.set(
+        "graphicsSetResolution",
+        Function::new(
+            ctx.clone(),
+            |width: i64, height: i64| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    if !(64..=7680).contains(&width) || !(64..=4320).contains(&height) {
+                        return false;
+                    }
+                    w.enqueue_graphics_command(GraphicsCommand::SetWindowResolution {
+                        width: width as u32,
+                        height: height as u32,
+                    });
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "graphicsSetRenderResolution",
+        Function::new(
+            ctx.clone(),
+            |auto: bool, width: i64, height: i64| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    if auto {
+                        w.enqueue_graphics_command(GraphicsCommand::SetRenderResolution {
+                            width: None,
+                            height: None,
+                        });
+                        return true;
+                    }
+                    if !(64..=7680).contains(&width) || !(64..=4320).contains(&height) {
+                        return false;
+                    }
+                    w.enqueue_graphics_command(GraphicsCommand::SetRenderResolution {
+                        width: Some(width as u32),
+                        height: Some(height as u32),
+                    });
                     true
                 })
             },
@@ -931,6 +1118,182 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         "graphicsOpenOverlay",
         Function::new(ctx.clone(), || -> rquickjs::Result<()> {
             with_host(|_, w| w.enqueue_graphics_command(GraphicsCommand::OpenOverlay))
+        })?,
+    )?;
+    host.set(
+        "entityPlayAnim",
+        Function::new(
+            ctx.clone(),
+            |id: String, clip: String, opts_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let (mut looped, mut speed, mut blend_s, mut restart) =
+                        (None, None, None, false);
+                    if !opts_json.is_empty()
+                        && let Ok(val) = serde_json::from_str::<JsonValue>(&opts_json)
+                        && let Some(obj) = val.as_object()
+                    {
+                        looped = obj.get("loop").and_then(JsonValue::as_bool);
+                        speed = obj
+                            .get("speed")
+                            .and_then(JsonValue::as_f64)
+                            .map(|v| v as f32);
+                        blend_s = obj
+                            .get("blendS")
+                            .and_then(JsonValue::as_f64)
+                            .map(|v| v as f32);
+                        restart = obj
+                            .get("restart")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                    }
+                    w.play_anim(&id, &clip, looped, speed, blend_s, restart)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "entityStopAnim",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.stop_anim(&id))
+        })?,
+    )?;
+    host.set(
+        "entitySetAutoLocomotion",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_auto_locomotion(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
+        "animState",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<String> {
+            with_host(|_, w| w.anim_state_name(&id).unwrap_or_default())
+        })?,
+    )?;
+    host.set(
+        "animSetParamFloat",
+        Function::new(
+            ctx.clone(),
+            |id: String, name: String, value: f32| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_anim_param_float(&id, &name, value))
+            },
+        )?,
+    )?;
+    host.set(
+        "animSetParamBool",
+        Function::new(
+            ctx.clone(),
+            |id: String, name: String, value: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_anim_param_bool(&id, &name, value))
+            },
+        )?,
+    )?;
+    host.set(
+        "animGetParamJson",
+        Function::new(
+            ctx.clone(),
+            |id: String, name: String| -> rquickjs::Result<String> {
+                with_host(|_, w| match w.get_anim_param(&id, &name) {
+                    Some(zulvox_sim::AnimParamValue::Float(v)) => {
+                        serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string())
+                    }
+                    Some(zulvox_sim::AnimParamValue::Bool(b)) => {
+                        if b { "true" } else { "false" }.to_string()
+                    }
+                    None => "null".to_string(),
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "animSetIkTarget",
+        Function::new(
+            ctx.clone(),
+            |id: String,
+             chain: String,
+             tx: f32,
+             ty: f32,
+             tz: f32,
+             weight: f64|
+             -> rquickjs::Result<bool> {
+                let w_opt = if weight.is_finite() && weight >= 0.0 {
+                    Some(weight as f32)
+                } else {
+                    None
+                };
+                with_host(|_, w| w.set_ik_target(&id, &chain, [tx, ty, tz], w_opt))
+            },
+        )?,
+    )?;
+    host.set(
+        "animClearIkTarget",
+        Function::new(
+            ctx.clone(),
+            |id: String, chain: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.clear_ik_target(&id, &chain))
+            },
+        )?,
+    )?;
+    host.set(
+        "animSetIkWeight",
+        Function::new(
+            ctx.clone(),
+            |id: String, chain: String, weight: f32| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_ik_weight(&id, &chain, weight))
+            },
+        )?,
+    )?;
+    host.set(
+        "saveListJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| {
+                serde_json::to_string(&w.save_list()).unwrap_or_else(|_| "[]".to_string())
+            })
+        })?,
+    )?;
+    host.set(
+        "saveReadJson",
+        Function::new(ctx.clone(), |slot: String| -> rquickjs::Result<String> {
+            with_host(|_, w| match w.save_read(&slot) {
+                Ok(Some((doc, valid))) => {
+                    serde_json::to_string(&json!({ "document": doc, "checksumValid": valid }))
+                        .unwrap_or_else(|_| "null".to_string())
+                }
+                _ => "null".to_string(),
+            })
+        })?,
+    )?;
+    host.set(
+        "saveWriteJson",
+        Function::new(
+            ctx.clone(),
+            |slot: String, data_json: String| -> rquickjs::Result<String> {
+                with_host(|_, w| {
+                    let data: std::collections::BTreeMap<String, JsonValue> =
+                        if data_json.is_empty() {
+                            std::collections::BTreeMap::new()
+                        } else {
+                            match serde_json::from_str(&data_json) {
+                                Ok(m) => m,
+                                Err(_) => return "null".to_string(),
+                            }
+                        };
+                    match w.save_write(&slot, data) {
+                        Ok(doc) => {
+                            serde_json::to_string(&doc).unwrap_or_else(|_| "null".to_string())
+                        }
+                        Err(_) => "null".to_string(),
+                    }
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "saveDelete",
+        Function::new(ctx.clone(), |slot: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.save_delete(&slot).unwrap_or(false))
         })?,
     )?;
     host.set(
@@ -1005,6 +1368,26 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         return d ? d.transform.scale : [1, 1, 1];
       },
       set scale(s) { host.entitySetScale(id, s[0], s[1], s[2]); },
+      get worldPosition() {
+        const d = entityData(id);
+        return d ? (d.worldTransform ? d.worldTransform.position : d.transform.position) : [0, 0, 0];
+      },
+      get worldRotation() {
+        const d = entityData(id);
+        return d ? (d.worldTransform ? d.worldTransform.rotation : d.transform.rotation) : [0, 0, 0, 1];
+      },
+      get worldScale() {
+        const d = entityData(id);
+        return d ? (d.worldTransform ? d.worldTransform.scale : d.transform.scale) : [1, 1, 1];
+      },
+      get animClip() {
+        const d = entityData(id);
+        return d && d.animClip !== undefined ? d.animClip : null;
+      },
+      get animTime() {
+        const d = entityData(id);
+        return d ? (d.animTime || 0) : 0;
+      },
       get visible() { const d = entityData(id); return d ? !!d.visible : false; },
       set visible(v) { host.entitySetVisible(id, !!v); },
       get linearVelocity() {
@@ -1028,14 +1411,14 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       distanceTo(target) {
         const d = entityData(id);
         if (!d) return Infinity;
-        const p = d.transform.position;
+        const p = d.worldTransform ? d.worldTransform.position : d.transform.position;
         let tp;
         if (Array.isArray(target)) {
           tp = target;
         } else {
           const td = entityData(unwrapId(target));
           if (!td) return Infinity;
-          tp = td.transform.position;
+          tp = td.worldTransform ? td.worldTransform.position : td.transform.position;
         }
         const dx = p[0] - tp[0];
         const dy = p[1] - tp[1];
@@ -1053,8 +1436,53 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       },
       setVelocity(vel) { return host.entitySetVelocity(id, vel[0], vel[1], vel[2]); },
       applyImpulse(imp) { return host.entityApplyImpulse(id, imp[0], imp[1], imp[2]); },
+      playAnim(clip, opts) {
+        return host.entityPlayAnim(id, String(clip), opts ? JSON.stringify(opts) : "");
+      },
+      stopAnim() { return host.entityStopAnim(id); },
+      get animState() { const s = host.animState(id); return s ? s : null; },
+      setAutoLocomotion(enabled) { return host.entitySetAutoLocomotion(id, !!enabled); },
+      setAnimParam(name, value) {
+        return typeof value === "boolean"
+          ? host.animSetParamBool(id, String(name), value)
+          : host.animSetParamFloat(id, String(name), Number(value));
+      },
+      getAnimParam(name) {
+        return JSON.parse(host.animGetParamJson(id, String(name)));
+      },
+      setIkTarget(chain, target, weight) {
+        return host.animSetIkTarget(
+          id,
+          String(chain),
+          Number(target[0]),
+          Number(target[1]),
+          Number(target[2]),
+          weight === undefined ? -1 : Number(weight)
+        );
+      },
+      clearIkTarget(chain) { return host.animClearIkTarget(id, String(chain)); },
+      setIkWeight(chain, weight) { return host.animSetIkWeight(id, String(chain), Number(weight)); },
       setColliderEnabled(enabled) { return host.setColliderEnabled(id, !!enabled); },
       setSensor(sensor) { return host.setSensor(id, !!sensor); },
+      setCollisionGroups(layer, mask) { return host.setCollisionGroups(id, layer >>> 0, mask >>> 0); },
+      setJointEnabled(enabled) { return host.setJointEnabled(id, !!enabled); },
+      setJointMotor(targetVelocity, maxForce, damping) {
+        return host.setJointMotor(
+          id,
+          Number(targetVelocity),
+          maxForce === undefined ? -1 : Number(maxForce),
+          damping === undefined ? -1 : Number(damping)
+        );
+      },
+      setJointMotorPosition(targetPosition, stiffness, damping, maxForce) {
+        return host.setJointMotorPosition(
+          id,
+          Number(targetPosition),
+          stiffness === undefined ? -1 : Number(stiffness),
+          damping === undefined ? -1 : Number(damping),
+          maxForce === undefined ? -1 : Number(maxForce)
+        );
+      },
       despawn() { return host.despawn(id); },
     };
   }
@@ -1087,22 +1515,48 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     raycastMany(from, dir, maxDist, opts) {
       const dist = maxDist === undefined ? 100.0 : maxDist;
       const ex = opts && opts.exclude ? unwrapId(opts.exclude) : "";
-      return host.worldRaycastMany(from, dir, dist, ex);
+      const mask = opts && opts.mask !== undefined ? (opts.mask >>> 0) : -1;
+      return host.worldRaycastMany(from, dir, dist, ex, mask);
     },
     raycast(from, dir, maxDist, opts) {
       const dist = maxDist === undefined ? 100.0 : maxDist;
       const ex = opts && opts.exclude ? unwrapId(opts.exclude) : "";
-      const raw = host.worldRaycastJson(JSON.stringify(from), JSON.stringify(dir), dist, ex);
+      const mask = opts && opts.mask !== undefined ? (opts.mask >>> 0) : -1;
+      const raw = host.worldRaycastJson(JSON.stringify(from), JSON.stringify(dir), dist, ex, mask);
       return raw ? JSON.parse(raw) : null;
     },
-    overlaps(entity) {
-      return host.worldOverlaps(unwrapId(entity)).map(makeEntity);
+    overlaps(entity, opts) {
+      const mask = opts && opts.mask !== undefined ? (opts.mask >>> 0) : -1;
+      return host.worldOverlaps(unwrapId(entity), mask).map(makeEntity);
     },
     setColliderEnabled(entity, enabled) {
       return host.setColliderEnabled(unwrapId(entity), !!enabled);
     },
     setSensor(entity, sensor) {
       return host.setSensor(unwrapId(entity), !!sensor);
+    },
+    setCollisionGroups(entity, layer, mask) {
+      return host.setCollisionGroups(unwrapId(entity), layer >>> 0, mask >>> 0);
+    },
+    setJointEnabled(entity, enabled) {
+      return host.setJointEnabled(unwrapId(entity), !!enabled);
+    },
+    setJointMotor(entity, targetVelocity, maxForce, damping) {
+      return host.setJointMotor(
+        unwrapId(entity),
+        Number(targetVelocity),
+        maxForce === undefined ? -1 : Number(maxForce),
+        damping === undefined ? -1 : Number(damping)
+      );
+    },
+    setJointMotorPosition(entity, targetPosition, stiffness, damping, maxForce) {
+      return host.setJointMotorPosition(
+        unwrapId(entity),
+        Number(targetPosition),
+        stiffness === undefined ? -1 : Number(stiffness),
+        damping === undefined ? -1 : Number(damping),
+        maxForce === undefined ? -1 : Number(maxForce)
+      );
     },
     reachGoal(goalId, target) {
       return host.worldReachGoal(goalId, target ? unwrapId(target) : "");
@@ -1161,6 +1615,9 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       const raw = host.graphicsGetCapabilitiesJson();
       return raw ? JSON.parse(raw) : null;
     },
+    getDisplaySettings() {
+      return JSON.parse(host.graphicsGetDisplaySettingsJson());
+    },
     setPreset(preset) {
       return typeof preset === "string" ? host.graphicsSetPreset(preset) : false;
     },
@@ -1175,10 +1632,92 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       if (!raw) return false;
       return host.graphicsApplyJson(raw);
     },
+    setWindowMode(mode) {
+      return typeof mode === "string" ? host.graphicsSetWindowMode(mode) : false;
+    },
+    setResolution(width, height) {
+      if (
+        typeof width !== "number" ||
+        typeof height !== "number" ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        !Number.isInteger(width) ||
+        !Number.isInteger(height)
+      ) {
+        return false;
+      }
+      return host.graphicsSetResolution(width, height);
+    },
+    setRenderResolution(width, height) {
+      if (width === null && height === null) {
+        return host.graphicsSetRenderResolution(true, 0, 0);
+      }
+      if (
+        typeof width !== "number" ||
+        typeof height !== "number" ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        !Number.isInteger(width) ||
+        !Number.isInteger(height)
+      ) {
+        return false;
+      }
+      return host.graphicsSetRenderResolution(false, width, height);
+    },
     save() { host.graphicsSave(); },
     reset() { host.graphicsReset(); },
     openBuiltinOverlay() { host.graphicsOpenOverlay(); },
     closeBuiltinOverlay() { host.graphicsCloseOverlay(); },
+  };
+
+  const save = {
+    list() {
+      return JSON.parse(host.saveListJson());
+    },
+    read(slot) {
+      const raw = host.saveReadJson(String(slot));
+      return raw ? JSON.parse(raw) : null;
+    },
+    write(slot, data) {
+      if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+      const raw = host.saveWriteJson(String(slot), JSON.stringify(data));
+      return raw ? JSON.parse(raw) : null;
+    },
+    delete(slot) {
+      return host.saveDelete(String(slot));
+    },
+  };
+
+  const anim = {
+    state(entity) {
+      const s = host.animState(unwrapId(entity));
+      return s ? s : null;
+    },
+    setParam(entity, name, value) {
+      const id = unwrapId(entity);
+      return typeof value === "boolean"
+        ? host.animSetParamBool(id, String(name), value)
+        : host.animSetParamFloat(id, String(name), Number(value));
+    },
+    getParam(entity, name) {
+      return JSON.parse(host.animGetParamJson(unwrapId(entity), String(name)));
+    },
+    setIkTarget(entity, chain, target, weight) {
+      return host.animSetIkTarget(
+        unwrapId(entity),
+        String(chain),
+        Number(target[0]),
+        Number(target[1]),
+        Number(target[2]),
+        weight === undefined ? -1 : Number(weight)
+      );
+    },
+    clearIkTarget(entity, chain) {
+      return host.animClearIkTarget(unwrapId(entity), String(chain));
+    },
+    setIkWeight(entity, chain, weight) {
+      return host.animSetIkWeight(unwrapId(entity), String(chain), Number(weight));
+    },
   };
 
   const rng = {
@@ -1201,6 +1740,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       input,
       events,
       graphics,
+      save,
+      anim,
       time,
       rng,
       get state() { return ensureState(id); },
@@ -1231,53 +1772,112 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   globalThis.__zulvox_deleteState = function(id) {
     delete globalThis.__zulvox_states[id];
   };
+  const HOOK_NAMES = ["init", "update", "updateAll", "onTrigger", "onCollision", "onEvent", "onReset"];
+  function __zulvox_resolveHook(m, name) {
+    if (!m) return null;
+    if (typeof m[name] === "function") return { fn: m[name], ctx: m };
+    const def = m.default;
+    if (def && (typeof def === "object" || typeof def === "function") && typeof def[name] === "function") {
+      return { fn: def[name], ctx: def };
+    }
+    return null;
+  }
   globalThis.__zulvox_hasHook = function(modName, hookName) {
+    return !!__zulvox_resolveHook(globalThis.__zulvox_modules[modName], hookName);
+  };
+  globalThis.__zulvox_moduleHooksMask = function(modName) {
     const m = globalThis.__zulvox_modules[modName];
-    return !!(m && typeof m[hookName] === "function");
+    if (!m) return 0;
+    let mask = 0;
+    for (let i = 0; i < HOOK_NAMES.length; i++) {
+      if (__zulvox_resolveHook(m, HOOK_NAMES[i])) {
+        mask |= (1 << i);
+      }
+    }
+    return mask;
   };
   globalThis.__zulvox_callInit = function(modName, id, propsJson) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.init === "function") {
-      m.init(makeCtx(id, propsJson));
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "init");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson));
     }
   };
   globalThis.__zulvox_callUpdate = function(modName, id, propsJson, dt) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.update === "function") {
-      m.update(makeCtx(id, propsJson), dt);
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "update");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson), dt);
     }
   };
   globalThis.__zulvox_callUpdateAll = function(modName, ids, firstPropsJson, dt) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.updateAll === "function") {
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "updateAll");
+    if (h) {
       const entities = ids.map(makeEntity);
       const states = ids.map(ensureState);
       const batch = { count: ids.length, entities, states };
-      m.updateAll(makeCtx(ids[0], firstPropsJson), dt, batch);
+      h.fn.call(h.ctx, makeCtx(ids[0], firstPropsJson), dt, batch);
     }
   };
   globalThis.__zulvox_callTrigger = function(modName, id, propsJson, otherId, phase) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.onTrigger === "function") {
-      m.onTrigger(makeCtx(id, propsJson), makeEntity(otherId), phase);
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "onTrigger");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson), makeEntity(otherId), phase);
     }
   };
   globalThis.__zulvox_callCollision = function(modName, id, propsJson, otherId, phase) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.onCollision === "function") {
-      m.onCollision(makeCtx(id, propsJson), makeEntity(otherId), phase);
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "onCollision");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson), makeEntity(otherId), phase);
     }
   };
   globalThis.__zulvox_callEvent = function(modName, id, propsJson, evJson) {
-    const m = globalThis.__zulvox_modules[modName];
-    if (m && typeof m.onEvent === "function") {
-      m.onEvent(makeCtx(id, propsJson), JSON.parse(evJson));
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "onEvent");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson), JSON.parse(evJson));
+    }
+  };
+  globalThis.__zulvox_callReset = function(modName, id, propsJson) {
+    const h = __zulvox_resolveHook(globalThis.__zulvox_modules[modName], "onReset");
+    if (h) {
+      h.fn.call(h.ctx, makeCtx(id, propsJson));
     }
   };
 })();
 "#;
     let _: Value = ctx.eval(bootstrap)?;
     Ok(())
+}
+
+const GC_TICK_INTERVAL: u64 = 120;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModuleHooks(u8);
+
+impl ModuleHooks {
+    const INIT: u8 = 1 << 0;
+    const UPDATE: u8 = 1 << 1;
+    const UPDATE_ALL: u8 = 1 << 2;
+    const ON_TRIGGER: u8 = 1 << 3;
+    const ON_COLLISION: u8 = 1 << 4;
+    const ON_EVENT: u8 = 1 << 5;
+    const ON_RESET: u8 = 1 << 6;
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn has(self, hook: &str) -> bool {
+        let bit = match hook {
+            "init" => Self::INIT,
+            "update" => Self::UPDATE,
+            "updateAll" => Self::UPDATE_ALL,
+            "onTrigger" => Self::ON_TRIGGER,
+            "onCollision" => Self::ON_COLLISION,
+            "onEvent" => Self::ON_EVENT,
+            "onReset" => Self::ON_RESET,
+            _ => return false,
+        };
+        (self.0 & bit) != 0
+    }
 }
 
 /// Embedded sandboxed QuickJS script engine implementing `zulvox_sim::ScriptEngine`.
@@ -1290,8 +1890,15 @@ pub struct QuickJsScriptEngine {
     budget_exceeded: Arc<AtomicBool>,
     module_versions: BTreeMap<String, u64>,
     loaded_modules: BTreeSet<String>,
+    module_hooks: BTreeMap<String, ModuleHooks>,
+    warnings: Vec<String>,
     last_tick_calls: u64,
+    ticks_since_gc: u64,
     total_errors: usize,
+    scratch_pending: Vec<(String, String, String)>,
+    scratch_instances: Vec<(String, String, String)>,
+    scratch_ids: Vec<String>,
+    scratch_wave: Vec<SimEvent>,
 }
 
 impl QuickJsScriptEngine {
@@ -1340,9 +1947,21 @@ impl QuickJsScriptEngine {
             budget_exceeded,
             module_versions: BTreeMap::new(),
             loaded_modules: BTreeSet::new(),
+            module_hooks: BTreeMap::new(),
+            warnings: Vec::new(),
             last_tick_calls: 0,
+            ticks_since_gc: 0,
             total_errors: 0,
+            scratch_pending: Vec::new(),
+            scratch_instances: Vec::new(),
+            scratch_ids: Vec::new(),
+            scratch_wave: Vec::new(),
         })
+    }
+
+    /// Returns script warnings recorded by the engine (e.g., zero-hook module attachments).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     fn reset_fuel(&self) {
@@ -1387,7 +2006,7 @@ impl QuickJsScriptEngine {
         let versioned_name = format!("{rel}#v{next_ver}");
         self.reset_fuel();
 
-        let eval_res = self.context.with(|ctx| -> Result<(), String> {
+        let eval_res = self.context.with(|ctx| -> Result<u8, String> {
             let declared =
                 Module::declare(ctx.clone(), versioned_name.as_str(), transpiled.js_code)
                     .map_err(|e| format_js_exception(&ctx, e))?;
@@ -1404,7 +2023,14 @@ impl QuickJsScriptEngine {
                 .map_err(|e| format_js_exception(&ctx, e))?;
             mods.set(rel.as_str(), ns)
                 .map_err(|e| format_js_exception(&ctx, e))?;
-            Ok(())
+            let mask_fn: Function = ctx
+                .globals()
+                .get("__zulvox_moduleHooksMask")
+                .map_err(|e| format_js_exception(&ctx, e))?;
+            let mask: u8 = mask_fn
+                .call((rel.as_str(),))
+                .map_err(|e| format_js_exception(&ctx, e))?;
+            Ok(mask)
         });
 
         let timed_out = self.budget_exceeded.swap(false, Ordering::SeqCst);
@@ -1415,12 +2041,14 @@ impl QuickJsScriptEngine {
                 "module '{rel}' exceeded interrupt budget during load"
             )]);
         }
-        if let Err(msg) = eval_res {
-            return Err(vec![msg]);
-        }
+        let hooks_mask = match eval_res {
+            Ok(mask) => mask,
+            Err(msg) => return Err(vec![msg]),
+        };
 
         self.module_versions.insert(rel.clone(), next_ver);
-        self.loaded_modules.insert(rel);
+        self.loaded_modules.insert(rel.clone());
+        self.module_hooks.insert(rel, ModuleHooks(hooks_mask));
         Ok(())
     }
 
@@ -1480,27 +2108,59 @@ impl QuickJsScriptEngine {
         });
     }
 
-    fn ensure_entities_initialized(&mut self, world: &mut World) {
-        let pending: Vec<(String, String, String)> = world
-            .entities
-            .iter()
-            .filter_map(|(id, ent)| {
-                if !ent.alive || world.script_initialized.contains(id) {
-                    return None;
-                }
-                match ent.components.get("script") {
-                    Some(Component::Script(sc)) => {
-                        let rel = normalize_module_name(&sc.module);
-                        let props =
-                            serde_json::to_string(&sc.props).unwrap_or_else(|_| "{}".to_string());
-                        Some((id.clone(), rel, props))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
+    fn emit_zero_hook_warning(
+        &mut self,
+        world: &mut World,
+        entity_id: Option<&str>,
+        mod_path: &str,
+    ) {
+        let target_desc = match entity_id {
+            Some(eid) => format!("attached to entity '{eid}'"),
+            None => "loaded in project".to_string(),
+        };
+        let msg = format!(
+            "script module '{mod_path}' {target_desc} exports zero recognized lifecycle hooks (expected at least one of: init, update, updateAll, onTrigger, onCollision, onEvent, onReset on named exports or default export)"
+        );
+        self.warnings.push(msg.clone());
+        world.push_script_log(ScriptLogEntry {
+            tick: world.clock.tick,
+            entity_id: entity_id.map(ToOwned::to_owned),
+            module: Some(mod_path.to_string()),
+            level: "warn".to_string(),
+            message: msg,
+            data: Some(json!({
+                "code": "ZSC_NO_LIFECYCLE_HOOKS",
+                "entityId": entity_id,
+                "module": mod_path,
+            })),
+        });
+    }
 
-        for (eid, mod_path, props_json) in pending {
+    fn ensure_entities_initialized(&mut self, world: &mut World) -> bool {
+        let mut pending = std::mem::take(&mut self.scratch_pending);
+        pending.clear();
+        for (id, ent) in &world.entities {
+            if !ent.alive || world.script_initialized.contains(id) {
+                continue;
+            }
+            if let Some(Component::Script(sc)) = ent.components.get("script") {
+                let rel = normalize_module_name(&sc.module);
+                let props = if sc.props.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&sc.props).unwrap_or_default()
+                };
+                pending.push((id.clone(), rel, props));
+            }
+        }
+
+        if pending.is_empty() {
+            self.scratch_pending = pending;
+            return false;
+        }
+
+        let mut any_ran = false;
+        for (eid, mod_path, props_json) in pending.drain(..) {
             if !self.loaded_modules.contains(&mod_path)
                 && !world.script_disabled_modules.contains(&mod_path)
             {
@@ -1524,11 +2184,14 @@ impl QuickJsScriptEngine {
 
             // Seed JS state from entity.script_state
             if let Some(ent) = world.entities.get(&eid) {
-                let st_json =
-                    serde_json::to_string(&ent.script_state).unwrap_or_else(|_| "{}".to_string());
+                let st_json = if ent.script_state.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&ent.script_state).unwrap_or_default()
+                };
                 self.context.with(|ctx| {
                     if let Ok(f) = ctx.globals().get::<_, Function>("__zulvox_setStateJson") {
-                        let _ = f.call::<(String, String), ()>((eid.clone(), st_json));
+                        let _ = f.call::<(&str, &str), ()>((eid.as_str(), st_json.as_str()));
                     }
                 });
             }
@@ -1539,6 +2202,20 @@ impl QuickJsScriptEngine {
                 continue;
             }
 
+            if self
+                .module_hooks
+                .get(&mod_path)
+                .is_some_and(|hooks| hooks.is_empty())
+            {
+                self.emit_zero_hook_warning(world, Some(&eid), &mod_path);
+                continue;
+            }
+
+            if !self.has_hook(&mod_path, "init") {
+                continue;
+            }
+
+            any_ran = true;
             let mut host = ActiveHost {
                 world: world as *mut World,
                 active_stream: format!("script:{eid}:init"),
@@ -1553,10 +2230,10 @@ impl QuickJsScriptEngine {
                         .globals()
                         .get("__zulvox_callInit")
                         .map_err(|e| format_js_exception(&ctx, e))?;
-                    f.call::<(String, String, String), ()>((
-                        mod_path.clone(),
-                        eid.clone(),
-                        props_json,
+                    f.call::<(&str, &str, &str), ()>((
+                        mod_path.as_str(),
+                        eid.as_str(),
+                        props_json.as_str(),
                     ))
                     .map_err(|e| format_js_exception(&ctx, e))
                 })
@@ -1579,14 +2256,19 @@ impl QuickJsScriptEngine {
                 self.record_error(world, Some(eid), &mod_path, "init", msg);
             }
         }
+        self.scratch_pending = pending;
+        any_ran
     }
 
     fn has_hook(&self, mod_path: &str, hook: &str) -> bool {
+        if let Some(hooks) = self.module_hooks.get(mod_path) {
+            return hooks.has(hook);
+        }
         self.context.with(|ctx| {
             let Ok(f) = ctx.globals().get::<_, Function>("__zulvox_hasHook") else {
                 return false;
             };
-            f.call::<(String, String), bool>((mod_path.to_string(), hook.to_string()))
+            f.call::<(&str, &str), bool>((mod_path, hook))
                 .unwrap_or(false)
         })
     }
@@ -1644,7 +2326,11 @@ impl QuickJsScriptEngine {
         match ent.components.get("script") {
             Some(Component::Script(sc)) => Some((
                 normalize_module_name(&sc.module),
-                serde_json::to_string(&sc.props).unwrap_or_else(|_| "{}".to_string()),
+                if sc.props.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&sc.props).unwrap_or_default()
+                },
             )),
             _ => None,
         }
@@ -1653,45 +2339,59 @@ impl QuickJsScriptEngine {
 
 impl ScriptEngine for QuickJsScriptEngine {
     fn init_world(&mut self, world: &mut World) -> Result<(), String> {
-        self.ensure_entities_initialized(world);
-        self.sync_states_to_world(world);
+        if self.ensure_entities_initialized(world) {
+            self.sync_states_to_world(world);
+        }
         Ok(())
     }
 
     fn step_scripts(&mut self, world: &mut World, dt: f32, tick_events: &[SimEvent]) {
         self.last_tick_calls = 0;
-        self.ensure_entities_initialized(world);
+        let mut cursor = world.latest_event_seq();
+        let did_init = self.ensure_entities_initialized(world);
 
-        // Group alive scripted entities deterministically by module path.
-        let mut by_module: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        // Group alive scripted entities deterministically by (module_path, entity_id) using scratch buffer.
+        let mut instances = std::mem::take(&mut self.scratch_instances);
+        instances.clear();
         for (id, ent) in &world.entities {
             if !ent.alive {
                 continue;
             }
             if let Some(Component::Script(sc)) = ent.components.get("script") {
                 let rel = normalize_module_name(&sc.module);
-                let props_json =
-                    serde_json::to_string(&sc.props).unwrap_or_else(|_| "{}".to_string());
-                by_module
-                    .entry(rel)
-                    .or_default()
-                    .push((id.clone(), props_json));
+                let props_json = if sc.props.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&sc.props).unwrap_or_default()
+                };
+                instances.push((rel, id.clone(), props_json));
             }
         }
+        instances.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         // Run updateAll (1 call per module) or update (1 call per entity).
-        for (mod_path, instances) in &by_module {
-            if world.script_disabled_modules.contains(mod_path) || instances.is_empty() {
+        let mut ids = std::mem::take(&mut self.scratch_ids);
+        let mut group_start = 0usize;
+        while group_start < instances.len() {
+            let mod_path = instances[group_start].0.as_str();
+            let mut group_end = group_start + 1;
+            while group_end < instances.len() && instances[group_end].0 == mod_path {
+                group_end += 1;
+            }
+            let group = &instances[group_start..group_end];
+            group_start = group_end;
+
+            if world.script_disabled_modules.contains(mod_path) {
                 continue;
             }
             if self.has_hook(mod_path, "updateAll") {
-                let ids: Vec<String> = instances.iter().map(|(id, _)| id.clone()).collect();
-                let first_id = instances[0].0.clone();
-                let first_props = instances[0].1.clone();
-                let mod_c = mod_path.clone();
+                ids.clear();
+                ids.extend(group.iter().map(|(_, id, _)| id.clone()));
+                let first_id = group[0].1.as_str();
+                let first_props = group[0].2.as_str();
                 self.invoke_hook(
                     world,
-                    &first_id,
+                    first_id,
                     mod_path,
                     "updateAll",
                     format!("script:batch:{mod_path}"),
@@ -1700,9 +2400,9 @@ impl ScriptEngine for QuickJsScriptEngine {
                             .globals()
                             .get("__zulvox_callUpdateAll")
                             .map_err(|e| format_js_exception(ctx, e))?;
-                        f.call::<(String, Vec<String>, String, f32), ()>((
-                            mod_c,
-                            ids,
+                        f.call::<(&str, &[String], &str, f32), ()>((
+                            mod_path,
+                            ids.as_slice(),
                             first_props,
                             dt,
                         ))
@@ -1710,13 +2410,10 @@ impl ScriptEngine for QuickJsScriptEngine {
                     },
                 );
             } else if self.has_hook(mod_path, "update") {
-                for (eid, props_json) in instances {
+                for (_, eid, props_json) in group {
                     if world.script_disabled_modules.contains(mod_path) {
                         break;
                     }
-                    let mod_c = mod_path.clone();
-                    let eid_c = eid.clone();
-                    let props_c = props_json.clone();
                     self.invoke_hook(
                         world,
                         eid,
@@ -1728,17 +2425,30 @@ impl ScriptEngine for QuickJsScriptEngine {
                                 .globals()
                                 .get("__zulvox_callUpdate")
                                 .map_err(|e| format_js_exception(ctx, e))?;
-                            f.call::<(String, String, String, f32), ()>((mod_c, eid_c, props_c, dt))
-                                .map_err(|e| format_js_exception(ctx, e))
+                            f.call::<(&str, &str, &str, f32), ()>((
+                                mod_path,
+                                eid.as_str(),
+                                props_json.as_str(),
+                                dt,
+                            ))
+                            .map_err(|e| format_js_exception(ctx, e))
                         },
                     );
                 }
             }
         }
+        ids.clear();
+        self.scratch_ids = ids;
 
         // Event delivery loop (up to 4 passes for events emitted by scripts this tick).
-        let mut cursor = world.latest_event_seq();
-        let mut wave: Vec<SimEvent> = tick_events.to_vec();
+        let mut wave = std::mem::take(&mut self.scratch_wave);
+        wave.clear();
+        wave.extend_from_slice(tick_events);
+        let emitted_during_update = world.events_since(cursor, None, 256);
+        if !emitted_during_update.is_empty() {
+            wave.extend(emitted_during_update);
+        }
+        cursor = world.latest_event_seq();
         for pass in 0..4 {
             if wave.is_empty() {
                 break;
@@ -1758,10 +2468,6 @@ impl ScriptEngine for QuickJsScriptEngine {
                                 && !world.script_disabled_modules.contains(&mod_path)
                                 && self.has_hook(&mod_path, "onTrigger")
                             {
-                                let mod_c = mod_path.clone();
-                                let self_c = self_id.clone();
-                                let other_c = other_id.clone();
-                                let phase_c = phase.to_string();
                                 self.invoke_hook(
                                     world,
                                     self_id,
@@ -1773,8 +2479,12 @@ impl ScriptEngine for QuickJsScriptEngine {
                                             .globals()
                                             .get("__zulvox_callTrigger")
                                             .map_err(|e| format_js_exception(ctx, e))?;
-                                        f.call::<(String, String, String, String, String), ()>((
-                                            mod_c, self_c, props_json, other_c, phase_c,
+                                        f.call::<(&str, &str, &str, &str, &str), ()>((
+                                            mod_path.as_str(),
+                                            self_id.as_str(),
+                                            props_json.as_str(),
+                                            other_id.as_str(),
+                                            phase,
                                         ))
                                         .map_err(|e| format_js_exception(ctx, e))
                                     },
@@ -1793,10 +2503,6 @@ impl ScriptEngine for QuickJsScriptEngine {
                                 && !world.script_disabled_modules.contains(&mod_path)
                                 && self.has_hook(&mod_path, "onCollision")
                             {
-                                let mod_c = mod_path.clone();
-                                let self_c = self_id.clone();
-                                let other_c = other_id.clone();
-                                let phase_c = phase.to_string();
                                 self.invoke_hook(
                                     world,
                                     self_id,
@@ -1808,8 +2514,12 @@ impl ScriptEngine for QuickJsScriptEngine {
                                             .globals()
                                             .get("__zulvox_callCollision")
                                             .map_err(|e| format_js_exception(ctx, e))?;
-                                        f.call::<(String, String, String, String, String), ()>((
-                                            mod_c, self_c, props_json, other_c, phase_c,
+                                        f.call::<(&str, &str, &str, &str, &str), ()>((
+                                            mod_path.as_str(),
+                                            self_id.as_str(),
+                                            props_json.as_str(),
+                                            other_id.as_str(),
+                                            phase,
                                         ))
                                         .map_err(|e| format_js_exception(ctx, e))
                                     },
@@ -1828,8 +2538,6 @@ impl ScriptEngine for QuickJsScriptEngine {
                         && !world.script_disabled_modules.contains(&mod_path)
                         && self.has_hook(&mod_path, "onEvent")
                     {
-                        let mod_c = mod_path.clone();
-                        let tid_c = target_id.clone();
                         self.invoke_hook(
                             world,
                             target_id,
@@ -1841,28 +2549,36 @@ impl ScriptEngine for QuickJsScriptEngine {
                                     .globals()
                                     .get("__zulvox_callEvent")
                                     .map_err(|e| format_js_exception(ctx, e))?;
-                                f.call::<(String, String, String, String), ()>((
-                                    mod_c, tid_c, props_json, ev_json,
+                                f.call::<(&str, &str, &str, &str), ()>((
+                                    mod_path.as_str(),
+                                    target_id.as_str(),
+                                    props_json.as_str(),
+                                    ev_json.as_str(),
                                 ))
                                 .map_err(|e| format_js_exception(ctx, e))
                             },
                         );
                     }
                 } else {
-                    for (mod_path, instances) in &by_module {
+                    let mut gs = 0usize;
+                    while gs < instances.len() {
+                        let mod_path = instances[gs].0.as_str();
+                        let mut ge = gs + 1;
+                        while ge < instances.len() && instances[ge].0 == mod_path {
+                            ge += 1;
+                        }
+                        let group = &instances[gs..ge];
+                        gs = ge;
+
                         if world.script_disabled_modules.contains(mod_path)
                             || !self.has_hook(mod_path, "onEvent")
                         {
                             continue;
                         }
-                        for (eid, props_json) in instances {
+                        for (_, eid, props_json) in group {
                             if world.script_disabled_modules.contains(mod_path) {
                                 break;
                             }
-                            let mod_c = mod_path.clone();
-                            let eid_c = eid.clone();
-                            let props_c = props_json.clone();
-                            let ev_c = ev_json.clone();
                             self.invoke_hook(
                                 world,
                                 eid,
@@ -1874,8 +2590,11 @@ impl ScriptEngine for QuickJsScriptEngine {
                                         .globals()
                                         .get("__zulvox_callEvent")
                                         .map_err(|e| format_js_exception(ctx, e))?;
-                                    f.call::<(String, String, String, String), ()>((
-                                        mod_c, eid_c, props_c, ev_c,
+                                    f.call::<(&str, &str, &str, &str), ()>((
+                                        mod_path,
+                                        eid.as_str(),
+                                        props_json.as_str(),
+                                        ev_json.as_str(),
                                     ))
                                     .map_err(|e| format_js_exception(ctx, e))
                                 },
@@ -1887,10 +2606,24 @@ impl ScriptEngine for QuickJsScriptEngine {
             wave = world.events_since(cursor, None, 256);
             cursor = world.latest_event_seq();
         }
+        wave.clear();
+        self.scratch_wave = wave;
+        instances.clear();
+        self.scratch_instances = instances;
 
         // Sync JS states back to EntityState.script_state for deterministic digests & snapshots.
-        self.sync_states_to_world(world);
-        self.runtime.run_gc();
+        if did_init || self.last_tick_calls > 0 {
+            self.sync_states_to_world(world);
+        }
+
+        // Throttle QuickJS GC to avoid full heap sweep overhead on every simulation tick.
+        self.ticks_since_gc += 1;
+        let mem_used = self.runtime.memory_usage().malloc_size as usize;
+        let mem_threshold = (self.config.memory_limit_bytes / 2).max(1);
+        if self.ticks_since_gc >= GC_TICK_INTERVAL || mem_used >= mem_threshold {
+            self.runtime.run_gc();
+            self.ticks_since_gc = 0;
+        }
     }
 
     fn on_entity_despawned(&mut self, _world: &mut World, entity_id: &str) {
@@ -1957,6 +2690,20 @@ impl ScriptEngine for QuickJsScriptEngine {
             })
             .count();
 
+        if self
+            .module_hooks
+            .get(&rel)
+            .is_some_and(|hooks| hooks.is_empty())
+        {
+            if reloaded_entities.is_empty() {
+                self.emit_zero_hook_warning(world, None, &rel);
+            } else {
+                for eid in &reloaded_entities {
+                    self.emit_zero_hook_warning(world, Some(eid), &rel);
+                }
+            }
+        }
+
         ScriptReloadResult {
             ok: true,
             module: rel,
@@ -1968,6 +2715,57 @@ impl ScriptEngine for QuickJsScriptEngine {
 
     fn on_world_restored(&mut self, world: &mut World) -> Result<(), String> {
         self.push_world_states_to_js(world);
+        Ok(())
+    }
+
+    fn on_world_reset(&mut self, world: &mut World) -> Result<(), String> {
+        let mut instances: Vec<(String, String, String)> = Vec::new();
+        for (id, ent) in &world.entities {
+            if !ent.alive {
+                continue;
+            }
+            if let Some(Component::Script(sc)) = ent.components.get("script") {
+                let rel = normalize_module_name(&sc.module);
+                let props_json = if sc.props.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&sc.props).unwrap_or_default()
+                };
+                instances.push((rel, id.clone(), props_json));
+            }
+        }
+        instances.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut any_ran = false;
+        for (mod_path, eid, props_json) in instances {
+            if world.script_disabled_modules.contains(&mod_path)
+                || !self.has_hook(&mod_path, "onReset")
+            {
+                continue;
+            }
+            any_ran = true;
+            self.invoke_hook(
+                world,
+                &eid,
+                &mod_path,
+                "onReset",
+                format!("script:{eid}:reset"),
+                |ctx| {
+                    let f: Function = ctx
+                        .globals()
+                        .get("__zulvox_callReset")
+                        .map_err(|e| format_js_exception(ctx, e))?;
+                    f.call::<(&str, &str, &str), ()>((
+                        mod_path.as_str(),
+                        eid.as_str(),
+                        props_json.as_str(),
+                    ))
+                    .map_err(|e| format_js_exception(ctx, e))
+                },
+            );
+        }
+        if any_ran {
+            self.sync_states_to_world(world);
+        }
         Ok(())
     }
 

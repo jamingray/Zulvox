@@ -6,13 +6,14 @@ use std::time::Instant;
 use clap::Parser;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 use zulvox_editor::app::{
-    EDITOR_BG_COLOR, EditorApp, EditorConfig, InspectorTab, SupervisorTab, apply_studio_theme,
-    capture_editor_screenshot,
+    EDITOR_BG_COLOR, EditorApp, EditorConfig, InspectorTab, SupervisorTab, VIEWPORT_TEX_ID,
+    apply_studio_theme, capture_editor_screenshot,
 };
+use zulvox_editor::dialogs::hwnd_from_winit_window;
 use zulvox_editor::egui_wgpu::EguiWgpuPainter;
 use zulvox_render::{WgpuRenderer, create_wgpu_instance};
 
@@ -20,16 +21,17 @@ use zulvox_render::{WgpuRenderer, create_wgpu_instance};
 #[command(
     name = "zulvox-editor",
     version,
-    about = "Native winit + wgpu + egui Supervisor Editor for Zulvox"
+    about = "Native winit + wgpu + egui Studio Editor for Zulvox"
 )]
 struct Cli {
-    /// Path to the Zulvox project directory (containing zulvox.project.json).
-    project_dir: PathBuf,
+    /// Optional path to the Zulvox project directory (containing zulvox.project.json).
+    /// When omitted, opens the Welcome Screen with New Project, Open Project, and Recent Projects.
+    project_dir: Option<PathBuf>,
     /// Window or screenshot width in pixels.
-    #[arg(long, default_value_t = 1280)]
+    #[arg(long, default_value_t = 1440)]
     width: u32,
     /// Window or screenshot height in pixels.
-    #[arg(long, default_value_t = 720)]
+    #[arg(long, default_value_t = 900)]
     height: u32,
     /// Capture an offscreen PNG of the full editor UI + viewport and exit.
     #[arg(long)]
@@ -56,9 +58,12 @@ struct EditorGpu {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: WgpuRenderer,
+    renderer_root: Option<PathBuf>,
     painter: EguiWgpuPainter,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
+    last_title: String,
+    cursor_captured: bool,
 }
 
 struct EditorRunner {
@@ -74,16 +79,55 @@ struct EditorRunner {
     init_error: Option<String>,
 }
 
+impl EditorRunner {
+    fn desired_title(&self) -> String {
+        if let Some(ws) = self.app.workspace.as_ref() {
+            format!("Zulvox Editor — {}", ws.manifest().name)
+        } else {
+            "Zulvox Editor — Welcome".to_string()
+        }
+    }
+
+    fn sync_workspace_renderer(&mut self) {
+        let desired_root = self.app.workspace.as_ref().map(|w| w.root().to_path_buf());
+        let title = self.desired_title();
+        let Some(ref mut gpu) = self.gpu else {
+            return;
+        };
+        if gpu.renderer_root != desired_root {
+            gpu.renderer.set_project_root(desired_root.clone());
+            gpu.renderer_root = desired_root;
+            gpu.painter.unregister_external_texture(VIEWPORT_TEX_ID);
+            self.app.clear_viewport_target();
+            self.app.connect_or_start_service();
+        }
+        if gpu.last_title != title {
+            gpu.window.set_title(&title);
+            gpu.last_title = title;
+        }
+        if gpu.cursor_captured != self.app.play_cursor_captured {
+            gpu.cursor_captured = self.app.play_cursor_captured;
+            if gpu.cursor_captured {
+                if gpu.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = gpu.window.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                gpu.window.set_cursor_visible(false);
+            } else {
+                let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+                gpu.window.set_cursor_visible(true);
+            }
+        }
+    }
+}
+
 impl ApplicationHandler for EditorRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
         }
+        let title = self.desired_title();
         let attrs = WindowAttributes::default()
-            .with_title(format!(
-                "Zulvox Editor — {}",
-                self.app.workspace.manifest().name
-            ))
+            .with_title(title.clone())
             .with_inner_size(LogicalSize::new(self.width, self.height));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -93,6 +137,7 @@ impl ApplicationHandler for EditorRunner {
                 return;
             }
         };
+        self.app.set_owner_hwnd(hwnd_from_winit_window(&window));
 
         let instance = create_wgpu_instance();
         let (surface, adapter) = match instance.create_surface(window.clone()) {
@@ -138,10 +183,8 @@ impl ApplicationHandler for EditorRunner {
             }
         };
 
-        let renderer = match WgpuRenderer::from_adapter(
-            adapter.clone(),
-            Some(self.app.workspace.root().to_path_buf()),
-        ) {
+        let renderer_root = self.app.workspace.as_ref().map(|w| w.root().to_path_buf());
+        let renderer = match WgpuRenderer::from_adapter(adapter.clone(), renderer_root.clone()) {
             Ok(r) => r,
             Err(e) => {
                 self.init_error = Some(format!("renderer init failed: {e}"));
@@ -199,12 +242,26 @@ impl ApplicationHandler for EditorRunner {
             surface,
             config,
             renderer,
+            renderer_root,
             painter,
             egui_ctx,
             egui_state,
+            last_title: title,
+            cursor_captured: false,
         });
         self.last_frame = Instant::now();
         self.fps_timer = Instant::now();
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            self.app.handle_play_device_mouse_motion(dx, dy);
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -213,6 +270,9 @@ impl ApplicationHandler for EditorRunner {
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.app.play_cursor_captured = false;
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut gpu) = self.gpu
                     && new_size.width > 0
@@ -220,6 +280,11 @@ impl ApplicationHandler for EditorRunner {
                 {
                     gpu.config.width = new_size.width;
                     gpu.config.height = new_size.height;
+                    let _ = gpu.renderer.notify_streamline_resize_pre(
+                        Some(&gpu.surface),
+                        gpu.config.width,
+                        gpu.config.height,
+                    );
                     gpu.surface.configure(gpu.renderer.device(), &gpu.config);
                 }
             }
@@ -227,12 +292,32 @@ impl ApplicationHandler for EditorRunner {
                 let now = Instant::now();
                 let dt_s = (now - self.last_frame).as_secs_f64();
                 self.last_frame = now;
+                self.app.poll_dialog_result();
                 self.app.tick_playback(dt_s);
                 self.app.poll_service_sync();
+                self.sync_workspace_renderer();
+                if self.app.request_exit {
+                    event_loop.exit();
+                    return;
+                }
 
                 let Some(ref mut gpu) = self.gpu else {
                     return;
                 };
+                let cur_size = gpu.window.inner_size();
+                if cur_size.width > 0
+                    && cur_size.height > 0
+                    && (cur_size.width != gpu.config.width || cur_size.height != gpu.config.height)
+                {
+                    gpu.config.width = cur_size.width;
+                    gpu.config.height = cur_size.height;
+                    let _ = gpu.renderer.notify_streamline_resize_pre(
+                        Some(&gpu.surface),
+                        gpu.config.width,
+                        gpu.config.height,
+                    );
+                    gpu.surface.configure(gpu.renderer.device(), &gpu.config);
+                }
                 let mut need_reconfigure = false;
                 let frame_tex = match gpu.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(t) => t,
@@ -241,6 +326,11 @@ impl ApplicationHandler for EditorRunner {
                         t
                     }
                     wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        let _ = gpu.renderer.notify_streamline_resize_pre(
+                            Some(&gpu.surface),
+                            gpu.config.width,
+                            gpu.config.height,
+                        );
                         gpu.surface.configure(gpu.renderer.device(), &gpu.config);
                         return;
                     }
@@ -291,9 +381,19 @@ impl ApplicationHandler for EditorRunner {
                 gpu.renderer
                     .queue()
                     .submit(std::iter::once(encoder.finish()));
+                let _ = gpu
+                    .renderer
+                    .notify_streamline_present_begin(Some(&gpu.surface));
                 gpu.renderer.queue().present(frame_tex);
+                let _ = gpu.renderer.notify_streamline_present_end();
+                self.app.spawn_pending_dialog();
 
                 if need_reconfigure {
+                    let _ = gpu.renderer.notify_streamline_resize_pre(
+                        Some(&gpu.surface),
+                        gpu.config.width,
+                        gpu.config.height,
+                    );
                     gpu.surface.configure(gpu.renderer.device(), &gpu.config);
                 }
 
@@ -315,7 +415,14 @@ impl ApplicationHandler for EditorRunner {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.is_dialog_in_flight() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
         if let Some(ref gpu) = self.gpu {
             gpu.window.request_redraw();
         }

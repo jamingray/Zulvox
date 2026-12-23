@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zulvox_contract::UiNodeKind;
 use zulvox_sim::{InputCommand, StateDigest, World};
+use zulvox_ui::layout_ui;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -60,6 +62,24 @@ pub struct TeleportStep {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiClickStep {
+    pub ui_click: String,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default = "default_ui_click_frames")]
+    pub frames: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResetStep {
+    pub reset: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FramesStep {
     pub frames: u64,
 }
@@ -71,11 +91,17 @@ pub enum SelfTestStep {
     Action(ActionStep),
     WaitEvent(WaitEventStep),
     Teleport(TeleportStep),
+    UiClick(UiClickStep),
+    Reset(ResetStep),
     Frames(FramesStep),
 }
 
 fn default_action_frames() -> u64 {
     6
+}
+
+fn default_ui_click_frames() -> u64 {
+    1
 }
 
 fn default_wait_frames() -> u64 {
@@ -99,6 +125,12 @@ pub struct SelfTestExpect {
     pub entity_moved: Option<BTreeMap<String, f32>>,
     #[serde(default)]
     pub script_state: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
+    #[serde(default)]
+    pub overlay_open: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
+    pub ui_text_contains: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +143,8 @@ pub struct SelfTestReport {
     pub goals_reached: Vec<String>,
     pub nonfinite_scrubbed: u64,
     pub script_errors: usize,
+    pub overlay_open: bool,
+    pub paused: bool,
     pub digest: StateDigest,
     pub failures: Vec<String>,
 }
@@ -123,9 +157,18 @@ pub fn load_scenario(
     let resolved = if direct.is_file() {
         Some(direct)
     } else if let Some(root) = project_root {
-        let name = scenario_arg.trim_end_matches(".json");
-        let p = root.join("selftest").join(format!("{name}.json"));
-        if p.is_file() { Some(p) } else { None }
+        let rel = root.join(scenario_arg);
+        if rel.is_file() {
+            Some(rel)
+        } else if !scenario_arg.ends_with(".json")
+            && root.join(format!("{scenario_arg}.json")).is_file()
+        {
+            Some(root.join(format!("{scenario_arg}.json")))
+        } else {
+            let name = scenario_arg.trim_end_matches(".json");
+            let p = root.join("selftest").join(format!("{name}.json"));
+            if p.is_file() { Some(p) } else { None }
+        }
     } else {
         None
     };
@@ -149,6 +192,9 @@ pub fn load_scenario(
                         max_script_errors: Some(0),
                         entity_moved: None,
                         script_state: None,
+                        overlay_open: None,
+                        paused: None,
+                        ui_text_contains: None,
                     },
                 },
             ));
@@ -174,6 +220,9 @@ pub fn execute_self_test(
     scenario_name: String,
     scenario: &SelfTestScenario,
 ) -> SelfTestReport {
+    if !world.has_initial_snapshot() {
+        let _ = world.capture_initial_snapshot();
+    }
     let start_positions: BTreeMap<String, [f32; 3]> = world
         .entities
         .iter()
@@ -234,6 +283,49 @@ pub fn execute_self_test(
             SelfTestStep::Teleport(s) => {
                 if let Err(e) = world.teleport(&s.teleport, s.position, None) {
                     failures.push(format!("teleport failed: {e}"));
+                    break;
+                }
+            }
+            SelfTestStep::UiClick(s) => {
+                let Some(doc) = world.scene.ui.as_ref() else {
+                    failures.push(format!(
+                        "uiClick '{}' failed: scene has no ui document",
+                        s.ui_click
+                    ));
+                    break;
+                };
+                let w = s.width.unwrap_or(1280.0);
+                let h = s.height.unwrap_or(720.0);
+                let bindings = world.ui_bindings();
+                let layout = match layout_ui(doc, w, h, &world.scene.meta.strings, &bindings) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        failures.push(format!("uiClick '{}' layout failed: {e}", s.ui_click));
+                        break;
+                    }
+                };
+                let hit = layout.nodes.iter().find(|n| {
+                    n.id == s.ui_click
+                        && n.visible
+                        && (n.kind == UiNodeKind::Button || n.action.is_some())
+                });
+                let Some((node_id, action)) = hit.map(|n| (n.id.clone(), n.action.clone())) else {
+                    failures.push(format!(
+                        "uiClick '{}' failed: interactive visible node not found",
+                        s.ui_click
+                    ));
+                    break;
+                };
+                let _ = world.dispatch_ui_click(&node_id, action.as_deref());
+                if s.frames > 0 && !world.clock.paused {
+                    world.step_n(s.frames);
+                }
+            }
+            SelfTestStep::Reset(s) => {
+                if s.reset
+                    && let Err(e) = world.reset_to_initial()
+                {
+                    failures.push(format!("reset failed: {e}"));
                     break;
                 }
             }
@@ -327,14 +419,62 @@ pub fn execute_self_test(
         }
     }
 
+    if let Some(expected_overlay) = scenario.expect.overlay_open
+        && world.builtin_overlay_open != expected_overlay
+    {
+        failures.push(format!(
+            "expected overlayOpen={expected_overlay}, got {}",
+            world.builtin_overlay_open
+        ));
+    }
+
+    if let Some(expected_paused) = scenario.expect.paused
+        && world.clock.paused != expected_paused
+    {
+        failures.push(format!(
+            "expected paused={expected_paused}, got {}",
+            world.clock.paused
+        ));
+    }
+
+    if let Some(ref text_checks) = scenario.expect.ui_text_contains {
+        if let Some(doc) = world.scene.ui.as_ref() {
+            let bindings = world.ui_bindings();
+            match layout_ui(doc, 1280.0, 720.0, &world.scene.meta.strings, &bindings) {
+                Ok(layout) => {
+                    for (node_id, needle) in text_checks {
+                        match layout.nodes.iter().find(|n| n.id == *node_id) {
+                            Some(n) => {
+                                let actual = n.text.as_deref().unwrap_or("");
+                                if !actual.contains(needle.as_str()) {
+                                    failures.push(format!(
+                                        "uiTextContains['{node_id}'] expected '{needle}', got '{actual}'"
+                                    ));
+                                }
+                            }
+                            None => failures.push(format!(
+                                "uiTextContains references unknown UI node '{node_id}'"
+                            )),
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("uiTextContains layout failed: {e}")),
+            }
+        } else {
+            failures.push("uiTextContains failed: scene has no ui document".to_string());
+        }
+    }
+
     SelfTestReport {
         ok: failures.is_empty(),
         scenario: scenario_name,
-        frames: world.clock.tick - start_tick,
+        frames: world.clock.tick.saturating_sub(start_tick),
         tick_rate: world.clock.tick_rate,
         goals_reached: world.goals_reached.iter().cloned().collect(),
         nonfinite_scrubbed: world.nonfinite_scrubbed,
         script_errors: world.script_errors.len(),
+        overlay_open: world.builtin_overlay_open,
+        paused: world.clock.paused,
         digest: world.digest(),
         failures,
     }

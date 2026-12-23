@@ -9,6 +9,7 @@ description = "Automated headless playtesting runner and critic.play checks for 
 zulvox-contract.workspace = true
 zulvox-sim.workspace = true
 zulvox-critic.workspace = true
+zulvox-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,0 +1,21 @@
+{
+  "selfTest": 1,
+  "description": "Jump onto the spire ledge to grab the Sunseed Key, unlock the Vine Gate via emitTo, and reach the Canopy Shrine.",
+  "maxFrames": 480,
+  "steps": [
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 8 },
+    { "action": "jump", "frames": 4 },
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 44 },
+    { "axis": "move", "value": [1.0, 0.0], "frames": 135 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["sunseed-collected", "gate-unlocked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "sunseed_key": { "collected": true },
+      "vine_gate": { "unlocked": true }
+    }
+  }
+}

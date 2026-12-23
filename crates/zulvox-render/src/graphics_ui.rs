@@ -3,63 +3,176 @@
 use std::path::{Path, PathBuf};
 
 use zulvox_contract::{
-    GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, PresentMode,
-    RayTracingMode, SCHEMA_VERSION, SceneDocument, SettingsDocument, ShadowQuality, UiDocument,
-    UiNode, UiNodeKind, UiStyle, UpscalerMode, UpscalerQuality,
+    AntiAliasingMode, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    LowLatencyMode, PresentMode, ProjectUiConfig, RayTracingMode, SCHEMA_VERSION, SceneDocument,
+    SettingsDocument, ShadowQuality, UiDocument, UiNode, UiNodeKind, UiScaleMode, UiStyle,
+    UpscalerMode, UpscalerQuality, WindowMode,
 };
 
-pub const SETTINGS_ROW_COUNT: usize = 14;
+pub const SETTINGS_ROW_COUNT: usize = 19;
+
+pub const DISPLAY_RESOLUTION_PRESETS: &[(u32, u32)] = &[
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+pub const RENDER_RESOLUTION_PRESETS: &[Option<(u32, u32)>] = &[
+    None,
+    Some((960, 540)),
+    Some((1280, 720)),
+    Some((1600, 900)),
+    Some((1920, 1080)),
+    Some((2560, 1440)),
+    Some((3840, 2160)),
+];
+
+/// Supported UI scale presets for the Settings overlay (`None` = Auto / follow DPI or `ui.scaleMode`).
+pub const UI_SCALE_PRESETS: &[Option<f32>] = &[
+    None,
+    Some(0.75),
+    Some(1.0),
+    Some(1.25),
+    Some(1.5),
+    Some(1.75),
+    Some(2.0),
+    Some(2.5),
+    Some(3.0),
+];
+
+/// Computes the effective logical UI scale factor from user override, project `ui.scaleMode`,
+/// physical viewport height, and OS/window DPI `scale_factor`.
+pub fn compute_effective_ui_scale(
+    phys_height: u32,
+    window_scale_factor: f64,
+    ui_config: &ProjectUiConfig,
+    user_override: Option<f32>,
+) -> f32 {
+    if let Some(s) = user_override
+        && s.is_finite()
+        && s > 0.0
+    {
+        return s.clamp(0.5, 4.0);
+    }
+    match ui_config.scale_mode {
+        UiScaleMode::Dpi => {
+            if window_scale_factor.is_finite() && window_scale_factor > 0.0 {
+                (window_scale_factor as f32).clamp(0.5, 4.0)
+            } else {
+                1.0
+            }
+        }
+        UiScaleMode::ReferenceHeight => {
+            let ref_h = ui_config.reference_height.unwrap_or(720).max(240) as f32;
+            (phys_height.max(1) as f32 / ref_h).clamp(0.5, 4.0)
+        }
+        UiScaleMode::Physical => 1.0,
+    }
+}
 
 /// Derives initial overlay [`GraphicsSettings`] matching a scene's configured environment.
 pub fn graphics_settings_from_scene(scene: &SceneDocument) -> GraphicsSettings {
-    let Some(env) = scene.meta.environment.as_ref() else {
-        return GraphicsSettings::default();
-    };
-    let dxr = env.dxr.as_ref().filter(|d| d.enabled);
-    let mut settings = if dxr.is_some() {
-        GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra)
+    graphics_settings_from_scene_with_profile(scene, None)
+}
+
+/// Derives initial overlay [`GraphicsSettings`] matching a scene's configured environment and
+/// project render profile (`"standard"` vs `"hd"`).
+pub fn graphics_settings_from_scene_with_profile(
+    scene: &SceneDocument,
+    profile: Option<&str>,
+) -> GraphicsSettings {
+    let is_standard = profile.is_some_and(|p| p.eq_ignore_ascii_case("standard"));
+    let mut settings = if let Some(env) = scene.meta.environment.as_ref() {
+        let dxr = if is_standard {
+            None
+        } else {
+            env.dxr.as_ref().filter(|d| d.enabled)
+        };
+        let mut s = if dxr.is_some() {
+            GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra)
+        } else {
+            GraphicsSettings::default()
+        };
+        if let Some(d) = dxr {
+            s.ray_tracing = d.mode;
+            s.upscaler = UpscalerMode::Off;
+            s.upscaler_quality = UpscalerQuality::Native;
+            s.render_scale = 1.0;
+        }
+        if let Some(ref sh) = env.shadows {
+            s.shadow_quality = if !sh.enabled {
+                ShadowQuality::Off
+            } else if sh.resolution <= 512 {
+                ShadowQuality::Low
+            } else if sh.resolution <= 1024 {
+                ShadowQuality::Medium
+            } else if dxr.is_some() {
+                ShadowQuality::Ultra
+            } else {
+                ShadowQuality::High
+            };
+        }
+        if let Some(ref pfx) = env.post_fx {
+            s.bloom = pfx.bloom.as_ref().is_some_and(|b| b.enabled);
+            s.ssao = pfx.ssao.as_ref().is_some_and(|x| x.enabled);
+            s.ssr = pfx.ssr.as_ref().is_some_and(|x| x.enabled);
+            s.dof = pfx.dof.as_ref().is_some_and(|d| d.enabled);
+            s.motion_blur = pfx.motion_blur.as_ref().is_some_and(|m| m.enabled);
+        }
+        s.volumetric_clouds = env.clouds.as_ref().is_some_and(|c| c.enabled);
+        s.ocean = env.ocean.as_ref().is_some_and(|o| o.enabled);
+        s
     } else {
         GraphicsSettings::default()
     };
-    if let Some(d) = dxr {
-        settings.ray_tracing = d.mode;
-        settings.upscaler = UpscalerMode::Off;
-        settings.upscaler_quality = UpscalerQuality::Native;
-        settings.render_scale = 1.0;
+
+    if is_standard {
+        settings.ray_tracing = RayTracingMode::Off;
+        settings.ssao = false;
+        settings.ssr = false;
+        settings.bloom = false;
+        settings.dof = false;
+        settings.volumetric_clouds = false;
+        settings.ocean = false;
+        settings.motion_blur = false;
     }
-    if let Some(ref s) = env.shadows {
-        settings.shadow_quality = if !s.enabled {
-            ShadowQuality::Off
-        } else if s.resolution <= 512 {
-            ShadowQuality::Low
-        } else if s.resolution <= 1024 {
-            ShadowQuality::Medium
-        } else if dxr.is_some() {
-            ShadowQuality::Ultra
-        } else {
-            ShadowQuality::High
-        };
-    }
-    if let Some(ref pfx) = env.post_fx {
-        settings.bloom = pfx.bloom.as_ref().is_some_and(|b| b.enabled);
-        settings.ssao = pfx.ssao.as_ref().is_some_and(|s| s.enabled);
-        settings.ssr = pfx.ssr.as_ref().is_some_and(|s| s.enabled);
-        settings.dof = pfx.dof.as_ref().is_some_and(|d| d.enabled);
-        settings.motion_blur = pfx.motion_blur.as_ref().is_some_and(|m| m.enabled);
-    }
-    settings.volumetric_clouds = env.clouds.as_ref().is_some_and(|c| c.enabled);
-    settings.ocean = env.ocean.as_ref().is_some_and(|o| o.enabled);
+
+    settings.sync_quality_preset();
     settings
 }
 
 /// State of the in-game `[F10]` Graphics Settings overlay modal.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct GraphicsOverlayState {
     pub open: bool,
     pub selected_row: usize,
     pub settings: GraphicsSettings,
+    pub ui_scale: Option<f32>,
+    pub effective_ui_scale: f32,
+    pub window_mode: WindowMode,
+    pub window_width: u32,
+    pub window_height: u32,
     pub status_message: Option<String>,
     pub dirty: bool,
+}
+
+impl Default for GraphicsOverlayState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_row: 0,
+            settings: GraphicsSettings::default(),
+            ui_scale: None,
+            effective_ui_scale: 1.0,
+            window_mode: WindowMode::Windowed,
+            window_width: 1280,
+            window_height: 720,
+            status_message: None,
+            dirty: false,
+        }
+    }
 }
 
 /// Outcome returned after handling an overlay UI click or key press.
@@ -194,9 +307,10 @@ fn present_mode_label(p: PresentMode) -> &'static str {
 
 fn row_label_and_value(
     row: usize,
-    settings: &GraphicsSettings,
+    state: &GraphicsOverlayState,
     caps: &GraphicsCapabilities,
 ) -> (&'static str, String) {
+    let settings = &state.settings;
     match row {
         0 => (
             "Quality Preset",
@@ -205,7 +319,13 @@ fn row_label_and_value(
         1 => ("Upscaler", upscaler_label(settings.upscaler, caps)),
         2 => (
             "Upscaler Quality",
-            upscaler_quality_label(settings.upscaler_quality).to_string(),
+            if settings.render_width.is_some() && settings.render_height.is_some() {
+                "N/A (Fixed Render Res)".to_string()
+            } else if settings.upscaler == UpscalerMode::Off {
+                "N/A (Upscaler Off)".to_string()
+            } else {
+                upscaler_quality_label(settings.upscaler_quality).to_string()
+            },
         ),
         3 => ("Ray Tracing (DXR)", rt_label(settings.ray_tracing, caps)),
         4 => (
@@ -255,6 +375,42 @@ fn row_label_and_value(
             "VSync / Present",
             present_mode_label(settings.present_mode).to_string(),
         ),
+        14 => (
+            "Anti-Aliasing",
+            match settings.anti_aliasing {
+                AntiAliasingMode::Off => "Off",
+                AntiAliasingMode::Fxaa => "FXAA",
+                AntiAliasingMode::Taa => "TAA",
+            }
+            .to_string(),
+        ),
+        15 => (
+            "UI Scale",
+            match state.ui_scale {
+                None => format!("Auto ({:.0}%)", state.effective_ui_scale * 100.0),
+                Some(s) => format!("{:.0}%", s * 100.0),
+            },
+        ),
+        16 => (
+            "Window Mode",
+            match state.window_mode {
+                WindowMode::Windowed => "Windowed",
+                WindowMode::WindowedFullscreen => "Windowed Fullscreen",
+                WindowMode::Fullscreen => "Fullscreen",
+            }
+            .to_string(),
+        ),
+        17 => (
+            "Display Resolution",
+            format!("{}x{}", state.window_width, state.window_height),
+        ),
+        18 => (
+            "Render Resolution",
+            match (settings.render_width, settings.render_height) {
+                (Some(w), Some(h)) => format!("{w}x{h}"),
+                _ => format!("Auto ({:.0}% Scale)", settings.effective_render_scale() * 100.0),
+            },
+        ),
         _ => ("", String::new()),
     }
 }
@@ -296,6 +452,11 @@ fn adjust_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
             s.quality_preset = GraphicsQualityPreset::Custom;
         }
         2 => {
+            if (s.render_width.is_some() && s.render_height.is_some())
+                || s.upscaler == UpscalerMode::Off
+            {
+                return;
+            }
             const QUALS: [UpscalerQuality; 5] = [
                 UpscalerQuality::Performance,
                 UpscalerQuality::Balanced,
@@ -375,7 +536,81 @@ fn adjust_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
             ];
             s.present_mode = step_slice(&PM, s.present_mode, dir);
         }
+        14 => {
+            const AA: [AntiAliasingMode; 3] = [
+                AntiAliasingMode::Off,
+                AntiAliasingMode::Fxaa,
+                AntiAliasingMode::Taa,
+            ];
+            s.anti_aliasing = step_slice(&AA, s.anti_aliasing, dir);
+            s.sync_quality_preset();
+        }
+        15 => {
+            let cur_idx = match state.ui_scale {
+                None => 0usize,
+                Some(val) => UI_SCALE_PRESETS
+                    .iter()
+                    .position(|p| p.is_some_and(|x| (x - val).abs() < 0.01))
+                    .unwrap_or(0),
+            } as i32;
+            let next_idx = (cur_idx + dir).rem_euclid(UI_SCALE_PRESETS.len() as i32) as usize;
+            state.ui_scale = UI_SCALE_PRESETS[next_idx];
+        }
+        16 => {
+            const MODES: [WindowMode; 3] = [
+                WindowMode::Windowed,
+                WindowMode::WindowedFullscreen,
+                WindowMode::Fullscreen,
+            ];
+            state.window_mode = step_slice(&MODES, state.window_mode, dir);
+        }
+        17 => {
+            let cur = (state.window_width, state.window_height);
+            let next = if let Some(idx) = DISPLAY_RESOLUTION_PRESETS.iter().position(|x| *x == cur) {
+                let n = (idx as i32 + dir).rem_euclid(DISPLAY_RESOLUTION_PRESETS.len() as i32)
+                    as usize;
+                DISPLAY_RESOLUTION_PRESETS[n]
+            } else if dir >= 0 {
+                DISPLAY_RESOLUTION_PRESETS
+                    .iter()
+                    .copied()
+                    .find(|(w, h)| (*w, *h) > cur)
+                    .unwrap_or(DISPLAY_RESOLUTION_PRESETS[0])
+            } else {
+                DISPLAY_RESOLUTION_PRESETS
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|(w, h)| (*w, *h) < cur)
+                    .unwrap_or(*DISPLAY_RESOLUTION_PRESETS.last().unwrap())
+            };
+            state.window_width = next.0;
+            state.window_height = next.1;
+        }
+        18 => {
+            let cur = s.render_width.zip(s.render_height);
+            let cur_idx = RENDER_RESOLUTION_PRESETS
+                .iter()
+                .position(|p| *p == cur)
+                .unwrap_or(0) as i32;
+            let next_idx =
+                (cur_idx + dir).rem_euclid(RENDER_RESOLUTION_PRESETS.len() as i32) as usize;
+            match RENDER_RESOLUTION_PRESETS[next_idx] {
+                Some((rw, rh)) => {
+                    s.render_width = Some(rw);
+                    s.render_height = Some(rh);
+                }
+                None => {
+                    s.render_width = None;
+                    s.render_height = None;
+                }
+            }
+            s.quality_preset = GraphicsQualityPreset::Custom;
+        }
         _ => {}
+    }
+    if !matches!(row, 0 | 13 | 15 | 16 | 17) {
+        state.settings.sync_quality_preset();
     }
     state.dirty = true;
 }
@@ -436,7 +671,9 @@ pub fn build_settings_overlay_doc(
     }
 
     let dxr_tag = if caps.dxr_inline_rt { "ON" } else { "OFF" };
-    let sl_tag = if caps.streamline_interposer && caps.dlss_sr_available {
+    let sl_tag = if !caps.streamline_bridge_compiled {
+        "Stub Build"
+    } else if caps.streamline_interposer && caps.dlss_sr_available {
         "Ready"
     } else {
         "Fallback"
@@ -458,8 +695,8 @@ pub fn build_settings_overlay_doc(
         max: None,
         style: UiStyle {
             width: Some(720.0),
-            height: Some(26.0),
-            font_size: Some(20.0),
+            height: Some(20.0),
+            font_size: Some(16.0),
             color: Some("#38bdf8".to_string()),
             ..UiStyle::default()
         },
@@ -476,7 +713,7 @@ pub fn build_settings_overlay_doc(
         max: None,
         style: UiStyle {
             width: Some(720.0),
-            height: Some(18.0),
+            height: Some(15.0),
             font_size: Some(11.0),
             color: Some("#94a3b8".to_string()),
             ..UiStyle::default()
@@ -486,7 +723,7 @@ pub fn build_settings_overlay_doc(
 
     for row in 0..SETTINGS_ROW_COUNT {
         let selected = row == state.selected_row;
-        let (label, value) = row_label_and_value(row, &state.settings, caps);
+        let (label, value) = row_label_and_value(row, state, caps);
         let row_bg = if selected { "#1e293bf0" } else { "#0b1220b0" };
         let row_border = if selected { "#38bdf8" } else { "#1e293b" };
         children.push(UiNode {
@@ -503,7 +740,7 @@ pub fn build_settings_overlay_doc(
                 align_items: Some("center".to_string()),
                 justify_content: Some("space-between".to_string()),
                 width: Some(720.0),
-                height: Some(30.0),
+                height: Some(21.0),
                 padding: Some([0.0, 8.0, 0.0, 10.0]),
                 gap: Some(8.0),
                 background: Some(row_bg.to_string()),
@@ -525,7 +762,7 @@ pub fn build_settings_overlay_doc(
                     style: UiStyle {
                         width: Some(220.0),
                         height: Some(18.0),
-                        font_size: Some(12.0),
+                        font_size: Some(11.0),
                         color: Some(if selected { "#f8fafc" } else { "#cbd5e1" }.to_string()),
                         ..UiStyle::default()
                     },
@@ -545,7 +782,7 @@ pub fn build_settings_overlay_doc(
                         align_items: Some("center".to_string()),
                         gap: Some(6.0),
                         width: Some(462.0),
-                        height: Some(24.0),
+                        height: Some(18.0),
                         ..UiStyle::default()
                     },
                     children: vec![
@@ -560,8 +797,8 @@ pub fn build_settings_overlay_doc(
                             max: None,
                             style: UiStyle {
                                 width: Some(28.0),
-                                height: Some(22.0),
-                                font_size: Some(12.0),
+                                height: Some(18.0),
+                                font_size: Some(11.0),
                                 background: Some("#1e293b".to_string()),
                                 border_color: Some("#475569".to_string()),
                                 border_width: Some(1.0),
@@ -582,7 +819,7 @@ pub fn build_settings_overlay_doc(
                             max: None,
                             style: UiStyle {
                                 width: Some(394.0),
-                                height: Some(22.0),
+                                height: Some(18.0),
                                 font_size: Some(11.0),
                                 background: Some("#0f172a".to_string()),
                                 border_color: Some(
@@ -606,8 +843,8 @@ pub fn build_settings_overlay_doc(
                             max: None,
                             style: UiStyle {
                                 width: Some(28.0),
-                                height: Some(22.0),
-                                font_size: Some(12.0),
+                                height: Some(18.0),
+                                font_size: Some(11.0),
                                 background: Some("#1e293b".to_string()),
                                 border_color: Some("#475569".to_string()),
                                 border_width: Some(1.0),
@@ -638,7 +875,7 @@ pub fn build_settings_overlay_doc(
         max: None,
         style: UiStyle {
             width: Some(720.0),
-            height: Some(18.0),
+            height: Some(15.0),
             font_size: Some(11.0),
             color: Some(
                 if state.status_message.is_some() {
@@ -664,8 +901,8 @@ pub fn build_settings_overlay_doc(
         max: None,
         style: UiStyle {
             width: Some(140.0),
-            height: Some(32.0),
-            font_size: Some(13.0),
+            height: Some(28.0),
+            font_size: Some(12.0),
             background: Some(bg.to_string()),
             border_color: Some(border.to_string()),
             border_width: Some(1.0),
@@ -690,7 +927,7 @@ pub fn build_settings_overlay_doc(
             justify_content: Some("space-between".to_string()),
             align_items: Some("center".to_string()),
             width: Some(720.0),
-            height: Some(34.0),
+            height: Some(28.0),
             gap: Some(12.0),
             ..UiStyle::default()
         },
@@ -722,7 +959,7 @@ pub fn build_settings_overlay_doc(
                 justify_content: Some("center".to_string()),
                 width_pct: Some(100.0),
                 height_pct: Some(100.0),
-                background: Some("#040814b8".to_string()),
+                background: Some("#050a14d4".to_string()),
                 ..UiStyle::default()
             },
             children: vec![UiNode {
@@ -738,9 +975,9 @@ pub fn build_settings_overlay_doc(
                     direction: Some("column".to_string()),
                     align_items: Some("center".to_string()),
                     width: Some(760.0),
-                    height: Some(612.0),
-                    padding: Some([14.0, 20.0, 14.0, 20.0]),
-                    gap: Some(5.0),
+                    height: None,
+                    padding: Some([10.0, 14.0, 10.0, 14.0]),
+                    gap: Some(2.0),
                     background: Some("#0b1222f8".to_string()),
                     border_color: Some("#38bdf8".to_string()),
                     border_width: Some(2.0),
@@ -776,6 +1013,7 @@ pub fn apply_graphics_overlay_action(
             let keep_pm = state.settings.present_mode;
             state.settings = GraphicsSettings::default();
             state.settings.present_mode = keep_pm;
+            state.ui_scale = None;
             state.dirty = true;
             state.status_message = Some("Reset to High preset defaults".to_string());
             OverlayOutcome::Changed
@@ -853,16 +1091,22 @@ pub fn apply_graphics_overlay_key(
     }
 }
 
-/// Loads `<root>/settings.json` if present and valid, otherwise returns [`SettingsDocument::default`].
-pub fn load_project_settings(root: Option<&Path>) -> SettingsDocument {
+/// Loads `<root>/settings.json` and reports whether the file existed on disk.
+pub fn load_project_settings_with_presence(root: Option<&Path>) -> (SettingsDocument, bool) {
     let Some(dir) = root else {
-        return SettingsDocument::default();
+        return (SettingsDocument::default(), false);
     };
     let path = dir.join("settings.json");
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return SettingsDocument::default();
+        return (SettingsDocument::default(), false);
     };
-    serde_json::from_str::<SettingsDocument>(&raw).unwrap_or_default()
+    let doc = serde_json::from_str::<SettingsDocument>(&raw).unwrap_or_default();
+    (doc, true)
+}
+
+/// Loads `<root>/settings.json` if present and valid, otherwise returns [`SettingsDocument::default`].
+pub fn load_project_settings(root: Option<&Path>) -> SettingsDocument {
+    load_project_settings_with_presence(root).0
 }
 
 /// Saves `doc` to `<root>/settings.json` while preserving all non-graphics fields.
@@ -882,4 +1126,113 @@ pub fn save_project_settings(
         serde_json::to_string_pretty(doc).map_err(|e| format!("serialize settings.json: {e}"))?;
     std::fs::write(&path, json).map_err(|e| format!("write settings.json: {e}"))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulvox_contract::parse_scene_json;
+
+    fn sample_caps(bridge_compiled: bool, interposer: bool, dlss_sr: bool) -> GraphicsCapabilities {
+        GraphicsCapabilities {
+            adapter: "Test GPU".to_string(),
+            backend: "Dx12".to_string(),
+            vendor_id: 0x10de,
+            vendor_name: "NVIDIA".to_string(),
+            is_nvidia: true,
+            dxr_inline_rt: true,
+            streamline_interposer: interposer,
+            streamline_bridge_compiled: bridge_compiled,
+            dlss_sr_available: dlss_sr,
+            dlss_rr_available: false,
+            dlss_fg_available: false,
+            reflex_sdk_available: false,
+            active_upscaler: "TSR".to_string(),
+            active_ray_tracing: "Off".to_string(),
+            active_low_latency: "Off".to_string(),
+            active_frame_gen: "Off".to_string(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn upscaler_quality_shows_na_when_off_and_streamline_tag_checks_bridge_compiled() {
+        let mut state = GraphicsOverlayState {
+            open: true,
+            settings: GraphicsSettings::from_preset(GraphicsQualityPreset::Low),
+            ..GraphicsOverlayState::default()
+        };
+        assert_eq!(state.settings.upscaler, UpscalerMode::Off);
+        let stub_caps = sample_caps(false, true, true);
+        let doc_stub = build_settings_overlay_doc(&state, &stub_caps);
+        let json_stub = serde_json::to_string(&doc_stub).unwrap();
+        assert!(json_stub.contains("N/A (Upscaler Off)"));
+        assert!(json_stub.contains("Streamline: Stub Build"));
+
+        let prev_q = state.settings.upscaler_quality;
+        let _ = apply_graphics_overlay_action(&mut state, &stub_caps, "gfx-row-2-next");
+        assert_eq!(state.settings.upscaler_quality, prev_q);
+
+        let ready_caps = sample_caps(true, true, true);
+        let doc_ready = build_settings_overlay_doc(&state, &ready_caps);
+        assert!(serde_json::to_string(&doc_ready).unwrap().contains("Streamline: Ready"));
+
+        let fallback_caps = sample_caps(true, false, false);
+        let doc_fb = build_settings_overlay_doc(&state, &fallback_caps);
+        assert!(serde_json::to_string(&doc_fb).unwrap().contains("Streamline: Fallback"));
+    }
+
+    #[test]
+    fn standard_profile_disables_hd_passes_and_preserves_hd_defaults() {
+        let scene = parse_scene_json(
+            &serde_json::json!({
+                "schemaVersion": 1,
+                "meta": {
+                    "name": "StdProfileTest",
+                    "space": "3d",
+                    "environment": {
+                        "dxr": { "enabled": true, "mode": "rtx_lighting" },
+                        "shadows": { "enabled": true, "resolution": 2048 },
+                        "postFx": {
+                            "enabled": true,
+                            "bloom": { "enabled": true },
+                            "ssao": { "enabled": true },
+                            "ssr": { "enabled": true },
+                            "dof": { "enabled": true },
+                            "motionBlur": { "enabled": true }
+                        },
+                        "clouds": { "enabled": true },
+                        "ocean": { "enabled": true }
+                    }
+                },
+                "entities": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hd = graphics_settings_from_scene(&scene);
+        assert_eq!(hd.ray_tracing, RayTracingMode::RtxLighting);
+        assert!(hd.ssr && hd.ssao && hd.volumetric_clouds && hd.ocean);
+
+        let std = graphics_settings_from_scene_with_profile(&scene, Some("standard"));
+        assert_eq!(std.ray_tracing, RayTracingMode::Off);
+        assert!(!std.ssao);
+        assert!(!std.ssr);
+        assert!(!std.bloom);
+        assert!(!std.dof);
+        assert!(!std.volumetric_clouds);
+        assert!(!std.ocean);
+        assert!(!std.motion_blur);
+
+        let low = GraphicsSettings::from_preset(GraphicsQualityPreset::Low);
+        assert_eq!(low.ray_tracing, RayTracingMode::Off);
+        assert_eq!(low.shadow_quality, ShadowQuality::Low);
+        assert!(!low.ssao && !low.ssr && !low.bloom && !low.volumetric_clouds && !low.ocean);
+
+        let med = GraphicsSettings::from_preset(GraphicsQualityPreset::Medium);
+        assert_eq!(med.ray_tracing, RayTracingMode::Off);
+        assert_eq!(med.shadow_quality, ShadowQuality::Medium);
+        assert!(med.ssao && !med.ssr && !med.volumetric_clouds);
+    }
 }

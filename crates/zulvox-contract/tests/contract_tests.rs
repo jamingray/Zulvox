@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "2.0.0");
+    assert_eq!(snap_a.contract_version, "2.3.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -862,7 +862,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 64);
+    assert_eq!(all_rules().len(), 75);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1013,7 +1013,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 64);
+    assert_eq!(all_rules().len(), 75);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1174,7 +1174,7 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.4.0");
-    assert_eq!(all_rules().len(), 64);
+    assert_eq!(all_rules().len(), 75);
 
     let docs = render_for_ai_markdown();
     for needle in [
@@ -1380,8 +1380,8 @@ fn v15_graphics_settings_dxr_config_and_rules() {
     }"#;
     assert!(parse_scene_json(bad_dxr).is_err());
 
-    // 63-rule freeze check with v1.9.0 rules.
-    assert_eq!(all_rules().len(), 64);
+    // 71-rule freeze check with v2.2.0 rules.
+    assert_eq!(all_rules().len(), 75);
     for code in ["dxr-config-invalid", "graphics-settings-invalid"] {
         let meta = find_rule(code).expect(code);
         assert_eq!(meta.severity, RuleSeverity::Error);
@@ -1561,10 +1561,10 @@ fn v16_svgf_streamline_and_custom_ui_contract() {
         serde_json::from_str(&caps_rt_json).expect("deserialize v1.6 caps");
     assert!(caps_rt.streamline_bridge_compiled);
 
-    // Freeze metadata invariants: version bumped to 2.0.0, schemaVersion stays 1, 64 rules.
-    assert_eq!(CONTRACT_FROZEN_VERSION, "2.0.0");
+    // Freeze metadata invariants: version bumped to 2.2.0, schemaVersion stays 1, 71 rules.
+    assert_eq!(CONTRACT_FROZEN_VERSION, "2.3.0");
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 64);
+    assert_eq!(all_rules().len(), 75);
 }
 
 #[test]
@@ -1610,7 +1610,7 @@ fn v19_multiplayer_contract_and_freeze() {
     assert!(s_rt.meta.multiplayer.is_none());
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.0.0");
+    assert_eq!(snap.contract_version, "2.3.0");
     assert_eq!(snap.schema_version, 1);
     assert!(
         snap.rule_codes
@@ -1652,9 +1652,767 @@ fn v20_distribution_contract_and_freeze() {
     assert_eq!(rule.since, "2.0.0");
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "2.0.0");
+    assert_eq!(snap.contract_version, "2.3.0");
     assert!(
         snap.rule_codes
             .contains(&"distribution-config-invalid".to_string())
     );
+}
+
+#[test]
+fn ui_config_settings_scale_explain_search_and_docs() {
+    use zulvox_contract::{
+        BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, ProjectUiConfig, RuleSeverity,
+        SettingsDocument, UiScaleMode, find_rule, is_builtin_ui_action,
+    };
+
+    // ProjectUiConfig defaults & round-trip.
+    let manifest_json = r#"{
+        "schemaVersion": 1,
+        "name": "HiDPI Game",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "ui": {
+            "scaleMode": "reference_height",
+            "referenceHeight": 720,
+            "validationViewports": [[1280, 720], [1920, 1080]],
+            "sampleBindings": { "state.race.banner": "GO!" }
+        }
+    }"#;
+    let manifest = parse_manifest_json(manifest_json).expect("manifest parses");
+    let ui_cfg = manifest.ui.clone().expect("ui config present");
+    assert_eq!(ui_cfg.scale_mode, UiScaleMode::ReferenceHeight);
+    assert_eq!(ui_cfg.reference_height, Some(720));
+    assert_eq!(
+        ui_cfg.validation_viewports,
+        Some(vec![[1280, 720], [1920, 1080]])
+    );
+    assert_eq!(
+        ui_cfg
+            .sample_bindings
+            .get("state.race.banner")
+            .map(String::as_str),
+        Some("GO!")
+    );
+    assert_eq!(ProjectUiConfig::default().scale_mode, UiScaleMode::Dpi);
+    assert_eq!(
+        parse_manifest_json(&serde_json::to_string(&manifest).unwrap()).unwrap(),
+        manifest
+    );
+
+    // SettingsDocument.uiScale backwards-compatible default & round-trip.
+    let legacy_settings = r#"{
+        "schemaVersion": 1,
+        "audioMaster": 1.0,
+        "audioMuted": false,
+        "presentMode": "mailbox",
+        "width": 1280,
+        "height": 720,
+        "locale": "en"
+    }"#;
+    let mut settings: SettingsDocument =
+        serde_json::from_str(legacy_settings).expect("legacy settings parse");
+    assert_eq!(settings.ui_scale, None);
+    settings.ui_scale = Some(2.0);
+    let rt_settings: SettingsDocument =
+        serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(rt_settings.ui_scale, Some(2.0));
+
+    // Built-in UI actions & runtime events metadata.
+    assert!(BUILTIN_UI_ACTIONS.len() >= 10);
+    assert!(BUILTIN_RUNTIME_EVENTS.iter().any(|e| e.name == "ui-click"));
+    assert!(is_builtin_ui_action("ui-toggle-pause"));
+    assert!(is_builtin_ui_action("ui-reset"));
+    assert!(is_builtin_ui_action("ui-open-graphics-settings"));
+    assert!(is_builtin_ui_action("ui-close-graphics-settings"));
+    assert!(is_builtin_ui_action("ui-graphics-save"));
+    assert!(is_builtin_ui_action("ui-graphics-reset"));
+    assert!(is_builtin_ui_action("ui-graphics-preset:ultra"));
+    assert!(is_builtin_ui_action("ui-graphics-upscaler:dlss"));
+    assert!(is_builtin_ui_action("ui-graphics-rt:path_tracing"));
+    assert!(is_builtin_ui_action("ui-graphics-ui-scale:auto"));
+    assert!(is_builtin_ui_action("ui-graphics-ui-scale:1.5"));
+    assert!(!is_builtin_ui_action("ui-graphics-ui-scale:9.0"));
+    assert!(!is_builtin_ui_action("custom-restart"));
+
+    // Warning rule registered.
+    let rule = find_rule("ui-unhandled-action").expect("ui-unhandled-action registered");
+    assert_eq!(rule.severity, RuleSeverity::Warning);
+    assert_eq!(rule.since, "2.0.0");
+
+    // Tokenized explain_search recall for multi-word queries.
+    let hits = search_explain("button action ui-click graphics overlay");
+    assert!(!hits.is_empty(), "expected multi-word search hits");
+    let ids: Vec<&str> = hits.iter().map(|h| h.id).collect();
+    assert!(
+        ids.contains(&"ui-click"),
+        "expected ui-click in hits: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"ui-open-graphics-settings")
+            || ids.contains(&"window.builtinGraphicsOverlay"),
+        "expected graphics overlay hit in: {ids:?}"
+    );
+
+    // Generated for-ai markdown includes actions, events, manifest fields, onReset, and export parity.
+    let md = render_for_ai_markdown();
+    for needle in [
+        "ui-open-graphics-settings",
+        "ui-reset",
+        "ui-graphics-ui-scale",
+        "window.builtinGraphicsOverlay",
+        "onReset",
+        "mouse-look-state",
+        "ui-unhandled-action",
+        "Export Target Feature Parity",
+        "SettingsDocument.uiScale",
+    ] {
+        assert!(md.contains(needle), "for-ai markdown missing '{needle}'");
+    }
+}
+
+#[test]
+fn v21_window_modes_render_resolution_and_audio_contract() {
+    use zulvox_contract::{
+        AudioAttenuation, AudioBus, BUILTIN_UI_ACTIONS, Component, GraphicsQualityPreset,
+        GraphicsSettings, ProjectWindowConfig, RuleSeverity, SCHEMA_VERSION, SettingsDocument,
+        WindowMode, all_rules, build_contract_freeze_snapshot, find_rule, is_builtin_ui_action,
+    };
+
+    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(all_rules().len(), 75);
+
+    // 1. WindowMode serde + aliases.
+    assert_eq!(WindowMode::default(), WindowMode::Windowed);
+    assert_eq!(
+        serde_json::to_string(&WindowMode::Windowed).unwrap(),
+        "\"windowed\""
+    );
+    assert_eq!(
+        serde_json::to_string(&WindowMode::WindowedFullscreen).unwrap(),
+        "\"windowed_fullscreen\""
+    );
+    assert_eq!(
+        serde_json::to_string(&WindowMode::Fullscreen).unwrap(),
+        "\"fullscreen\""
+    );
+    assert_eq!(
+        serde_json::from_str::<WindowMode>("\"borderless_fullscreen\"").unwrap(),
+        WindowMode::WindowedFullscreen
+    );
+    assert_eq!(
+        serde_json::from_str::<WindowMode>("\"borderless\"").unwrap(),
+        WindowMode::WindowedFullscreen
+    );
+
+    // 2. ProjectWindowConfig v2.0.0 backward-compat & v2.1.0 roundtrip.
+    let v20_manifest = r#"{
+        "schemaVersion": 1,
+        "name": "Compat V20",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "window": { "width": 1280, "height": 720, "title": "V20", "presentMode": "mailbox" }
+    }"#;
+    let parsed_v20 = parse_manifest_json(v20_manifest).expect("v2.0 manifest parses");
+    assert_eq!(parsed_v20.window.window_mode, WindowMode::Windowed);
+    assert!(parsed_v20.window.resizable);
+    assert_eq!(parsed_v20.window.render_width, None);
+    assert_eq!(parsed_v20.window.render_height, None);
+
+    let def_win = ProjectWindowConfig::default();
+    assert_eq!(def_win.window_mode, WindowMode::Windowed);
+    assert!(def_win.resizable);
+    assert_eq!(def_win.render_width, None);
+    assert_eq!(def_win.render_height, None);
+
+    let v21_manifest = r#"{
+        "schemaVersion": 1,
+        "name": "Modern V21",
+        "kind": "3d",
+        "startupScene": "scenes/main.scene.json",
+        "window": {
+            "width": 1920,
+            "height": 1080,
+            "windowMode": "borderless_fullscreen",
+            "resizable": false,
+            "renderWidth": 1280,
+            "renderHeight": 720
+        }
+    }"#;
+    let parsed_v21 = parse_manifest_json(v21_manifest).expect("v2.1 manifest parses");
+    assert_eq!(
+        parsed_v21.window.window_mode,
+        WindowMode::WindowedFullscreen
+    );
+    assert!(!parsed_v21.window.resizable);
+    assert_eq!(parsed_v21.window.render_width, Some(1280));
+    assert_eq!(parsed_v21.window.render_height, Some(720));
+    assert_eq!(
+        parse_manifest_json(&serde_json::to_string(&parsed_v21).unwrap()).unwrap(),
+        parsed_v21
+    );
+
+    // 3. GraphicsSettings & SettingsDocument v2.0.0 backward-compat & v2.1.0 roundtrip.
+    for preset in [
+        GraphicsQualityPreset::Low,
+        GraphicsQualityPreset::Medium,
+        GraphicsQualityPreset::High,
+        GraphicsQualityPreset::Ultra,
+        GraphicsQualityPreset::Custom,
+    ] {
+        let g = GraphicsSettings::from_preset(preset);
+        assert_eq!(g.render_width, None);
+        assert_eq!(g.render_height, None);
+    }
+
+    let v20_settings_json = r#"{
+        "schemaVersion": 1,
+        "audioMaster": 0.9,
+        "audioMuted": false,
+        "presentMode": "mailbox",
+        "width": 1280,
+        "height": 720,
+        "locale": "en",
+        "graphics": {
+            "qualityPreset": "high",
+            "upscaler": "tsr",
+            "upscalerQuality": "quality",
+            "renderScale": 1.0,
+            "antiAliasing": "fxaa",
+            "rayTracing": "off",
+            "shadowQuality": "high",
+            "ssao": true,
+            "ssr": true,
+            "bloom": true,
+            "volumetricClouds": true,
+            "ocean": true,
+            "dof": true,
+            "motionBlur": false,
+            "lowLatency": "on",
+            "frameGen": false,
+            "presentMode": "mailbox"
+        }
+    }"#;
+    let parsed_settings_v20: SettingsDocument =
+        serde_json::from_str(v20_settings_json).expect("v2.0 settings parse");
+    assert_eq!(parsed_settings_v20.window_mode, WindowMode::Windowed);
+    assert_eq!(parsed_settings_v20.audio_music, None);
+    assert_eq!(parsed_settings_v20.audio_sfx, None);
+    assert_eq!(parsed_settings_v20.audio_ambient, None);
+    assert_eq!(parsed_settings_v20.audio_ui, None);
+    let gfx_v20 = parsed_settings_v20.graphics.as_ref().unwrap();
+    assert_eq!(gfx_v20.render_width, None);
+    assert_eq!(gfx_v20.render_height, None);
+
+    let mut v21_settings = SettingsDocument {
+        window_mode: WindowMode::Fullscreen,
+        audio_music: Some(0.5),
+        audio_sfx: Some(0.8),
+        audio_ambient: Some(0.6),
+        audio_ui: Some(1.0),
+        ..SettingsDocument::default()
+    };
+    let mut g = GraphicsSettings::from_preset(GraphicsQualityPreset::High);
+    g.render_width = Some(2560);
+    g.render_height = Some(1440);
+    g.sync_quality_preset();
+    assert_eq!(g.quality_preset, GraphicsQualityPreset::Custom);
+    v21_settings.graphics = Some(g);
+    let rt_settings: SettingsDocument =
+        serde_json::from_str(&serde_json::to_string(&v21_settings).unwrap()).unwrap();
+    assert_eq!(rt_settings, v21_settings);
+
+    // 4. Built-in UI actions strict bounds.
+    assert!(
+        BUILTIN_UI_ACTIONS
+            .iter()
+            .any(|a| a.action == "ui-graphics-window-mode:*")
+    );
+    assert!(
+        BUILTIN_UI_ACTIONS
+            .iter()
+            .any(|a| a.action == "ui-graphics-resolution:*")
+    );
+    assert!(
+        BUILTIN_UI_ACTIONS
+            .iter()
+            .any(|a| a.action == "ui-graphics-render-res:*")
+    );
+    assert!(is_builtin_ui_action("ui-graphics-window-mode:windowed"));
+    assert!(is_builtin_ui_action(
+        "ui-graphics-window-mode:windowed_fullscreen"
+    ));
+    assert!(is_builtin_ui_action(
+        "ui-graphics-window-mode:borderless_fullscreen"
+    ));
+    assert!(is_builtin_ui_action("ui-graphics-window-mode:fullscreen"));
+    assert!(!is_builtin_ui_action("ui-graphics-window-mode:borderless"));
+    assert!(!is_builtin_ui_action("ui-graphics-window-mode:maximized"));
+
+    assert!(is_builtin_ui_action("ui-graphics-resolution:64x64"));
+    assert!(is_builtin_ui_action("ui-graphics-resolution:1280x720"));
+    assert!(is_builtin_ui_action("ui-graphics-resolution:7680x4320"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:63x720"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:1280x0"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:7681x4320"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:7680x4321"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:1280 x 720"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:1280x720 "));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:+1280x720"));
+    assert!(!is_builtin_ui_action("ui-graphics-resolution:abc"));
+
+    assert!(is_builtin_ui_action("ui-graphics-render-res:auto"));
+    assert!(is_builtin_ui_action("ui-graphics-render-res:1920x1080"));
+    assert!(!is_builtin_ui_action("ui-graphics-render-res:auto "));
+    assert!(!is_builtin_ui_action("ui-graphics-render-res:63x64"));
+    assert!(!is_builtin_ui_action("ui-graphics-render-res:1280x+720"));
+
+    // 5. AudioComponent bus / attenuation / refDistance / rolloff + v2.0.0 backward-compat.
+    assert_eq!(AudioBus::default(), AudioBus::Sfx);
+    assert_eq!(AudioAttenuation::default(), AudioAttenuation::Linear);
+    let legacy_audio_scene = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Audio V20", "space": "3d" },
+        "assets": { "hum": { "kind": "audio", "path": "assets/hum.wav" } },
+        "entities": [{
+            "id": "emitter",
+            "name": "Emitter",
+            "components": {
+                "audio": { "asset": "hum", "spatial": true, "loop": true, "volume": 0.5, "autoplay": true, "range": 15.0 }
+            }
+        }]
+    }"#;
+    let parsed_audio_v20 = parse_scene_json(legacy_audio_scene).expect("v2.0 audio scene parses");
+    match parsed_audio_v20.entities[0]
+        .components
+        .get("audio")
+        .unwrap()
+    {
+        Component::Audio(a) => {
+            assert_eq!(a.bus, AudioBus::Sfx);
+            assert_eq!(a.attenuation, AudioAttenuation::Linear);
+            assert_eq!(a.ref_distance, None);
+            assert_eq!(a.rolloff, None);
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    let ser_v20 = parsed_audio_v20.to_canonical_json().unwrap();
+    assert!(!ser_v20.contains("\"refDistance\""));
+    assert!(!ser_v20.contains("\"rolloff\""));
+
+    let modern_audio_scene = r#"{
+        "schemaVersion": 1,
+        "meta": { "name": "Audio V21", "space": "3d" },
+        "assets": { "hum": { "kind": "audio", "path": "assets/hum.wav" } },
+        "entities": [{
+            "id": "emitter",
+            "name": "Emitter",
+            "components": {
+                "audio": {
+                    "asset": "hum",
+                    "spatial": true,
+                    "loop": true,
+                    "volume": 0.7,
+                    "autoplay": true,
+                    "range": 24.0,
+                    "bus": "ambient",
+                    "attenuation": "inverse",
+                    "refDistance": 2.5,
+                    "rolloff": 1.4
+                }
+            }
+        }]
+    }"#;
+    let parsed_audio_v21 = parse_scene_json(modern_audio_scene).expect("v2.1 audio scene parses");
+    match parsed_audio_v21.entities[0]
+        .components
+        .get("audio")
+        .unwrap()
+    {
+        Component::Audio(a) => {
+            assert_eq!(a.bus, AudioBus::Ambient);
+            assert_eq!(a.attenuation, AudioAttenuation::Inverse);
+            assert_eq!(a.ref_distance, Some(2.5));
+            assert_eq!(a.rolloff, Some(1.4));
+        }
+        other => panic!("unexpected component: {other:?}"),
+    }
+    assert_eq!(
+        parse_scene_json(&parsed_audio_v21.to_canonical_json().unwrap()).unwrap(),
+        parsed_audio_v21
+    );
+
+    // 6. Rules #66 & #67 + freeze + explain docs.
+    for code in ["window-config-invalid", "audio-config-invalid"] {
+        let r = find_rule(code).expect(code);
+        assert_eq!(r.severity, RuleSeverity::Error);
+        assert_eq!(r.since, "2.1.0");
+    }
+    let snap = build_contract_freeze_snapshot();
+    assert_eq!(snap.contract_version, "2.3.0");
+    assert!(
+        snap.rule_codes
+            .contains(&"window-config-invalid".to_string())
+    );
+    assert!(
+        snap.rule_codes
+            .contains(&"audio-config-invalid".to_string())
+    );
+
+    let md_docs = render_for_ai_markdown();
+    for needle in [
+        "v2.1.0",
+        "WindowMode",
+        "renderWidth",
+        "AudioBus",
+        "AudioAttenuation",
+        "window-config-invalid",
+        "audio-config-invalid",
+    ] {
+        assert!(md_docs.contains(needle), "for-ai docs missing '{needle}'");
+    }
+}
+
+#[test]
+fn v22_light2d_parallax2d_joint_and_collision_layer_contract_roundtrip() {
+    use zulvox_contract::{
+        Component, JointKind, Light2dKind, RuleSeverity, build_contract_freeze_snapshot,
+        find_rule, list_components, parse_scene_json, render_for_ai_markdown,
+    };
+
+    // 1. Legacy v2.1.0 scene without new fields parses and omits default fields on serialize.
+    let legacy = r##"{
+        "schemaVersion": 1,
+        "meta": { "name": "Legacy 2D", "space": "2d" },
+        "entities": [
+            {
+                "id": "s",
+                "name": "Sprite",
+                "components": {
+                    "sprite": { "color": "#ffffff", "size": [1, 1] },
+                    "collider": { "shape": "rect2d", "size": [1, 1, 1] }
+                }
+            }
+        ]
+    }"##;
+    let doc = parse_scene_json(legacy).expect("legacy 2d scene parses");
+    match doc.entities[0].components.get("sprite").unwrap() {
+        Component::Sprite(sp) => {
+            assert_eq!(sp.normal_map, None);
+            assert!(!sp.lit);
+            assert!(!sp.occluder);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match doc.entities[0].components.get("collider").unwrap() {
+        Component::Collider(c) => {
+            assert_eq!(c.collision_layer, 1);
+            assert_eq!(c.collision_mask, u32::MAX);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let ser_legacy = doc.to_canonical_json().unwrap();
+    for absent in ["normalMap", "lit", "occluder", "collisionLayer", "collisionMask"] {
+        assert!(!ser_legacy.contains(absent), "unexpected {absent} in legacy JSON");
+    }
+
+    // 2. Full v2.2.0 scene with light2d, parallax2d, normal maps, collision layer/mask, and joint aliases.
+    let v22 = r##"{
+        "schemaVersion": 1,
+        "meta": { "name": "V22 Demo", "space": "2d" },
+        "entities": [
+            {
+                "id": "torch",
+                "name": "Torch",
+                "components": {
+                    "light2d": {
+                        "kind": "spot",
+                        "color": "#ffb347",
+                        "intensity": 2.5,
+                        "radius": 9.0,
+                        "coneAngleDeg": 60.0,
+                        "direction": [1.0, -0.5],
+                        "castShadows": true,
+                        "shadowSoftness": 0.2,
+                        "height": 1.5
+                    }
+                }
+            },
+            {
+                "id": "bg",
+                "name": "BG",
+                "components": {
+                    "sprite": { "color": "#112233", "size": [10, 5], "normalMap": "n_tex", "lit": true, "occluder": true },
+                    "parallax2d": { "scrollScale": [0.25, 0.1], "repeatSize": [16.0, 0.0], "autoscroll": [0.1, 0.0], "offset": [0.0, 1.0] }
+                }
+            },
+            {
+                "id": "tm",
+                "name": "TM",
+                "components": {
+                    "tilemap": { "tileset": "t", "normalTileset": "nt", "lit": true, "occluders": true, "legend": {"#": 0}, "layers": [] }
+                }
+            },
+            {
+                "id": "a",
+                "name": "A",
+                "components": { "rigidbody": { "kind": "static" } }
+            },
+            {
+                "id": "b",
+                "name": "B",
+                "components": {
+                    "rigidbody": { "kind": "dynamic" },
+                    "collider": { "shape": "circle2d", "radius": 0.5, "collisionLayer": 4, "collisionMask": 0 },
+                    "joint": { "kind": "revolute", "targetEntity": "a", "localAnchorA": [0, 0.5, 0], "limits": [-1.0, 1.0], "motorTargetVelocity": 2.0, "motorMaxForce": 30.0 }
+                }
+            }
+        ]
+    }"##;
+    let parsed = parse_scene_json(v22).expect("v2.2 scene parses");
+    let rt = parse_scene_json(&parsed.to_canonical_json().unwrap()).unwrap();
+    assert_eq!(rt, parsed);
+    match parsed.entities[0].components.get("light2d").unwrap() {
+        Component::Light2d(l) => assert_eq!(l.kind, Light2dKind::Spot),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parsed.entities[4].components.get("joint").unwrap() {
+        Component::Joint(j) => assert_eq!(j.kind, JointKind::Hinge),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 3. Components, rules #68..#71, freeze, docs.
+    assert_eq!(list_components().len(), 23);
+    for code in [
+        "light2d-config-invalid",
+        "parallax2d-config-invalid",
+        "joint-config-invalid",
+        "collision-layer-invalid",
+    ] {
+        let r = find_rule(code).expect(code);
+        assert_eq!(r.severity, RuleSeverity::Error);
+        assert_eq!(r.since, "2.2.0");
+    }
+    let snap = build_contract_freeze_snapshot();
+    assert_eq!(snap.contract_version, "2.3.0");
+    assert_eq!(snap.component_kinds.len(), 23);
+    assert_eq!(snap.rule_codes.len(), 75);
+    let md = render_for_ai_markdown();
+    for needle in ["v2.2.0", "light2d", "parallax2d", "joint", "collisionLayer"] {
+        assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
+    }
+}
+
+#[test]
+fn v23_anim_graph_ik_decal_and_reflection_probe_contract_roundtrip() {
+    use zulvox_contract::{
+        AnimBlendTree, AnimConditionOp, AnimParamDef, AssetKind, Component, DecalComponent,
+        ReflectionProbeShape, RuleSeverity, build_contract_freeze_snapshot, find_rule,
+        list_components, parse_anim_graph_json,
+    };
+
+    // 1. Legacy v2.2.0 animator without graph/ikChains parses cleanly and omits new defaults.
+    let legacy_scene_json = r##"{
+        "schemaVersion": 1,
+        "meta": { "name": "Legacy 3D", "space": "3d", "tickRate": 60 },
+        "assets": {},
+        "entities": [
+            {
+                "id": "hero",
+                "name": "Hero",
+                "transform": { "position": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "components": {
+                    "animator": { "clip": "idle", "playing": true, "loop": true, "speed": 1.0, "blendS": 0.15, "autoLocomotion": true }
+                }
+            }
+        ]
+    }"##;
+    let legacy = parse_scene_json(legacy_scene_json).expect("legacy v2.2.0 scene parses");
+    let legacy_ser = serde_json::to_value(&legacy).unwrap();
+    let anim_json = &legacy_ser["entities"][0]["components"]["animator"];
+    assert!(anim_json.get("graph").is_none());
+    assert!(anim_json.get("ikChains").is_none());
+
+    // 2. AnimGraphDocument with 1D & 2D blend trees, transitions, and event markers roundtrips.
+    let graph_json = r##"{
+        "schemaVersion": 1,
+        "id": "hero_locomotion",
+        "defaultState": "locomotion",
+        "parameters": {
+            "speed": { "type": "float", "default": 0.0 },
+            "grounded": { "type": "bool", "default": true }
+        },
+        "states": {
+            "locomotion": {
+                "blendTree": {
+                    "kind": "1d",
+                    "param": "speed",
+                    "children": [
+                        { "clip": "idle", "threshold": 0.0 },
+                        { "clip": "walk", "threshold": 2.5 }
+                    ]
+                },
+                "loop": true,
+                "events": [
+                    { "name": "footstep", "timeNorm": 0.25, "data": { "foot": "left" } }
+                ]
+            },
+            "strafe": {
+                "blendTree": {
+                    "kind": "2d",
+                    "paramX": "speed",
+                    "paramY": "speed",
+                    "children": [
+                        { "clip": "idle", "position": [0.0, 0.0] },
+                        { "clip": "walk", "position": [1.0, 0.0] }
+                    ]
+                }
+            },
+            "jump": { "clip": "jump", "loop": false }
+        },
+        "transitions": [
+            {
+                "from": "locomotion",
+                "to": "jump",
+                "crossfadeS": 0.1,
+                "priority": 10,
+                "conditions": [
+                    { "param": "grounded", "op": "eq", "boolValue": false }
+                ]
+            },
+            {
+                "from": "jump",
+                "to": "locomotion",
+                "exitTime": 0.9,
+                "conditions": [
+                    { "param": "grounded", "op": "eq", "boolValue": true }
+                ]
+            }
+        ]
+    }"##;
+    let graph = parse_anim_graph_json(graph_json).expect("anim graph parses");
+    assert_eq!(graph.default_state, "locomotion");
+    assert!(matches!(
+        graph.parameters.get("speed"),
+        Some(AnimParamDef::Float { .. })
+    ));
+    assert!(matches!(
+        graph.states["locomotion"].blend_tree,
+        Some(AnimBlendTree::OneD { .. })
+    ));
+    assert!(matches!(
+        graph.states["strafe"].blend_tree,
+        Some(AnimBlendTree::TwoD { .. })
+    ));
+    assert_eq!(graph.transitions[0].conditions[0].op, AnimConditionOp::Eq);
+    let rt_graph = parse_anim_graph_json(&serde_json::to_string(&graph).unwrap()).unwrap();
+    assert_eq!(rt_graph, graph);
+
+    // 3. Full v2.3.0 scene with animgraph asset, IK chains, decal, reflectionProbe, and VG flags.
+    let v23_json = r##"{
+        "schemaVersion": 1,
+        "meta": {
+            "name": "M3 Scene",
+            "space": "3d",
+            "tickRate": 60,
+            "environment": {
+                "virtualGeometry": {
+                    "enabled": true,
+                    "clusterSize": 64,
+                    "gpuCull": true,
+                    "hiZOcclusion": false
+                }
+            }
+        },
+        "assets": {
+            "hero_graph": { "kind": "animgraph", "path": "assets/hero.anim.json" },
+            "decal_tex": { "kind": "texture", "path": "assets/medallion.png" }
+        },
+        "entities": [
+            {
+                "id": "hero",
+                "name": "Hero",
+                "transform": { "position": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "components": {
+                    "animator": {
+                        "graph": "hero_graph",
+                        "ikChains": [
+                            { "name": "foot_l", "rootJoint": "leg_l", "tipJoint": "leg_l", "tipOffset": [0, -0.8, 0], "weight": 0.75 }
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "floor_decal",
+                "name": "Medallion Decal",
+                "transform": { "position": [0, 0.1, 0], "rotation": [0, 0, 0, 1], "scale": [2, 1, 2] },
+                "components": {
+                    "decal": { "texture": "decal_tex", "opacity": 0.9, "sortOrder": 1 }
+                }
+            },
+            {
+                "id": "courtyard_probe",
+                "name": "Courtyard Probe",
+                "transform": { "position": [0, 2, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "components": {
+                    "reflectionProbe": { "shape": "box", "extents": [8, 4, 8], "preset": "studio", "tint": "#ffe4b5", "resolution": 64 }
+                }
+            }
+        ]
+    }"##;
+    let parsed = parse_scene_json(v23_json).expect("v2.3.0 scene parses");
+    assert_eq!(parsed.assets["hero_graph"].kind, AssetKind::AnimGraph);
+    let vg = parsed
+        .meta
+        .environment
+        .as_ref()
+        .unwrap()
+        .virtual_geometry
+        .as_ref()
+        .unwrap();
+    assert!(vg.gpu_cull);
+    assert!(!vg.hi_z_occlusion);
+    match parsed.entities[1].components.get("decal").unwrap() {
+        Component::Decal(d) => assert_eq!(
+            d,
+            &DecalComponent {
+                texture: Some("decal_tex".to_string()),
+                color: "#ffffff".to_string(),
+                opacity: 0.9,
+                metallic: None,
+                roughness: None,
+                normal_angle_fade_deg: 75.0,
+                sort_order: 1,
+            }
+        ),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parsed.entities[2].components.get("reflectionProbe").unwrap() {
+        Component::ReflectionProbe(p) => {
+            assert_eq!(p.shape, ReflectionProbeShape::Box);
+            assert_eq!(p.resolution, 64);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 4. Components, rules #72..#75, freeze, docs.
+    assert_eq!(list_components().len(), 23);
+    for code in [
+        "anim-graph-invalid",
+        "ik-chain-invalid",
+        "decal-config-invalid",
+        "reflection-probe-invalid",
+    ] {
+        let r = find_rule(code).expect(code);
+        assert_eq!(r.severity, RuleSeverity::Error);
+        assert_eq!(r.since, "2.3.0");
+    }
+    let snap = build_contract_freeze_snapshot();
+    assert_eq!(snap.contract_version, "2.3.0");
+    assert_eq!(snap.component_kinds.len(), 23);
+    assert_eq!(snap.rule_codes.len(), 75);
+    let md = render_for_ai_markdown();
+    for needle in ["v2.3.0", "decal", "reflectionProbe", "ikChains", "gpuCull"] {
+        assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
+    }
 }

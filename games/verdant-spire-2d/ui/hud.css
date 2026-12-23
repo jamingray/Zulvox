@@ -1,0 +1,161 @@
+/* Verdant Spire 2D HUD tokens */
+:root {
+  --spire-bg: #081c18e2;
+  --spire-surface: #0f2e27ec;
+  --spire-emerald: #34d399;
+  --spire-emerald-border: #34d39999;
+  --spire-amber: #fbbf24;
+  --spire-amber-border: #f59e0baa;
+  --spire-text: #f8fafc;
+  --spire-muted: #d1fae5;
+  --spire-track: #132a24;
+}
+
+.hud-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.panel-top {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 340px;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 14px;
+  background: var(--spire-bg);
+  border: 1px solid var(--spire-emerald-border);
+  border-radius: 10px;
+}
+
+.title {
+  font-size: 16px;
+  color: var(--spire-amber);
+}
+
+.objective {
+  font-size: 12px;
+  height: 18px;
+  color: var(--spire-muted);
+}
+
+.progress-label {
+  font-size: 12px;
+  height: 18px;
+  color: var(--spire-emerald);
+}
+
+.progress-track {
+  width: 310px;
+  height: 10px;
+  background: var(--spire-track);
+  border: 1px solid var(--spire-emerald-border);
+  border-radius: 5px;
+  color: var(--spire-emerald);
+}
+
+.panel-display {
+  position: absolute;
+  top: 52px;
+  right: 14px;
+  width: 320px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--spire-bg);
+  border: 1px solid var(--spire-amber-border);
+  border-radius: 10px;
+}
+
+.display-title {
+  font-size: 13px;
+  color: var(--spire-amber);
+}
+
+.display-stat {
+  font-size: 12px;
+  height: 17px;
+  color: var(--spire-text);
+}
+
+.ctrl-row {
+  width: 294px;
+  flex-direction: row;
+  gap: 6px;
+}
+
+.btn-display {
+  width: 144px;
+  height: 28px;
+  padding: 4px 8px;
+  background: var(--spire-surface);
+  border: 1px solid var(--spire-emerald-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--spire-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-res {
+  width: 94px;
+  height: 28px;
+  padding: 4px 6px;
+  background: var(--spire-surface);
+  border: 1px solid var(--spire-amber-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--spire-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.footer-left {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  flex-direction: row;
+  gap: 10px;
+  align-items: center;
+}
+
+.controls-badge {
+  height: 32px;
+  padding: 6px 12px;
+  background: var(--spire-bg);
+  border: 1px solid var(--spire-emerald-border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--spire-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-row {
+  flex-direction: row;
+  gap: 8px;
+}
+
+.btn-pause,
+.btn-reset {
+  min-width: 80px;
+  height: 32px;
+  padding: 6px 12px;
+  background: var(--spire-surface);
+  border-width: 1px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--spire-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-pause {
+  border-color: var(--spire-emerald-border);
+}
+
+.btn-reset {
+  border-color: var(--spire-amber-border);
+}

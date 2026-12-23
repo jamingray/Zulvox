@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v1.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v2.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -25,11 +25,12 @@ Zulvox is an AI-first, deterministic 3D mesh + 2D game engine written in Rust an
 
 Gameplay behaviours are written in strict **TypeScript** (ES2020 lib only — zero DOM/Node globals), typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Oxc, and executed in an isolated embedded **QuickJS** (`rquickjs`) VM.
 
-- **Lifecycle exports:** `init(ctx)`, `update(ctx, dt)`, `updateAll(ctx, dt, batch)`, `onTrigger(ctx, other, phase)`, `onCollision(ctx, other, phase)`, `onEvent(ctx, event)`.
+- **Lifecycle exports:** `init(ctx)`, `update(ctx, dt)`, `updateAll(ctx, dt, batch)`, `onTrigger(ctx, other, phase)`, `onCollision(ctx, other, phase)`, `onEvent(ctx, event)`, `onReset(ctx)` (called after `ui-reset` / `POST /reset` restores the tick-0 snapshot; not invoked on raw rollback `World::restore`).
+- **Pre-tick external events:** Events queued outside `World::step_tick` (`ui-click`, `<action>`, `ui-escape`, `mouse-look-state`) are tracked via `last_script_event_seq` on `World` / `WorldSnapshot` and delivered to `onEvent(ctx, event)` on the next simulation tick.
 - **Deterministic sandbox:** `Math.random()` uses per-tick ChaCha8 streams (`(seed, streamId, tick, drawIndex)`); `Date.now()` and `performance.now()` return simulation time in milliseconds; `eval` and DOM/Node globals are blocked statically and at runtime.
 - **Budgets & isolation:** Per-call interrupt budgets and heap limits stop runaway scripts and disable only the offending module.
 - **Batch & typed-array performance:** Prefer `updateAll(ctx, dt, batch)` + `ctx.world.positions(entities)` (`Float32Array`), `ctx.world.nearestMany(from, to, radius)` (`Int32Array`), `ctx.world.raycastMany(from, dir, maxDist?)` (`Float32Array`), and targeted `ctx.events.emitTo(target, name, data)`.
-- **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play.reload_module`).
+- **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` (or MCP `script_check({ requireTsc: true })`) before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play_reload_module`).
 
 ## Rendering & Visual Perception (`wgpu` / `/inspect`)
 
@@ -37,14 +38,61 @@ Rendering lives strictly inside `zulvox-render` (`wgpu` 3D PBR + 2D sprites/tile
 
 - **Unlocked FPS + interpolation:** `zulvox run <proj> --window [--present-mode vsync|mailbox|immediate] [--fps-cap N]` renders freely while stepping fixed ticks at `meta.tickRate` (`1..=240` Hz) and interpolating `prev_transform` → `transform`.
 - **Offscreen GPU capture:** `zulvox run <proj> --offscreen [--screenshot out.png] [--serve]` renders PNG frames without opening a window.
-- **Query API visual endpoints:** `GET /frame.png`, `POST /render`, `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`.
-- **MCP `view` toolset:** Enable via `tools.enable(["view"])` for `view.render`, `view.inspect`, `view.cameras`, and `view.project` (after `play.start({ offscreen: true })`).
+- **Query API visual & UI endpoints:** `GET /frame.png`, `POST /render` (supports optional `uiScale`), `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`, `GET /ui`, `GET /ui/layout`, `POST /ui/click` (`{ nodeId }` or `{ id }` or `{ x, y }`, sharing the exact dispatch path with `window.rs`), and `POST /reset` (restores tick-0 snapshot, unpauses, invokes `onReset`).
+- **MCP `view` toolset:** Enable via `tools_enable(["view"])` for `view_render`, `view_inspect`, `view_cameras`, and `view_project` (after `play_start({ offscreen: true })`).
 
 ## UI Tree IR (`SceneDocument.ui`)
 
 Scenes may declare an optional `ui` tree (`UiDocument`: `schemaVersion`, `id`, `name`, `root`) using `UiNode` widgets (`container`, `panel`, `text`, `button`, `badge`, `progress-bar`, `image`, `spacer`) styled via `UiStyle` flexbox properties (`display`, `direction`, `alignItems`, `justifyContent`, `position`, offsets, dimensions/percentages, `flexGrow`, `padding`, `gap`, colors, border, `fontSize`, `opacity`).
 
-- **Layout & Critic:** `zulvox-ui` computes deterministic layout rectangles with `taffy`, resolves `textKey` and `{binding}` templates against `World::ui_bindings()`, and flags `ui-*` rules (`ui-duplicate-id`, `ui-missing-text-key`, `ui-offscreen`, `ui-overlap`, `ui-tiny-hit-target`, `ui-text-overflow`, `ui-low-contrast`, `ui-zero-size`).
+- **Layout & Critic:** `zulvox-ui` computes deterministic logical-pixel layout rectangles with `taffy`, resolves `textKey` and `{binding}` templates against `World::ui_bindings()` (using `ui.sampleBindings` or realistic token samples during audits), and flags `ui-*` rules (`ui-duplicate-id`, `ui-missing-text-key`, `ui-offscreen`, `ui-overlap`, `ui-tiny-hit-target`, `ui-text-overflow`, `ui-low-contrast`, `ui-zero-size`, `ui-unhandled-action`).
+- **HiDPI / 4K Scaling:** Layout, `UiUniforms.viewport`, hit-testing (`cursor / uiScale`), and `gfx-overlay-modal` all run in logical pixels with a `1024x1024` mipmapped `ab_glyph` atlas. Effective `uiScale` comes from `SettingsDocument.uiScale` (Row 15 in the Graphics Settings overlay) or `manifest.ui.scaleMode` (`"dpi"` default, `"reference_height"`, `"physical"`).
+
+## Project Manifest (`zulvox.project.json`) — Window & UI Config
+
+- **`window.width` / `window.height` / `window.title`:** Initial logical window size (`1280x720` default) and title.
+- **`window.presentMode` / `window.fpsCap`:** Swapchain presentation (`vsync`, `mailbox`, `immediate`) and optional render FPS cap.
+- **`window.builtinGraphicsOverlay`:** Controls the built-in `[F10]` / `Escape` Graphics Settings modal: `"button"` (default floating button + hotkey), `"hotkey_only"` (hotkey only), or `"disabled"` (`Escape` emits `ui-escape` instead of opening the modal).
+- **`ui.scaleMode` / `ui.referenceHeight`:** Optional HiDPI scaling policy (`"dpi"` follows OS `scale_factor`, `"reference_height"` scales by `physicalHeight / referenceHeight` default `720`, `"physical"` disables auto scaling).
+- **`ui.validationViewports`:** Optional list of `[width, height]` viewports audited by `ui_check`, `critic_check_ui`, and `ui_write` (when omitted, defaults to `1280x720`, `1920x1080`, `800x600`, plus `window.width x window.height`).
+- **`ui.sampleBindings`:** Optional `{key}` -> sample string map used during static UI audits so `{binding}` templates measure realistic runtime widths.
+- **`SettingsDocument.uiScale`:** Optional user override persisted in `settings.json` (`null` = Auto, clamped `0.5..=4.0`).
+
+## Built-in UI Actions & Runtime Events
+
+Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`, and `selftest` `{ "uiClick": "<nodeId>" }` steps:
+
+| Action Pattern | Behavior |
+| :--- | :--- |
+| `ui-toggle-pause` | Toggle simulation pause state (`world.clock.paused`). |
+| `ui-reset` | Restore the initial tick-0 snapshot, clear `paused`, close the built-in overlay, and invoke script `onReset(ctx)`. |
+| `ui-open-graphics-settings` | Open the built-in Graphics Settings overlay modal (`gfx-overlay-modal`), save prior pause state, and pause simulation. |
+| `ui-close-graphics-settings` | Close the built-in Graphics Settings overlay modal and restore prior pause state. |
+| `ui-graphics-save` | Persist active graphics settings and `uiScale` to `settings.json`. |
+| `ui-graphics-reset` | Reset graphics settings to High preset defaults (preserving `presentMode`) and reset `uiScale` to Auto. |
+| `ui-graphics-preset:<low|medium|high|ultra>` | Switch graphics quality preset while preserving `presentMode`. |
+| `ui-graphics-upscaler:<off|tsr|dlss>` | Switch upscaler mode (`off`, `tsr`, or `dlss`) and set preset to `custom`. |
+| `ui-graphics-rt:<off|shadows|reflections|rtx_lighting|path_tracing>` | Switch DXR ray-tracing mode and set preset to `custom`. |
+| `ui-graphics-ui-scale:<auto|0.75|1.0|1.25|1.5|1.75|2.0|2.5|3.0>` | Override the effective UI scale factor (`auto` follows DPI / `ui.scaleMode`; finite values clamped to `0.5..=4.0`). |
+| `ui-graphics-window-mode:<windowed|windowed_fullscreen|fullscreen>` | Switch native window presentation mode (`windowed`, `windowed_fullscreen` / `borderless_fullscreen`, or `fullscreen`). |
+| `ui-graphics-resolution:<W>x<H>` | Switch display window resolution (`W` in `64..=7680`, `H` in `64..=4320`). |
+| `ui-graphics-render-res:<auto|W>x<H>` | Switch decoupled internal render resolution (`auto` or `<W>x<H>` with `W` in `64..=7680`, `H` in `64..=4320`). |
+
+Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
+
+| Event | Source | Payload Schema | Description |
+| :--- | :--- | :--- | :--- |
+| `ui-click` | `ui` | `{ "nodeId": string, "action": string | null }` | Emitted when an interactive UI node is clicked (followed by an event named `<action>` when `action` is set). Preserved across ticks for QuickJS `onEvent`. |
+| `ui-escape` | `ui` | `{}` | Emitted when Escape is pressed and `window.builtinGraphicsOverlay` is `"disabled"`. |
+| `mouse-look-state` | `window` | `{ "captured": boolean }` | Emitted when pointer-lock / mouse-look capture changes state. |
+| `trigger-enter` | `physics` | `{ "isSensor": true }` | Emitted when a body enters a sensor/trigger collider (also invokes `onTrigger(ctx, other, "enter")`). |
+| `trigger-exit` | `physics` | `{ "isSensor": true }` | Emitted when a body exits a sensor/trigger collider (also invokes `onTrigger(ctx, other, "exit")`). |
+| `contact-start` | `physics` | `{ "isSensor": false }` | Emitted when two solid colliders begin touching (also invokes `onCollision(ctx, other, "start")`). |
+| `contact-end` | `physics` | `{ "isSensor": false }` | Emitted when two solid colliders stop touching (also invokes `onCollision(ctx, other, "end")`). |
+| `goal-reached` | `world` | `{ "goalId": string }` | Emitted the first time a player reaches a `goal` entity or script calls `ctx.world.reachGoal`. |
+| `fell-out` | `world` | `{ "minY": number }` | Emitted when a controllable player entity drops below `meta.bounds.min[1]`. |
+| `audio-play` | `script|world` | `{ "asset": string, "position"?: [number, number, number], "volume"?: number, "spatial"?: boolean, "loop"?: boolean, "bus"?: "master" | "music" | "sfx" | "ambient" | "ui", "attenuation"?: "linear" | "inverse" | "exponential", "refDistance"?: number, "rolloff"?: number }` | Queues a non-digested `AudioCue` for playback by the active audio backend. |
+| `vfx-burst` | `script|world` | `{ "id"?: string, "preset"?: string, "position"?: [number, number, number], "count"?: number, "seed"?: number }` | Triggers a deterministic one-shot VFX particle burst outside `StateDigest`. |
 
 ## Spatial Audio (`AudioCue` / `zulvox-audio`)
 
@@ -111,7 +159,19 @@ Projects export to deterministic standalone bundles targeting `windows`, `linux`
 
 - **CLI commands:** `zulvox export` (preflight + bundle), `zulvox export-verify` (verify `.zpak` integrity and optional smoke/self-test), and `zulvox export-matrix` (multi-target build matrix).
 - **Standalone player:** `zulvox-player` boots an exported `.zpak` directly with zero editor/MCP/workspace dependencies (`--no-default-features` omits window/GPU crates for headless verification).
-- **MCP `export` toolset:** Enable via `tools.enable(["export"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.
+- **MCP `export` toolset:** Enable via `tools_enable(["export"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.
+
+### Export Target Feature Parity
+
+Every generated `export-manifest.json` includes a `featureParity` block describing exact runtime support:
+
+| Target | Renderer | Rapier Physics | QuickJS Scripts | `SceneDocument.ui` & `ui-click` | Built-in Graphics Overlay | Audio |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `windows`, `linux`, `macos` | Native `wgpu` (DX12/Vulkan/Metal) | Yes | Yes | Yes | Yes | `cpal` + `symphonia` |
+| `android`, `ios` | Native scaffold (`wgpu` / project template) | Yes | Yes | Yes | Yes | `cpal` + `symphonia` |
+| `web` | WebGPU / WebGL2 / Canvas2D | No | No | No | No | Web Audio API |
+
+> Note: `web` exports currently render scenes, `.glb` assets, and a localized strings sidebar; they do not execute QuickJS gameplay scripts or `SceneDocument.ui` HUD/button overlays yet.
 
 ## v1.0.0 Release & Ecosystem
 
@@ -175,6 +235,31 @@ Zulvox `v2.0.0` extends `schemaVersion: 1` additively with cross-platform distri
 - **`distribution` (`DistributionConfig`) on `ProjectManifest`:** Optional metadata block: `version` (default `"1.0.0"`), `bundleId` (reverse-DNS Apple ID), `androidPackage` (reverse-DNS Java/Kotlin `applicationId`), `appleTeamId`, `macosMinVersion` (`"13.0"`), `iosMinVersion` (`"16.0"`), `androidMinSdk` (`21..=36`, default `26`), `orientation` (`landscape|portrait|auto`), `signingIdentity` (public CN/Developer ID only — never private keys), `timestampUrl` (`https://...`), `webBackend` (`auto|webgpu|webgl2|canvas2d`), `webSri` (default `true`). Invalid fields emit `distribution-config-invalid`.
 - **Export targets (6):** `windows`, `linux`, `macos` (`.app` bundle with `Contents/Resources/<slug>.zpak` + universal arm64/x64 Mach-O embedding + Hardened Runtime notarization scripts), `android` (Gradle Kotlin DSL + `AndroidManifest.xml` + signing script), `ios` (XcodeGen `project.yml` + Metal `Info.plist` + `ExportOptions.plist`), and `web` (WebGPU + WebGL2 + Canvas2D PBR player, `.glb` loader with `KHR_materials_emissive_strength`, Web Audio asset decoding, touch controls, W3C SHA-384 `sri-manifest.json`, upgraded `zulvox_core.wasm`).
 - **Signing & integrity CLI/MCP:** Every export writes `SHA256SUMS.txt`. Use `zulvox export-sign` (or MCP toolset `signing`: `export.sign_probe`, `export.sign_plan`, `export.verify_checksums`) to inspect host toolchains, generate dry-run signing/notarization plans, or verify checksums and Web SRI integrity.
+
+## v2.1.0 Window Modes, Decoupled Render Resolution & Audio Buses
+
+Zulvox `v2.1.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding display window modes, explicit decoupled render resolution, audio bus mixing, and selectable spatial attenuation curves:
+
+- **`WindowMode` (`window.windowMode` & `SettingsDocument.windowMode`):** `windowed` (default), `windowed_fullscreen` (accepts `borderless_fullscreen` / `borderless` aliases), or `fullscreen`. `ProjectWindowConfig` also adds `resizable` (default `true`) and optional paired `renderWidth`/`renderHeight` (`64..=7680` × `64..=4320`). Invalid window dimensions or unpaired render dimensions emit rule #66 `window-config-invalid`.
+- **Decoupled Render Resolution (`GraphicsSettings.renderWidth` / `renderHeight`):** Overrides internal scene rendering resolution independently from the display window resolution (supporting both sub-native scaling and supersampling), while UI stays crisp at native display resolution. Built-in UI actions `ui-graphics-window-mode:*`, `ui-graphics-resolution:<W>x<H>`, and `ui-graphics-render-res:<auto|W>x<H>` switch modes/resolutions live.
+- **Audio Buses & Attenuation (`AudioBus`, `AudioAttenuation`):** `AudioComponent` adds `bus` (`master`, `music`, `sfx` [default], `ambient`, `ui`), `attenuation` (`linear` [default], `inverse`, `exponential`), `refDistance` (`> 0`), and `rolloff` (`>= 0`). `SettingsDocument` adds optional per-bus volumes `audioMusic`, `audioSfx`, `audioAmbient`, and `audioUi`. Invalid audio component parameters emit rule #67 `audio-config-invalid`.
+
+## v2.2.0 2D Dynamic Lighting, Parallax2D & Physics Joints / Collision Layers
+
+Zulvox `v2.2.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding dynamic 2D lighting/normal maps/parallax layers and deterministic physics joints/collision layer bitmasks:
+
+- **2D Dynamic Lighting & `Parallax2D` (`light2d`, `parallax2d`, `sprite`/`tilemap` extensions):** `Light2dComponent` adds `point`, `spot`, and `directional` 2D lights with virtual Z `height` for tangent-space normal maps (`sprite.normalMap`, `tilemap.normalTileset`) and analytical 2D AABB shadow casting against `tilemap.occluders` (`solid: true` layers) and `sprite.occluder`. `Parallax2dComponent` provides `scrollScale`, `repeatSize`, `autoscroll`, and `offset`. Invalid configs emit rule #68 `light2d-config-invalid` or rule #69 `parallax2d-config-invalid`.
+- **Physics Joints & Collision Layers (`joint`, `collider.collisionLayer`/`collisionMask`):** `ColliderComponent` adds `collisionLayer` (default `1`, non-zero enforced by rule #71 `collision-layer-invalid`) and `collisionMask` (default `0xFFFFFFFF`; `0` allowed for raycast-only sensors). `JointComponent` adds deterministic Rapier `fixed`, `hinge` (`revolute`), `slider` (`prismatic`), and `spring` (`distance`) constraints with limits, motors, and `enabled` toggling (validated by rule #70 `joint-config-invalid`).
+- **`@zulvox/api` additions:** `RaycastOptions.mask` / `OverlapOptions.mask`, plus `setCollisionGroups(layer, mask)`, `setJointEnabled(enabled)`, `setJointMotor(targetVelocity, maxForce?, damping?)`, and `setJointMotorPosition(targetPosition, stiffness?, damping?, maxForce?)` on `EntityHandle` and `WorldQuery`.
+
+## v2.3.0 Animation Graphs, 2-Bone IK, GPU Indirect Culling, Decals & Reflection Probes
+
+Zulvox `v2.3.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding declarative animation state machines/blend trees, analytical 2-bone IK, GPU-driven indirect culling & instancing, projected decals, and localized reflection probes:
+
+- **Animation Graphs & IK (`*.anim.json`, `animator.graph`, `animator.ikChains`):** `AnimGraphDocument` (`kind: "animgraph"`) declares typed `float`/`bool` parameters, single-clip or 1D/2D `blendTree` states, guarded `transitions` (`crossfadeS`, `exitTime`, `priority`), and tick-deterministic `events` markers emitted onto `EventBus`. `IkChainSpec` solves analytical 2-bone IK (or 1-bone `tipOffset` fallback). Validated by rules #72 `anim-graph-invalid` and #73 `ik-chain-invalid`.
+- **GPU-Driven Indirect Culling & Instancing (`environment.virtualGeometry.{gpuCull, hiZOcclusion}`):** Compute frustum + Hi-Z occlusion culling compacts surviving static instances into `culled_draws` + `DrawIndexedIndirectArgs` batches and culls `VirtualMesh` clusters into indirect draw buffers.
+- **Projected Decals & Localized Reflection Probes (`decal`, `reflectionProbe`):** Depth-reconstructed oriented box decals stamp onto 3D surfaces in both deferred G-buffer and forward passes (rule #74 `decal-config-invalid`). Box/sphere localized cubemap reflection probes (`texture_cube_array`) blend parallax-corrected reflections over global IBL (rule #75 `reflection-probe-invalid`).
+- **`@zulvox/api` additions:** `ctx.anim.{setParam, getParam, state, setIkTarget, clearIkTarget, setIkWeight}` and matching `EntityHandle` helpers (`animState`, `setAnimParam`, `getAnimParam`, `setIkTarget`, `clearIkTarget`, `setIkWeight`).
 
 ## Scene Components
 
@@ -244,6 +329,9 @@ Example:
 - `flipY`: `boolean` (default `false`) — Mirror vertically.
 - `opacity`: `number` (default `1.0`) — Alpha opacity 0..1.
 - `visible`: `boolean` (default `true`) — Visibility toggle.
+- `normalMap`: `string` (default `null`) — Optional linear tangent-space normal map texture asset key for 2D lighting.
+- `lit`: `boolean` (default `false`) — Enable dynamic 2D lighting from `light2d` sources.
+- `occluder`: `boolean` (default `false`) — Cast 2D shadows from shadow-casting `light2d` sources.
 
 Example:
 ```json
@@ -258,6 +346,9 @@ Example:
 - `cellSize`: `[number, number]` (default `[1, 1]`) — Cell size in metres.
 - `legend`: `object` (default `{}`) — Character -> tile index map.
 - `layers`: `TilemapLayer[]` (default `[]`) — Row strings and solid flag.
+- `normalTileset`: `string` (default `null`) — Optional linear tangent-space normal atlas asset key for 2D lighting.
+- `lit`: `boolean` (default `false`) — Enable dynamic 2D lighting from `light2d` sources.
+- `occluders`: `boolean` (default `false`) — Generate merged 2D shadow occluders from `solid: true` tilemap layers.
 
 Example:
 ```json
@@ -276,6 +367,8 @@ Physics collision or sensor shape. Must match meta.space (3D vs 2D shapes).
 - `isTrigger`: `boolean` (default `false`) — Sensor volume (no solid push).
 - `friction`: `number` (default `null`) — Surface friction override.
 - `restitution`: `number` (default `null`) — Bounciness 0..1 override.
+- `collisionLayer`: `integer (u32 bitmask)` (default `1`) — Collision membership bitmask (must be non-zero).
+- `collisionMask`: `integer (u32 bitmask)` (default `4294967295`) — Collision filter bitmask (`0` permitted for raycast-only targets).
 
 Example:
 ```json
@@ -392,10 +485,14 @@ Audio emitter component (active mixer in M4; validated now).
 - `volume`: `number` (default `1.0`) — Linear volume.
 - `autoplay`: `boolean` (default `false`) — Start on scene load.
 - `range`: `number` (default `null`) — Max audible distance in metres.
+- `bus`: `master|music|sfx|ambient|ui` (default `sfx`) — Audio mixer bus routing target.
+- `attenuation`: `linear|inverse|exponential` (default `linear`) — Spatial distance attenuation curve model.
+- `refDistance`: `number` (default `null`) — Reference distance inside which spatial gain stays 1.0 (default 1.0 m).
+- `rolloff`: `number` (default `null`) — Rolloff factor for inverse/exponential spatial attenuation (>= 0.0, default 1.0).
 
 Example:
 ```json
-{"asset":"sfx_jump","spatial":false,"loop":false,"volume":0.8}
+{"asset":"sfx_jump","spatial":false,"loop":false,"volume":0.8,"bus":"sfx","attenuation":"linear"}
 ```
 
 ### `hud` (3d|2d)
@@ -420,6 +517,8 @@ Skeletal animation playback and locomotion blending controller (`zulvox-anim`).
 - `speed`: `number` (default `1.0`) — Playback rate multiplier.
 - `blendS`: `number` (default `0.15`) — Crossfade duration in seconds.
 - `autoLocomotion`: `boolean` (default `true`) — Auto-switch idle/walk/run/jump clips from velocity.
+- `graph`: `string` (default `null`) — Optional `*.anim.json` animation state machine & blend tree asset key (`v2.3.0`).
+- `ikChains`: `IkChainSpec[]` (default `[]`) — Optional 2-bone analytical IK chains (with 1-bone tipOffset fallback) (`v2.3.0`).
 
 Example:
 ```json
@@ -487,9 +586,107 @@ Example:
 {"preset":"sparks","rate":12,"burst":0,"lifetimeS":[0.5,1.2],"speed":[0.8,2.2],"size":[0.18,0.04],"gravity":-2.0,"spreadDeg":35.0,"colorStart":"#fde047","colorEnd":"#f9731600","maxParticles":128,"loop":true,"playing":true,"seed":0}
 ```
 
+### `light2d` (2d)
+
+Dynamic 2D light source (`point`, `spot`, or `directional`) illuminating lit sprites/tilemaps with normal-map shading and 2D shadow occluders.
+
+- `kind*`: `point|spot|directional` (default `—`) — Light emission shape.
+- `color*`: `string` (default `—`) — Hex light color (e.g. #ffb347).
+- `intensity`: `number` (default `1.0`) — Non-negative brightness multiplier.
+- `radius`: `number` (default `6.0`) — Falloff radius in metres (`point`/`spot`).
+- `coneAngleDeg`: `number` (default `null`) — Full cone angle in degrees for `spot` lights (`(0, 360]`).
+- `direction`: `[number, number]` (default `null`) — 2D emission direction vector for `spot`/`directional` lights.
+- `castShadows`: `boolean` (default `false`) — Cast analytical 2D shadows against solid tilemap and sprite occluders.
+- `shadowSoftness`: `number` (default `null`) — Non-negative 3-tap soft shadow penumbra offset.
+- `height`: `number` (default `1.2`) — Virtual Z height above the 2D plane for normal-map shading.
+
+Example:
+```json
+{"kind":"point","color":"#ffb347","intensity":2.2,"radius":9.0,"castShadows":true,"shadowSoftness":0.15,"height":1.4}
+```
+
+### `parallax2d` (2d)
+
+Camera-relative parallax scrolling and optional repeating/autoscroll for a 2D sprite layer.
+
+- `scrollScale`: `[number, number]` (default `[1.0, 1.0]`) — Fraction of camera motion tracked (`[0,0]` pins to camera, `[1,1]` is world-fixed).
+- `repeatSize`: `[number, number]` (default `null`) — Optional tiling period along X/Y (`0` disables axis repeat).
+- `autoscroll`: `[number, number]` (default `null`) — Constant drift speed in metres/second.
+- `offset`: `[number, number]` (default `null`) — Extra world XY offset applied before camera parallax.
+
+Example:
+```json
+{"scrollScale":[0.25,0.1],"repeatSize":[20.0,0.0],"autoscroll":[0.15,0.0]}
+```
+
+### `joint` (3d|2d)
+
+Deterministic physics impulse joint (`fixed`, `hinge`/`revolute`, `slider`/`prismatic`, or `spring`/`distance`) linking two bodies.
+
+- `kind*`: `fixed|hinge|slider|spring` (default `—`) — Constraint type (aliases: `revolute`, `prismatic`, `distance`).
+- `targetEntity*`: `string` (default `—`) — Distinct entity ID with a `rigidbody` or `controller`.
+- `localAnchorA`: `[number, number, number]` (default `[0, 0, 0]`) — Local anchor on the owning entity.
+- `localAnchorB`: `[number, number, number]` (default `[0, 0, 0]`) — Local anchor on `targetEntity`.
+- `axis`: `[number, number, number]` (default `null`) — Hinge/slider local axis vector (defaults: `+Y` 3D hinge, `+X` slider).
+- `limits`: `[number, number]` (default `null`) — Optional `[min, max]` angle (rad) or travel (m) limits.
+- `motorTargetVelocity`: `number` (default `null`) — Optional target velocity for motorized hinge/slider joints.
+- `motorTargetPosition`: `number` (default `null`) — Optional target angle/position for servo hinge/slider joints.
+- `motorStiffness`: `number` (default `null`) — Optional position-motor stiffness (`>= 0`).
+- `motorDamping`: `number` (default `null`) — Optional motor damping (`>= 0`).
+- `motorMaxForce`: `number` (default `null`) — Optional maximum motor impulse/force (`>= 0`).
+- `restLength`: `number` (default `null`) — Spring rest distance in metres (auto-computed from anchors when omitted).
+- `stiffness`: `number` (default `null`) — Spring stiffness (`>= 0`, default `20.0`).
+- `damping`: `number` (default `null`) — Spring damping (`>= 0`, default `2.0`).
+- `contactsEnabled`: `boolean` (default `false`) — Allow collision contacts between the joined bodies.
+- `enabled`: `boolean` (default `true`) — Enable or disable the constraint dynamically.
+
+Example:
+```json
+{"kind":"hinge","targetEntity":"post","axis":[0,1,0],"limits":[0.0,1.55],"enabled":true}
+```
+
+### `decal` (3d)
+
+Oriented projected decal stamped onto 3D surfaces via depth reconstruction (`v2.3.0`).
+
+- `texture`: `string` (default `null`) — Optional RGBA texture asset key projected across local XZ.
+- `color`: `string` (default `"#ffffff"`) — Hex albedo tint color.
+- `opacity`: `number` (default `1.0`) — Blend opacity in `[0, 1]`.
+- `metallic`: `number` (default `null`) — Optional metallic override in `[0, 1]`.
+- `roughness`: `number` (default `null`) — Optional roughness override in `[0, 1]`.
+- `normalAngleFadeDeg`: `number` (default `75.0`) — Grazing-angle fade cutoff in degrees `(0, 180]`.
+- `sortOrder`: `integer` (default `0`) — Draw order tie-breaker (ascending).
+
+Example:
+```json
+{"texture":"medallion_decal","color":"#ffffff","opacity":0.95,"normalAngleFadeDeg":70}
+```
+
+### `reflectionProbe` (3d)
+
+Localized cubemap reflection probe volume blending over global IBL (`v2.3.0`).
+
+- `shape`: `box|sphere` (default `"box"`) — Volume shape used for falloff and optional box projection.
+- `extents`: `[number, number, number]` (default `[6, 6, 6]`) — Half-extents in metres for `box` probes.
+- `radius`: `number` (default `6.0`) — Influence radius in metres for `sphere` probes.
+- `blendDistance`: `number` (default `1.5`) — Edge fade distance in metres (`>= 0`).
+- `intensity`: `number` (default `1.0`) — Probe radiance multiplier (`>= 0`).
+- `priority`: `integer` (default `0`) — Selection priority (higher wins when >4 probes exist).
+- `preset`: `procedural_sky|studio|sunset|night|equirect` (default `"procedural_sky"`) — Procedural HDR environment preset baked into the probe cubemap.
+- `tint`: `string` (default `null`) — Optional hex tint multiplier applied to probe irradiance & prefilter.
+- `boxProjection`: `boolean` (default `true`) — Apply parallax-corrected box projection inside `box` probes.
+- `rotationDeg`: `number` (default `0.0`) — Cubemap yaw rotation in degrees.
+- `resolution`: `integer` (default `64`) — Probe cubemap face resolution (`16..=256`).
+- `enabled`: `boolean` (default `true`) — Enable or disable this probe.
+
+Example:
+```json
+{"shape":"box","extents":[8,4,8],"preset":"studio","tint":"#ffe4b5","boxProjection":true}
+```
+
 ## Validation Rule Codes
 
-### Error (56)
+### Error (66)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -547,8 +744,18 @@ Example:
 - `graphics-settings-invalid`: A `GraphicsSettings` configuration specifies a non-finite or out-of-range `renderScale`. Fix: Use a finite `renderScale` in `0.5..=1.0`.
 - `multiplayer-config-invalid`: A `multiplayer`, `splitScreen`, or component `playerIndex` setting is invalid, duplicated across cameras, or exceeds `maxPlayers`. Fix: Use `maxPlayers` in `1..=4`, `maxRollbackFrames` in `1..=60`, `inputDelayFrames` in `0..=16`, `desyncCheckInterval` in `0..=600`, `inputRedundancy` in `1..=16`, `splitScreen.players` in `1..=maxPlayers`, `dividerWidthPx` in `0..=16`, a valid hex `dividerColor`, unique camera `playerIndex` values in `0..=3`, and component `playerIndex < maxPlayers`.
 - `distribution-config-invalid`: A `distribution` configuration block in `zulvox.project.json` has an invalid version, bundle/package ID, Android minSdk, Apple Team ID, timestamp URL, or signing identity. Fix: Use a semver-like `version`, valid reverse-DNS `bundleId`/`androidPackage` (at least 2 dot-separated segments), `androidMinSdk` in `21..=36`, alphanumeric `appleTeamId`, HTTPS `timestampUrl` with no whitespace, and a public `signingIdentity` without private key material.
+- `window-config-invalid`: A `window` configuration in `zulvox.project.json` specifies out-of-range dimensions or unpaired `renderWidth`/`renderHeight`. Fix: Use `width` in `64..=7680`, `height` in `64..=4320`, and either omit both `renderWidth`/`renderHeight` or provide both within `64..=7680` / `64..=4320`.
+- `audio-config-invalid`: An `audio` component specifies invalid `volume`, `range`, `refDistance`, or `rolloff` parameters. Fix: Use finite `volume >= 0.0`, finite `range > 0.0`, finite `refDistance > 0.0`, and finite `rolloff >= 0.0`.
+- `light2d-config-invalid`: A `light2d` component is used in a 3D scene or specifies invalid color, intensity, radius, cone angle, direction, height, or softness parameters. Fix: Use `light2d` only in `2d` scenes with valid hex `color`, finite `intensity >= 0.0`, finite `radius > 0.0` (for `point`/`spot`), `coneAngleDeg` in `(0, 360]`, non-zero finite `direction`, and non-negative finite `height`/`shadowSoftness`.
+- `parallax2d-config-invalid`: A `parallax2d` component is used in a 3D scene or specifies non-finite or negative `repeatSize` parameters. Fix: Use `parallax2d` only in `2d` scenes with finite `scrollScale`, `autoscroll`, and `offset`, and finite non-negative `repeatSize`.
+- `joint-config-invalid`: A `joint` component references an empty, self, missing, or body-less `targetEntity`, or specifies invalid anchors, axis, limits, motor, or spring parameters. Fix: Target a distinct existing entity where both endpoints have a `rigidbody` or `controller`, and provide finite values with non-zero `axis`, `limits[0] <= limits[1]`, and non-negative spring/motor gains.
+- `collision-layer-invalid`: A `collider` specifies `collisionLayer: 0`, which belongs to no collision layer. Fix: Use a non-zero 32-bit `collisionLayer` bitmask (default `1`). `collisionMask: 0` is permitted for raycast-only targets.
+- `anim-graph-invalid`: An `animator.graph` (`*.anim.json`) asset is missing, unparseable, or defines invalid states, blend trees, transitions, parameters, or event markers. Fix: Register a valid `*.anim.json` (`kind: "animgraph"`) whose `defaultState` exists, every state sets exactly one of `clip` or non-empty `blendTree`, transitions target valid states with compatible parameter conditions, and event `timeNorm` lies in `[0, 1]`.
+- `ik-chain-invalid`: An `animator.ikChains` entry specifies an empty/duplicate name, empty joint reference, invalid weight, or non-finite vector. Fix: Provide a unique non-empty `name`, non-empty `rootJoint`/`tipJoint`, finite `weight` in `[0, 1]`, and finite `tipOffset`/`poleVector`/`target` arrays.
+- `decal-config-invalid`: A `decal` component is used in a 2D scene or specifies an invalid color, opacity, PBR override, angle fade, or missing texture asset. Fix: Use `decal` only in `3d` scenes with a valid hex `color`, `opacity` in `[0, 1]`, `normalAngleFadeDeg` in `(0, 180]`, optional `metallic`/`roughness` in `[0, 1]`, and a declared `texture` asset key.
+- `reflection-probe-invalid`: A `reflectionProbe` component is used in a 2D scene or specifies invalid volume dimensions, blend distance, intensity, tint, rotation, or resolution. Fix: Use `reflectionProbe` only in `3d` scenes with positive finite `extents`/`radius`, non-negative `blendDistance`/`intensity`, valid hex `tint`, finite `rotationDeg`, and `resolution` in `16..=256`.
 
-### Warning (8)
+### Warning (9)
 
 - `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
 - `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
@@ -558,4 +765,5 @@ Example:
 - `ui-zero-size`: A visible UI node resolved to zero width or zero height during layout. Fix: Provide explicit `width`/`height`, `flexGrow`, content, or non-zero parent bounds.
 - `feel-jump-unreachable`: A platform or step gap appears unreachable given the player controller's jump impulse, gravity, and speed. Fix: Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.
 - `strings-missing-locale-key`: A localization catalog is missing one or more keys present in the base locale. Fix: Add the missing translated entries to the locale's `strings.<locale>.json` catalog so UI falls back cleanly without missing text.
+- `ui-unhandled-action`: A visible UI node specifies a custom `action` that is neither a built-in UI action nor referenced (alongside `"ui-click"`) by any scene script. Fix: Use a built-in UI action (`ui-toggle-pause`, `ui-reset`, `ui-open-graphics-settings`, etc.) or handle `event.name === "<action>"` / `event.name === "ui-click"` in a script's `onEvent(ctx, event)` hook.
 

@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use zulvox_contract::{
-    GraphicsQualityPreset, ProjectManifest, RayTracingMode, parse_manifest_json, parse_scene_json,
+    GraphicsQualityPreset, ProjectManifest, RayTracingMode, WindowMode, parse_manifest_json,
+    parse_scene_json,
 };
 use zulvox_export::{extract_embedded_to_cache, extract_pak_file_to_cache, verify_pak_file};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario};
@@ -22,8 +23,8 @@ use zulvox_contract::{
 use zulvox_query::{RenderBackend, RenderFrameRequest};
 #[cfg(feature = "window")]
 use zulvox_render::{
-    SharedWgpuRenderer, WindowRunOptions, graphics_settings_from_scene, load_project_settings,
-    run_play_window,
+    SharedWgpuRenderer, WindowRunOptions, graphics_settings_from_scene_with_profile,
+    load_project_settings_with_presence, resolve_initial_overlay_state, run_play_window,
 };
 
 #[derive(Parser, Debug)]
@@ -66,6 +67,12 @@ struct Cli {
     /// Swapchain presentation mode override (`vsync`, `mailbox`, `immediate`).
     #[arg(long)]
     present_mode: Option<String>,
+    /// Window presentation mode override (`windowed`, `windowed_fullscreen`, `fullscreen`).
+    #[arg(long)]
+    window_mode: Option<String>,
+    /// Override whether the native Play window is resizable (`true` or `false`).
+    #[arg(long)]
+    resizable: Option<bool>,
     /// Optional render FPS cap override for --window.
     #[arg(long)]
     fps_cap: Option<u32>,
@@ -75,6 +82,12 @@ struct Cli {
     /// Override window or offscreen screenshot height in pixels.
     #[arg(long)]
     height: Option<u32>,
+    /// Decoupled internal render width in pixels (`64..=7680`, paired with `--render-height`).
+    #[arg(long)]
+    render_width: Option<u32>,
+    /// Decoupled internal render height in pixels (`64..=4320`, paired with `--render-width`).
+    #[arg(long)]
+    render_height: Option<u32>,
     /// Exit cleanly after rendering this many frames in --window mode.
     #[arg(long)]
     max_render_frames: Option<u64>,
@@ -157,6 +170,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .as_deref()
         .map(parse_ray_tracing_mode)
         .transpose()?;
+    let window_mode_override = cli
+        .window_mode
+        .as_deref()
+        .map(parse_window_mode)
+        .transpose()?;
+    let render_res = validate_render_resolution_pair(cli.render_width, cli.render_height)?;
 
     #[cfg(not(feature = "window"))]
     if cli.window || cli.offscreen || cli.screenshot.is_some() {
@@ -178,12 +197,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .iter()
         .any(|e| e.components.contains_key("script"));
 
-    let mut world = World::from_scene(scene, Some(&manifest), cli.seed);
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
-
     #[cfg(feature = "window")]
     let present_mode_override = cli
         .present_mode
@@ -191,16 +204,40 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .map(parse_present_mode)
         .transpose()?;
     #[cfg(feature = "window")]
-    let saved_graphics = load_project_settings(Some(&project_root)).graphics;
+    let render_profile = Some(manifest.render.profile.as_str());
     #[cfg(feature = "window")]
-    let graphics_override = resolve_graphics_override(
-        saved_graphics.clone(),
+    let (saved_settings, settings_present) =
+        load_project_settings_with_presence(Some(&project_root));
+    #[cfg(feature = "window")]
+    let saved_graphics = saved_settings.graphics.clone();
+    #[cfg(feature = "window")]
+    let base_graphics = saved_graphics
+        .clone()
+        .unwrap_or_else(|| graphics_settings_from_scene_with_profile(&scene, render_profile));
+    #[cfg(feature = "window")]
+    let mut graphics_override = resolve_graphics_override(
+        Some(base_graphics),
         graphics_preset,
         ray_tracing,
         present_mode_override,
     );
+    #[cfg(feature = "window")]
+    if let Some(ref mut gfx) = graphics_override {
+        clamp_graphics_for_render_profile(gfx, render_profile);
+    }
     #[cfg(not(feature = "window"))]
-    let _ = (graphics_preset, ray_tracing);
+    let _ = (
+        graphics_preset,
+        ray_tracing,
+        window_mode_override,
+        render_res,
+    );
+
+    let mut world = World::from_scene(scene, Some(&manifest), cli.seed);
+    if has_scripts {
+        let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
+        world.attach_script_engine(Box::new(engine))?;
+    }
 
     #[cfg(feature = "window")]
     let need_offscreen = (cli.offscreen || cli.screenshot.is_some()) && !cli.window;
@@ -213,15 +250,55 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .0
                 .lock()
                 .map_err(|_| "renderer mutex poisoned".to_string())?;
-            if let Some(ref gfx) = graphics_override {
-                renderer.set_graphics_settings(Some(gfx.clone()));
+            let scene_graphics = graphics_settings_from_scene_with_profile(
+                &world.scene,
+                world.render_profile.as_deref(),
+            );
+            let offscreen_opts = WindowRunOptions {
+                present_mode: present_mode_override.unwrap_or(manifest.window.present_mode),
+                fps_cap: cli.fps_cap.or(manifest.window.fps_cap),
+                width: cli.width.map(|w| w.max(64)),
+                height: cli.height.map(|h| h.max(64)),
+                window_mode: window_mode_override,
+                resizable: cli.resizable,
+                render_width: render_res.map(|(rw, _)| rw),
+                render_height: render_res.map(|(_, rh)| rh),
+                graphics_preset,
+                initial_graphics: graphics_override.clone(),
+                ..WindowRunOptions::default()
+            };
+            let (mut overlay_state, _resizable) = resolve_initial_overlay_state(
+                &world,
+                scene_graphics,
+                &saved_settings,
+                settings_present,
+                manifest.window.resizable,
+                &offscreen_opts,
+            );
+            clamp_graphics_for_render_profile(
+                &mut overlay_state.settings,
+                world.render_profile.as_deref(),
+            );
+            let active_settings = overlay_state.settings.clone();
+            if graphics_override.is_some()
+                || saved_graphics.is_some()
+                || render_res.is_some()
+                || (active_settings.render_width.is_some()
+                    && active_settings.render_height.is_some())
+                || world
+                    .render_profile
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("standard"))
+            {
+                renderer.set_graphics_settings(Some(active_settings.clone()));
             }
             renderer.sync_scene_dxr_hint(&world.scene);
-            let active_settings = graphics_override
-                .clone()
-                .or_else(|| saved_graphics.clone())
-                .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
             let caps = renderer.graphics_capabilities();
+            world.sync_display_presentation(
+                overlay_state.window_mode,
+                overlay_state.window_width,
+                overlay_state.window_height,
+            );
             world.sync_graphics_presentation(active_settings, Some(caps));
         }
         Some(shared)
@@ -230,9 +307,23 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     };
 
     #[cfg(feature = "window")]
-    let render_width = cli.width.unwrap_or(manifest.window.width).max(64);
+    let screenshot_width = cli
+        .width
+        .unwrap_or(if settings_present && saved_settings.width >= 64 {
+            saved_settings.width
+        } else {
+            manifest.window.width
+        })
+        .max(64);
     #[cfg(feature = "window")]
-    let render_height = cli.height.unwrap_or(manifest.window.height).max(64);
+    let screenshot_height = cli
+        .height
+        .unwrap_or(if settings_present && saved_settings.height >= 64 {
+            saved_settings.height
+        } else {
+            manifest.window.height
+        })
+        .max(64);
 
     if let Some(ref scenario_arg) = cli.self_test {
         let (sc_name, scenario) = load_scenario(scenario_arg, Some(&project_root))?;
@@ -246,7 +337,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         if let Some(ref spath) = cli.screenshot
             && let Some(ref renderer) = offscreen_renderer
         {
-            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+            write_screenshot(
+                renderer,
+                &world,
+                screenshot_width,
+                screenshot_height,
+                render_res.map(|(rw, _)| rw),
+                render_res.map(|(_, rh)| rh),
+                spath,
+            )?;
         }
         println!("{json}");
         return Ok(if report.ok {
@@ -271,7 +370,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         if let Some(ref spath) = cli.screenshot
             && let Some(ref renderer) = offscreen_renderer
         {
-            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+            write_screenshot(
+                renderer,
+                &world,
+                screenshot_width,
+                screenshot_height,
+                render_res.map(|(rw, _)| rw),
+                render_res.map(|(_, rh)| rh),
+                spath,
+            )?;
         }
         println!("{json}");
         return Ok(if report.ok {
@@ -302,15 +409,29 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 manifest.window.title.clone()
             };
             let input_map = manifest.input.clone();
+            let window_initial_graphics = graphics_override.or_else(|| {
+                if render_profile.is_some_and(|p| p.eq_ignore_ascii_case("standard")) {
+                    saved_graphics.clone().map(|mut sg| {
+                        clamp_graphics_for_render_profile(&mut sg, render_profile);
+                        sg
+                    })
+                } else {
+                    None
+                }
+            });
             let opts = WindowRunOptions {
                 present_mode,
                 fps_cap,
-                width: render_width,
-                height: render_height,
+                width: cli.width.map(|w| w.max(64)),
+                height: cli.height.map(|h| h.max(64)),
+                window_mode: window_mode_override,
+                resizable: cli.resizable,
+                render_width: render_res.map(|(rw, _)| rw),
+                render_height: render_res.map(|(_, rh)| rh),
                 title,
                 max_frames: cli.max_render_frames,
                 graphics_preset,
-                initial_graphics: graphics_override,
+                initial_graphics: window_initial_graphics,
                 open_settings_overlay: false,
                 builtin_graphics_overlay: manifest
                     .window
@@ -332,7 +453,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         if let Some(ref spath) = cli.screenshot
             && let Some(ref renderer) = offscreen_renderer
         {
-            write_screenshot(renderer, &world, render_width, render_height, spath)?;
+            write_screenshot(
+                renderer,
+                &world,
+                screenshot_width,
+                screenshot_height,
+                render_res.map(|(rw, _)| rw),
+                render_res.map(|(_, rh)| rh),
+                spath,
+            )?;
         }
     }
 
@@ -459,6 +588,44 @@ fn parse_graphics_preset(raw: &str) -> Result<GraphicsQualityPreset, String> {
     }
 }
 
+fn parse_window_mode(raw: &str) -> Result<WindowMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windowed" => Ok(WindowMode::Windowed),
+        "windowed_fullscreen" | "borderless_fullscreen" | "borderless" => {
+            Ok(WindowMode::WindowedFullscreen)
+        }
+        "fullscreen" => Ok(WindowMode::Fullscreen),
+        other => Err(format!(
+            "unknown --window-mode '{other}'; expected one of: windowed, windowed_fullscreen, fullscreen"
+        )),
+    }
+}
+
+fn validate_render_resolution_pair(
+    render_width: Option<u32>,
+    render_height: Option<u32>,
+) -> Result<Option<(u32, u32)>, String> {
+    match (render_width, render_height) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => {
+            Err("--render-width and --render-height must be specified together".to_string())
+        }
+        (Some(w), Some(h)) => {
+            if !(64..=7680).contains(&w) {
+                return Err(format!(
+                    "--render-width must be between 64 and 7680 (got {w})"
+                ));
+            }
+            if !(64..=4320).contains(&h) {
+                return Err(format!(
+                    "--render-height must be between 64 and 4320 (got {h})"
+                ));
+            }
+            Ok(Some((w, h)))
+        }
+    }
+}
+
 fn parse_ray_tracing_mode(raw: &str) -> Result<RayTracingMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" => Ok(RayTracingMode::Off),
@@ -479,6 +646,7 @@ fn scene_preserving_graphics_defaults() -> GraphicsSettings {
         upscaler: UpscalerMode::Off,
         upscaler_quality: UpscalerQuality::Quality,
         render_scale: 1.0,
+        anti_aliasing: zulvox_contract::AntiAliasingMode::Fxaa,
         ray_tracing: RayTracingMode::Off,
         shadow_quality: ShadowQuality::High,
         ssao: true,
@@ -486,11 +654,13 @@ fn scene_preserving_graphics_defaults() -> GraphicsSettings {
         bloom: true,
         volumetric_clouds: true,
         ocean: true,
-        dof: true,
+        dof: false,
         motion_blur: false,
         low_latency: LowLatencyMode::Off,
         frame_gen: false,
         present_mode: PresentMode::Mailbox,
+        render_width: None,
+        render_height: None,
     }
 }
 
@@ -524,6 +694,24 @@ fn resolve_graphics_override(
         settings.quality_preset = GraphicsQualityPreset::Custom;
     }
     Some(settings)
+}
+
+#[cfg(feature = "window")]
+fn clamp_graphics_for_render_profile(
+    settings: &mut GraphicsSettings,
+    render_profile: Option<&str>,
+) {
+    if render_profile.is_some_and(|p| p.eq_ignore_ascii_case("standard")) {
+        settings.ray_tracing = RayTracingMode::Off;
+        settings.ssao = false;
+        settings.ssr = false;
+        settings.bloom = false;
+        settings.dof = false;
+        settings.volumetric_clouds = false;
+        settings.ocean = false;
+        settings.motion_blur = false;
+        settings.sync_quality_preset();
+    }
 }
 
 #[cfg(feature = "window")]
@@ -583,11 +771,15 @@ fn write_screenshot(
     world: &World,
     width: u32,
     height: u32,
+    render_width: Option<u32>,
+    render_height: Option<u32>,
     out_path: &Path,
 ) -> Result<(), String> {
     let req = RenderFrameRequest {
         width: Some(width.max(64)),
         height: Some(height.max(64)),
+        render_width,
+        render_height,
         ..Default::default()
     };
     let frame = renderer.render_png(world, &req)?;
@@ -617,5 +809,124 @@ mod tests {
             RayTracingMode::PathTracing
         );
         assert!(parse_ray_tracing_mode("invalid").is_err());
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn scene_preserving_defaults_disable_dof() {
+        let defaults = scene_preserving_graphics_defaults();
+        assert!(!defaults.dof);
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn scene_first_cli_resolution_and_standard_profile_clamp() {
+        let hd_scene = parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": {
+                    "name": "hd_scene",
+                    "space": "3d",
+                    "environment": {
+                        "dxr": { "enabled": true, "mode": "rtx_lighting" },
+                        "clouds": { "enabled": true },
+                        "ocean": { "enabled": true },
+                        "postFx": {
+                            "bloom": { "enabled": true },
+                            "ssao": { "enabled": true },
+                            "ssr": { "enabled": true },
+                            "dof": { "enabled": false }
+                        }
+                    }
+                },
+                "entities": []
+            }"#,
+        )
+        .expect("valid HD scene");
+
+        let hd_base = graphics_settings_from_scene_with_profile(&hd_scene, Some("hd"));
+        assert_eq!(hd_base.ray_tracing, RayTracingMode::RtxLighting);
+        assert!(!hd_base.dof);
+        assert!(hd_base.ssr);
+        assert!(hd_base.bloom);
+        assert!(hd_base.volumetric_clouds);
+        assert!(hd_base.ocean);
+
+        let rt_off =
+            resolve_graphics_override(Some(hd_base.clone()), None, Some(RayTracingMode::Off), None)
+                .expect("rt off override should be produced");
+        assert_eq!(rt_off.ray_tracing, RayTracingMode::Off);
+        assert!(!rt_off.dof);
+        assert!(rt_off.ssr);
+        assert!(rt_off.bloom);
+        assert!(rt_off.ocean);
+
+        let med = resolve_graphics_override(
+            Some(hd_base),
+            Some(GraphicsQualityPreset::Medium),
+            None,
+            None,
+        )
+        .expect("medium preset override should be produced");
+        assert_eq!(med.quality_preset, GraphicsQualityPreset::Medium);
+        assert_eq!(med.ray_tracing, RayTracingMode::Off);
+        assert!(!med.ssr);
+        assert!(!med.volumetric_clouds);
+        assert!(!med.dof);
+
+        let mut clamped = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
+        clamp_graphics_for_render_profile(&mut clamped, Some("standard"));
+        assert_eq!(clamped.ray_tracing, RayTracingMode::Off);
+        assert!(!clamped.ssr);
+        assert!(!clamped.ssao);
+        assert!(!clamped.bloom);
+        assert!(!clamped.dof);
+        assert!(!clamped.volumetric_clouds);
+        assert!(!clamped.ocean);
+        assert!(!clamped.motion_blur);
+
+        let std_scene_gfx = graphics_settings_from_scene_with_profile(&hd_scene, Some("standard"));
+        assert_eq!(std_scene_gfx.ray_tracing, RayTracingMode::Off);
+        assert!(!std_scene_gfx.ssr);
+        assert!(!std_scene_gfx.ssao);
+    }
+
+    #[test]
+    fn window_mode_and_render_resolution_cli_validation() {
+        assert_eq!(parse_window_mode("windowed").unwrap(), WindowMode::Windowed);
+        assert_eq!(
+            parse_window_mode("borderless_fullscreen").unwrap(),
+            WindowMode::WindowedFullscreen
+        );
+        assert_eq!(
+            parse_window_mode("windowed_fullscreen").unwrap(),
+            WindowMode::WindowedFullscreen
+        );
+        assert_eq!(
+            parse_window_mode("fullscreen").unwrap(),
+            WindowMode::Fullscreen
+        );
+        assert!(parse_window_mode("bogus").is_err());
+
+        assert_eq!(validate_render_resolution_pair(None, None).unwrap(), None);
+        assert_eq!(
+            validate_render_resolution_pair(Some(1280), Some(720)).unwrap(),
+            Some((1280, 720))
+        );
+        assert!(validate_render_resolution_pair(Some(1280), None).is_err());
+        assert!(validate_render_resolution_pair(None, Some(720)).is_err());
+        assert!(validate_render_resolution_pair(Some(32), Some(720)).is_err());
+        assert!(validate_render_resolution_pair(Some(7681), Some(720)).is_err());
+        assert!(validate_render_resolution_pair(Some(1280), Some(32)).is_err());
+        assert!(validate_render_resolution_pair(Some(1280), Some(4321)).is_err());
+
+        let parsed = Cli::try_parse_from(["zulvox-player", "--project", "./demo", "--window"])
+            .expect("parse player CLI");
+        assert_eq!(parsed.width, None);
+        assert_eq!(parsed.height, None);
+        assert_eq!(parsed.window_mode, None);
+        assert_eq!(parsed.resizable, None);
+        assert_eq!(parsed.render_width, None);
+        assert_eq!(parsed.render_height, None);
     }
 }

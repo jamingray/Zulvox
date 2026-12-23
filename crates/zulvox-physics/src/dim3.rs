@@ -3,20 +3,23 @@ use std::sync::Mutex;
 
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::dynamics::{
-    CCDSolver, ImpulseJointSet, IntegrationParameters, IslandManager, LockedAxes,
-    MultibodyJointSet, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, SoftBodySet,
+    CCDSolver, FixedJointBuilder, GenericJoint, ImpulseJointHandle, ImpulseJointSet,
+    IntegrationParameters, IslandManager, JointAxis, LockedAxes, MultibodyJointSet,
+    PrismaticJointBuilder, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
+    SoftBodySet, SpringJointBuilder,
 };
 use rapier3d::geometry::{
     ActiveCollisionTypes, Array2, BroadPhaseBvh, ColliderBuilder, ColliderHandle, ColliderSet,
-    CollisionEvent, HeightFieldFlags, NarrowPhase, Ray,
+    CollisionEvent, Group, HeightFieldFlags, InteractionGroups, InteractionTestMode, NarrowPhase,
+    Ray,
 };
 use rapier3d::glamx::Quat;
 use rapier3d::math::{Pose3, Vec3};
 use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilter};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
-    ColliderComponent, ColliderShape, ControllerComponent, RigidBodyComponent, RigidBodyKind,
-    TerrainComponent, TransformDoc,
+    ColliderComponent, ColliderShape, ControllerComponent, JointComponent, JointKind,
+    RigidBodyComponent, RigidBodyKind, TerrainComponent, TransformDoc,
 };
 
 use crate::{
@@ -87,6 +90,8 @@ pub struct Physics3D {
     entity_bodies: BTreeMap<String, RigidBodyHandle>,
     entity_colliders: BTreeMap<String, ColliderHandle>,
     collider_to_entity: BTreeMap<String, String>,
+    #[serde(default)]
+    entity_joints: BTreeMap<String, (ImpulseJointHandle, JointKind)>,
     character_ids: BTreeSet<String>,
     last_grounded: BTreeMap<String, bool>,
 }
@@ -131,6 +136,11 @@ fn build_collider(col: &ColliderComponent, scale: [f32; 3]) -> ColliderBuilder {
     builder = builder
         .translation(Vec3::new(col.center[0], col.center[1], col.center[2]))
         .sensor(col.is_trigger)
+        .collision_groups(InteractionGroups::new(
+            Group::from_bits_truncate(col.collision_layer),
+            Group::from_bits_truncate(col.collision_mask),
+            InteractionTestMode::And,
+        ))
         .active_collision_types(
             ActiveCollisionTypes::default()
                 | ActiveCollisionTypes::KINEMATIC_FIXED
@@ -164,6 +174,7 @@ impl Physics3D {
             entity_bodies: BTreeMap::new(),
             entity_colliders: BTreeMap::new(),
             collider_to_entity: BTreeMap::new(),
+            entity_joints: BTreeMap::new(),
             character_ids: BTreeSet::new(),
             last_grounded: BTreeMap::new(),
         }
@@ -252,7 +263,10 @@ impl Physics3D {
                 self.colliders
                     .insert_with_parent(cb.build(), bh, &mut self.bodies)
             } else {
-                cb = cb.position(pose);
+                let rotated_center =
+                    pose.rotation * Vec3::new(col.center[0], col.center[1], col.center[2]);
+                let world_pose = Pose3::from_parts(pose.translation + rotated_center, pose.rotation);
+                cb = cb.position(world_pose);
                 self.colliders.insert(cb.build())
             };
             self.entity_colliders.insert(id.to_string(), ch);
@@ -334,6 +348,7 @@ impl Physics3D {
     pub fn remove_entity(&mut self, id: &str) {
         self.character_ids.remove(id);
         self.last_grounded.remove(id);
+        self.remove_joint(id);
         if let Some(ch) = self.entity_colliders.remove(id) {
             self.collider_to_entity.remove(&handle_key(ch));
             self.colliders.remove(
@@ -354,7 +369,233 @@ impl Physics3D {
                 &mut self.soft_bodies,
                 true,
             );
+            self.entity_joints
+                .retain(|_, (jh, _)| self.impulse_joints.contains(*jh));
         }
+    }
+
+    pub fn upsert_joint(&mut self, id: &str, joint: &JointComponent) -> bool {
+        self.remove_joint(id);
+        if id == joint.target_entity {
+            return false;
+        }
+        let Some(&bh1) = self.entity_bodies.get(id) else {
+            return false;
+        };
+        let Some(&bh2) = self.entity_bodies.get(&joint.target_entity) else {
+            return false;
+        };
+        let a1 = Vec3::new(
+            joint.local_anchor_a[0],
+            joint.local_anchor_a[1],
+            joint.local_anchor_a[2],
+        );
+        let a2 = Vec3::new(
+            joint.local_anchor_b[0],
+            joint.local_anchor_b[1],
+            joint.local_anchor_b[2],
+        );
+        let mut data: GenericJoint = match joint.kind {
+            JointKind::Fixed => FixedJointBuilder::new()
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .contacts_enabled(joint.contacts_enabled)
+                .build()
+                .into(),
+            JointKind::Hinge => {
+                let raw = joint.axis.unwrap_or([0.0, 1.0, 0.0]);
+                let axis = Vec3::new(raw[0], raw[1], raw[2]).normalize_or(Vec3::Y);
+                let mut b = RevoluteJointBuilder::new(axis)
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .contacts_enabled(joint.contacts_enabled);
+                if let Some(lim) = joint.limits {
+                    b = b.limits(lim);
+                }
+                if let Some(pos) = joint.motor_target_position {
+                    b = b.motor_position(
+                        pos,
+                        joint.motor_stiffness.unwrap_or(40.0),
+                        joint.motor_damping.unwrap_or(6.0),
+                    );
+                } else if let Some(vel) = joint.motor_target_velocity {
+                    b = b.motor_velocity(vel, joint.motor_damping.unwrap_or(10.0));
+                }
+                if let Some(mf) = joint.motor_max_force {
+                    b = b.motor_max_force(mf);
+                }
+                b.build().into()
+            }
+            JointKind::Slider => {
+                let raw = joint.axis.unwrap_or([1.0, 0.0, 0.0]);
+                let axis = Vec3::new(raw[0], raw[1], raw[2]).normalize_or(Vec3::X);
+                let mut b = PrismaticJointBuilder::new(axis)
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .contacts_enabled(joint.contacts_enabled);
+                if let Some(lim) = joint.limits {
+                    b = b.limits(lim);
+                }
+                if let Some(pos) = joint.motor_target_position {
+                    b = b.motor_position(
+                        pos,
+                        joint.motor_stiffness.unwrap_or(40.0),
+                        joint.motor_damping.unwrap_or(6.0),
+                    );
+                } else if let Some(vel) = joint.motor_target_velocity {
+                    b = b.motor_velocity(vel, joint.motor_damping.unwrap_or(10.0));
+                }
+                if let Some(mf) = joint.motor_max_force {
+                    b = b.motor_max_force(mf);
+                }
+                b.build().into()
+            }
+            JointKind::Spring => {
+                let rest = joint.rest_length.unwrap_or_else(|| {
+                    let p1 = self
+                        .bodies
+                        .get(bh1)
+                        .map(|b| *b.position() * a1)
+                        .unwrap_or(a1);
+                    let p2 = self
+                        .bodies
+                        .get(bh2)
+                        .map(|b| *b.position() * a2)
+                        .unwrap_or(a2);
+                    p1.distance(p2).max(0.01)
+                });
+                SpringJointBuilder::new(
+                    rest.max(0.0),
+                    joint.stiffness.unwrap_or(20.0),
+                    joint.damping.unwrap_or(2.0),
+                )
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .contacts_enabled(joint.contacts_enabled)
+                .build()
+                .into()
+            }
+        };
+        data.set_enabled(joint.enabled);
+        let jh = self.impulse_joints.insert(bh1, bh2, data, true);
+        self.entity_joints.insert(id.to_string(), (jh, joint.kind));
+        true
+    }
+
+    pub fn remove_joint(&mut self, id: &str) -> bool {
+        if let Some((jh, _)) = self.entity_joints.remove(id) {
+            return self.impulse_joints.remove(jh, true).is_some();
+        }
+        false
+    }
+
+    pub fn set_joint_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(&(jh, _)) = self.entity_joints.get(id) else {
+            return false;
+        };
+        let Some(j) = self.impulse_joints.get_mut(jh, true) else {
+            return false;
+        };
+        j.data.set_enabled(enabled);
+        let (b1, b2) = (j.body1(), j.body2());
+        if let Some(b) = self.bodies.get_mut(b1) {
+            b.wake_up(true);
+        }
+        if let Some(b) = self.bodies.get_mut(b2) {
+            b.wake_up(true);
+        }
+        true
+    }
+
+    pub fn set_joint_motor(
+        &mut self,
+        id: &str,
+        target_vel: f32,
+        max_force: Option<f32>,
+        damping: Option<f32>,
+    ) -> bool {
+        let Some(&(jh, kind)) = self.entity_joints.get(id) else {
+            return false;
+        };
+        let axis = match kind {
+            JointKind::Hinge => JointAxis::AngX,
+            JointKind::Slider => JointAxis::LinX,
+            _ => return false,
+        };
+        let Some(j) = self.impulse_joints.get_mut(jh, true) else {
+            return false;
+        };
+        j.data
+            .set_motor_velocity(axis, target_vel, damping.unwrap_or(10.0));
+        if let Some(mf) = max_force {
+            j.data.set_motor_max_force(axis, mf.max(0.0));
+        }
+        let (b1, b2) = (j.body1(), j.body2());
+        if let Some(b) = self.bodies.get_mut(b1) {
+            b.wake_up(true);
+        }
+        if let Some(b) = self.bodies.get_mut(b2) {
+            b.wake_up(true);
+        }
+        true
+    }
+
+    pub fn set_joint_motor_position(
+        &mut self,
+        id: &str,
+        target_pos: f32,
+        stiffness: Option<f32>,
+        damping: Option<f32>,
+        max_force: Option<f32>,
+    ) -> bool {
+        let Some(&(jh, kind)) = self.entity_joints.get(id) else {
+            return false;
+        };
+        let axis = match kind {
+            JointKind::Hinge => JointAxis::AngX,
+            JointKind::Slider => JointAxis::LinX,
+            _ => return false,
+        };
+        let Some(j) = self.impulse_joints.get_mut(jh, true) else {
+            return false;
+        };
+        j.data.set_motor_position(
+            axis,
+            target_pos,
+            stiffness.unwrap_or(40.0).max(0.0),
+            damping.unwrap_or(6.0).max(0.0),
+        );
+        if let Some(mf) = max_force {
+            j.data.set_motor_max_force(axis, mf.max(0.0));
+        }
+        let (b1, b2) = (j.body1(), j.body2());
+        if let Some(b) = self.bodies.get_mut(b1) {
+            b.wake_up(true);
+        }
+        if let Some(b) = self.bodies.get_mut(b2) {
+            b.wake_up(true);
+        }
+        true
+    }
+
+    pub fn set_collision_groups(&mut self, id: &str, layer: u32, mask: u32) -> bool {
+        let Some(&ch) = self.entity_colliders.get(id) else {
+            return false;
+        };
+        let Some(col) = self.colliders.get_mut(ch) else {
+            return false;
+        };
+        col.set_collision_groups(InteractionGroups::new(
+            Group::from_bits_truncate(layer),
+            Group::from_bits_truncate(mask),
+            InteractionTestMode::And,
+        ));
+        true
+    }
+
+    pub fn collider_layer(&self, id: &str) -> Option<u32> {
+        let &ch = self.entity_colliders.get(id)?;
+        Some(self.colliders.get(ch)?.collision_groups().memberships.bits())
     }
 
     pub fn set_pose(&mut self, id: &str, position: [f32; 3], rotation: [f32; 4]) {
@@ -380,6 +621,38 @@ impl Physics3D {
                 .unwrap_or(pose);
             col.set_position(world_pose);
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_body_rotation(&mut self, id: &str, rot: [f32; 4]) -> bool {
+        let Some(&bh) = self.entity_bodies.get(id) else {
+            return false;
+        };
+        let Some(body) = self.bodies.get_mut(bh) else {
+            return false;
+        };
+        let q = Quat::from_xyzw(rot[0], rot[1], rot[2], rot[3]);
+        let q = if q.length_squared() > 1e-12 && q.is_finite() {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let mut pose = *body.position();
+        pose.rotation = q;
+        if body.is_kinematic() {
+            body.set_next_kinematic_position(pose);
+        }
+        body.set_position(pose, true);
+        if let Some(&ch) = self.entity_colliders.get(id)
+            && let Some(col) = self.colliders.get_mut(ch)
+        {
+            let world_pose = col
+                .position_wrt_parent()
+                .map(|rel| pose * *rel)
+                .unwrap_or(pose);
+            col.set_position(world_pose);
+        }
+        true
     }
 
     pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
@@ -451,10 +724,15 @@ impl Physics3D {
             &mut Vec::new(),
         );
 
-        let (shape_clone, char_pos) = {
+        let (shape_clone, char_pos, char_groups) = {
             let col = self.colliders.get(ch)?;
-            (col.shared_shape().clone(), *col.position())
+            (
+                col.shared_shape().clone(),
+                *col.position(),
+                col.collision_groups(),
+            )
         };
+        let body_pos = *self.bodies.get(bh)?.position();
 
         let controller = KinematicCharacterController {
             offset: CharacterLength::Absolute(0.02),
@@ -475,6 +753,7 @@ impl Physics3D {
         let filter = QueryFilter::default()
             .exclude_rigid_body(bh)
             .exclude_sensors()
+            .groups(char_groups)
             .predicate(&enabled_pred);
         let qp = self.broad_phase.as_query_pipeline(
             self.narrow_phase.query_dispatcher(),
@@ -493,12 +772,21 @@ impl Physics3D {
                 }
             });
 
-        let new_pos = char_pos.translation + movement.translation;
-        let body = self.bodies.get_mut(bh)?;
-        let mut next_pose = *body.position();
-        next_pose.translation = new_pos;
-        body.set_next_kinematic_position(next_pose);
-        body.set_position(next_pose, true);
+        let new_body_pos = body_pos.translation + movement.translation;
+        let mut next_pose = body_pos;
+        next_pose.translation = new_body_pos;
+        {
+            let body = self.bodies.get_mut(bh)?;
+            body.set_next_kinematic_position(next_pose);
+            body.set_position(next_pose, true);
+        }
+        if let Some(col) = self.colliders.get_mut(ch) {
+            let world_pose = col
+                .position_wrt_parent()
+                .map(|rel| next_pose * *rel)
+                .unwrap_or(next_pose);
+            col.set_position(world_pose);
+        }
 
         self.last_grounded.insert(id.to_string(), movement.grounded);
 
@@ -506,7 +794,7 @@ impl Physics3D {
         let v = movement.translation * inv_dt;
 
         Some(CharacterStepResult {
-            position: [new_pos.x, new_pos.y, new_pos.z],
+            position: [new_body_pos.x, new_body_pos.y, new_body_pos.z],
             velocity: [v.x, v.y, v.z],
             grounded: movement.grounded,
             ground_normal,
@@ -641,12 +929,72 @@ impl Physics3D {
         out
     }
 
+    pub fn sync_query_pipeline(&mut self) {
+        let modified: Vec<ColliderHandle> = self.entity_colliders.values().copied().collect();
+        if !modified.is_empty() {
+            self.broad_phase.update(
+                &self.integration_parameters,
+                &self.colliders,
+                &self.bodies,
+                &modified,
+                &[],
+                &mut Vec::new(),
+            );
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn raycast(
         &self,
         from: [f32; 3],
         dir: [f32; 3],
         max_dist: f32,
         exclude_entity: Option<&str>,
+    ) -> Option<RaycastHit> {
+        self.raycast_impl(from, dir, max_dist, exclude_entity, false, None)
+    }
+
+    pub fn raycast_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
+        self.raycast_impl(from, dir, max_dist, exclude_entity, false, layer_mask)
+    }
+
+    #[allow(dead_code)]
+    pub fn raycast_solid(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+    ) -> Option<RaycastHit> {
+        self.raycast_impl(from, dir, max_dist, exclude_entity, true, None)
+    }
+
+    pub fn raycast_solid_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
+        self.raycast_impl(from, dir, max_dist, exclude_entity, true, layer_mask)
+    }
+
+    fn raycast_impl(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+        exclude_sensors: bool,
+        layer_mask: Option<u32>,
     ) -> Option<RaycastHit> {
         let d = Vec3::new(dir[0], dir[1], dir[2]);
         let d_len = d.length();
@@ -655,9 +1003,14 @@ impl Physics3D {
         }
         let d_norm = d / d_len;
         let ray = Ray::new(Vec3::new(from[0], from[1], from[2]), d_norm);
-        let enabled_pred =
-            |_h: ColliderHandle, col: &rapier3d::geometry::Collider| col.is_enabled();
+        let enabled_pred = |_h: ColliderHandle, col: &rapier3d::geometry::Collider| {
+            col.is_enabled()
+                && layer_mask.is_none_or(|m| (col.collision_groups().memberships.bits() & m) != 0)
+        };
         let mut filter = QueryFilter::default().predicate(&enabled_pred);
+        if exclude_sensors {
+            filter = filter.exclude_sensors();
+        }
         if let Some(ex) = exclude_entity
             && let Some(&ch) = self.entity_colliders.get(ex)
         {
@@ -680,5 +1033,150 @@ impl Physics3D {
             normal: [hit.normal.x, hit.normal.y, hit.normal.z],
             is_sensor,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulvox_contract::ControllerKind;
+
+    fn make_floor_and_offset_character() -> Physics3D {
+        let mut phys = Physics3D::new([0.0, -9.81, 0.0]);
+        phys.upsert_entity(
+            "floor",
+            &TransformDoc {
+                position: [0.0, -0.5, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            Some(&RigidBodyComponent {
+                kind: RigidBodyKind::Static,
+                mass: None,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            }),
+            Some(&ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([20.0, 1.0, 20.0]),
+                radius: None,
+                height: None,
+                center: [0.0, 0.0, 0.0],
+                is_trigger: false,
+                friction: Some(0.8),
+                restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }),
+            None,
+        );
+        phys.upsert_entity(
+            "player",
+            &TransformDoc {
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            None,
+            Some(&ColliderComponent {
+                shape: ColliderShape::Capsule,
+                size: None,
+                radius: Some(0.35),
+                height: Some(1.76),
+                center: [0.0, 0.88, 0.0],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }),
+            Some(&ControllerComponent {
+                kind: ControllerKind::Character3d,
+                speed: 5.0,
+                jump: 6.0,
+                step_height: Some(0.35),
+                slope_limit_deg: Some(45.0),
+                ..ControllerComponent::default()
+            }),
+        );
+        phys.sync_query_pipeline();
+        phys
+    }
+
+    #[test]
+    fn z21_character_with_collider_center_offset_stays_on_floor_for_60_ticks() {
+        let mut phys = make_floor_and_offset_character();
+        let dt = 1.0 / 60.0;
+        let mut vy = 0.0_f32;
+        let mut grounded = false;
+        let mut last = None;
+        for _ in 0..60 {
+            if grounded && vy < 0.0 {
+                vy = -0.5;
+            } else {
+                vy = (vy - 9.81 * dt).max(-40.0);
+            }
+            let res = phys
+                .move_character("player", [0.0, vy * dt, 0.0], dt, 0.35, 45.0)
+                .expect("character step succeeds");
+            phys.step(dt);
+            grounded = res.grounded;
+            if grounded && vy < 0.0 {
+                vy = 0.0;
+            }
+            last = Some(res);
+        }
+        let res = last.unwrap();
+        assert!(res.grounded, "character should be grounded on floor");
+        assert!(
+            res.position[1].abs() < 0.05,
+            "expected |position.y| < 0.05 with collider.center=[0,0.88,0], got {}",
+            res.position[1]
+        );
+        let body_pose = phys
+            .read_all_poses()
+            .into_iter()
+            .find(|(id, _)| id == "player")
+            .unwrap()
+            .1;
+        assert!(
+            body_pose.position[1].abs() < 0.05,
+            "expected body pose y < 0.05, got {}",
+            body_pose.position[1]
+        );
+    }
+
+    #[test]
+    fn set_body_rotation_persists_across_move_character_and_read_all_poses() {
+        let mut phys = make_floor_and_offset_character();
+        let half = std::f32::consts::FRAC_PI_4; // 90 deg yaw
+        let target_rot = [0.0, half.sin(), 0.0, half.cos()];
+        assert!(phys.set_body_rotation("player", target_rot));
+
+        let dt = 1.0 / 60.0;
+        phys.move_character("player", [0.05, -0.02, -0.05], dt, 0.35, 45.0)
+            .expect("move_character succeeds");
+        phys.step(dt);
+
+        let pose = phys
+            .read_all_poses()
+            .into_iter()
+            .find(|(id, _)| id == "player")
+            .unwrap()
+            .1;
+        let dot = (pose.rotation[0] * target_rot[0]
+            + pose.rotation[1] * target_rot[1]
+            + pose.rotation[2] * target_rot[2]
+            + pose.rotation[3] * target_rot[3])
+            .abs();
+        assert!(
+            (dot - 1.0).abs() < 1e-4,
+            "expected rotation {:?} preserved, got {:?}",
+            target_rot,
+            pose.rotation
+        );
     }
 }

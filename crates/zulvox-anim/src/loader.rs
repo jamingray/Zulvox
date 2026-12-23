@@ -73,6 +73,56 @@ fn default_emissive_strength() -> f32 {
     1.0
 }
 
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
+/// Embedded RGBA8 image decoded from a skinned glTF/GLB asset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Per-primitive material slice inside a skinned mesh index buffer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinnedSubMesh {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub normal_scale: f32,
+    pub emissive_factor: [f32; 3],
+    #[serde(default = "default_emissive_strength")]
+    pub emissive_strength: f32,
+    #[serde(default)]
+    pub alpha_mode: u8,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub double_sided: bool,
+    #[serde(default)]
+    pub transmission: f32,
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_tex: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_tex: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mr_tex: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_tex: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_tex: Option<usize>,
+}
+
 /// Loaded skinned character mesh, skeleton hierarchy, clips, and primary PBR parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkinnedAsset {
@@ -87,6 +137,10 @@ pub struct SkinnedAsset {
     pub emissive_factor: [f32; 3],
     #[serde(default = "default_emissive_strength")]
     pub emissive_strength: f32,
+    #[serde(default)]
+    pub textures: Vec<EmbeddedTexture>,
+    #[serde(default)]
+    pub submeshes: Vec<SkinnedSubMesh>,
 }
 
 #[derive(Deserialize)]
@@ -141,16 +195,86 @@ pub fn is_skinned_gltf(path: &Path) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+fn convert_gltf_image_to_rgba(img: &gltf::image::Data) -> EmbeddedTexture {
+    let w = img.width;
+    let h = img.height;
+    let px = (w as usize).saturating_mul(h as usize);
+    let mut rgba = Vec::with_capacity(px * 4);
+    match img.format {
+        gltf::image::Format::R8G8B8A8 => {
+            rgba.extend_from_slice(&img.pixels);
+        }
+        gltf::image::Format::R8G8B8 => {
+            for c in img.pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        gltf::image::Format::R8G8 => {
+            for c in img.pixels.chunks_exact(2) {
+                rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+        }
+        gltf::image::Format::R8 => {
+            for &v in &img.pixels {
+                rgba.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        gltf::image::Format::R16G16B16A16 => {
+            for c in img.pixels.chunks_exact(8) {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], c[7]]);
+            }
+        }
+        gltf::image::Format::R16G16B16 => {
+            for c in img.pixels.chunks_exact(6) {
+                rgba.extend_from_slice(&[c[1], c[3], c[5], 255]);
+            }
+        }
+        gltf::image::Format::R16G16 => {
+            for c in img.pixels.chunks_exact(4) {
+                rgba.extend_from_slice(&[c[1], c[1], c[1], c[3]]);
+            }
+        }
+        gltf::image::Format::R16 => {
+            for c in img.pixels.chunks_exact(2) {
+                rgba.extend_from_slice(&[c[1], c[1], c[1], 255]);
+            }
+        }
+        gltf::image::Format::R32G32B32FLOAT => {
+            for c in img.pixels.chunks_exact(12) {
+                let r = (f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(0.0, 1.0) * 255.0) as u8;
+                let g = (f32::from_le_bytes([c[4], c[5], c[6], c[7]]).clamp(0.0, 1.0) * 255.0) as u8;
+                let b = (f32::from_le_bytes([c[8], c[9], c[10], c[11]]).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        gltf::image::Format::R32G32B32A32FLOAT => {
+            for c in img.pixels.chunks_exact(16) {
+                let r = (f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(0.0, 1.0) * 255.0) as u8;
+                let g = (f32::from_le_bytes([c[4], c[5], c[6], c[7]]).clamp(0.0, 1.0) * 255.0) as u8;
+                let b = (f32::from_le_bytes([c[8], c[9], c[10], c[11]]).clamp(0.0, 1.0) * 255.0) as u8;
+                let a = (f32::from_le_bytes([c[12], c[13], c[14], c[15]]).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    rgba.resize(px * 4, 255);
+    EmbeddedTexture {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
 /// Loads a skinned glTF/GLB asset from disk using `gltf::import`.
 pub fn load_skinned_gltf(path: &Path) -> Result<SkinnedAsset, AnimError> {
-    let (doc, buffers, _images) = gltf::import(path)?;
-    parse_document(&doc, &buffers)
+    let (doc, buffers, images) = gltf::import(path)?;
+    parse_document(&doc, &buffers, &images)
 }
 
 /// Loads a skinned GLB asset from in-memory bytes using `gltf::import_slice`.
 pub fn load_skinned_glb_bytes(bytes: &[u8]) -> Result<SkinnedAsset, AnimError> {
-    let (doc, buffers, _images) = gltf::import_slice(bytes)?;
-    parse_document(&doc, &buffers)
+    let (doc, buffers, images) = gltf::import_slice(bytes)?;
+    parse_document(&doc, &buffers, &images)
 }
 
 fn normalize_weights(raw: [f32; 4]) -> [f32; 4] {
@@ -191,6 +315,7 @@ fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]
 fn parse_document(
     doc: &gltf::Document,
     buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
 ) -> Result<SkinnedAsset, AnimError> {
     let skin = doc.skins().next().ok_or(AnimError::NoSkin)?;
 
@@ -249,6 +374,8 @@ fn parse_document(
     let mut emissive_factor = [0.0_f32; 3];
     let mut emissive_strength = 1.0_f32;
     let mut captured_material = false;
+    let textures: Vec<EmbeddedTexture> = images.iter().map(convert_gltf_image_to_rgba).collect();
+    let mut submeshes: Vec<SkinnedSubMesh> = Vec::new();
 
     let skinned_meshes: Vec<gltf::Mesh<'_>> = doc
         .nodes()
@@ -275,17 +402,55 @@ fn parse_document(
                 continue;
             }
 
+            let mat = prim.material();
+            let pbr = mat.pbr_metallic_roughness();
+            let prim_base_color = pbr.base_color_factor();
+            let prim_metallic = pbr.metallic_factor();
+            let prim_roughness = pbr.roughness_factor();
+            let prim_emissive_factor = mat.emissive_factor();
+            let prim_emissive_strength = mat
+                .emissive_strength()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(1.0);
+            let prim_normal_scale = mat.normal_texture().map(|n| n.scale()).unwrap_or(1.0);
+            let prim_alpha_mode = match mat.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 0u8,
+                gltf::material::AlphaMode::Mask => 1u8,
+                gltf::material::AlphaMode::Blend => 2u8,
+            };
+            let prim_alpha_cutoff = mat.alpha_cutoff().unwrap_or(0.5).clamp(0.0, 1.0);
+            let prim_double_sided = mat.double_sided();
+            let prim_transmission = mat
+                .transmission()
+                .map(|t| t.transmission_factor().clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let prim_ior = mat.ior().unwrap_or(1.5).clamp(1.0, 3.0);
+            let albedo_tex = pbr
+                .base_color_texture()
+                .map(|i| i.texture().source().index())
+                .filter(|&idx| idx < textures.len());
+            let normal_tex = mat
+                .normal_texture()
+                .map(|i| i.texture().source().index())
+                .filter(|&idx| idx < textures.len());
+            let mr_tex = pbr
+                .metallic_roughness_texture()
+                .map(|i| i.texture().source().index())
+                .filter(|&idx| idx < textures.len());
+            let emissive_tex = mat
+                .emissive_texture()
+                .map(|i| i.texture().source().index())
+                .filter(|&idx| idx < textures.len());
+            let ao_tex = mat
+                .occlusion_texture()
+                .map(|i| i.texture().source().index())
+                .filter(|&idx| idx < textures.len());
             if !captured_material {
-                let mat = prim.material();
-                let pbr = mat.pbr_metallic_roughness();
-                base_color = pbr.base_color_factor();
-                metallic = pbr.metallic_factor();
-                roughness = pbr.roughness_factor();
-                emissive_factor = mat.emissive_factor();
-                emissive_strength = mat
-                    .emissive_strength()
-                    .filter(|s| s.is_finite() && *s >= 0.0)
-                    .unwrap_or(1.0);
+                base_color = prim_base_color;
+                metallic = prim_metallic;
+                roughness = prim_roughness;
+                emissive_factor = prim_emissive_factor;
+                emissive_strength = prim_emissive_strength;
                 captured_material = true;
             }
 
@@ -349,6 +514,7 @@ fn parse_document(
                 });
             }
 
+            let first_index = indices.len() as u32;
             for idx in prim_indices {
                 if (idx as usize) >= positions.len() {
                     return Err(AnimError::InvalidAsset(format!(
@@ -357,6 +523,29 @@ fn parse_document(
                     )));
                 }
                 indices.push(base_vert + idx);
+            }
+            let index_count = (indices.len() as u32).saturating_sub(first_index);
+            if index_count > 0 {
+                submeshes.push(SkinnedSubMesh {
+                    first_index,
+                    index_count,
+                    base_color: prim_base_color,
+                    metallic: prim_metallic,
+                    roughness: prim_roughness,
+                    normal_scale: prim_normal_scale,
+                    emissive_factor: prim_emissive_factor,
+                    emissive_strength: prim_emissive_strength,
+                    alpha_mode: prim_alpha_mode,
+                    alpha_cutoff: prim_alpha_cutoff,
+                    double_sided: prim_double_sided,
+                    transmission: prim_transmission,
+                    ior: prim_ior,
+                    albedo_tex,
+                    normal_tex,
+                    mr_tex,
+                    emissive_tex,
+                    ao_tex,
+                });
             }
         }
     }
@@ -456,5 +645,7 @@ fn parse_document(
         roughness,
         emissive_factor,
         emissive_strength,
+        textures,
+        submeshes,
     })
 }

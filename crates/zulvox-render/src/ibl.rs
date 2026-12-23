@@ -434,14 +434,15 @@ pub fn eval_procedural_env(
             let sun_disc = smoothstep(0.9960, 0.9990, sun_cos) * 10.0;
             let sun_col = [1.0, 0.93, 0.80];
 
+            let horizon_fade = smoothstep(-0.08, 0.08, d.y);
             if d.y >= 0.0 {
                 let h_mix = (1.0 - d.y).powf(2.6);
                 let base = lerp3(zenith, horizon, h_mix);
                 clamp_hdr_rgb(
                     [
-                        base[0] + sun_col[0] * (mie_glow + sun_disc),
-                        base[1] + sun_col[1] * (mie_glow + sun_disc),
-                        base[2] + sun_col[2] * (mie_glow + sun_disc),
+                        base[0] + sun_col[0] * (mie_glow + sun_disc) * horizon_fade,
+                        base[1] + sun_col[1] * (mie_glow + sun_disc) * horizon_fade,
+                        base[2] + sun_col[2] * (mie_glow + sun_disc) * horizon_fade,
                     ],
                     IBL_MAX_HDR_VAL,
                 )
@@ -451,9 +452,16 @@ pub fn eval_procedural_env(
                     0.12 + sky_color[1] * 0.10,
                     0.10 + sky_color[2] * 0.09,
                 ];
-                let horizon_g = [horizon[0] * 0.62, horizon[1] * 0.60, horizon[2] * 0.58];
                 let g_mix = (-d.y).powf(0.55);
-                clamp_hdr_rgb(lerp3(horizon_g, nadir, g_mix), IBL_MAX_HDR_VAL)
+                let base = lerp3(horizon, nadir, g_mix);
+                clamp_hdr_rgb(
+                    [
+                        base[0] + sun_col[0] * mie_glow * horizon_fade,
+                        base[1] + sun_col[1] * mie_glow * horizon_fade,
+                        base[2] + sun_col[2] * mie_glow * horizon_fade,
+                    ],
+                    IBL_MAX_HDR_VAL,
+                )
             }
         }
         IblPreset::Studio => {
@@ -508,27 +516,35 @@ pub fn eval_procedural_env(
             };
             let zenith = [0.025, 0.030, 0.135];
             let mid_sky = [0.34, 0.115, 0.205];
-            let horizon = [1.25, 0.38, 0.08];
+            let horizon = [0.92, 0.42, 0.18];
             let nadir = [0.10, 0.045, 0.035];
+            let sc = d.dot(sunset_sun).max(0.0);
+            let glow = sc.powf(14.0) * 0.55 + sc.powf(64.0) * 1.4;
+            let disc = smoothstep(0.9950, 0.9988, sc) * 9.0;
+            let sun_fade = smoothstep(-0.08, 0.08, d.y);
 
             if d.y >= 0.0 {
                 let low = lerp3(horizon, mid_sky, smoothstep(0.0, 0.28, d.y));
                 let base = lerp3(low, zenith, smoothstep(0.22, 0.78, d.y));
-                let sc = d.dot(sunset_sun).max(0.0);
-                let glow = sc.powf(14.0) * 0.65 + sc.powf(64.0) * 1.8;
-                let disc = smoothstep(0.9950, 0.9988, sc) * 10.0;
                 clamp_hdr_rgb(
                     [
-                        base[0] + 1.0 * (glow + disc),
-                        base[1] + 0.50 * (glow + disc),
-                        base[2] + 0.14 * (glow + disc),
+                        base[0] + 1.0 * (glow + disc) * sun_fade,
+                        base[1] + 0.50 * (glow + disc) * sun_fade,
+                        base[2] + 0.18 * (glow + disc) * sun_fade,
                     ],
                     IBL_MAX_HDR_VAL,
                 )
             } else {
-                let g_mix = (-d.y).powf(0.55);
-                let h_ground = [horizon[0] * 0.32, horizon[1] * 0.28, horizon[2] * 0.24];
-                clamp_hdr_rgb(lerp3(h_ground, nadir, g_mix), IBL_MAX_HDR_VAL)
+                let g_mix = (-d.y).powf(0.45);
+                let base = lerp3(horizon, nadir, g_mix);
+                clamp_hdr_rgb(
+                    [
+                        base[0] + 1.0 * glow * sun_fade,
+                        base[1] + 0.50 * glow * sun_fade,
+                        base[2] + 0.18 * glow * sun_fade,
+                    ],
+                    IBL_MAX_HDR_VAL,
+                )
             }
         }
         IblPreset::Night => {
@@ -537,16 +553,17 @@ pub fn eval_procedural_env(
             let nadir = [0.015, 0.019, 0.030];
             let moon_dir = Vec3::new(-0.42, 0.58, -0.70).normalize();
 
+            let mc = d.dot(moon_dir).max(0.0);
+            let halo = mc.powf(18.0) * 0.28;
+            let moon_fade = smoothstep(-0.08, 0.08, d.y);
             if d.y >= 0.0 {
                 let h_mix = (1.0 - d.y).powf(2.4);
                 let mut col = lerp3(zenith, horizon, h_mix);
 
-                let mc = d.dot(moon_dir).max(0.0);
-                let halo = mc.powf(18.0) * 0.28;
                 let moon_disc = smoothstep(0.9970, 0.9990, mc) * 4.2;
-                col[0] += (halo + moon_disc) * 0.78;
-                col[1] += (halo + moon_disc) * 0.86;
-                col[2] += (halo + moon_disc) * 1.00;
+                col[0] += (halo + moon_disc) * 0.78 * moon_fade;
+                col[1] += (halo + moon_disc) * 0.86 * moon_fade;
+                col[2] += (halo + moon_disc) * 1.00 * moon_fade;
 
                 // Deterministic seam-free 3D grid stars projected on the unit sphere.
                 if d.y > 0.08 {
@@ -573,22 +590,13 @@ pub fn eval_procedural_env(
                 }
                 clamp_hdr_rgb(col, IBL_MAX_HDR_VAL)
             } else {
-                clamp_hdr_rgb(
-                    lerp3(horizon.mul_scalar(0.35), nadir, (-d.y).powf(0.6)),
-                    IBL_MAX_HDR_VAL,
-                )
+                let mut col = lerp3(horizon, nadir, (-d.y).powf(0.55));
+                col[0] += halo * 0.78 * moon_fade;
+                col[1] += halo * 0.86 * moon_fade;
+                col[2] += halo * 1.00 * moon_fade;
+                clamp_hdr_rgb(col, IBL_MAX_HDR_VAL)
             }
         }
-    }
-}
-
-trait Vec3Scale {
-    fn mul_scalar(self, s: f32) -> [f32; 3];
-}
-
-impl Vec3Scale for [f32; 3] {
-    fn mul_scalar(self, s: f32) -> [f32; 3] {
-        [self[0] * s, self[1] * s, self[2] * s]
     }
 }
 
@@ -638,7 +646,7 @@ impl CpuCubemap {
         lerp3(lerp3(c00, c10, tx), lerp3(c01, c11, tx), ty)
     }
 
-    fn to_rgba16f_face_bytes(&self, face: usize) -> Vec<u8> {
+    pub(crate) fn to_rgba16f_face_bytes(&self, face: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.faces[face].len() * 8);
         for &rgb in &self.faces[face] {
             out.extend_from_slice(&pack_rgba16f(rgb, 1.0));
@@ -727,7 +735,7 @@ fn compute_brdf_lut_bytes() -> Vec<u8> {
     out
 }
 
-fn convolve_irradiance(src: &CpuCubemap) -> CpuCubemap {
+pub(crate) fn convolve_irradiance(src: &CpuCubemap) -> CpuCubemap {
     const SAMPLES: u32 = 96;
     CpuCubemap::from_fn(IBL_IRRADIANCE_RES, |n| {
         let (tangent, bitangent) = orthonormal_basis(n);
@@ -751,7 +759,7 @@ fn convolve_irradiance(src: &CpuCubemap) -> CpuCubemap {
     })
 }
 
-fn prefilter_mip(src: &CpuCubemap, mip_size: u32, roughness: f32) -> CpuCubemap {
+pub(crate) fn prefilter_mip(src: &CpuCubemap, mip_size: u32, roughness: f32) -> CpuCubemap {
     let samples: u32 = if mip_size <= 64 { 64 } else { 32 };
     CpuCubemap::from_fn(mip_size, |r| {
         let n = r;
@@ -979,6 +987,10 @@ impl IblResources {
             generation: 1,
             cached_key: None,
         }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached_key = None;
     }
 
     #[allow(clippy::too_many_arguments)]

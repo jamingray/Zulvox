@@ -3,18 +3,25 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
+use zulvox_contract::AudioBus;
+
 use crate::AudioError;
-use crate::mixer::{AudioEngine, AudioStatus, Listener, PlayRequest, SAMPLE_RATE};
+use crate::mixer::{
+    AudioEngine, AudioPlayOptions, AudioStatus, Listener, PlayRequest, SAMPLE_RATE,
+};
 
 const CALLBACK_CHUNK_FRAMES: usize = 256;
 
 /// Thread-safe audio playback backend abstraction.
 pub trait AudioBackend: Send + Sync {
     fn play(&self, req: PlayRequest) -> u64;
+    fn play_with_options(&self, req: PlayRequest, opts: AudioPlayOptions) -> u64;
     fn stop(&self, id: u64) -> bool;
     fn set_listener(&self, listener: Listener);
     fn set_master_volume(&self, volume: f32);
     fn set_muted(&self, muted: bool);
+    fn set_bus_volume(&self, bus: AudioBus, volume: f32);
+    fn set_bus_muted(&self, bus: AudioBus, muted: bool);
     fn status(&self) -> AudioStatus;
 }
 
@@ -48,6 +55,10 @@ impl AudioBackend for NullAudioBackend {
         lock_unpoisoned(&self.engine).play(req)
     }
 
+    fn play_with_options(&self, req: PlayRequest, opts: AudioPlayOptions) -> u64 {
+        lock_unpoisoned(&self.engine).play_with_options(req, opts)
+    }
+
     fn stop(&self, id: u64) -> bool {
         lock_unpoisoned(&self.engine).stop(id)
     }
@@ -62,6 +73,14 @@ impl AudioBackend for NullAudioBackend {
 
     fn set_muted(&self, muted: bool) {
         lock_unpoisoned(&self.engine).set_muted(muted);
+    }
+
+    fn set_bus_volume(&self, bus: AudioBus, volume: f32) {
+        lock_unpoisoned(&self.engine).set_bus_volume(bus, volume);
+    }
+
+    fn set_bus_muted(&self, bus: AudioBus, muted: bool) {
+        lock_unpoisoned(&self.engine).set_bus_muted(bus, muted);
     }
 
     fn status(&self) -> AudioStatus {
@@ -140,6 +159,10 @@ impl AudioBackend for CpalAudioBackend {
         lock_unpoisoned(&self.engine).play(req)
     }
 
+    fn play_with_options(&self, req: PlayRequest, opts: AudioPlayOptions) -> u64 {
+        lock_unpoisoned(&self.engine).play_with_options(req, opts)
+    }
+
     fn stop(&self, id: u64) -> bool {
         lock_unpoisoned(&self.engine).stop(id)
     }
@@ -154,6 +177,14 @@ impl AudioBackend for CpalAudioBackend {
 
     fn set_muted(&self, muted: bool) {
         lock_unpoisoned(&self.engine).set_muted(muted);
+    }
+
+    fn set_bus_volume(&self, bus: AudioBus, volume: f32) {
+        lock_unpoisoned(&self.engine).set_bus_volume(bus, volume);
+    }
+
+    fn set_bus_muted(&self, bus: AudioBus, muted: bool) {
+        lock_unpoisoned(&self.engine).set_bus_muted(bus, muted);
     }
 
     fn status(&self) -> AudioStatus {

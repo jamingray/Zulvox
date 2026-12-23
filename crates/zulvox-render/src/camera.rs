@@ -76,6 +76,12 @@ pub fn resolve_camera_for_player(
     build_resolved_camera(basis, width, height)
 }
 
+/// Converts a resolved [`CameraBasisInfo`] (shared across runtime window, offscreen, and editor)
+/// into full WebGPU `[0, 1]` view/projection matrices.
+pub fn camera_from_basis(basis: CameraBasisInfo, width: u32, height: u32) -> ResolvedCamera {
+    build_resolved_camera(basis, width, height)
+}
+
 fn build_resolved_camera(mut basis: CameraBasisInfo, width: u32, height: u32) -> ResolvedCamera {
     let snap_step = if basis.projection == "orthographic" && basis.pixel_snap {
         let step = (basis.ortho_size / (height.max(1) as f32)).max(1e-6);
@@ -134,4 +140,96 @@ pub fn pixel_ray(
     height: u32,
 ) -> ([f32; 3], [f32; 3]) {
     world_ray_from_pixel(&cam.basis, px, py, width, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulvox_contract::parse_scene_json;
+
+    #[test]
+    fn resolve_camera_respects_orbit_angles_and_first_person_target_offset() {
+        let tp_json = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "CamOrbitTest", "space": "3d" },
+            "entities": [
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "transform": { "position": [0.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "transform": { "position": [0.0, 3.0, 8.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "camera": {
+                            "kind": "third-person",
+                            "primary": true,
+                            "target": "player",
+                            "targetOffset": [0.0, 1.2, 0.0],
+                            "distance": 6.0,
+                            "collisionPullback": false
+                        }
+                    }
+                }
+            ]
+        });
+        let mut world = World::from_scene(
+            parse_scene_json(&tp_json.to_string()).expect("parse tp scene"),
+            None,
+            1,
+        );
+        world.set_camera_orbit_angles("cam", std::f32::consts::FRAC_PI_2, 0.0);
+        let cam = resolve_camera(&world, 1280, 720, 1.0, None);
+        let basis = resolve_camera_basis(&world, 1.0, None);
+        let from_basis = camera_from_basis(basis.clone(), 1280, 720);
+        assert_eq!(cam.basis.eye, basis.eye);
+        assert_eq!(cam.view_proj, from_basis.view_proj);
+        assert!(
+            cam.basis.eye[0] > 4.0 && cam.basis.eye[2].abs() < 0.5,
+            "90deg yaw orbit should place camera on +X axis looking at player: {:?}",
+            cam.basis.eye
+        );
+
+        let fp_json = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "CamFpTest", "space": "3d" },
+            "entities": [
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "transform": { "position": [3.0, 1.0, -2.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "camera": {
+                            "kind": "first-person",
+                            "primary": true,
+                            "target": "player",
+                            "targetOffset": [0.0, 1.6, 0.0]
+                        }
+                    }
+                }
+            ]
+        });
+        let fp_world = World::from_scene(
+            parse_scene_json(&fp_json.to_string()).expect("parse fp scene"),
+            None,
+            1,
+        );
+        let fp_cam = resolve_camera(&fp_world, 1280, 720, 1.0, None);
+        assert!(
+            (fp_cam.basis.eye[0] - 3.0).abs() < 1e-4
+                && (fp_cam.basis.eye[1] - 2.6).abs() < 1e-4
+                && (fp_cam.basis.eye[2] + 2.0).abs() < 1e-4,
+            "first-person eye should track player + targetOffset: {:?}",
+            fp_cam.basis.eye
+        );
+    }
 }

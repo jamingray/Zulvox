@@ -11,10 +11,41 @@ use zulvox_contract::{UiDocument, UiNode, UiNodeKind, UiStyle};
 
 /// Default logical font size when `UiStyle.font_size` is omitted.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
-/// Deterministic monospace-equivalent glyph advance width ratio (`font_size * 0.6`).
+/// Fallback monospace-equivalent glyph advance width ratio (`font_size * 0.6`).
 pub const CHAR_WIDTH_FACTOR: f32 = 0.6;
 /// Deterministic line height ratio (`font_size * 1.25`).
 pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
+
+/// Proportional `h_advance / units_per_em` metrics for `UBUNTU_LIGHT` across ASCII `0x20..=0x7E`,
+/// synchronized 1:1 with `zulvox_render::ui_pass`.
+const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
+    0.203390, 0.244425, 0.349688, 0.582516, 0.503122, 0.741302, 0.578055, 0.214095,
+    0.276539, 0.276539, 0.421053, 0.503122, 0.219447, 0.251561, 0.219447, 0.320250,
+    0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122,
+    0.503122, 0.503122, 0.219447, 0.219447, 0.503122, 0.503122, 0.503122, 0.338983,
+    0.838537, 0.571811, 0.561998, 0.543265, 0.626227, 0.495094, 0.463872, 0.586976,
+    0.617306, 0.221231, 0.434434, 0.534344, 0.447814, 0.771632, 0.632471, 0.690455,
+    0.528100, 0.690455, 0.551294, 0.461195, 0.488849, 0.606601, 0.556646, 0.821588,
+    0.542373, 0.507583, 0.499554, 0.276539, 0.320250, 0.276539, 0.503122, 0.437110,
+    0.335415, 0.454059, 0.520071, 0.410348, 0.520071, 0.488849, 0.335415, 0.511151,
+    0.507583, 0.211418, 0.211418, 0.441570, 0.227475, 0.769848, 0.507583, 0.519179,
+    0.520071, 0.520071, 0.333631, 0.381802, 0.345227, 0.507583, 0.428189, 0.691347,
+    0.445138, 0.422837, 0.405888, 0.284567, 0.233720, 0.284567, 0.503122,
+];
+
+/// Returns the proportional advance width (in `em` units, multiply by `font_size`) for `ch`
+/// in the embedded `UBUNTU_LIGHT` UI font.
+pub fn glyph_advance_em(ch: char) -> f32 {
+    let code = ch as u32;
+    if code < 0x20 {
+        return 0.0;
+    }
+    if (0x20..=0x7E).contains(&code) {
+        UBUNTU_LIGHT_ADVANCE_EM[(code - 0x20) as usize]
+    } else {
+        UBUNTU_LIGHT_ADVANCE_EM[(b'?' - 0x20) as usize]
+    }
+}
 
 /// Errors returned by [`layout_ui`].
 #[derive(Debug, Error)]
@@ -94,8 +125,9 @@ pub(crate) fn effective_font_size(style: &UiStyle) -> f32 {
         .unwrap_or(DEFAULT_FONT_SIZE)
 }
 
-/// Computes the deterministic bounding size `(width, height)` for unwrapped text lines.
-pub(crate) fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
+/// Computes the deterministic bounding size `(width, height)` for unwrapped text lines
+/// using the proportional `UBUNTU_LIGHT` glyph advance table.
+pub fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
     if text.is_empty() {
         return (0.0, 0.0);
     }
@@ -104,18 +136,17 @@ pub(crate) fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
     } else {
         DEFAULT_FONT_SIZE
     };
-    let char_w = fs * CHAR_WIDTH_FACTOR;
     let line_h = fs * LINE_HEIGHT_FACTOR;
     let mut line_count = 0usize;
-    let mut max_chars = 0usize;
+    let mut max_w = 0.0f32;
     for line in text.split('\n') {
         line_count += 1;
-        let chars = line.chars().count();
-        if chars > max_chars {
-            max_chars = chars;
+        let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
+        if line_w > max_w {
+            max_w = line_w;
         }
     }
-    (max_chars as f32 * char_w, line_count as f32 * line_h)
+    (max_w, line_count as f32 * line_h)
 }
 
 /// Resolves `text_key` via `strings` (falling back to literal `text`), then substitutes `{key}` placeholders from `bindings`.
@@ -620,4 +651,24 @@ pub fn contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
     let l2 = relative_luminance(eff_bg);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proportional_glyph_metrics_distinguish_narrow_and_wide_text() {
+        let (w_narrow, h_narrow) = measure_text_lines("iiii", 20.0);
+        let (w_wide, h_wide) = measure_text_lines("WWWW", 20.0);
+        assert!(
+            w_narrow < w_wide,
+            "expected 'iiii' ({w_narrow}) narrower than 'WWWW' ({w_wide})"
+        );
+        assert!((h_narrow - h_wide).abs() < 1e-4);
+        assert!(w_narrow < 25.0);
+        assert!(w_wide > 60.0);
+        assert_eq!(glyph_advance_em('\t'), 0.0);
+        assert!((glyph_advance_em(' ') - 0.203390).abs() < 1e-5);
+    }
 }

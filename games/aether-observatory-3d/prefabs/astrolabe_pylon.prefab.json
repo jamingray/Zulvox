@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "id": "astrolabe_pylon",
+  "name": "Astrolabe Pylon",
+  "description": "Reusable observatory limestone obelisk topped with a brass collar, luminous crystal orb, warm point light, and subtle spark emitter.",
+  "assets": {},
+  "entities": [
+    {
+      "id": "column",
+      "name": "Obelisk Column",
+      "tags": ["pillar", "prop"],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "mesh": {
+          "asset": "obelisk_mesh",
+          "castShadow": true,
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "kind": "static",
+          "friction": 0.8,
+          "restitution": 0.0
+        },
+        "collider": {
+          "shape": "cylinder",
+          "radius": 0.45,
+          "height": 2.9,
+          "center": [0.0, 1.45, 0.0],
+          "isTrigger": false
+        }
+      }
+    },
+    {
+      "id": "collar",
+      "name": "Brass Astrolabe Collar",
+      "parent": "column",
+      "tags": ["decor"],
+      "transform": {
+        "position": [0.0, 2.96, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.05, 0.16, 1.05]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#d49b3b",
+          "metallic": 0.85,
+          "roughness": 0.25,
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    {
+      "id": "orb",
+      "name": "Celestial Lamp Orb",
+      "parent": "column",
+      "tags": ["decor"],
+      "transform": {
+        "position": [0.0, 3.30, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [0.46, 0.46, 0.46]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "color": "#fde047",
+          "emissive": "#fbbf24",
+          "emissiveStrength": 2.2,
+          "castShadow": false,
+          "receiveShadow": false
+        }
+      }
+    },
+    {
+      "id": "sparks",
+      "name": "Aether Motes VFX",
+      "parent": "column",
+      "tags": ["vfx"],
+      "transform": {
+        "position": [0.0, 3.55, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "vfx": {
+          "preset": "sparks",
+          "rate": 6.0,
+          "burst": 4,
+          "lifetimeS": [0.5, 1.2],
+          "speed": [0.4, 1.2],
+          "size": [0.12, 0.03],
+          "gravity": 0.4,
+          "spreadDeg": 30.0,
+          "colorStart": "#fde047",
+          "colorEnd": "#38bdf800",
+          "maxParticles": 32,
+          "loop": true,
+          "playing": true,
+          "seed": 71
+        }
+      }
+    },
+    {
+      "id": "lamp",
+      "name": "Pylon Lamp Light",
+      "parent": "column",
+      "tags": ["light"],
+      "transform": {
+        "position": [0.0, 3.70, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "light": {
+          "kind": "point",
+          "color": "#fde68a",
+          "intensity": 3.4,
+          "range": 10.0
+        }
+      }
+    }
+  ]
+}

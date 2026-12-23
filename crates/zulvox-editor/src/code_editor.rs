@@ -10,8 +10,8 @@ use zulvox_script::{transpile_ts, typecheck_project};
 
 use crate::app::{EditorApp, SupervisorTab};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, GREEN, GREEN_BG, RED, RED_BG,
-    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill,
+    ACCENT, ACCENT_DIM, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS,
+    GREEN, GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,10 +351,10 @@ impl EditorApp {
                             RichText::new("SHADERS")
                                 .color(ACCENT)
                                 .strong()
-                                .size(9.5),
+                                .size(FONT_XS),
                         );
                         if shaders.is_empty() {
-                            ui.label(RichText::new("(none)").color(TEXT_DIM).size(9.5));
+                            ui.label(RichText::new("(none)").color(TEXT_DIM).size(FONT_XS));
                         }
                         for path in &shaders {
                             let active = self.code_editor.open_path.as_deref() == Some(path.as_str());
@@ -369,7 +369,7 @@ impl EditorApp {
                                         RichText::new(short_path(path))
                                             .monospace()
                                             .color(if active { Color32::WHITE } else { TEXT_PRIMARY })
-                                            .size(9.5),
+                                            .size(FONT_XS),
                                     );
                                 })
                                 .response
@@ -385,10 +385,10 @@ impl EditorApp {
                             RichText::new("SCRIPTS")
                                 .color(Color32::from_rgb(0xf4, 0x72, 0xb6))
                                 .strong()
-                                .size(9.5),
+                                .size(FONT_XS),
                         );
                         if scripts.is_empty() {
-                            ui.label(RichText::new("(none)").color(TEXT_DIM).size(9.5));
+                            ui.label(RichText::new("(none)").color(TEXT_DIM).size(FONT_XS));
                         }
                         for path in &scripts {
                             let active = self.code_editor.open_path.as_deref() == Some(path.as_str());
@@ -403,7 +403,7 @@ impl EditorApp {
                                         RichText::new(short_path(path))
                                             .monospace()
                                             .color(if active { Color32::WHITE } else { TEXT_PRIMARY })
-                                            .size(9.5),
+                                            .size(FONT_XS),
                                     );
                                 })
                                 .response
@@ -424,7 +424,7 @@ impl EditorApp {
                 ui.horizontal(|ui| {
                     let templates = list_shader_templates();
                     egui::ComboBox::from_id_salt("code_shader_template")
-                        .selected_text(RichText::new(&self.code_editor.selected_template).size(9.0))
+                        .selected_text(RichText::new(&self.code_editor.selected_template).size(FONT_XS))
                         .width(86.0)
                         .show_ui(ui, |ui| {
                             for tmpl in &templates {
@@ -436,7 +436,7 @@ impl EditorApp {
                             }
                         });
                     if ui
-                        .small_button(RichText::new("+WGSL").color(ACCENT).size(9.0))
+                        .small_button(RichText::new("+WGSL").color(ACCENT).size(FONT_XS))
                         .clicked()
                     {
                         new_shader_req = Some((
@@ -448,7 +448,7 @@ impl EditorApp {
                         .small_button(
                             RichText::new("+TS")
                                 .color(Color32::from_rgb(0xf4, 0x72, 0xb6))
-                                .size(9.0),
+                                .size(FONT_XS),
                         )
                         .clicked()
                     {
@@ -465,7 +465,7 @@ impl EditorApp {
                     ui.label(
                         RichText::new("Select a shader (*.shader.wgsl) or script (*.ts) on the left, or create a new one from a built-in template.")
                             .color(TEXT_MUTED)
-                            .size(10.5),
+                            .size(FONT_SM),
                     );
                     return;
                 }
@@ -479,7 +479,7 @@ impl EditorApp {
                             .monospace()
                             .color(TEXT_PRIMARY)
                             .strong()
-                            .size(10.5),
+                            .size(FONT_SECTION),
                     );
                     if let Some(ok) = self.code_editor.last_check_ok {
                         let (bg, fg) = if ok {
@@ -491,7 +491,7 @@ impl EditorApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button(RichText::new("Revert").color(TEXT_MUTED).size(10.0))
+                            .small_button(RichText::new("Revert").color(TEXT_MUTED).size(FONT_XS))
                             .clicked()
                         {
                             revert_req = true;
@@ -500,14 +500,14 @@ impl EditorApp {
                             .small_button(
                                 RichText::new("Save & Reload")
                                     .color(Color32::WHITE)
-                                    .size(10.0),
+                                    .size(FONT_XS),
                             )
                             .clicked()
                         {
                             save_req = true;
                         }
                         if ui
-                            .small_button(RichText::new("Check").color(ACCENT).size(10.0))
+                            .small_button(RichText::new("Check").color(ACCENT).size(FONT_XS))
                             .clicked()
                         {
                             check_req = true;
@@ -518,9 +518,9 @@ impl EditorApp {
                 let diag_h = if self.code_editor.diagnostics.is_empty() {
                     0.0
                 } else {
-                    54.0
+                    58.0
                 };
-                let ed_h = (total_h - 36.0 - diag_h).max(52.0);
+                let ed_h = (total_h - 38.0 - diag_h).max(52.0);
                 ScrollArea::vertical()
                     .id_salt("code_buffer_scroll")
                     .max_height(ed_h)
@@ -531,7 +531,7 @@ impl EditorApp {
                             TextEdit::multiline(&mut self.code_editor.buffer)
                                 .code_editor()
                                 .desired_width(f32::INFINITY)
-                                .font(egui::FontId::monospace(11.0)),
+                                .font(egui::FontId::monospace(13.0)),
                         );
                     });
 
@@ -557,7 +557,7 @@ impl EditorApp {
                                         RichText::new(format!("{loc}[{}] {}", d.code, d.message))
                                             .monospace()
                                             .color(TEXT_PRIMARY)
-                                            .size(9.5),
+                                            .size(FONT_XS),
                                     );
                                 });
                             }

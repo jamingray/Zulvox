@@ -60,5 +60,9 @@ pub trait ScriptEngine: Send {
         new_source: Option<&str>,
     ) -> ScriptReloadResult;
     fn on_world_restored(&mut self, world: &mut World) -> Result<(), String>;
+    /// Invoked after an explicit gameplay reset (`ui-reset` or `POST /reset`), distinct from raw snapshot `restore`.
+    fn on_world_reset(&mut self, _world: &mut World) -> Result<(), String> {
+        Ok(())
+    }
     fn stats(&self) -> ScriptStats;
 }

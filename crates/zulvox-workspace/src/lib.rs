@@ -22,10 +22,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zulvox_contract::{
-    Component, EntityDoc, ProjectManifest, ProjectTemplate, SceneDocument, TransformDoc,
-    UiDocument, apply_scene_patch, generate_template, parse_manifest_json, parse_scene_json,
+    Component, EntityDoc, MAX_TICK_RATE, MIN_TICK_RATE, ProjectManifest, ProjectTemplate,
+    SceneDocument, TransformDoc, UiDocument, apply_scene_patch, generate_template,
+    parse_manifest_json, parse_scene_json,
 };
-use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
+use zulvox_critic::{
+    ValidationReport, validate_scene, validate_scene_ui_with_project,
+};
 
 pub use client::{
     ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
@@ -328,6 +331,80 @@ impl Workspace {
         Ok(ws)
     }
 
+    /// Validates manifest invariants (`tick_rate` clamped `[1, 240]`, non-empty `startup_scene`,
+    /// non-empty `name`, finite `physics.gravity`, non-zero window dimensions, non-empty
+    /// `render.profile`), writes `zulvox.project.json` atomically, records a revertible
+    /// `"manifest.write"` revision with the previous file snapshot, and updates `self.manifest`.
+    pub fn update_manifest(
+        &mut self,
+        actor: &str,
+        mut manifest: ProjectManifest,
+        summary: Option<&str>,
+    ) -> Result<String, WorkspaceError> {
+        if manifest.name.trim().is_empty() {
+            return Err(WorkspaceError::InvalidPath(
+                "manifest name must not be empty".to_string(),
+            ));
+        }
+        if manifest.startup_scene.trim().is_empty() {
+            return Err(WorkspaceError::InvalidPath(
+                "manifest startupScene must not be empty".to_string(),
+            ));
+        }
+        let clean_startup = normalize_rel_path(manifest.startup_scene.trim())?;
+        if clean_startup == META_DIR || clean_startup.starts_with(&format!("{META_DIR}/")) {
+            return Err(WorkspaceError::InvalidPath(manifest.startup_scene));
+        }
+        manifest.startup_scene = clean_startup;
+
+        if !manifest.physics.gravity.iter().all(|v| v.is_finite()) {
+            return Err(WorkspaceError::InvalidPath(
+                "manifest physics.gravity must contain finite values".to_string(),
+            ));
+        }
+        manifest.physics.tick_rate = manifest
+            .physics
+            .tick_rate
+            .clamp(MIN_TICK_RATE, MAX_TICK_RATE);
+
+        if manifest.window.width == 0 || manifest.window.height == 0 {
+            return Err(WorkspaceError::InvalidPath(
+                "manifest window width and height must be greater than zero".to_string(),
+            ));
+        }
+        if manifest.render.profile.trim().is_empty() {
+            return Err(WorkspaceError::InvalidPath(
+                "manifest render.profile must not be empty".to_string(),
+            ));
+        }
+
+        let manifest_path = self.root.join("zulvox.project.json");
+        let prev = if manifest_path.is_file() {
+            Some(fs::read_to_string(&manifest_path)?)
+        } else {
+            None
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)?;
+        write_atomic(&manifest_path, format!("{manifest_json}\n").as_bytes())?;
+
+        let mut prev_files = BTreeMap::new();
+        prev_files.insert("zulvox.project.json".to_string(), prev);
+        let msg = summary
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Updated project manifest".to_string());
+        let revision_id = self.commit_revision(
+            actor,
+            "manifest.write",
+            msg,
+            vec!["zulvox.project.json".to_string()],
+            BTreeMap::new(),
+            prev_files,
+            None,
+        )?;
+        self.manifest = manifest;
+        Ok(revision_id)
+    }
+
     fn ensure_meta_dirs(&self) -> Result<(), WorkspaceError> {
         fs::create_dir_all(self.meta_dir().join(REVISIONS_DIR))?;
         Ok(())
@@ -556,7 +633,13 @@ impl Workspace {
         ]);
         let outcome = apply_scene_patch(&original, &ops)?;
         let scene_report = validate_scene(&outcome.scene, Some(&self.root), Some(&self.manifest));
-        let ui_report = validate_scene_ui(&outcome.scene, &BTreeMap::new(), None);
+        let ui_report = validate_scene_ui_with_project(
+            &outcome.scene,
+            Some(&self.manifest),
+            Some(&self.root),
+            &BTreeMap::new(),
+            None,
+        );
         let mut findings = scene_report.findings;
         findings.extend(ui_report.findings);
         let report = ValidationReport::from_findings(findings);
@@ -986,6 +1069,14 @@ impl Workspace {
             changed.push(rel.clone());
         }
 
+        if changed.iter().any(|p| p == "zulvox.project.json") {
+            let manifest_path = self.root.join("zulvox.project.json");
+            if manifest_path.is_file() {
+                let raw = fs::read_to_string(&manifest_path)?;
+                self.manifest = parse_manifest_json(&raw)?;
+            }
+        }
+
         self.commit_revision(
             actor,
             "revert",
@@ -1121,5 +1212,143 @@ impl Workspace {
             notes = notes.split_off(notes.len() - limit);
         }
         Ok(notes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "zulvox_ws_m1_test_{tag}_{}",
+                uuid::Uuid::new_v4().simple()
+            )))
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn update_manifest_writes_atomically_commits_revision_and_reverts() {
+        let guard = TempDirGuard::new("update_manifest");
+        let mut ws = Workspace::create(&guard.0, "3d-starter", Some("ManifestTest")).unwrap();
+        let original = ws.manifest().clone();
+
+        let mut updated = original.clone();
+        updated.name = "Renamed Project".to_string();
+        updated.render.profile = "hd".to_string();
+        updated.physics.tick_rate = 500; // clamped to 240
+        updated.startup_scene = "scenes\\level_01.scene.json".to_string();
+
+        let rev_id = ws
+            .update_manifest("editor", updated, Some("Enable HD and 240 Hz"))
+            .expect("update_manifest succeeds");
+
+        assert_eq!(ws.head_revision(), Some(rev_id.as_str()));
+        assert_eq!(ws.manifest().name, "Renamed Project");
+        assert_eq!(ws.manifest().render.profile, "hd");
+        assert_eq!(ws.manifest().physics.tick_rate, 240);
+        assert_eq!(ws.manifest().startup_scene, "scenes/level_01.scene.json");
+
+        // Verify disk copy matches and re-opens identically.
+        let reopened = Workspace::open(&guard.0).expect("reopen workspace");
+        assert_eq!(reopened.manifest(), ws.manifest());
+
+        // Verify revision record and journal entry.
+        let rec = ws.read_revision(&rev_id).expect("read revision");
+        assert_eq!(rec.actor, "editor");
+        assert_eq!(rec.action, "manifest.write");
+        assert_eq!(rec.summary, "Enable HD and 240 Hz");
+        assert_eq!(rec.changed_files, vec!["zulvox.project.json".to_string()]);
+        assert!(rec.previous_text_files.contains_key("zulvox.project.json"));
+
+        // Lower tick_rate clamp to 1.
+        let mut low_tick = ws.manifest().clone();
+        low_tick.physics.tick_rate = 0;
+        let rev_low = ws.update_manifest("editor", low_tick, None).unwrap();
+        assert_eq!(ws.manifest().physics.tick_rate, 1);
+
+        // Revert restores previous manifest on disk and in memory.
+        ws.revert("editor", &rev_low).unwrap();
+        assert_eq!(ws.manifest().physics.tick_rate, 240);
+        ws.revert("editor", &rev_id).unwrap();
+        assert_eq!(ws.manifest(), &original);
+    }
+
+    #[test]
+    fn update_manifest_rejects_invalid_invariants_without_mutating_disk() {
+        let guard = TempDirGuard::new("update_manifest_invalid");
+        let mut ws = Workspace::create(&guard.0, "3d-starter", Some("InvalidTest")).unwrap();
+        let before_disk = fs::read_to_string(guard.0.join("zulvox.project.json")).unwrap();
+        let before_rev = ws.head_revision().map(ToOwned::to_owned);
+
+        // Empty startup_scene
+        let mut bad_scene = ws.manifest().clone();
+        bad_scene.startup_scene = "   ".to_string();
+        assert!(matches!(
+            ws.update_manifest("editor", bad_scene, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Path traversal in startup_scene
+        let mut traversal = ws.manifest().clone();
+        traversal.startup_scene = "../outside.scene.json".to_string();
+        assert!(matches!(
+            ws.update_manifest("editor", traversal, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // .zulvox/ internal path in startup_scene
+        let mut meta_scene = ws.manifest().clone();
+        meta_scene.startup_scene = ".zulvox/secret.scene.json".to_string();
+        assert!(matches!(
+            ws.update_manifest("editor", meta_scene, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Empty project name
+        let mut bad_name = ws.manifest().clone();
+        bad_name.name = "  ".to_string();
+        assert!(matches!(
+            ws.update_manifest("editor", bad_name, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Zero window dimension
+        let mut bad_win = ws.manifest().clone();
+        bad_win.window.width = 0;
+        assert!(matches!(
+            ws.update_manifest("editor", bad_win, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Non-finite gravity
+        let mut bad_grav = ws.manifest().clone();
+        bad_grav.physics.gravity[1] = f32::NAN;
+        assert!(matches!(
+            ws.update_manifest("editor", bad_grav, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Empty render profile
+        let mut bad_prof = ws.manifest().clone();
+        bad_prof.render.profile = "".to_string();
+        assert!(matches!(
+            ws.update_manifest("editor", bad_prof, None),
+            Err(WorkspaceError::InvalidPath(_))
+        ));
+
+        // Ensure neither disk nor workspace state was mutated on error.
+        let after_disk = fs::read_to_string(guard.0.join("zulvox.project.json")).unwrap();
+        assert_eq!(after_disk, before_disk);
+        assert_eq!(ws.head_revision(), before_rev.as_deref());
     }
 }

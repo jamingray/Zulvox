@@ -3,6 +3,7 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use zulvox_contract::{AudioAttenuation, AudioBus};
 
 use crate::wav::AudioClip;
 
@@ -11,6 +12,13 @@ pub const SAMPLE_RATE: u32 = 48_000;
 
 const MAX_RECENT_LABELS: usize = 16;
 const DEFAULT_MAX_DISTANCE: f32 = 20.0;
+const ALL_BUSES: [AudioBus; 5] = [
+    AudioBus::Master,
+    AudioBus::Music,
+    AudioBus::Sfx,
+    AudioBus::Ambient,
+    AudioBus::Ui,
+];
 
 /// Spatial listener pose used to compute distance attenuation and equal-power stereo pan.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -40,6 +48,26 @@ pub struct PlayRequest {
     pub max_distance: f32,
 }
 
+/// Bus routing and spatial attenuation options for [`AudioEngine::play_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioPlayOptions {
+    pub bus: AudioBus,
+    pub attenuation: AudioAttenuation,
+    pub ref_distance: f32,
+    pub rolloff: f32,
+}
+
+impl Default for AudioPlayOptions {
+    fn default() -> Self {
+        Self {
+            bus: AudioBus::Sfx,
+            attenuation: AudioAttenuation::Linear,
+            ref_distance: 1.0,
+            rolloff: 1.0,
+        }
+    }
+}
+
 /// Snapshot of mixer and backend playback state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +79,10 @@ pub struct AudioStatus {
     pub muted: bool,
     pub total_played: u64,
     pub recent_labels: Vec<String>,
+    #[serde(default)]
+    pub bus_volumes: BTreeMap<AudioBus, f32>,
+    #[serde(default)]
+    pub bus_muted: BTreeMap<AudioBus, bool>,
 }
 
 #[derive(Debug)]
@@ -62,6 +94,10 @@ struct Voice {
     spatial: bool,
     looped: bool,
     max_distance: f32,
+    bus: AudioBus,
+    attenuation: AudioAttenuation,
+    ref_distance: f32,
+    rolloff: f32,
 }
 
 /// Deterministic interleaved stereo spatial mixer operating outside simulation state hashing.
@@ -74,6 +110,8 @@ pub struct AudioEngine {
     listener: Listener,
     master_volume: f32,
     muted: bool,
+    bus_volumes: BTreeMap<AudioBus, f32>,
+    bus_muted: BTreeMap<AudioBus, bool>,
     total_played: u64,
     recent_labels: VecDeque<String>,
 }
@@ -81,6 +119,8 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Creates a new mixer targeting `sample_rate` with the given backend label.
     pub fn new(backend: impl Into<String>, sample_rate: u32) -> Self {
+        let bus_volumes = ALL_BUSES.into_iter().map(|b| (b, 1.0)).collect();
+        let bus_muted = ALL_BUSES.into_iter().map(|b| (b, false)).collect();
         Self {
             backend: backend.into(),
             sample_rate: sample_rate.max(1),
@@ -89,13 +129,20 @@ impl AudioEngine {
             listener: Listener::default(),
             master_volume: 1.0,
             muted: false,
+            bus_volumes,
+            bus_muted,
             total_played: 0,
             recent_labels: VecDeque::new(),
         }
     }
 
-    /// Starts playing a clip and returns its monotonically assigned voice ID.
+    /// Starts playing a clip with default [`AudioPlayOptions`] and returns its voice ID.
     pub fn play(&mut self, req: PlayRequest) -> u64 {
+        self.play_with_options(req, AudioPlayOptions::default())
+    }
+
+    /// Starts playing a clip with explicit bus and spatial attenuation options and returns its voice ID.
+    pub fn play_with_options(&mut self, req: PlayRequest, opts: AudioPlayOptions) -> u64 {
         let id = self.next_voice_id;
         self.next_voice_id = self.next_voice_id.saturating_add(1);
         self.total_played = self.total_played.saturating_add(1);
@@ -116,6 +163,10 @@ impl AudioEngine {
                     spatial: req.spatial,
                     looped: req.looped,
                     max_distance: req.max_distance,
+                    bus: opts.bus,
+                    attenuation: opts.attenuation,
+                    ref_distance: opts.ref_distance,
+                    rolloff: opts.rolloff,
                 },
             );
         }
@@ -140,16 +191,51 @@ impl AudioEngine {
 
     /// Sets master gain clamped to `[0.0, 1.0]`.
     pub fn set_master_volume(&mut self, volume: f32) {
-        self.master_volume = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        self.set_bus_volume(AudioBus::Master, volume);
     }
 
     /// Mutes or unmutes output while continuing to advance voice playback positions.
     pub fn set_muted(&mut self, muted: bool) {
-        self.muted = muted;
+        self.set_bus_muted(AudioBus::Master, muted);
+    }
+
+    /// Sets volume for `bus` clamped to `[0.0, 1.0]`. Setting [`AudioBus::Master`] updates `master_volume` directly.
+    pub fn set_bus_volume(&mut self, bus: AudioBus, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if bus == AudioBus::Master {
+            self.master_volume = clamped;
+        }
+        self.bus_volumes.insert(bus, clamped);
+    }
+
+    /// Mutes or unmutes `bus`. Setting [`AudioBus::Master`] updates `muted` directly.
+    pub fn set_bus_muted(&mut self, bus: AudioBus, muted: bool) {
+        if bus == AudioBus::Master {
+            self.muted = muted;
+        }
+        self.bus_muted.insert(bus, muted);
+    }
+
+    /// Returns the configured volume for `bus` in `[0.0, 1.0]`.
+    pub fn bus_volume(&self, bus: AudioBus) -> f32 {
+        if bus == AudioBus::Master {
+            self.master_volume
+        } else {
+            self.bus_volumes.get(&bus).copied().unwrap_or(1.0)
+        }
+    }
+
+    /// Returns whether `bus` is currently muted.
+    pub fn is_bus_muted(&self, bus: AudioBus) -> bool {
+        if bus == AudioBus::Master {
+            self.muted
+        } else {
+            self.bus_muted.get(&bus).copied().unwrap_or(false)
+        }
     }
 
     /// Returns a snapshot of current mixer status.
@@ -162,6 +248,8 @@ impl AudioEngine {
             muted: self.muted,
             total_played: self.total_played,
             recent_labels: self.recent_labels.iter().cloned().collect(),
+            bus_volumes: self.bus_volumes.clone(),
+            bus_muted: self.bus_muted.clone(),
         }
     }
 
@@ -174,7 +262,7 @@ impl AudioEngine {
         }
 
         let listener = self.listener;
-        let master = if self.muted { 0.0 } else { self.master_volume };
+        let master_effective = if self.muted { 0.0 } else { self.master_volume };
         let output_sr = f64::from(self.sample_rate);
         let mut finished = Vec::new();
 
@@ -186,7 +274,8 @@ impl AudioEngine {
                 continue;
             }
 
-            let (gain_l, gain_r) = compute_gains(master, voice, &listener);
+            let bus_gain = effective_bus_gain(&self.bus_volumes, &self.bus_muted, voice.bus);
+            let (gain_l, gain_r) = compute_gains(master_effective, bus_gain, voice, &listener);
             let step = f64::from(voice.clip.sample_rate) / output_sr;
 
             for f in 0..frames {
@@ -237,8 +326,76 @@ impl AudioEngine {
     }
 }
 
-fn compute_gains(master: f32, voice: &Voice, listener: &Listener) -> (f32, f32) {
-    let base = master * voice.volume;
+/// Computes deterministic spatial distance attenuation in `[0.0, 1.0]`.
+pub fn compute_spatial_attenuation(
+    dist: f32,
+    ref_distance: f32,
+    max_distance: f32,
+    rolloff: f32,
+    model: AudioAttenuation,
+) -> f32 {
+    if !dist.is_finite() {
+        return 0.0;
+    }
+    let max_d = if max_distance.is_finite() && max_distance > 0.0 {
+        max_distance
+    } else {
+        DEFAULT_MAX_DISTANCE
+    };
+    let ref_d = if ref_distance.is_finite() && ref_distance > 0.0 {
+        ref_distance.min(max_d * 0.999)
+    } else {
+        1.0_f32.min(max_d * 0.999)
+    };
+    let r = if rolloff.is_finite() && rolloff >= 0.0 {
+        rolloff
+    } else {
+        1.0
+    };
+
+    if dist <= ref_d {
+        return 1.0;
+    }
+    if dist >= max_d {
+        return 0.0;
+    }
+
+    let u = ((dist - ref_d) / (max_d - ref_d)).clamp(0.0, 1.0);
+    let taper = 1.0 - u * u;
+    let raw = match model {
+        AudioAttenuation::Linear => 1.0 - u,
+        AudioAttenuation::Inverse => (ref_d / (ref_d + r * (dist - ref_d))) * taper,
+        AudioAttenuation::Exponential => (dist / ref_d).powf(-r) * taper,
+    };
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn effective_bus_gain(
+    bus_volumes: &BTreeMap<AudioBus, f32>,
+    bus_muted: &BTreeMap<AudioBus, bool>,
+    bus: AudioBus,
+) -> f32 {
+    if bus == AudioBus::Master {
+        return 1.0;
+    }
+    if bus_muted.get(&bus).copied().unwrap_or(false) {
+        0.0
+    } else {
+        bus_volumes.get(&bus).copied().unwrap_or(1.0)
+    }
+}
+
+fn compute_gains(
+    master_effective: f32,
+    bus_gain: f32,
+    voice: &Voice,
+    listener: &Listener,
+) -> (f32, f32) {
+    let base = master_effective * bus_gain * voice.volume;
     if base == 0.0 {
         return (0.0, 0.0);
     }
@@ -257,12 +414,13 @@ fn compute_gains(master: f32, voice: &Voice, listener: &Listener) -> (f32, f32) 
         return (0.0, 0.0);
     }
 
-    let max_dist = if voice.max_distance.is_finite() && voice.max_distance > 0.0 {
-        voice.max_distance
-    } else {
-        DEFAULT_MAX_DISTANCE
-    };
-    let attenuation = (1.0 - dist / max_dist).clamp(0.0, 1.0);
+    let attenuation = compute_spatial_attenuation(
+        dist,
+        voice.ref_distance,
+        voice.max_distance,
+        voice.rolloff,
+        voice.attenuation,
+    );
     if attenuation == 0.0 {
         return (0.0, 0.0);
     }

@@ -1029,6 +1029,7 @@ pub const SL_PREF_USE_MANUAL_HOOKING: u64 = 1 << 2;
 pub const SL_PREF_USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
 
 // Streamline 2.x feature IDs.
+pub const SL_FEATURE_COMMON: u32 = u32::MAX;
 pub const SL_FEATURE_DLSS: u32 = 0;
 pub const SL_FEATURE_REFLEX: u32 = 3;
 pub const SL_FEATURE_PCL: u32 = 4;
@@ -1696,6 +1697,27 @@ mod imp {
     type FnSlUpgradeInterface = unsafe extern "C" fn(base_interface: *mut *mut c_void) -> i32;
     type FnSlFreeResources =
         unsafe extern "C" fn(feature: u32, viewport: *const SlViewportHandle) -> i32;
+    type FnSlCommonHookPresent = unsafe extern "C" fn(
+        swap_chain: *mut c_void,
+        sync_interval: u32,
+        flags: u32,
+        skip: *mut bool,
+    ) -> i32;
+    type FnSlCommonHookAfterPresent = unsafe extern "C" fn(flags: u32) -> i32;
+    type FnSlCommonHookResizePre = unsafe extern "C" fn(
+        swap_chain: *mut c_void,
+        buffer_count: u32,
+        width: u32,
+        height: u32,
+        new_format: u32,
+        swap_chain_flags: u32,
+        skip: *mut bool,
+    ) -> i32;
+
+    static COMMON_PRESENT_HOOK_COUNT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static PRESENT_COMMON_MISSING_WARNINGS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     type FnSlInit = unsafe extern "C" fn(pref: *const SlPreferences, sdk_version: u64) -> i32;
     type FnSlShutdown = unsafe extern "C" fn() -> i32;
@@ -1780,6 +1802,10 @@ mod imp {
         last_dlss_sr_ok: bool,
         last_dlss_rr_ok: bool,
         last_dlss_err: Option<String>,
+        common_hook_present: Option<FnSlCommonHookPresent>,
+        common_hook_after_present: Option<FnSlCommonHookAfterPresent>,
+        common_hook_resize_pre: Option<FnSlCommonHookResizePre>,
+        common_hooks_resolved: bool,
         _plugin_dir_wide: Vec<u16>,
         _plugin_dir_ptrs: Vec<*const u16>,
     }
@@ -1802,6 +1828,10 @@ mod imp {
                 last_dlss_sr_ok: false,
                 last_dlss_rr_ok: false,
                 last_dlss_err: None,
+                common_hook_present: None,
+                common_hook_after_present: None,
+                common_hook_resize_pre: None,
+                common_hooks_resolved: false,
                 _plugin_dir_wide: Vec::new(),
                 _plugin_dir_ptrs: Vec::new(),
             }
@@ -1826,7 +1856,13 @@ mod imp {
             return;
         }
         match log_type {
-            2 => tracing::warn!(target: "zulvox_render::streamline", "{text}"),
+            2 => {
+                if text.contains("presentCommon() was not observed") {
+                    PRESENT_COMMON_MISSING_WARNINGS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                tracing::warn!(target: "zulvox_render::streamline", "{text}");
+            }
             1 => tracing::debug!(target: "zulvox_render::streamline", "{text}"),
             _ => tracing::trace!(target: "zulvox_render::streamline", "{text}"),
         }
@@ -2009,6 +2045,28 @@ mod imp {
             return None;
         }
         Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&fn_ptr) })
+    }
+
+    fn resolve_common_hooks(rt: &mut SlGlobalRuntime) {
+        if rt.common_hooks_resolved || !rt.status.initialized || !rt.status.d3d12_device_bound {
+            return;
+        }
+        let Some(syms) = rt.symbols else {
+            return;
+        };
+        rt.common_hook_present =
+            get_feature_fn::<FnSlCommonHookPresent>(&syms, SL_FEATURE_COMMON, b"slHookPresent\0");
+        rt.common_hook_after_present = get_feature_fn::<FnSlCommonHookAfterPresent>(
+            &syms,
+            SL_FEATURE_COMMON,
+            b"slHookAfterPresent\0",
+        );
+        rt.common_hook_resize_pre = get_feature_fn::<FnSlCommonHookResizePre>(
+            &syms,
+            SL_FEATURE_COMMON,
+            b"slHookResizeSwapChainPre\0",
+        );
+        rt.common_hooks_resolved = true;
     }
 
     fn init_global_runtime(
@@ -3144,6 +3202,90 @@ mod imp {
             self.status.d3d12_device_bound && extract_dx12_texture_ptr(texture).is_some()
         }
 
+        pub fn notify_common_present_begin(&self, surface: Option<&wgpu::Surface<'_>>) -> bool {
+            if !self.status.d3d12_device_bound {
+                return false;
+            }
+            let hook = {
+                let mut rt = runtime_mutex()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                resolve_common_hooks(&mut rt);
+                rt.common_hook_present
+            };
+            let Some(hook) = hook else {
+                return false;
+            };
+            let sc_ptr = surface
+                .and_then(extract_dx12_swapchain_ptr)
+                .unwrap_or(core::ptr::null_mut());
+            let mut skip = false;
+            let hr = unsafe { hook(sc_ptr, 0, 0, &mut skip) };
+            if hr >= 0 {
+                COMMON_PRESENT_HOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
+
+        pub fn notify_common_present_end(&self) -> bool {
+            if !self.status.d3d12_device_bound {
+                return false;
+            }
+            let hook = {
+                let mut rt = runtime_mutex()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                resolve_common_hooks(&mut rt);
+                rt.common_hook_after_present
+            };
+            let Some(hook) = hook else {
+                return false;
+            };
+            unsafe { hook(0) >= 0 }
+        }
+
+        pub fn notify_common_present(&self, surface: Option<&wgpu::Surface<'_>>) -> bool {
+            let begin_ok = self.notify_common_present_begin(surface);
+            let _ = self.notify_common_present_end();
+            begin_ok
+        }
+
+        pub fn notify_common_resize_pre(
+            &self,
+            surface: Option<&wgpu::Surface<'_>>,
+            width: u32,
+            height: u32,
+        ) -> bool {
+            if !self.status.d3d12_device_bound {
+                return false;
+            }
+            let hook = {
+                let mut rt = runtime_mutex()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                resolve_common_hooks(&mut rt);
+                rt.common_hook_resize_pre
+            };
+            let Some(hook) = hook else {
+                return false;
+            };
+            let sc_ptr = surface
+                .and_then(extract_dx12_swapchain_ptr)
+                .unwrap_or(core::ptr::null_mut());
+            let mut skip = false;
+            unsafe { hook(sc_ptr, 0, width.max(1), height.max(1), 0, 0, &mut skip) >= 0 }
+        }
+
+        pub fn common_present_hook_count(&self) -> u64 {
+            COMMON_PRESENT_HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        pub fn present_common_missing_warnings(&self) -> u64 {
+            PRESENT_COMMON_MISSING_WARNINGS.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         pub fn shutdown(&mut self) {
             if !self.holds_ref {
                 return;
@@ -3179,6 +3321,10 @@ mod imp {
                 }
                 rt.symbols = None;
                 rt.bound_device = 0;
+                rt.common_hook_present = None;
+                rt.common_hook_after_present = None;
+                rt.common_hook_resize_pre = None;
+                rt.common_hooks_resolved = false;
                 rt.status.initialized = false;
                 rt.status.d3d12_device_bound = false;
                 rt.status.dlss_sr_supported = false;
@@ -3237,7 +3383,11 @@ mod imp {
             let rt = runtime_mutex()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !rt.status.dlss_fg_supported || !rt.status.d3d12_device_bound {
+            if !rt.status.d3d12_device_bound
+                || !(rt.status.dlss_fg_supported
+                    || rt.status.dlss_sr_supported
+                    || rt.status.dlss_rr_supported)
+            {
                 return None;
             }
             let syms = rt.symbols?;
@@ -3410,11 +3560,11 @@ mod imp {
             let Some(res_final) = extract_dx12_texture_ptr(final_tex) else {
                 return false;
             };
-            let syms = {
+            let (syms, dlss_fg_supported) = {
                 let rt = runtime_mutex()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                rt.symbols
+                (rt.symbols, rt.status.dlss_fg_supported)
             };
             let Some(syms) = syms else {
                 return false;
@@ -3424,7 +3574,11 @@ mod imp {
             let mut token: *mut c_void = core::ptr::null_mut();
             let fidx = frame_id as u32;
             let _ = unsafe { (syms.sl_get_new_frame_token)(&mut token, &fidx) };
-            let want_fg = enable_fg && mvec_tex.is_some() && depth_tex.is_some() && cam.is_some();
+            let want_fg = dlss_fg_supported
+                && enable_fg
+                && mvec_tex.is_some()
+                && depth_tex.is_some()
+                && cam.is_some();
 
             if let Some(c) = cam
                 && !token.is_null()
@@ -3433,9 +3587,10 @@ mod imp {
                 let _ = unsafe { (syms.sl_set_constants)(&consts, token, &vp) };
             }
 
-            if let Some(set_dlssg) = get_feature_fn::<
-                unsafe extern "C" fn(*const SlViewportHandle, *const SlDlssgOptions) -> i32,
-            >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGSetOptions\0")
+            if dlss_fg_supported
+                && let Some(set_dlssg) = get_feature_fn::<
+                    unsafe extern "C" fn(*const SlViewportHandle, *const SlDlssgOptions) -> i32,
+                >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGSetOptions\0")
             {
                 let opts = SlDlssgOptions {
                     mode: if want_fg { 1 } else { 0 }, // eOn / eOff
@@ -3459,6 +3614,8 @@ mod imp {
                 };
                 let _ = unsafe { set_dlssg(&vp, &opts) };
                 self.fg_enabled = want_fg;
+            } else if !dlss_fg_supported {
+                self.fg_enabled = false;
             }
 
             // Mandatory call per DLSS-G programming guide (`eFailGetCurrentBackBufferIndexNotCalled`).
@@ -3612,13 +3769,14 @@ mod imp {
                     std::mem::transmute_copy(&*com_vtable(self.swapchain).add(8));
                 present(self.swapchain, u32::from(vsync), 0)
             };
-            if let Some(get_state) = get_feature_fn::<
-                unsafe extern "C" fn(
-                    *const SlViewportHandle,
-                    *mut SlDlssgState,
-                    *const SlDlssgOptions,
-                ) -> i32,
-            >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGGetState\0")
+            if dlss_fg_supported
+                && let Some(get_state) = get_feature_fn::<
+                    unsafe extern "C" fn(
+                        *const SlViewportHandle,
+                        *mut SlDlssgState,
+                        *const SlDlssgOptions,
+                    ) -> i32,
+                >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGGetState\0")
             {
                 let mut st = SlDlssgState::default();
                 if unsafe { get_state(&vp, &mut st, core::ptr::null()) } == 0 {
@@ -3767,6 +3925,35 @@ mod imp {
 
         pub fn texture_handle_ok(&self, _texture: &wgpu::Texture) -> bool {
             false
+        }
+
+        pub fn notify_common_present_begin(&self, _surface: Option<&wgpu::Surface<'_>>) -> bool {
+            false
+        }
+
+        pub fn notify_common_present_end(&self) -> bool {
+            false
+        }
+
+        pub fn notify_common_present(&self, _surface: Option<&wgpu::Surface<'_>>) -> bool {
+            false
+        }
+
+        pub fn notify_common_resize_pre(
+            &self,
+            _surface: Option<&wgpu::Surface<'_>>,
+            _width: u32,
+            _height: u32,
+        ) -> bool {
+            false
+        }
+
+        pub fn common_present_hook_count(&self) -> u64 {
+            0
+        }
+
+        pub fn present_common_missing_warnings(&self) -> u64 {
+            0
         }
 
         pub fn shutdown(&mut self) {}

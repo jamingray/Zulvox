@@ -865,6 +865,38 @@ async fn graphics_capabilities_and_settings_routes() {
     let bad_val: serde_json::Value = r_bad.json().await.unwrap();
     assert_eq!(bad_val["error"]["code"], "graphics-settings-invalid");
 
+    // Valid renderWidth/renderHeight accepted; unpaired or out-of-range rejected with 400.
+    let r_rres_ok = client
+        .post(format!("{}/graphics/settings", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "renderWidth": 1920, "renderHeight": 1080 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r_rres_ok.status().is_success());
+    let rres_ok_val: serde_json::Value = r_rres_ok.json().await.unwrap();
+    assert_eq!(rres_ok_val["settings"]["renderWidth"], 1920);
+    assert_eq!(rres_ok_val["settings"]["renderHeight"], 1080);
+
+    for bad_payload in [
+        json!({ "renderWidth": 1920, "renderHeight": null }),
+        json!({ "renderWidth": 32, "renderHeight": 720 }),
+        json!({ "renderWidth": 9999, "renderHeight": 1080 }),
+    ] {
+        let r_bad_rres = client
+            .post(format!("{}/graphics/settings", hs.http_url))
+            .header("x-zulvox-session", &hs.session_id)
+            .header("x-zulvox-nonce", &hs.nonce)
+            .json(&bad_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad_rres.status().as_u16(), 400);
+        let v: serde_json::Value = r_bad_rres.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "graphics-settings-invalid");
+    }
+
     // GET reflects current override.
     let current: serde_json::Value = client
         .get(format!("{}/graphics/settings", hs.http_url))
@@ -891,6 +923,365 @@ async fn graphics_capabilities_and_settings_routes() {
         .unwrap();
     assert_eq!(r_reset["ok"], true);
     assert!(r_reset["settings"].is_null());
+
+    server.trigger_shutdown();
+    server.wait().await;
+}
+
+#[tokio::test]
+async fn ui_inspect_click_and_reset_endpoints() {
+    let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "UiApiTest").scene;
+    scene.ui = Some(serde_json::from_value(json!({
+        "schemaVersion": 1,
+        "id": "hud",
+        "name": "HUD",
+        "root": {
+            "id": "root",
+            "kind": "container",
+            "style": { "display": "flex", "direction": "row", "gap": 8.0, "padding": [12.0, 12.0, 12.0, 12.0] },
+            "children": [
+                {
+                    "id": "btn_gfx",
+                    "kind": "button",
+                    "text": "Graphics",
+                    "action": "ui-open-graphics-settings",
+                    "style": { "width": 120.0, "height": 40.0 }
+                },
+                {
+                    "id": "btn_pause",
+                    "kind": "button",
+                    "text": "Pause",
+                    "action": "ui-toggle-pause",
+                    "style": { "width": 120.0, "height": 40.0 }
+                },
+                {
+                    "id": "btn_reset",
+                    "kind": "button",
+                    "text": "Reset",
+                    "action": "ui-reset",
+                    "style": { "width": 120.0, "height": 40.0 }
+                },
+                {
+                    "id": "btn_custom",
+                    "kind": "button",
+                    "text": "Custom",
+                    "action": "my-action",
+                    "style": { "width": 120.0, "height": 40.0 }
+                }
+            ]
+        }
+    })).unwrap());
+
+    let world = Arc::new(Mutex::new(World::from_scene(scene, None, 9)));
+    let mut cfg = QueryServerConfig::test_worker("ses_ui_api".to_string(), 0);
+    cfg.print_ready_line = false;
+    let server = start_query_server(world.clone(), cfg)
+        .await
+        .expect("start server");
+    let hs = server.handshake.clone();
+    let client = reqwest::Client::new();
+
+    // Advance a few ticks first so reset is observable.
+    let _ = client
+        .post(format!("{}/step", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "ticks": 5, "pause": false }))
+        .send()
+        .await
+        .unwrap();
+
+    // GET /ui reports doc, bindings, overlayOpen, paused.
+    let ui_info: serde_json::Value = client
+        .get(format!("{}/ui", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ui_info["present"], true);
+    assert_eq!(ui_info["doc"]["id"], "hud");
+    assert!(ui_info["bindings"].is_object());
+    assert_eq!(ui_info["overlayOpen"], false);
+    assert_eq!(ui_info["paused"], false);
+
+    // Built-in pause toggle (false -> true).
+    let click_pause: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_pause" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_pause["clicked"], true);
+    assert_eq!(click_pause["builtinHandled"], true);
+    assert_eq!(click_pause["paused"], true);
+
+    // Built-in graphics overlay button.
+    let click_gfx: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_gfx" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_gfx["clicked"], true);
+    assert_eq!(click_gfx["builtinHandled"], true);
+    assert_eq!(click_gfx["overlayOpen"], true);
+    assert_eq!(click_gfx["paused"], true);
+
+    // Built-in reset button resets tick to 0 and unpauses.
+    let click_reset: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_reset" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_reset["clicked"], true);
+    assert_eq!(click_reset["builtinHandled"], true);
+    assert_eq!(click_reset["resetPerformed"], true);
+    assert_eq!(click_reset["paused"], false);
+    assert_eq!(click_reset["tick"], 0);
+
+    // Custom button emits ui-click event and reports builtinHandled=false.
+    let click_custom: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_custom" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_custom["clicked"], true);
+    assert_eq!(click_custom["builtinHandled"], false);
+    assert_eq!(click_custom["action"], "my-action");
+    {
+        let w = world.lock().await;
+        let evs = w.events_since(0, Some("ui-click"), 10);
+        assert!(
+            evs.iter()
+                .any(|e| e.data.get("action") == Some(&json!("my-action"))),
+            "expected ui-click event for my-action, got {evs:?}"
+        );
+    }
+
+    // Step and pause, then POST /reset resets tick to 0 and unpauses.
+    {
+        let mut w = world.lock().await;
+        w.step_n(3);
+        w.clock.paused = true;
+    }
+    let reset_resp: serde_json::Value = client
+        .post(format!("{}/reset", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp["ok"], true);
+    assert_eq!(reset_resp["resetPerformed"], true);
+    assert_eq!(reset_resp["frame"], 0);
+    assert_eq!(reset_resp["paused"], false);
+
+    server.trigger_shutdown();
+    server.wait().await;
+}
+
+#[tokio::test]
+async fn ui_click_display_and_render_resolution_syncs_world_and_renderer() {
+    use std::sync::Mutex as StdMutex;
+    use zulvox_contract::{GraphicsCapabilities, GraphicsSettings};
+    use zulvox_query::{
+        InspectReport, InspectRequest, RenderBackend, RenderFrameRequest, RenderedFrame,
+    };
+
+    struct MockBackend {
+        settings: StdMutex<Option<GraphicsSettings>>,
+    }
+
+    impl RenderBackend for MockBackend {
+        fn render_png(
+            &self,
+            _world: &World,
+            _req: &RenderFrameRequest,
+        ) -> Result<RenderedFrame, String> {
+            Err("unused".to_string())
+        }
+
+        fn inspect(&self, _world: &World, _req: &InspectRequest) -> Result<InspectReport, String> {
+            Err("unused".to_string())
+        }
+
+        fn adapter_info(&self) -> (String, String) {
+            ("Mock".to_string(), "vulkan".to_string())
+        }
+
+        fn graphics_capabilities(&self) -> Option<GraphicsCapabilities> {
+            Some(GraphicsCapabilities {
+                adapter: "Mock".to_string(),
+                backend: "vulkan".to_string(),
+                vendor_id: 0x10de,
+                vendor_name: "NVIDIA".to_string(),
+                is_nvidia: true,
+                dxr_inline_rt: false,
+                streamline_interposer: false,
+                streamline_bridge_compiled: false,
+                dlss_sr_available: false,
+                dlss_rr_available: false,
+                dlss_fg_available: false,
+                reflex_sdk_available: false,
+                active_upscaler: "tsr".to_string(),
+                active_ray_tracing: "off".to_string(),
+                active_low_latency: "on".to_string(),
+                active_frame_gen: "off".to_string(),
+                notes: vec![],
+            })
+        }
+
+        fn graphics_settings(&self) -> Option<GraphicsSettings> {
+            self.settings.lock().unwrap().clone()
+        }
+
+        fn set_graphics_settings(
+            &self,
+            settings: Option<GraphicsSettings>,
+        ) -> Result<GraphicsCapabilities, String> {
+            *self.settings.lock().unwrap() = settings;
+            Ok(self.graphics_capabilities().unwrap())
+        }
+    }
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "UiDisplaySync").scene;
+    scene.ui = Some(
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "id": "disp_hud",
+            "name": "Display HUD",
+            "root": {
+                "id": "root",
+                "kind": "container",
+                "style": { "display": "flex", "direction": "row", "gap": 8.0, "padding": [12.0, 12.0, 12.0, 12.0] },
+                "children": [
+                    {
+                        "id": "btn_fs",
+                        "kind": "button",
+                        "text": "Fullscreen",
+                        "action": "ui-graphics-window-mode:fullscreen",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    },
+                    {
+                        "id": "btn_res",
+                        "kind": "button",
+                        "text": "1440p",
+                        "action": "ui-graphics-resolution:2560x1440",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    },
+                    {
+                        "id": "btn_rres",
+                        "kind": "button",
+                        "text": "Render 1080p",
+                        "action": "ui-graphics-render-res:1920x1080",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    },
+                    {
+                        "id": "btn_auto",
+                        "kind": "button",
+                        "text": "Render Auto",
+                        "action": "ui-graphics-render-res:auto",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    );
+
+    let backend = Arc::new(MockBackend {
+        settings: StdMutex::new(None),
+    });
+    let world = Arc::new(Mutex::new(World::from_scene(scene, None, 19)));
+    let mut cfg = QueryServerConfig::test_worker("ses_ui_disp".to_string(), 0);
+    cfg.print_ready_line = false;
+    cfg.renderer = Some(backend.clone());
+    let server = start_query_server(world, cfg).await.expect("start server");
+    let hs = server.handshake.clone();
+    let client = reqwest::Client::new();
+
+    for node_id in ["btn_fs", "btn_res", "btn_rres"] {
+        let resp: serde_json::Value = client
+            .post(format!("{}/ui/click", hs.http_url))
+            .header("x-zulvox-session", &hs.session_id)
+            .header("x-zulvox-nonce", &hs.nonce)
+            .json(&json!({ "nodeId": node_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["clicked"], true);
+        assert_eq!(resp["builtinHandled"], true);
+    }
+
+    let ui_info: serde_json::Value = client
+        .get(format!("{}/ui", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ui_info["bindings"]["graphics.windowMode"], "fullscreen");
+    assert_eq!(ui_info["bindings"]["graphics.windowWidth"], "2560");
+    assert_eq!(ui_info["bindings"]["graphics.windowHeight"], "1440");
+    assert_eq!(
+        ui_info["bindings"]["graphics.renderResolution"],
+        "1920x1080"
+    );
+
+    let renderer_gs = backend.graphics_settings().expect("synced to renderer");
+    assert_eq!(renderer_gs.render_width, Some(1920));
+    assert_eq!(renderer_gs.render_height, Some(1080));
+
+    // Switch render resolution back to auto.
+    let auto_resp: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_auto" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_resp["builtinHandled"], true);
+
+    let renderer_gs_auto = backend
+        .graphics_settings()
+        .expect("synced auto to renderer");
+    assert_eq!(renderer_gs_auto.render_width, None);
+    assert_eq!(renderer_gs_auto.render_height, None);
 
     server.trigger_shutdown();
     server.wait().await;

@@ -2,17 +2,32 @@
 
 use std::ops::RangeInclusive;
 
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
+use egui::{
+    Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke,
+    TextStyle, Ui, Vec2,
+};
 use zulvox_contract::RuleSeverity;
 
-// Palette (sRGB exact studio theme).
-pub const BG_WINDOW: Color32 = Color32::from_rgb(0x0b, 0x11, 0x20); // #0b1120
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x0f, 0x17, 0x2a); // #0f172a
-pub const BG_CARD: Color32 = Color32::from_rgb(0x1e, 0x29, 0x3b); // #1e293b
-pub const BG_CARD_ALT: Color32 = Color32::from_rgb(0x15, 0x1f, 0x32);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x09, 0x0f, 0x1d);
+// Typography scale (logical points — multiplied automatically by OS DPI * UI Zoom).
+pub const FONT_XS: f32 = 11.0;
+pub const FONT_SM: f32 = 12.0;
+pub const FONT_BODY: f32 = 13.5;
+pub const FONT_SECTION: f32 = 12.5;
+pub const FONT_TITLE: f32 = 16.0;
+pub const FONT_HERO: f32 = 20.0;
+
+// Modern Obsidian / Slate Palette (sRGB exact studio theme).
+pub const BG_BASE: Color32 = Color32::from_rgb(0x09, 0x0d, 0x16); // #090d16
+pub const BG_WINDOW: Color32 = BG_BASE;
+pub const BG_PANEL: Color32 = Color32::from_rgb(0x0f, 0x15, 0x24); // #0f1524
+pub const BG_SURFACE: Color32 = Color32::from_rgb(0x16, 0x1f, 0x33); // #161f33
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x1f, 0x2a, 0x42); // #1f2a42
+pub const BG_OVERLAY: Color32 = Color32::from_rgba_premultiplied(10, 15, 26, 240);
+pub const BG_CARD: Color32 = BG_ELEVATED;
+pub const BG_CARD_ALT: Color32 = BG_SURFACE;
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x08, 0x0c, 0x16);
 pub const BORDER: Color32 = Color32::from_rgb(0x33, 0x41, 0x55); // #334155
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x30, 0x44);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x1e, 0x29, 0x3b);
 pub const ACCENT: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8); // #38bdf8
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x0c, 0x4a, 0x6e);
 pub const AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b); // #f59e0b
@@ -22,6 +37,9 @@ pub const RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44); // #ef4444
 pub const RED_BG: Color32 = Color32::from_rgb(0x45, 0x0a, 0x0a);
 pub const YELLOW: Color32 = Color32::from_rgb(0xfa, 0xcc, 0x15); // #facc15
 pub const BLUE: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6); // #3b82f6
+pub const AXIS_X: Color32 = RED;
+pub const AXIS_Y: Color32 = GREEN;
+pub const AXIS_Z: Color32 = BLUE;
 pub const PURPLE: Color32 = Color32::from_rgb(0xa8, 0x55, 0xf7);
 pub const TEAL: Color32 = Color32::from_rgb(0x2d, 0xd4, 0xbf);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xe2, 0xe8, 0xf0);
@@ -30,44 +48,60 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(0x64, 0x74, 0x8b);
 
 pub fn apply_studio_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_WINDOW;
+    visuals.window_fill = BG_PANEL;
     visuals.panel_fill = BG_PANEL;
     visuals.extreme_bg_color = BG_INPUT;
-    visuals.faint_bg_color = BG_CARD_ALT;
+    visuals.faint_bg_color = BG_SURFACE;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = ACCENT_DIM;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(6);
 
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
 
-    visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.weak_bg_fill = BG_CARD;
+    visuals.widgets.inactive.bg_fill = BG_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x27, 0x35, 0x4d);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x27, 0x35, 0x4d);
+    visuals.widgets.hovered.bg_fill = BG_ELEVATED;
+    visuals.widgets.hovered.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.active.bg_fill = ACCENT_DIM;
     visuals.widgets.active.weak_bg_fill = ACCENT_DIM;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = 22.0;
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(FONT_BODY, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
+        style.spacing.item_spacing = Vec2::new(7.0, 6.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
     });
 }
 
@@ -114,7 +148,7 @@ pub fn toolbar_toggle(ui: &mut Ui, label: &str, active: bool, accent: Color32) -
     let stroke = Stroke::new(1.0, if active { accent } else { BORDER });
     let fg = if active { Color32::WHITE } else { TEXT_MUTED };
     ui.add(
-        egui::Button::new(RichText::new(label).color(fg).size(11.0))
+        egui::Button::new(RichText::new(label).color(fg).size(FONT_SM))
             .fill(bg)
             .stroke(stroke),
     )
@@ -129,7 +163,7 @@ pub fn pill(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) 
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).color(fg).monospace().size(9.5))
+                egui::Label::new(RichText::new(text).color(fg).monospace().size(FONT_XS))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         });
@@ -150,7 +184,7 @@ pub fn pill_with_tooltip(
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).color(fg).monospace().size(9.5))
+                egui::Label::new(RichText::new(text).color(fg).monospace().size(FONT_XS))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         })
@@ -160,7 +194,7 @@ pub fn pill_with_tooltip(
 
 pub fn pill_button(ui: &mut Ui, text: &str, bg: Color32, border: Color32, fg: Color32) -> bool {
     ui.add(
-        egui::Button::new(RichText::new(text).color(fg).monospace().size(10.5))
+        egui::Button::new(RichText::new(text).color(fg).monospace().size(FONT_SM))
             .fill(bg)
             .stroke(Stroke::new(1.0, border)),
     )
@@ -179,25 +213,32 @@ pub fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
+pub fn axis_pill(ui: &mut Ui, label: &str, color: Color32) {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).color(color).strong().size(FONT_XS));
+        });
+}
+
 pub fn vec3_grid_row(ui: &mut Ui, label: &str, vals: &mut [f32; 3], speed: f64) -> bool {
     let mut changed = false;
-    ui.label(RichText::new(label).color(TEXT_MUTED).size(10.5));
-    let axis_colors = [RED, GREEN, BLUE];
+    ui.label(RichText::new(label).color(TEXT_MUTED).size(FONT_SM));
+    let axis_colors = [AXIS_X, AXIS_Y, AXIS_Z];
     let axis_names = ["X", "Y", "Z"];
     for i in 0..3 {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label(
-                RichText::new(axis_names[i])
-                    .color(axis_colors[i])
-                    .strong()
-                    .size(10.0),
-            );
+            ui.spacing_mut().item_spacing.x = 3.0;
+            axis_pill(ui, axis_names[i], axis_colors[i]);
             if vals[i] == 0.0 {
                 vals[i] = 0.0;
             }
             let resp = ui.add_sized(
-                Vec2::new(44.0, 19.0),
+                Vec2::new(50.0, 22.0),
                 egui::DragValue::new(&mut vals[i])
                     .speed(speed)
                     .max_decimals(2),
@@ -217,8 +258,8 @@ pub fn finding_row(ui: &mut Ui, code: &str, severity: RuleSeverity, msg: &str) {
     };
     ui.horizontal_wrapped(|ui| {
         pill(ui, tag, bg, col, col);
-        ui.label(RichText::new(code).monospace().color(col).size(10.5));
-        ui.label(RichText::new(msg).color(TEXT_PRIMARY).size(10.5));
+        ui.label(RichText::new(code).monospace().color(col).size(FONT_SM));
+        ui.label(RichText::new(msg).color(TEXT_PRIMARY).size(FONT_SM));
     });
 }
 
@@ -252,13 +293,13 @@ pub fn hex_color_row(ui: &mut Ui, label: &str, hex: &mut String) -> bool {
     let mut changed = false;
     let mut col = parse_hex_color32(hex);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(TEXT_MUTED).size(10.5));
+        ui.label(RichText::new(label).color(TEXT_MUTED).size(FONT_SM));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(hex.as_str())
                     .monospace()
                     .color(TEXT_PRIMARY)
-                    .size(10.0),
+                    .size(FONT_XS),
             );
             if ui.color_edit_button_srgba(&mut col).changed() {
                 *hex = color32_to_hex(col);
@@ -281,7 +322,7 @@ pub fn opt_hex_color_row(
         if ui
             .checkbox(
                 &mut enabled,
-                RichText::new(label).color(TEXT_MUTED).size(10.5),
+                RichText::new(label).color(TEXT_MUTED).size(FONT_SM),
             )
             .changed()
         {
@@ -299,7 +340,7 @@ pub fn opt_hex_color_row(
                     RichText::new(val.as_str())
                         .monospace()
                         .color(TEXT_PRIMARY)
-                        .size(10.0),
+                        .size(FONT_XS),
                 );
                 if ui.color_edit_button_srgba(&mut col).changed() {
                     *val = color32_to_hex(col);
@@ -315,21 +356,21 @@ pub fn slider_f32_row(ui: &mut Ui, label: &str, val: &mut f32, range: RangeInclu
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add(
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(10.5))
+            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(FONT_SM))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let speed = ((*range.end() - *range.start()).abs() / 200.0).max(0.001) as f64;
             changed |= ui
                 .add_sized(
-                    Vec2::new(42.0, 18.0),
+                    Vec2::new(48.0, 21.0),
                     egui::DragValue::new(val)
                         .range(range.clone())
                         .speed(speed)
                         .max_decimals(2),
                 )
                 .changed();
-            let rail_w = (ui.available_width() - 6.0).clamp(32.0, 96.0);
+            let rail_w = (ui.available_width() - 6.0).clamp(32.0, 108.0);
             ui.spacing_mut().slider_width = rail_w;
             changed |= ui
                 .add(egui::Slider::new(val, range).show_value(false))
@@ -352,7 +393,7 @@ pub fn opt_slider_f32_row(
         if ui
             .checkbox(
                 &mut enabled,
-                RichText::new(label).color(TEXT_MUTED).size(10.5),
+                RichText::new(label).color(TEXT_MUTED).size(FONT_SM),
             )
             .changed()
         {
@@ -364,14 +405,14 @@ pub fn opt_slider_f32_row(
                 let speed = ((*range.end() - *range.start()).abs() / 200.0).max(0.001) as f64;
                 changed |= ui
                     .add_sized(
-                        Vec2::new(42.0, 18.0),
+                        Vec2::new(48.0, 21.0),
                         egui::DragValue::new(v)
                             .range(range.clone())
                             .speed(speed)
                             .max_decimals(2),
                     )
                     .changed();
-                let rail_w = (ui.available_width() - 6.0).clamp(32.0, 92.0);
+                let rail_w = (ui.available_width() - 6.0).clamp(32.0, 104.0);
                 ui.spacing_mut().slider_width = rail_w;
                 changed |= ui
                     .add(egui::Slider::new(v, range).show_value(false))
@@ -386,17 +427,17 @@ pub fn slider_u32_row(ui: &mut Ui, label: &str, val: &mut u32, range: RangeInclu
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add(
-            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(10.5))
+            egui::Label::new(RichText::new(label).color(TEXT_MUTED).size(FONT_SM))
                 .wrap_mode(egui::TextWrapMode::Extend),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed |= ui
                 .add_sized(
-                    Vec2::new(42.0, 18.0),
+                    Vec2::new(48.0, 21.0),
                     egui::DragValue::new(val).range(range.clone()).speed(0.1),
                 )
                 .changed();
-            let rail_w = (ui.available_width() - 6.0).clamp(32.0, 96.0);
+            let rail_w = (ui.available_width() - 6.0).clamp(32.0, 108.0);
             ui.spacing_mut().slider_width = rail_w;
             changed |= ui
                 .add(egui::Slider::new(val, range).show_value(false))

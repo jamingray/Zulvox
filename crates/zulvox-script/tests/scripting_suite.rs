@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use serde_json::json;
 use zulvox_contract::{
     Component, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
-    PresentMode, ProjectTemplate, RayTracingMode, ScriptComponent, generate_template,
-    parse_manifest_json, parse_scene_json,
+    PresentMode, ProjectKind, ProjectManifest, ProjectTemplate, RayTracingMode, ScriptComponent,
+    WindowMode, generate_template, parse_manifest_json, parse_scene_json,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{GraphicsCommand, InputCommand, World};
@@ -722,4 +722,1014 @@ export function update(ctx: ScriptContext, _dt: number): void {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&pure_dir);
+}
+
+#[test]
+fn phase2_world_transform_play_anim_and_save_api() {
+    let dir = temp_proj("phase2-api");
+    fs::write(
+        dir.join("scripts/main.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  const child = ctx.world.find("child");
+  if (!child) throw new Error("missing child");
+  const wp = child.worldPosition;
+  const packed = ctx.world.positions([child]);
+  if (Math.abs(wp[0] - 12.0) > 0.01 || Math.abs(packed[0] - 12.0) > 0.01) {
+    throw new Error("unexpected worldPosition: " + JSON.stringify(wp));
+  }
+  const ok = child.playAnim("wave", { loop: false, speed: 1.5, blendS: 0.1 });
+  if (!ok || child.animClip !== "wave") {
+    throw new Error("playAnim failed");
+  }
+  if (ctx.save.write("../bad", { x: 1 }) !== null) {
+    throw new Error("expected invalid slot rejection");
+  }
+  const saved = ctx.save.write("checkpoint_1", { stage: 2, wp: wp[0] });
+  if (!saved || saved.slot !== "checkpoint_1") {
+    throw new Error("save.write failed");
+  }
+  const loaded = ctx.save.read("checkpoint_1");
+  if (!loaded || !loaded.checksumValid || loaded.document.data.stage !== 2) {
+    throw new Error("save.read failed");
+  }
+  if (ctx.save.list().length !== 1) {
+    throw new Error("save.list failed");
+  }
+  if (!ctx.save.delete("checkpoint_1") || ctx.save.read("checkpoint_1") !== null) {
+    throw new Error("save.delete failed");
+  }
+  ctx.state.done = true;
+}
+"#,
+    )
+    .unwrap();
+
+    let scene = parse_scene_json(
+        &json!({
+            "schemaVersion": 1,
+            "meta": { "name": "Phase2Script", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "parent",
+                    "name": "Parent",
+                    "transform": { "position": [10.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "child",
+                    "name": "Child",
+                    "parent": "parent",
+                    "transform": { "position": [2.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "animator": { "clip": "idle", "playing": true, "autoLocomotion": true },
+                        "script": { "module": "scripts/main.ts" }
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut world = World::from_scene(scene, None, 7);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    assert_eq!(
+        world.entities["child"].script_state.get("done"),
+        Some(&json!(true)),
+        "script errors: {:?}",
+        world.script_errors
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_default_lifecycle_hooks_and_ui_bindings() {
+    let dir = temp_proj("z22-export-default");
+    fs::write(
+        dir.join("scripts/default_actor.ts"),
+        r#"import type { BehaviourModule, EntityHandle, ScriptContext, SimEventData } from "@zulvox/api";
+
+interface ActorState extends Record<string, unknown> {
+  initialized: boolean;
+  helperValue: number;
+  ticks: number;
+  events: number;
+  lastBonus: number;
+  triggerEntered: boolean;
+  collided: boolean;
+}
+
+const actorBehaviour: BehaviourModule<ActorState> & {
+  baseBonus: number;
+  computeHelper(mult: number): number;
+} = {
+  baseBonus: 7,
+  computeHelper(mult: number): number {
+    return this.baseBonus * mult;
+  },
+  init(ctx: ScriptContext<ActorState>): void {
+    ctx.state.initialized = true;
+    ctx.state.helperValue = this.computeHelper(2);
+    ctx.state.ticks = 0;
+    ctx.state.events = 0;
+    ctx.state.lastBonus = 0;
+    ctx.state.triggerEntered = false;
+    ctx.state.collided = false;
+    ctx.entity.applyImpulse([4.0, 0.0, 0.0]);
+  },
+  update(ctx: ScriptContext<ActorState>, _dt: number): void {
+    ctx.state.ticks = ctx.state.ticks + 1;
+    if (ctx.time.tick === 1) {
+      ctx.events.emitTo(ctx.entity, "ping", { bonus: 5 });
+    }
+  },
+  onTrigger(ctx: ScriptContext<ActorState>, other: EntityHandle, phase: "enter" | "exit"): void {
+    if (other.id === "sensor_zone" && phase === "enter") {
+      ctx.state.triggerEntered = true;
+    }
+  },
+  onCollision(ctx: ScriptContext<ActorState>, other: EntityHandle, phase: "start" | "end"): void {
+    if (other.id === "floor" && phase === "start") {
+      ctx.state.collided = true;
+    }
+  },
+  onEvent(ctx: ScriptContext<ActorState>, ev: SimEventData): void {
+    if (ev.name === "ping" && typeof ev.data.bonus === "number") {
+      ctx.state.events = ctx.state.events + 1;
+      ctx.state.lastBonus = ev.data.bonus + this.baseBonus;
+    }
+  },
+};
+
+export default actorBehaviour;
+"#,
+    )
+    .unwrap();
+
+    // Strict tsc + oxc typecheck must pass for `BehaviourModule` with `export default`.
+    let tc = typecheck_project(&dir, true);
+    assert_eq!(tc.engine, "tsc+oxc");
+    assert!(
+        tc.ok,
+        "export default BehaviourModule failed typecheck: {:?}",
+        tc.diagnostics
+    );
+
+    let scene = parse_scene_json(
+        &json!({
+            "schemaVersion": 1,
+            "meta": { "name": "Z22DefaultHooks", "space": "3d", "tickRate": 60 },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "floor",
+                    "name": "Floor",
+                    "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "rigidbody": { "kind": "static" },
+                        "collider": { "shape": "box", "size": [20.0, 1.0, 20.0] }
+                    }
+                },
+                {
+                    "id": "sensor_zone",
+                    "name": "Sensor Zone",
+                    "transform": { "position": [0.6, 0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "collider": { "shape": "box", "size": [1.0, 2.0, 2.0], "isTrigger": true }
+                    }
+                },
+                {
+                    "id": "actor",
+                    "name": "Actor",
+                    "transform": { "position": [-0.5, 0.52, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "rigidbody": { "kind": "dynamic", "mass": 1.0 },
+                        "collider": { "shape": "box", "size": [0.8, 0.8, 0.8] },
+                        "script": { "module": "scripts/default_actor.ts" }
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut world = World::from_scene(scene, None, 11);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+
+    // `init` runs on attach_script_engine and preserves `this` binding on `export default`.
+    assert_eq!(
+        world.entities["actor"].script_state.get("initialized"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        world.entities["actor"].script_state.get("helperValue"),
+        Some(&json!(14))
+    );
+
+    // Step enough ticks for update, targeted event, collision with floor, and trigger entry.
+    world.step_n(30);
+
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    assert!(
+        !world.script_logs.iter().any(|l| l.level == "warn"),
+        "unexpected warning logs: {:?}",
+        world.script_logs
+    );
+
+    let ent = &world.entities["actor"];
+    assert_eq!(ent.script_state.get("ticks"), Some(&json!(30)));
+    assert_eq!(ent.script_state.get("events"), Some(&json!(1)));
+    assert_eq!(ent.script_state.get("lastBonus"), Some(&json!(12)));
+    assert_eq!(ent.script_state.get("triggerEntered"), Some(&json!(true)));
+    assert_eq!(ent.script_state.get("collided"), Some(&json!(true)));
+    assert!(
+        ent.transform.position[0] > 0.0,
+        "expected update() / physics to advance actor X position, got {:?}",
+        ent.transform.position
+    );
+
+    // Verify `world.ui_bindings()` resolves `state.<id>.<key>`.
+    let bindings = world.ui_bindings();
+    assert_eq!(
+        bindings.get("state.actor.initialized").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        bindings.get("state.actor.helperValue").map(String::as_str),
+        Some("14")
+    );
+    assert_eq!(
+        bindings.get("state.actor.ticks").map(String::as_str),
+        Some("30")
+    );
+    assert_eq!(
+        bindings.get("state.actor.lastBonus").map(String::as_str),
+        Some("12")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_default_update_all_and_named_exports_coexist() {
+    let dir = temp_proj("z22-default-batch-and-named");
+    fs::write(
+        dir.join("scripts/batch_default.ts"),
+        r#"import type { ScriptContext, UpdateBatch } from "@zulvox/api";
+
+export default {
+  stepAmount: 3,
+  init(ctx: ScriptContext): void {
+    ctx.state.sum = 0;
+  },
+  updateAll(_ctx: ScriptContext, _dt: number, batch: UpdateBatch): void {
+    for (let i = 0; i < batch.count; i++) {
+      const st = batch.states[i];
+      st.sum = (st.sum as number) + this.stepAmount;
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("scripts/named_actor.ts"),
+        r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.count = 0;
+  ctx.state.pinged = false;
+}
+
+export function update(ctx: ScriptContext, _dt: number): void {
+  ctx.state.count = (ctx.state.count as number) + 1;
+}
+
+export function onEvent(ctx: ScriptContext, ev: SimEventData): void {
+  if (ev.name === "wave") {
+    ctx.state.pinged = true;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("scripts/mixed_actor.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.val = 10;
+}
+
+export default {
+  delta: 2,
+  update(ctx: ScriptContext, _dt: number): void {
+    ctx.state.val = (ctx.state.val as number) + this.delta;
+    if (ctx.time.tick === 1) {
+      ctx.events.emit("wave", {});
+    }
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "Z22Coexist").scene;
+    for i in 0..3 {
+        scene.entities.push(
+            EntityDoc::new(format!("b_{i}"), format!("Batch {i}")).with_component(
+                Component::Script(ScriptComponent {
+                    module: "scripts/batch_default.ts".to_string(),
+                    props: Default::default(),
+                }),
+            ),
+        );
+    }
+    scene.entities.push(
+        EntityDoc::new("named_1", "Named").with_component(Component::Script(ScriptComponent {
+            module: "scripts/named_actor.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("mixed_1", "Mixed").with_component(Component::Script(ScriptComponent {
+            module: "scripts/mixed_actor.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+
+    let mut world = World::from_scene(scene, None, 21);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+
+    world.step_n(4);
+
+    assert!(world.script_errors.is_empty());
+    for i in 0..3 {
+        assert_eq!(
+            world.entities[&format!("b_{i}")].script_state.get("sum"),
+            Some(&json!(12))
+        );
+    }
+    assert_eq!(
+        world.entities["named_1"].script_state.get("count"),
+        Some(&json!(4))
+    );
+    assert_eq!(
+        world.entities["named_1"].script_state.get("pinged"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        world.entities["mixed_1"].script_state.get("val"),
+        Some(&json!(18))
+    );
+
+    // 1 updateAll call + 1 named update + 1 mixed update = 3 calls on the final tick (with no events).
+    assert_eq!(world.script_stats().unwrap().last_tick_calls, 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_hook_module_emits_warning_diagnostic() {
+    let dir = temp_proj("z22-zero-hooks");
+    fs::write(
+        dir.join("scripts/empty_helpers.ts"),
+        r#"export const VERSION = 1;
+export function helper(): number {
+  return 42;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("scripts/bad_default.ts"),
+        r#"export default {
+  tick(): void {},
+  render(): void {},
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("scripts/valid_then_empty.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+export function init(ctx: ScriptContext): void {
+  ctx.state.ok = true;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "ZeroHooks").scene;
+    scene
+        .entities
+        .push(
+            EntityDoc::new("ent_helpers", "Helpers").with_component(Component::Script(
+                ScriptComponent {
+                    module: "scripts/empty_helpers.ts".to_string(),
+                    props: Default::default(),
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("ent_default", "BadDefault").with_component(Component::Script(
+                ScriptComponent {
+                    module: "scripts/bad_default.ts".to_string(),
+                    props: Default::default(),
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("ent_reload", "ReloadWarn").with_component(Component::Script(
+                ScriptComponent {
+                    module: "scripts/valid_then_empty.ts".to_string(),
+                    props: Default::default(),
+                },
+            )),
+        );
+
+    let mut world = World::from_scene(scene, None, 3);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    world.step_n(3);
+
+    assert!(world.script_errors.is_empty());
+
+    let warns: Vec<_> = world
+        .script_logs
+        .iter()
+        .filter(|l| l.level == "warn")
+        .collect();
+    assert!(
+        warns.iter().any(|l| {
+            l.entity_id.as_deref() == Some("ent_helpers")
+                && l.module.as_deref() == Some("scripts/empty_helpers.ts")
+                && l.message.contains("ent_helpers")
+                && l.message.contains("scripts/empty_helpers.ts")
+        }),
+        "expected warning for ent_helpers / scripts/empty_helpers.ts, got: {warns:?}"
+    );
+    assert!(
+        warns.iter().any(|l| {
+            l.entity_id.as_deref() == Some("ent_default")
+                && l.module.as_deref() == Some("scripts/bad_default.ts")
+                && l.message.contains("ent_default")
+                && l.message.contains("scripts/bad_default.ts")
+        }),
+        "expected warning for ent_default / scripts/bad_default.ts, got: {warns:?}"
+    );
+    assert!(
+        !warns
+            .iter()
+            .any(|l| l.entity_id.as_deref() == Some("ent_reload")),
+        "did not expect warning for valid module before reload: {warns:?}"
+    );
+
+    // Hot-reloading a valid module to a zero-hook module must also emit a warning.
+    let reload_res = world
+        .reload_script_module("scripts/valid_then_empty.ts", Some("export const X = 1;\n"))
+        .unwrap();
+    assert!(reload_res.ok);
+    let reload_warns: Vec<_> = world
+        .script_logs
+        .iter()
+        .filter(|l| {
+            l.level == "warn"
+                && l.entity_id.as_deref() == Some("ent_reload")
+                && l.module.as_deref() == Some("scripts/valid_then_empty.ts")
+        })
+        .collect();
+    assert_eq!(
+        reload_warns.len(),
+        1,
+        "expected warning after reloading to zero-hook module: {:?}",
+        world.script_logs
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_tick_ui_click_reaches_on_event_and_opens_builtin_overlay() {
+    let dir = temp_proj("pre-tick-ui-click");
+    fs::write(
+        dir.join("scripts/ui_handler.ts"),
+        r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.clicks = 0;
+  ctx.state.lastAction = "";
+  ctx.state.lastNode = "";
+}
+
+export function onEvent(ctx: ScriptContext, ev: SimEventData): void {
+  if (ev.name === "ui-click") {
+    ctx.state.clicks = (ctx.state.clicks as number) + 1;
+    ctx.state.lastNode = String(ev.data.nodeId ?? "");
+    ctx.state.lastAction = String(ev.data.action ?? "");
+    if (ev.data.action === "open-graphics") {
+      ctx.graphics.openBuiltinOverlay();
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "PreTickUiClick").scene;
+    scene.entities.push(
+        EntityDoc::new("ui_mgr", "UI Manager").with_component(Component::Script(ScriptComponent {
+            module: "scripts/ui_handler.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+    let mut world = World::from_scene(scene, None, 11);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+
+    world.step_tick();
+    assert!(!world.builtin_overlay_open);
+    let outcome = world.dispatch_ui_click("btn_gfx", Some("open-graphics"));
+    assert!(!outcome.builtin_handled);
+
+    world.step_tick();
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    let st = &world.entities["ui_mgr"].script_state;
+    assert_eq!(st.get("clicks"), Some(&json!(1)));
+    assert_eq!(st.get("lastNode"), Some(&json!("btn_gfx")));
+    assert_eq!(st.get("lastAction"), Some(&json!("open-graphics")));
+    assert!(world.builtin_overlay_open);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_reset_unpauses_and_runs_on_reset_while_raw_restore_stays_pure() {
+    let dir = temp_proj("ui-reset-hook");
+    fs::write(
+        dir.join("scripts/reset_mgr.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.score = 0;
+  ctx.state.best = 0;
+  ctx.state.resets = 0;
+}
+
+export function update(ctx: ScriptContext, _dt: number): void {
+  const next = (ctx.state.score as number) + 10;
+  ctx.state.score = next;
+  if (next === 40) {
+    ctx.save.write("best", { score: 42 });
+  }
+}
+
+export function onReset(ctx: ScriptContext): void {
+  const loaded = ctx.save.read("best");
+  ctx.state.best = loaded && typeof loaded.document.data.score === "number"
+    ? loaded.document.data.score
+    : -1;
+  ctx.state.resets = (ctx.state.resets as number) + 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "UiResetHook").scene;
+    scene.entities.push(
+        EntityDoc::new("mgr", "Manager").with_component(Component::Script(ScriptComponent {
+            module: "scripts/reset_mgr.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+    let mut world = World::from_scene(scene, None, 17);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    world.capture_initial_snapshot().unwrap();
+
+    world.step_n(5);
+    assert_eq!(world.clock.tick, 5);
+    let mid_snap = world.snapshot().unwrap();
+
+    // Raw restore must stay pure and must NOT invoke onReset.
+    world.restore(&mid_snap).unwrap();
+    assert_eq!(
+        world.entities["mgr"].script_state.get("resets"),
+        Some(&json!(0))
+    );
+    assert_eq!(
+        world.entities["mgr"].script_state.get("best"),
+        Some(&json!(0))
+    );
+
+    // Pause, then dispatch built-in ui-reset -> resets to tick 0, unpauses, and runs onReset.
+    world.clock.paused = true;
+    let outcome = world.dispatch_ui_click("btn_restart", Some("ui-reset"));
+    assert!(outcome.builtin_handled);
+    assert!(outcome.reset_performed);
+    assert_eq!(world.clock.tick, 0);
+    assert!(!world.clock.paused);
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    assert_eq!(
+        world.entities["mgr"].script_state.get("score"),
+        Some(&json!(0))
+    );
+    assert_eq!(
+        world.entities["mgr"].script_state.get("best"),
+        Some(&json!(42))
+    );
+    assert_eq!(
+        world.entities["mgr"].script_state.get("resets"),
+        Some(&json!(1))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn display_settings_script_api_and_invalid_args_stay_digest_invariant() {
+    let dir = temp_proj("display-settings-api");
+    fs::write(
+        dir.join("scripts/display_ctrl.ts"),
+        r#"import type { ScriptContext, WindowMode } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  const initial = ctx.graphics.getDisplaySettings();
+  ctx.state.initWindowMode = initial.windowMode;
+  ctx.state.initW = initial.width;
+  ctx.state.initH = initial.height;
+  ctx.state.initRw = initial.renderWidth;
+  ctx.state.initRh = initial.renderHeight;
+
+  // Invalid inputs must return false without mutating or throwing.
+  ctx.state.badMode = ctx.graphics.setWindowMode("cinema" as WindowMode);
+  ctx.state.badResBounds = ctx.graphics.setResolution(32, 720);
+  ctx.state.badResFloat = ctx.graphics.setResolution(1280.5, 720);
+  ctx.state.badResNan = ctx.graphics.setResolution(Number.NaN, 720);
+  ctx.state.badRresHalfNull = ctx.graphics.setRenderResolution(1280, null);
+  ctx.state.badRresBounds = ctx.graphics.setRenderResolution(9999, 1080);
+  ctx.state.badApplyPair = ctx.graphics.apply({ renderWidth: 1280, renderHeight: null });
+
+  const mode: WindowMode = "fullscreen";
+  ctx.state.okMode = ctx.graphics.setWindowMode(mode);
+  ctx.state.okRes = ctx.graphics.setResolution(2560, 1440);
+  ctx.state.okRres = ctx.graphics.setRenderResolution(1920, 1080);
+
+  const afterFixed = ctx.graphics.getDisplaySettings();
+  ctx.state.afterFixed = afterFixed;
+
+  ctx.state.okRresAuto = ctx.graphics.setRenderResolution(null, null);
+  ctx.state.afterAuto = ctx.graphics.getDisplaySettings();
+}
+"#,
+    )
+    .unwrap();
+
+    let mut manifest =
+        ProjectManifest::new("DispApi", ProjectKind::ThreeD, "scenes/main.scene.json");
+    manifest.window.window_mode = WindowMode::WindowedFullscreen;
+    manifest.window.width = 1600;
+    manifest.window.height = 900;
+    manifest.window.render_width = Some(1280);
+    manifest.window.render_height = Some(720);
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "DispApi").scene;
+    scene.entities.push(
+        EntityDoc::new("disp_ctrl", "Display Controller").with_component(Component::Script(
+            ScriptComponent {
+                module: "scripts/display_ctrl.ts".to_string(),
+                props: Default::default(),
+            },
+        )),
+    );
+
+    let mut world = World::from_scene(scene, Some(&manifest), 55);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    let st = &world.entities["disp_ctrl"].script_state;
+    assert_eq!(st["initWindowMode"], json!("windowed_fullscreen"));
+    assert_eq!(st["initW"], json!(1600));
+    assert_eq!(st["initH"], json!(900));
+    assert_eq!(st["initRw"], json!(1280));
+    assert_eq!(st["initRh"], json!(720));
+
+    assert_eq!(st["badMode"], json!(false));
+    assert_eq!(st["badResBounds"], json!(false));
+    assert_eq!(st["badResFloat"], json!(false));
+    assert_eq!(st["badResNan"], json!(false));
+    assert_eq!(st["badRresHalfNull"], json!(false));
+    assert_eq!(st["badRresBounds"], json!(false));
+    assert_eq!(st["badApplyPair"], json!(false));
+
+    assert_eq!(st["okMode"], json!(true));
+    assert_eq!(st["okRes"], json!(true));
+    assert_eq!(st["okRres"], json!(true));
+    assert_eq!(
+        st["afterFixed"],
+        json!({
+            "windowMode": "fullscreen",
+            "width": 2560,
+            "height": 1440,
+            "renderWidth": 1920,
+            "renderHeight": 1080,
+        })
+    );
+    assert_eq!(st["okRresAuto"], json!(true));
+    // Clearing override falls back to manifest_render_width/height when present.
+    assert_eq!(st["afterAuto"]["renderWidth"], json!(1280));
+    assert_eq!(st["afterAuto"]["renderHeight"], json!(720));
+
+    let cmds = world.drain_graphics_commands();
+    assert_eq!(
+        cmds,
+        vec![
+            GraphicsCommand::SetWindowMode(WindowMode::Fullscreen),
+            GraphicsCommand::SetWindowResolution {
+                width: 2560,
+                height: 1440
+            },
+            GraphicsCommand::SetRenderResolution {
+                width: Some(1920),
+                height: Some(1080)
+            },
+            GraphicsCommand::SetRenderResolution {
+                width: None,
+                height: None
+            },
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v22_script_joint_and_layer_mask_api() {
+    use zulvox_contract::{
+        ColliderComponent, ColliderShape, JointComponent, JointKind, RigidBodyComponent,
+        RigidBodyKind,
+    };
+
+    let dir = temp_proj("v22-joints");
+    fs::write(
+        dir.join("scripts/ctrl.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  const hitAll = ctx.world.raycast([0, 2, 4], [0, 0, -1], 20);
+  const hitOrb = ctx.world.raycast([0, 2, 4], [0, 0, -1], 20, { mask: 8 });
+  ctx.state["hitAll"] = hitAll ? hitAll.entityId : null;
+  ctx.state["hitOrb"] = hitOrb ? hitOrb.entityId : null;
+  ctx.state["ovDefault"] = ctx.world.overlaps("probe", { mask: 1 }).map(e => e.id);
+  ctx.state["ovOrb"] = ctx.world.overlaps("probe", { mask: 8 }).map(e => e.id);
+
+  ctx.state["groupsOk"] = ctx.world.setCollisionGroups("wall", 2, 2);
+  const gate = ctx.world.find("gate");
+  ctx.state["motorPosOk"] = gate ? gate.setJointMotorPosition(1.3, 60, 8, 120) : false;
+  ctx.state["motorVelOk"] = gate ? gate.setJointMotor(0.5, 100, 10) : false;
+  ctx.state["disableOk"] = gate ? gate.setJointEnabled(false) : false;
+  ctx.state["enableOk"] = gate ? gate.setJointEnabled(true) : false;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "ScriptJoints").scene;
+    let static_rb = || RigidBodyComponent {
+        kind: RigidBodyKind::Static,
+        mass: None,
+        friction: None,
+        restitution: None,
+        ccd: false,
+        lock_axes: None,
+        gravity_scale: 1.0,
+    };
+    let box_col = |size: [f32; 3], layer: u32, mask: u32, is_trigger: bool| ColliderComponent {
+        shape: ColliderShape::Box,
+        size: Some(size),
+        radius: None,
+        height: None,
+        center: [0.0; 3],
+        is_trigger,
+        friction: None,
+        restitution: None,
+        collision_layer: layer,
+        collision_mask: mask,
+    };
+    scene.entities.push(
+        EntityDoc::new("wall", "Wall")
+            .with_position([0.0, 2.0, 0.0])
+            .with_component(Component::RigidBody(static_rb()))
+            .with_component(Component::Collider(box_col([4.0, 4.0, 0.5], 1, u32::MAX, false))),
+    );
+    scene.entities.push(
+        EntityDoc::new("orb", "Orb")
+            .with_position([0.0, 2.0, -3.0])
+            .with_component(Component::Collider(box_col([2.0, 2.0, 2.0], 8, 0, true))),
+    );
+    scene.entities.push(
+        EntityDoc::new("probe", "Probe")
+            .with_position([0.0, 2.0, -3.0])
+            .with_component(Component::Collider(box_col([1.0, 1.0, 1.0], 1, u32::MAX, true))),
+    );
+    scene.entities.push(
+        EntityDoc::new("post", "Post")
+            .with_position([4.0, 2.0, 0.0])
+            .with_component(Component::RigidBody(static_rb())),
+    );
+    scene.entities.push(
+        EntityDoc::new("gate", "Gate")
+            .with_position([5.0, 2.0, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Dynamic,
+                mass: Some(1.0),
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 0.0,
+            }))
+            .with_component(Component::Joint(JointComponent {
+                kind: JointKind::Hinge,
+                target_entity: "post".to_string(),
+                local_anchor_a: [-1.0, 0.0, 0.0],
+                local_anchor_b: [0.0; 3],
+                axis: Some([0.0, 1.0, 0.0]),
+                limits: Some([0.0, 1.55]),
+                motor_target_velocity: None,
+                motor_target_position: None,
+                motor_stiffness: None,
+                motor_damping: None,
+                motor_max_force: Some(120.0),
+                rest_length: None,
+                stiffness: None,
+                damping: None,
+                contacts_enabled: false,
+                enabled: true,
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("ctrl", "Ctrl").with_component(Component::Script(ScriptComponent {
+            module: "scripts/ctrl.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+
+    let mut world = World::from_scene(scene, None, 11);
+    world.step_tick();
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    let st = &world.entities["ctrl"].script_state;
+    assert_eq!(st["hitAll"], json!("wall"));
+    assert_eq!(st["hitOrb"], json!("orb"));
+    assert_eq!(st["groupsOk"], json!(true));
+    assert_eq!(st["motorPosOk"], json!(true));
+    assert_eq!(st["motorVelOk"], json!(true));
+    assert_eq!(st["disableOk"], json!(true));
+    assert_eq!(st["enableOk"], json!(true));
+    assert_eq!(world.entities["gate"].joint_enabled, Some(true));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v23_anim_graph_params_events_and_ik_bindings() {
+    use zulvox_contract::{AnimatorComponent, IkChainSpec, parse_anim_graph_json};
+
+    let dir = std::env::temp_dir().join(format!(
+        "zulvox_v23_script_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts/anim_ctrl.ts"),
+        r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+export function init(ctx: ScriptContext): void {
+  const actor = ctx.world.find("actor");
+  if (!actor) return;
+  ctx.state["paramOk"] = ctx.anim.setParam(actor, "speed", 2.0);
+  ctx.state["paramRead"] = ctx.anim.getParam(actor, "speed");
+  ctx.state["state0"] = actor.animState;
+  ctx.state["ikOk"] = actor.setIkTarget("foot_l", [0.1, 0.25, 0.3], 0.85);
+  ctx.state["ikWeightOk"] = ctx.anim.setIkWeight(actor, "foot_l", 0.6);
+  ctx.state["steps"] = 0;
+}
+export function onEvent(ctx: ScriptContext, event: SimEventData): void {
+  if (event.name === "footstep") {
+    ctx.state["steps"] = Number(ctx.state["steps"] ?? 0) + 1;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let graph_json = r#"{
+        "schemaVersion": 1,
+        "id": "hero_loco",
+        "defaultState": "locomotion",
+        "parameters": {
+            "speed": { "type": "float", "default": 0.0 }
+        },
+        "states": {
+            "locomotion": {
+                "clip": "walk",
+                "loop": true,
+                "events": [
+                    { "name": "footstep", "timeNorm": 0.25 }
+                ]
+            }
+        },
+        "transitions": []
+    }"#;
+    let graph = parse_anim_graph_json(graph_json).unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "V23 Script").scene;
+    scene.entities.push(
+        EntityDoc::new("actor", "Actor").with_component(Component::Animator(AnimatorComponent {
+            clip: "idle".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.0,
+            blend_s: 0.15,
+            auto_locomotion: false,
+            run_speed_threshold: None,
+            graph: Some("hero_loco".to_string()),
+            ik_chains: vec![IkChainSpec {
+                name: "foot_l".to_string(),
+                root_joint: "leg_l".to_string(),
+                mid_joint: None,
+                tip_joint: "leg_l".to_string(),
+                tip_offset: Some([0.0, -0.8, 0.0]),
+                pole_vector: None,
+                target: None,
+                weight: 0.75,
+                enabled: true,
+            }],
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("ctrl", "Ctrl").with_component(Component::Script(ScriptComponent {
+            module: "scripts/anim_ctrl.ts".to_string(),
+            props: Default::default(),
+        })),
+    );
+
+    let mut world = World::from_scene(scene, None, 13);
+    world.register_anim_graph("hero_loco", graph);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    world.step_n(40);
+    assert!(
+        world.script_errors.is_empty(),
+        "unexpected script errors: {:?}",
+        world.script_errors
+    );
+    let st = &world.entities["ctrl"].script_state;
+    assert_eq!(st["paramOk"], json!(true));
+    assert_eq!(st["paramRead"], json!(2));
+    assert_eq!(st["state0"], json!("locomotion"));
+    assert_eq!(st["ikOk"], json!(true));
+    assert_eq!(st["ikWeightOk"], json!(true));
+    assert!(st["steps"].as_i64().unwrap_or(0) >= 1);
+    assert_eq!(
+        world.entities["actor"].ik_overrides["foot_l"].weight,
+        Some(0.6)
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -12,6 +12,39 @@ declare module "@zulvox/api" {
   export type Vec3 = [number, number, number];
   export type Quat = [number, number, number, number];
 
+  export interface PlayAnimOptions {
+    loop?: boolean;
+    speed?: number;
+    blendS?: number;
+    restart?: boolean;
+  }
+
+  export interface SaveSlotInfo {
+    readonly schemaVersion: number;
+    readonly slot: string;
+    readonly scene: string;
+    readonly tick: number;
+    readonly seed: number;
+    readonly timestampUnixS: number;
+    readonly goalsReached: readonly string[];
+    readonly playerPosition?: Vec3;
+    readonly data: Record<string, unknown>;
+    readonly stateDigest?: string;
+    readonly checksum: string;
+  }
+
+  export interface SaveReadResult {
+    readonly document: SaveSlotInfo;
+    readonly checksumValid: boolean;
+  }
+
+  export interface SaveView {
+    list(): SaveSlotInfo[];
+    read(slot: string): SaveReadResult | null;
+    write(slot: string, data: Record<string, unknown>): SaveSlotInfo | null;
+    delete(slot: string): boolean;
+  }
+
   export interface EntityHandle {
     readonly id: string;
     readonly name: string;
@@ -20,6 +53,12 @@ declare module "@zulvox/api" {
     position: Vec3;
     rotation: Quat;
     scale: Vec3;
+    readonly worldPosition: Vec3;
+    readonly worldRotation: Quat;
+    readonly worldScale: Vec3;
+    readonly animClip: string | null;
+    readonly animState: string | null;
+    readonly animTime: number;
     visible: boolean;
     readonly linearVelocity: Vec3;
     readonly grounded: boolean;
@@ -32,8 +71,25 @@ declare module "@zulvox/api" {
     teleport(position: Vec3, rotation?: Quat): boolean;
     setVelocity(velocity: Vec3): boolean;
     applyImpulse(impulse: Vec3): boolean;
+    playAnim(clip: string, opts?: PlayAnimOptions): boolean;
+    stopAnim(): boolean;
+    setAutoLocomotion(enabled: boolean): boolean;
+    setAnimParam(name: string, value: number | boolean): boolean;
+    getAnimParam(name: string): number | boolean | null;
+    setIkTarget(chain: string, target: Vec3, weight?: number): boolean;
+    clearIkTarget(chain: string): boolean;
+    setIkWeight(chain: string, weight: number): boolean;
     setColliderEnabled(enabled: boolean): boolean;
     setSensor(sensor: boolean): boolean;
+    setCollisionGroups(layer: number, mask: number): boolean;
+    setJointEnabled(enabled: boolean): boolean;
+    setJointMotor(targetVelocity: number, maxForce?: number, damping?: number): boolean;
+    setJointMotorPosition(
+      targetPosition: number,
+      stiffness?: number,
+      damping?: number,
+      maxForce?: number
+    ): boolean;
     despawn(): boolean;
   }
 
@@ -56,6 +112,11 @@ declare module "@zulvox/api" {
 
   export interface RaycastOptions {
     exclude?: string | EntityHandle;
+    mask?: number;
+  }
+
+  export interface OverlapOptions {
+    mask?: number;
   }
 
   export interface SpawnOptions {
@@ -90,9 +151,24 @@ declare module "@zulvox/api" {
       opts?: RaycastOptions
     ): Float32Array;
     raycast(from: Vec3, dir: Vec3, maxDist?: number, opts?: RaycastOptions): RaycastHit | null;
-    overlaps(entity: string | EntityHandle): EntityHandle[];
+    overlaps(entity: string | EntityHandle, opts?: OverlapOptions): EntityHandle[];
     setColliderEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
     setSensor(entity: string | EntityHandle, sensor: boolean): boolean;
+    setCollisionGroups(entity: string | EntityHandle, layer: number, mask: number): boolean;
+    setJointEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
+    setJointMotor(
+      entity: string | EntityHandle,
+      targetVelocity: number,
+      maxForce?: number,
+      damping?: number
+    ): boolean;
+    setJointMotorPosition(
+      entity: string | EntityHandle,
+      targetPosition: number,
+      stiffness?: number,
+      damping?: number,
+      maxForce?: number
+    ): boolean;
     reachGoal(goalId: string, target?: string | EntityHandle): boolean;
     readonly goalsReached: readonly string[];
     spawn(options: SpawnOptions): EntityHandle;
@@ -138,12 +214,14 @@ declare module "@zulvox/api" {
   export type ShadowQuality = "off" | "low" | "medium" | "high" | "ultra";
   export type LowLatencyMode = "off" | "on" | "boost";
   export type PresentMode = "vsync" | "mailbox" | "immediate";
+  export type WindowMode = "windowed" | "windowed_fullscreen" | "fullscreen";
 
   export interface GraphicsSettingsData {
     qualityPreset: GraphicsQualityPreset;
     upscaler: UpscalerMode;
     upscalerQuality: UpscalerQuality;
     renderScale: number;
+    antiAliasing?: "off" | "fxaa" | "taa";
     rayTracing: RayTracingMode;
     shadowQuality: ShadowQuality;
     ssao: boolean;
@@ -156,6 +234,16 @@ declare module "@zulvox/api" {
     lowLatency: LowLatencyMode;
     frameGen: boolean;
     presentMode: PresentMode;
+    renderWidth?: number | null;
+    renderHeight?: number | null;
+  }
+
+  export interface DisplaySettingsData {
+    windowMode: WindowMode;
+    width: number;
+    height: number;
+    renderWidth: number | null;
+    renderHeight: number | null;
   }
 
   export interface GraphicsCapabilitiesData {
@@ -181,8 +269,12 @@ declare module "@zulvox/api" {
   export interface GraphicsView {
     getSettings(): GraphicsSettingsData;
     getCapabilities(): GraphicsCapabilitiesData | null;
+    getDisplaySettings(): DisplaySettingsData;
     setPreset(preset: "low" | "medium" | "high" | "ultra"): boolean;
     apply(patch: Partial<GraphicsSettingsData>): boolean;
+    setWindowMode(mode: WindowMode): boolean;
+    setResolution(width: number, height: number): boolean;
+    setRenderResolution(width: number | null, height: number | null): boolean;
     save(): void;
     reset(): void;
     openBuiltinOverlay(): void;
@@ -202,11 +294,22 @@ declare module "@zulvox/api" {
     readonly input: InputView;
     readonly events: EventBus;
     readonly graphics: GraphicsView;
+    readonly save: SaveView;
     readonly time: TimeInfo;
     readonly rng: RngHandle;
     state: S;
     readonly props: P;
+    readonly anim: AnimView;
     log(message: string, data?: unknown): void;
+  }
+
+  export interface AnimView {
+    state(entity: string | EntityHandle): string | null;
+    setParam(entity: string | EntityHandle, name: string, value: number | boolean): boolean;
+    getParam(entity: string | EntityHandle, name: string): number | boolean | null;
+    setIkTarget(entity: string | EntityHandle, chain: string, target: Vec3, weight?: number): boolean;
+    clearIkTarget(entity: string | EntityHandle, chain: string): boolean;
+    setIkWeight(entity: string | EntityHandle, chain: string, weight: number): boolean;
   }
 
   export interface UpdateBatch<S extends Record<string, unknown> = Record<string, unknown>> {
@@ -215,16 +318,30 @@ declare module "@zulvox/api" {
     readonly states: S[];
   }
 
+  /**
+   * Lifecycle contract for a Zulvox script module.
+   *
+   * Hooks may be exported either as top-level named exports (`export function init`, `export function update`, ...)
+   * or via `export default { init, update, updateAll, onTrigger, onCollision, onEvent, onReset }`.
+   */
   export interface BehaviourModule<
     S extends Record<string, unknown> = Record<string, unknown>,
     P extends Record<string, unknown> = Record<string, unknown>
   > {
+    /** Called once when the entity is initialized. */
     init?(ctx: ScriptContext<S, P>): void;
+    /** Called once per simulation tick for each entity using this module (unless `updateAll` is defined). */
     update?(ctx: ScriptContext<S, P>, dt: number): void;
+    /** Called once per simulation tick with a batch of all entities using this module. */
     updateAll?(ctx: ScriptContext<S, P>, dt: number, batch: UpdateBatch<S>): void;
+    /** Called when a trigger/sensor overlap begins (`"enter"`) or ends (`"exit"`). */
     onTrigger?(ctx: ScriptContext<S, P>, other: EntityHandle, phase: "enter" | "exit"): void;
+    /** Called when a solid physics contact begins (`"start"`) or ends (`"end"`). */
     onCollision?(ctx: ScriptContext<S, P>, other: EntityHandle, phase: "start" | "end"): void;
+    /** Called when a targeted or broadcast event arrives via `ctx.events` (including pre-tick `ui-click`, `<action>`, `ui-escape`, and `mouse-look-state`). */
     onEvent?(ctx: ScriptContext<S, P>, event: SimEventData): void;
+    /** Called after an explicit gameplay reset (`ui-reset` or `POST /reset`) restores the tick-0 snapshot so scripts can re-sync persistent save slots. Not called during rollback `World::restore`. */
+    onReset?(ctx: ScriptContext<S, P>): void;
   }
 }
 

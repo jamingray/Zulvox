@@ -27,13 +27,13 @@ use zulvox_contract::{
     UiNodeKind,
 };
 use zulvox_profiler::{DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, diff_profiles};
-use zulvox_sim::{InputCommand, World, WorldSnapshot};
+use zulvox_sim::{GraphicsCommand, InputCommand, World, WorldSnapshot};
 
 pub use render_api::{
     CameraBasisInfo, CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick,
     RenderBackend, RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
     project_world_point, resolve_camera_basis, resolve_camera_basis_for_player,
-    world_ray_from_pixel,
+    resolve_entity_world_transform, world_ray_from_pixel,
 };
 
 #[derive(Debug, Error)]
@@ -299,8 +299,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/live/reload/module", post(post_reload_module))
         .route("/scripts", get(get_scripts))
         .route("/scripts/logs", get(get_script_logs))
+        .route("/ui", get(get_ui))
         .route("/ui/layout", get(get_ui_layout))
         .route("/ui/click", post(post_ui_click))
+        .route("/reset", post(post_reset))
         .route("/audio", get(get_audio))
         .route("/nav/path", get(get_nav_path))
         .route("/terrain/height", get(get_terrain_height))
@@ -327,6 +329,13 @@ pub async fn start_query_server(
 ) -> Result<RunningQueryServer, QueryError> {
     if !cfg.bind_ip.is_loopback() {
         return Err(QueryError::NonLoopbackBind(cfg.bind_ip));
+    }
+
+    {
+        let mut w = world.lock().await;
+        if !w.has_initial_snapshot() {
+            let _ = w.capture_initial_snapshot();
+        }
     }
 
     let addr = SocketAddr::new(cfg.bind_ip, cfg.port);
@@ -437,8 +446,10 @@ async fn get_index() -> Json<Value> {
             "POST /live/reload/module",
             "GET /scripts",
             "GET /scripts/logs",
+            "GET /ui",
             "GET /ui/layout",
             "POST /ui/click",
+            "POST /reset",
             "GET /audio",
             "GET /nav/path",
             "GET /terrain/height",
@@ -539,11 +550,14 @@ async fn get_frame_png(State(state): State<AppState>, Query(q): Query<FramePngQu
     let req = RenderFrameRequest {
         width: q.width,
         height: q.height,
+        render_width: None,
+        render_height: None,
         alpha: q.alpha,
         camera,
         save_path: None,
         include_base64: Some(false),
         split_screen: None,
+        ui_scale: None,
     };
     let w = state.world.lock().await;
     match renderer.render_png(&w, &req) {
@@ -644,7 +658,9 @@ async fn get_cameras(State(state): State<AppState>) -> Json<Value> {
                 "primary": c.primary,
                 "kind": c.kind,
                 "projection": c.projection,
-                "position": e.transform.position,
+                "position": resolve_entity_world_transform(&w, &e.id, 1.0)
+                    .map(|(p, _, _)| p)
+                    .unwrap_or(e.transform.position),
                 "target": c.target,
                 "fov": c.fov,
                 "orthoSize": c.ortho_size,
@@ -683,7 +699,9 @@ async fn get_camera_project(
                 format!("entity '{eid}' not found"),
             );
         };
-        ent.transform.position
+        resolve_entity_world_transform(&w, eid, 1.0)
+            .map(|(p, _, _)| p)
+            .unwrap_or(ent.transform.position)
     } else if let (Some(x), Some(y), Some(z)) = (q.x, q.y, q.z) {
         [x, y, z]
     } else {
@@ -753,6 +771,47 @@ async fn get_graphics_capabilities(State(state): State<AppState>) -> Response {
     Json(caps).into_response()
 }
 
+fn effective_graphics_from_scene(scene: &SceneDocument) -> GraphicsSettings {
+    let Some(env) = scene.meta.environment.as_ref() else {
+        return GraphicsSettings::default();
+    };
+    let dxr = env.dxr.as_ref().filter(|d| d.enabled);
+    let mut settings = if dxr.is_some() {
+        GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra)
+    } else {
+        GraphicsSettings::default()
+    };
+    if let Some(d) = dxr {
+        settings.ray_tracing = d.mode;
+        settings.upscaler = zulvox_contract::UpscalerMode::Off;
+        settings.upscaler_quality = zulvox_contract::UpscalerQuality::Native;
+        settings.render_scale = 1.0;
+    }
+    if let Some(ref s) = env.shadows {
+        settings.shadow_quality = if !s.enabled {
+            zulvox_contract::ShadowQuality::Off
+        } else if s.resolution <= 512 {
+            zulvox_contract::ShadowQuality::Low
+        } else if s.resolution <= 1024 {
+            zulvox_contract::ShadowQuality::Medium
+        } else if dxr.is_some() {
+            zulvox_contract::ShadowQuality::Ultra
+        } else {
+            zulvox_contract::ShadowQuality::High
+        };
+    }
+    if let Some(ref pfx) = env.post_fx {
+        settings.bloom = pfx.bloom.as_ref().is_some_and(|b| b.enabled);
+        settings.ssao = pfx.ssao.as_ref().is_some_and(|s| s.enabled);
+        settings.ssr = pfx.ssr.as_ref().is_some_and(|s| s.enabled);
+        settings.dof = pfx.dof.as_ref().is_some_and(|d| d.enabled);
+        settings.motion_blur = pfx.motion_blur.as_ref().is_some_and(|m| m.enabled);
+    }
+    settings.volumetric_clouds = env.clouds.as_ref().is_some_and(|c| c.enabled);
+    settings.ocean = env.ocean.as_ref().is_some_and(|o| o.enabled);
+    settings
+}
+
 async fn get_graphics_settings(State(state): State<AppState>) -> Response {
     let Some(ref renderer) = state.renderer else {
         return json_error(
@@ -768,8 +827,17 @@ async fn get_graphics_settings(State(state): State<AppState>) -> Response {
             "This renderer backend does not expose graphics settings.",
         );
     };
+    let ov = renderer.graphics_settings();
+    let effective = match ov.clone() {
+        Some(s) => s,
+        None => {
+            let w = state.world.lock().await;
+            effective_graphics_from_scene(&w.scene)
+        }
+    };
     Json(json!({
-        "override": renderer.graphics_settings(),
+        "override": ov,
+        "effective": effective,
         "capabilities": caps,
     }))
     .into_response()
@@ -804,28 +872,87 @@ async fn post_graphics_settings(
                 );
             }
             None
-        } else if obj.contains_key("preset") {
-            if obj.len() != 1 {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "bad_request",
-                    "expected `{ \"preset\": \"low\"|\"medium\"|\"high\"|\"ultra\"|\"custom\" }`",
+        } else {
+            // Support read-modify-write envelopes from GET /graphics/settings.
+            let mut patch = obj.clone();
+            if patch.contains_key("capabilities")
+                || patch.contains_key("override")
+                || patch.contains_key("effective")
+            {
+                patch.remove("capabilities");
+                let effective_obj = patch.remove("effective");
+                if let Some(ov_val) = patch.remove("override") {
+                    match ov_val {
+                        Value::Object(ov_map) => {
+                            for (k, v) in ov_map {
+                                patch.entry(k).or_insert(v);
+                            }
+                        }
+                        Value::Null if patch.is_empty() => {
+                            if let Some(Value::Object(eff_map)) = effective_obj {
+                                patch = eff_map;
+                            } else {
+                                return match renderer.set_graphics_settings(None) {
+                                    Ok(caps) => Json(json!({
+                                        "ok": true,
+                                        "settings": Value::Null,
+                                        "capabilities": caps,
+                                    }))
+                                    .into_response(),
+                                    Err(e) => json_error(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "graphics_settings_failed",
+                                        e,
+                                    ),
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if patch.is_empty()
+                    && let Some(Value::Object(eff_map)) = effective_obj
+                {
+                    patch = eff_map;
+                }
+            }
+
+            let explicit_preset = patch.remove("preset");
+            let explicit_quality_preset = patch.contains_key("qualityPreset");
+            let base = if let Some(preset_val) = explicit_preset {
+                let preset: GraphicsQualityPreset = match serde_json::from_value(preset_val) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            format!("invalid graphics preset: {e}"),
+                        );
+                    }
+                };
+                GraphicsSettings::from_preset(preset)
+            } else if let Some(cur) = renderer.graphics_settings() {
+                cur
+            } else {
+                let w = state.world.lock().await;
+                effective_graphics_from_scene(&w.scene)
+            };
+
+            let mut merged = serde_json::to_value(base)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let had_non_preset_patch = !patch.is_empty();
+            for (k, v) in patch {
+                merged.insert(k, v);
+            }
+            if had_non_preset_patch && !explicit_quality_preset {
+                merged.insert(
+                    "qualityPreset".to_string(),
+                    serde_json::to_value(GraphicsQualityPreset::Custom).expect("preset serializes"),
                 );
             }
-            let preset: GraphicsQualityPreset = match serde_json::from_value(obj["preset"].clone())
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "bad_request",
-                        format!("invalid graphics preset: {e}"),
-                    );
-                }
-            };
-            Some(GraphicsSettings::from_preset(preset))
-        } else {
-            let gs: GraphicsSettings = match serde_json::from_value(body) {
+
+            let gs: GraphicsSettings = match serde_json::from_value(Value::Object(merged)) {
                 Ok(g) => g,
                 Err(e) => {
                     return json_error(
@@ -856,12 +983,19 @@ async fn post_graphics_settings(
     };
 
     match renderer.set_graphics_settings(next_settings.clone()) {
-        Ok(caps) => Json(json!({
-            "ok": true,
-            "settings": next_settings,
-            "capabilities": caps,
-        }))
-        .into_response(),
+        Ok(caps) => {
+            let mut w = state.world.lock().await;
+            let eff = next_settings
+                .clone()
+                .unwrap_or_else(|| effective_graphics_from_scene(&w.scene));
+            w.sync_graphics_presentation(eff, Some(caps.clone()));
+            Json(json!({
+                "ok": true,
+                "settings": next_settings,
+                "capabilities": caps,
+            }))
+            .into_response()
+        }
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "graphics_settings_failed",
@@ -990,6 +1124,8 @@ struct StepRequest {
     inputs: Vec<InputCommand>,
     #[serde(default)]
     return_entities: bool,
+    #[serde(default)]
+    pause: Option<bool>,
 }
 
 async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) -> Json<Value> {
@@ -999,8 +1135,10 @@ async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) 
     for cmd in req.inputs {
         w.apply_input(cmd);
     }
-    w.clock.paused = true;
+    // Preserve debugger pause-after-step semantics by default for `play_step` harnesses.
+    w.clock.paused = req.pause.unwrap_or(true);
     w.step_n(ticks);
+    sync_queued_graphics_if_offscreen(&state, &mut w);
     let new_events = w.events_since(before_seq, None, 256);
     let digest = w.digest();
     let mut out = json!({
@@ -1017,7 +1155,9 @@ async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) 
             .map(|e| {
                 json!({
                     "id": e.id,
-                    "position": e.transform.position,
+                    "position": resolve_entity_world_transform(&w, &e.id, 1.0)
+                    .map(|(p, _, _)| p)
+                    .unwrap_or(e.transform.position),
                     "rotation": e.transform.rotation,
                     "velocity": e.linear_velocity,
                     "grounded": e.grounded,
@@ -1202,6 +1342,39 @@ async fn get_script_logs(
     }))
 }
 
+async fn get_ui(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    let bindings = w.ui_bindings();
+    Json(json!({
+        "present": w.scene.ui.is_some(),
+        "doc": w.scene.ui,
+        "bindings": bindings,
+        "overlayOpen": w.builtin_overlay_open,
+        "paused": w.clock.paused,
+        "uiScaleOverride": w.ui_scale_override,
+    }))
+}
+
+async fn post_reset(State(state): State<AppState>) -> Response {
+    let mut w = state.world.lock().await;
+    match w.reset_to_initial() {
+        Ok(reset_performed) => Json(json!({
+            "ok": true,
+            "resetPerformed": reset_performed,
+            "frame": w.clock.tick,
+            "paused": w.clock.paused,
+            "overlayOpen": w.builtin_overlay_open,
+            "digest": w.digest(),
+        }))
+        .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reset_failed",
+            e.to_string(),
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 struct UiLayoutQuery {
     width: Option<f32>,
@@ -1234,6 +1407,7 @@ async fn get_ui_layout(State(state): State<AppState>, Query(q): Query<UiLayoutQu
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UiClickRequest {
     #[serde(default)]
     x: f32,
@@ -1241,7 +1415,8 @@ struct UiClickRequest {
     y: f32,
     width: Option<f32>,
     height: Option<f32>,
-    id: Option<String>,
+    #[serde(alias = "id")]
+    node_id: Option<String>,
 }
 
 async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickRequest>) -> Response {
@@ -1254,6 +1429,11 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
             "clicked": false,
             "nodeId": Value::Null,
             "action": Value::Null,
+            "builtinHandled": false,
+            "resetPerformed": false,
+            "overlayOpen": w.builtin_overlay_open,
+            "paused": w.clock.paused,
+            "tick": w.clock.tick,
         }))
         .into_response();
     };
@@ -1262,7 +1442,7 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
     };
-    let hit = if let Some(ref target_id) = req.id {
+    let hit = if let Some(ref target_id) = req.node_id {
         layout.nodes.iter().find(|n| {
             n.id == *target_id && n.visible && (n.kind == UiNodeKind::Button || n.action.is_some())
         })
@@ -1275,30 +1455,47 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
             "clicked": false,
             "nodeId": Value::Null,
             "action": Value::Null,
+            "builtinHandled": false,
+            "resetPerformed": false,
+            "overlayOpen": w.builtin_overlay_open,
+            "paused": w.clock.paused,
+            "tick": w.clock.tick,
         }))
         .into_response();
     };
-    w.emit_event(
-        "ui-click",
-        Some("ui".to_string()),
-        Some(node_id.clone()),
-        json!({ "nodeId": node_id, "action": action }),
-    );
-    if let Some(ref act) = action {
-        w.emit_event(
-            act.clone(),
-            Some("ui".to_string()),
-            Some(node_id.clone()),
-            json!({ "nodeId": node_id }),
-        );
-    }
+    let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
+    sync_queued_graphics_if_offscreen(&state, &mut w);
     Json(json!({
         "ok": true,
         "clicked": true,
-        "nodeId": node_id,
-        "action": action,
+        "nodeId": outcome.node_id,
+        "action": outcome.action,
+        "builtinHandled": outcome.builtin_handled,
+        "resetPerformed": outcome.reset_performed,
+        "overlayOpen": outcome.overlay_open,
+        "paused": outcome.paused,
+        "tick": w.clock.tick,
     }))
     .into_response()
+}
+
+fn sync_queued_graphics_if_offscreen(state: &AppState, w: &mut World) {
+    if state.has_window {
+        return;
+    }
+    let gfx_cmds = w.drain_graphics_commands();
+    let graphics_changed = gfx_cmds.iter().any(|cmd| {
+        matches!(
+            cmd,
+            GraphicsCommand::SetPreset(_)
+                | GraphicsCommand::Apply(_)
+                | GraphicsCommand::SetRenderResolution { .. }
+                | GraphicsCommand::Reset
+        )
+    });
+    if graphics_changed && let Some(ref renderer) = state.renderer {
+        let _ = renderer.set_graphics_settings(Some(w.graphics_settings().clone()));
+    }
 }
 
 async fn get_audio(State(state): State<AppState>) -> Json<Value> {
@@ -1549,5 +1746,130 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 impl AppState {
     fn shutdown_rx_clone(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockGraphicsRenderer {
+        settings: std::sync::Mutex<Option<GraphicsSettings>>,
+    }
+
+    impl RenderBackend for MockGraphicsRenderer {
+        fn render_png(
+            &self,
+            _world: &World,
+            _req: &RenderFrameRequest,
+        ) -> Result<RenderedFrame, String> {
+            Err("unused".to_string())
+        }
+
+        fn inspect(&self, _world: &World, _req: &InspectRequest) -> Result<InspectReport, String> {
+            Err("unused".to_string())
+        }
+
+        fn adapter_info(&self) -> (String, String) {
+            ("mock".to_string(), "mock".to_string())
+        }
+
+        fn graphics_capabilities(&self) -> Option<zulvox_contract::GraphicsCapabilities> {
+            Some(zulvox_contract::GraphicsCapabilities {
+                adapter: "mock".to_string(),
+                backend: "mock".to_string(),
+                vendor_id: 0,
+                vendor_name: "mock".to_string(),
+                is_nvidia: false,
+                dxr_inline_rt: false,
+                streamline_interposer: false,
+                streamline_bridge_compiled: false,
+                dlss_sr_available: false,
+                dlss_rr_available: false,
+                dlss_fg_available: false,
+                reflex_sdk_available: false,
+                active_upscaler: "off".to_string(),
+                active_ray_tracing: "off".to_string(),
+                active_low_latency: "off".to_string(),
+                active_frame_gen: "off".to_string(),
+                notes: vec![],
+            })
+        }
+
+        fn graphics_settings(&self) -> Option<GraphicsSettings> {
+            self.settings.lock().unwrap().clone()
+        }
+
+        fn set_graphics_settings(
+            &self,
+            settings: Option<GraphicsSettings>,
+        ) -> Result<zulvox_contract::GraphicsCapabilities, String> {
+            *self.settings.lock().unwrap() = settings;
+            Ok(self.graphics_capabilities().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn graphics_settings_partial_patch_and_get_roundtrip() {
+        let scene = zulvox_contract::parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": { "name": "Gfx", "space": "3d" },
+                "assets": {},
+                "entities": []
+            }"#,
+        )
+        .unwrap();
+        let world = World::from_scene(scene, None, 1);
+        let (events_tx, _) = broadcast::channel(8);
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = AppState {
+            world: Arc::new(Mutex::new(world)),
+            session_id: "s".to_string(),
+            kind: SessionKind::Test,
+            nonce: "n".to_string(),
+            http_url: "http://127.0.0.1:0".to_string(),
+            ws_url: "ws://127.0.0.1:0/ws".to_string(),
+            has_window: false,
+            renderer: Some(Arc::new(MockGraphicsRenderer {
+                settings: std::sync::Mutex::new(None),
+            })),
+            events_tx,
+            shutdown_tx,
+        };
+
+        // Partial patch auto-switches qualityPreset to custom.
+        let resp =
+            post_graphics_settings(State(state.clone()), Json(json!({ "bloom": true }))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["settings"]["bloom"], true);
+        assert_eq!(val["settings"]["qualityPreset"], "custom");
+
+        // GET returns override + effective + capabilities.
+        let get_resp = get_graphics_settings(State(state.clone())).await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut get_val: Value = serde_json::from_slice(&get_body).unwrap();
+        assert!(get_val.get("override").is_some());
+        assert!(get_val.get("effective").is_some());
+        assert!(get_val.get("capabilities").is_some());
+
+        // Round-trip modified GET payload cleanly.
+        get_val["override"]["ssao"] = json!(true);
+        let rt_resp = post_graphics_settings(State(state.clone()), Json(get_val)).await;
+        assert_eq!(rt_resp.status(), StatusCode::OK);
+        let rt_body = axum::body::to_bytes(rt_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rt_val: Value = serde_json::from_slice(&rt_body).unwrap();
+        assert_eq!(rt_val["settings"]["bloom"], true);
+        assert_eq!(rt_val["settings"]["ssao"], true);
     }
 }

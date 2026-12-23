@@ -10,6 +10,17 @@ use crate::postfx::{HDR_COLOR_FORMAT, HDR_DEPTH_FORMAT};
 
 const OCEAN_GRID_SEGS: u32 = 160;
 
+/// Snaps the ocean vertex grid origin to `camera_xz` in integer grid-cell increments so the
+/// mesh follows the camera without vertex swimming.
+pub fn snap_ocean_grid_center(camera_xz: [f32; 2], extent: f32) -> [f32; 2] {
+    let clamped_extent = extent.clamp(4.0, 2000.0);
+    let cell = (2.0 * clamped_extent) / OCEAN_GRID_SEGS as f32;
+    [
+        (camera_xz[0] / cell).floor() * cell,
+        (camera_xz[1] / cell).floor() * cell,
+    ]
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct OceanUniforms {
@@ -163,9 +174,16 @@ fn vs_ocean(@location(0) local_xz: vec2<f32>) -> OceanVertOut {
     let chop = ocean.wave_params.w;
     let t = ocean.sun_dir_time.w * max(ocean.color_deep.w, 0.0);
 
-    let wave = eval_gerstner_waves(local_xz, t, amp, freq, chop);
-    let wp = vec3<f32>(local_xz.x + wave.disp.x, water_y + wave.disp.y, local_xz.y + wave.disp.z);
-    let n = normalize(cross(wave.bitangent, wave.tangent));
+    let extent = max(ocean.foam_abs_params.w, 16.0);
+    let cell = (2.0 * extent) / 160.0;
+    let snap_xz = floor(ocean.camera_pos.xz / cell) * cell;
+    let world_base_xz = snap_xz + local_xz;
+    let radial = length(world_base_xz - ocean.camera_pos.xz);
+    let edge_atten = 1.0 - smoothstep(0.65 * extent, 0.98 * extent, radial);
+    let wave = eval_gerstner_waves(world_base_xz, t, amp * edge_atten, freq, chop);
+    let wp = vec3<f32>(world_base_xz.x + wave.disp.x, water_y + wave.disp.y, world_base_xz.y + wave.disp.z);
+    let raw_n = normalize(cross(wave.bitangent, wave.tangent));
+    let n = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), raw_n, edge_atten));
 
     var out: OceanVertOut;
     out.clip_pos = ocean.view_proj * vec4<f32>(wp, 1.0);
@@ -362,10 +380,25 @@ fn fs_ocean(in: OceanVertOut) -> OceanFragOut {
     let spec = dist_ggx(ndoth, 0.055) * fresnel * ndotl * shadow_fac;
     col = col + ocean.sun_color.rgb * ocean.sun_color.a * spec * 0.35;
 
-    let foam_noise = fbm2d(in.world_pos.xz * 1.45 + vec2<f32>(t * 0.16, -t * 0.11));
-    let shore_mask = 1.0 - smoothstep(0.05, 1.45, eff_depth);
-    let shore_foam = shore_mask * smoothstep(0.24, 0.68, foam_noise + (1.0 - smoothstep(0.0, 0.35, eff_depth)) * 0.35);
-    let crest_foam = smoothstep(0.68, 0.98, in.crest) * smoothstep(0.38, 0.78, foam_noise) * 0.62;
+    let foam_uv = in.world_pos.xz * 1.35;
+    let foam_warp = vec2<f32>(
+        fbm2d(foam_uv * 0.55 + vec2<f32>(t * 0.14, -t * 0.09)),
+        fbm2d(foam_uv * 0.55 + vec2<f32>(-t * 0.11, t * 0.17) + vec2<f32>(5.2, 1.3)),
+    );
+    let warped_uv = foam_uv + (foam_warp - vec2<f32>(0.5)) * 1.85;
+    let foam_noise = fbm2d(warped_uv + vec2<f32>(t * 0.16, -t * 0.11));
+    let foam_detail = fbm2d(warped_uv * 2.6 - vec2<f32>(t * 0.22, t * 0.15));
+    let combined_foam = foam_noise * 0.65 + foam_detail * 0.35;
+    let contact_depth = min(eff_depth, ray_depth * 0.65);
+    let warped_depth = max(contact_depth + (combined_foam - 0.5) * 0.55, 0.0);
+    let shore_mask = 1.0 - smoothstep(0.02, 1.45, warped_depth);
+    let lap_band = smoothstep(0.05, 0.35, warped_depth)
+        * (1.0 - smoothstep(0.35, 1.10, warped_depth))
+        * smoothstep(0.42, 0.78, foam_detail)
+        * 0.38;
+    let shore_foam = shore_mask
+        * smoothstep(0.24, 0.66, combined_foam + (1.0 - smoothstep(0.0, 0.45, warped_depth)) * 0.48 + lap_band);
+    let crest_foam = smoothstep(0.68, 0.98, in.crest) * smoothstep(0.38, 0.78, combined_foam) * 0.62;
     let foam = clamp((shore_foam + crest_foam) * max(ocean.color_shallow.w, 0.0), 0.0, 1.0);
     let foam_lit = ocean.sun_color.rgb * (0.45 + 0.55 * ndotl * shadow_fac);
     col = mix(col, foam_lit * 0.96, foam);
@@ -374,6 +407,23 @@ fn fs_ocean(in: OceanVertOut) -> OceanFragOut {
     if (fog_d > 0.0) {
         let fog_factor = clamp(1.0 - exp(-fog_d * water_dist), 0.0, 1.0);
         col = mix(col, ocean.fog_color_density.rgb, fog_factor);
+    }
+
+    let extent = max(ocean.foam_abs_params.w, 16.0);
+    let radial = length(in.world_pos.xz - ocean.camera_pos.xz);
+    let horizon_blend = smoothstep(0.65 * extent, 0.98 * extent, radial);
+    if (horizon_blend > 0.001) {
+        let sky_ray = normalize(in.world_pos - ocean.camera_pos.xyz);
+        var h_col = sky_refl;
+        if (shadow_u.ibl_params.x > 0.001) {
+            h_col = textureSampleLevel(t_ibl_prefilter, s_ibl, rotate_ibl_dir(sky_ray), 0.0).rgb * shadow_u.ibl_params.x;
+        }
+        if (fog_d > 0.0) {
+            let horizon_t = exp(-abs(sky_ray.y) * 6.0);
+            let fog_mix = clamp((1.0 - exp(-fog_d * 35.0)) * horizon_t, 0.0, 0.85);
+            h_col = mix(h_col, ocean.fog_color_density.rgb, fog_mix);
+        }
+        col = mix(col, max(h_col, vec3<f32>(0.0)), horizon_blend);
     }
 
     var out: OceanFragOut;
@@ -724,7 +774,7 @@ impl OceanPass {
                 cfg.absorption.max(0.01),
                 width.max(1) as f32,
                 height.max(1) as f32,
-                0.0,
+                cfg.extent.clamp(4.0, 2000.0),
             ],
             fog_color_density,
             sun_color: sun_color_intensity,
@@ -788,5 +838,54 @@ impl OceanPass {
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocean_grid_snaps_to_camera_xz_in_cell_increments() {
+        let extent = 320.0_f32;
+        let cell = (2.0 * extent) / OCEAN_GRID_SEGS as f32; // 4.0m
+        assert!((cell - 4.0).abs() < 1e-5);
+
+        let s0 = snap_ocean_grid_center([1.2, 3.7], extent);
+        let s1 = snap_ocean_grid_center([2.9, 0.5], extent);
+        assert_eq!(s0, [0.0, 0.0]);
+        assert_eq!(s1, [0.0, 0.0]);
+
+        let s2 = snap_ocean_grid_center([4.1, -0.2], extent);
+        assert_eq!(s2, [4.0, -4.0]);
+
+        assert!(OCEAN_SHADER_WGSL.contains("length(in.world_pos.xz - ocean.camera_pos.xz)"));
+        assert!(OCEAN_SHADER_WGSL.contains("smoothstep(0.65 * extent, 0.98 * extent, radial)"));
+        assert!(!OCEAN_SHADER_WGSL.contains("sin(contact_depth * 14.0"));
+    }
+
+    #[test]
+    fn ocean_shader_validates_with_naga_wgpu() {
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zulvox-ocean-test-dev"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OCEAN_SHADER_WGSL"),
+            source: wgpu::ShaderSource::Wgsl(OCEAN_SHADER_WGSL.into()),
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            panic!("OCEAN_SHADER_WGSL validation failed: {err}");
+        }
     }
 }

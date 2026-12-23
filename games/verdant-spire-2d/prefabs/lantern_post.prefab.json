@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "lantern_post",
+  "name": "Botanical Lantern Post",
+  "description": "Reusable stone-and-brass botanical lantern post with warm firefly spark particles.",
+  "assets": {},
+  "entities": [
+    {
+      "id": "post",
+      "name": "Lantern Post",
+      "tags": ["lantern", "decor"],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "sprite": {
+          "asset": "lantern_tex",
+          "size": [0.85, 1.35],
+          "sortLayer": 1,
+          "order": 0
+        }
+      }
+    },
+    {
+      "id": "motes",
+      "name": "Lantern Fireflies VFX",
+      "parent": "post",
+      "tags": ["vfx"],
+      "transform": {
+        "position": [0.0, 0.48, 0.1],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "vfx": {
+          "preset": "sparks",
+          "rate": 8.0,
+          "burst": 4,
+          "lifetimeS": [0.5, 1.1],
+          "speed": [0.3, 0.9],
+          "size": [0.1, 0.03],
+          "gravity": 0.3,
+          "spreadDeg": 45.0,
+          "colorStart": "#fde047",
+          "colorEnd": "#34d39900",
+          "maxParticles": 32,
+          "loop": true,
+          "playing": true,
+          "seed": 311
+        }
+      }
+    }
+  ]
+}

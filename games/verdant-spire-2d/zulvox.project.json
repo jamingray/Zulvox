@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "name": "Verdant Spire 2D",
+  "kind": "2d",
+  "startupScene": "scenes/spire.scene.json",
+  "engineVersion": "2.1.0",
+  "physics": {
+    "gravity": [0.0, -18.0, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "standard",
+    "clearColor": [0.05, 0.12, 0.11, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Verdant Spire 2D",
+    "presentMode": "vsync",
+    "windowMode": "windowed",
+    "resizable": true,
+    "builtinGraphicsOverlay": "button"
+  },
+  "ui": {
+    "scaleMode": "dpi",
+    "sampleBindings": {
+      "goalsReached": "0",
+      "goalsTotal": "1",
+      "graphics.windowMode": "windowed_fullscreen",
+      "graphics.renderResolution": "1600x900"
+    }
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": {
+          "kind": "axis2",
+          "keys": ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"],
+          "gamepad": "left-stick"
+        },
+        "jump": {
+          "kind": "button",
+          "keys": ["Space"],
+          "gamepad": "south"
+        },
+        "interact": {
+          "kind": "button",
+          "keys": ["KeyE"],
+          "gamepad": "west"
+        }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.verdant-spire-2d",
+    "displayName": "Verdant Spire 2D",
+    "executableName": "verdant-spire-2d"
+  }
+}

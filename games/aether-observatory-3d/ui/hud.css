@@ -1,0 +1,161 @@
+/* Aether Observatory 3D HUD tokens */
+:root {
+  --obs-bg: #0f172ae0;
+  --obs-surface: #1e293bec;
+  --obs-gold: #fbbf24;
+  --obs-gold-border: #f59e0baa;
+  --obs-cyan: #38bdf8;
+  --obs-cyan-border: #38bdf888;
+  --obs-text: #f8fafc;
+  --obs-muted: #e2e8f0;
+  --obs-track: #1e293b;
+}
+
+.hud-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.panel-top {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 340px;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 14px;
+  background: var(--obs-bg);
+  border: 1px solid var(--obs-gold-border);
+  border-radius: 10px;
+}
+
+.title {
+  font-size: 16px;
+  color: var(--obs-gold);
+}
+
+.objective {
+  font-size: 12px;
+  height: 18px;
+  color: var(--obs-muted);
+}
+
+.progress-label {
+  font-size: 12px;
+  height: 18px;
+  color: var(--obs-cyan);
+}
+
+.progress-track {
+  width: 310px;
+  height: 10px;
+  background: var(--obs-track);
+  border: 1px solid var(--obs-cyan-border);
+  border-radius: 5px;
+  color: var(--obs-cyan);
+}
+
+.panel-display {
+  position: absolute;
+  top: 52px;
+  right: 14px;
+  width: 320px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--obs-bg);
+  border: 1px solid var(--obs-cyan-border);
+  border-radius: 10px;
+}
+
+.display-title {
+  font-size: 13px;
+  color: var(--obs-gold);
+}
+
+.display-stat {
+  font-size: 12px;
+  height: 17px;
+  color: var(--obs-text);
+}
+
+.ctrl-row {
+  width: 294px;
+  flex-direction: row;
+  gap: 6px;
+}
+
+.btn-display {
+  width: 144px;
+  height: 28px;
+  padding: 4px 8px;
+  background: var(--obs-surface);
+  border: 1px solid var(--obs-cyan-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--obs-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-res {
+  width: 94px;
+  height: 28px;
+  padding: 4px 6px;
+  background: var(--obs-surface);
+  border: 1px solid var(--obs-gold-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--obs-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.footer-left {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  flex-direction: row;
+  gap: 10px;
+  align-items: center;
+}
+
+.controls-badge {
+  height: 32px;
+  padding: 6px 12px;
+  background: var(--obs-bg);
+  border: 1px solid var(--obs-cyan-border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--obs-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-row {
+  flex-direction: row;
+  gap: 8px;
+}
+
+.btn-pause,
+.btn-reset {
+  min-width: 80px;
+  height: 32px;
+  padding: 6px 12px;
+  background: var(--obs-surface);
+  border-width: 1px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--obs-text);
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-pause {
+  border-color: var(--obs-cyan-border);
+}
+
+.btn-reset {
+  border-color: var(--obs-gold-border);
+}

@@ -63,9 +63,15 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
                 if let Some(ref asset) = sprite.asset {
                     out.insert(asset.clone());
                 }
+                if let Some(ref nm) = sprite.normal_map {
+                    out.insert(nm.clone());
+                }
             }
             Component::Tilemap(tilemap) => {
                 out.insert(tilemap.tileset.clone());
+                if let Some(ref nt) = tilemap.normal_tileset {
+                    out.insert(nt.clone());
+                }
             }
             Component::Audio(audio) => {
                 out.insert(audio.asset.clone());
@@ -73,6 +79,16 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             Component::Vfx(vfx) => {
                 if let Some(ref preset) = vfx.preset {
                     out.insert(preset.clone());
+                }
+            }
+            Component::Animator(anim) => {
+                if let Some(ref graph) = anim.graph {
+                    out.insert(graph.clone());
+                }
+            }
+            Component::Decal(decal) => {
+                if let Some(ref tex) = decal.texture {
+                    out.insert(tex.clone());
                 }
             }
             Component::Camera(_)
@@ -85,9 +101,12 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             | Component::Trigger(_)
             | Component::Script(_)
             | Component::Hud(_)
-            | Component::Animator(_)
             | Component::NavAgent(_)
-            | Component::Terrain(_) => {}
+            | Component::Terrain(_)
+            | Component::Light2d(_)
+            | Component::Parallax2d(_)
+            | Component::Joint(_)
+            | Component::ReflectionProbe(_) => {}
         }
     }
 }

@@ -34,6 +34,29 @@ impl NavObstacle {
     }
 }
 
+/// Walkable vertical surface span stored at one `(col, row)` cell in a 3D layered [`NavGrid`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavSpan {
+    pub y: f32,
+    pub clearance_top: f32,
+}
+
+/// Walkable horizontal deck/bridge/floor AABB contributing top surface `max[1]` to a 3D layered [`NavGrid`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavSurface {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl NavSurface {
+    /// Creates a new walkable surface AABB.
+    pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
+        Self { min, max }
+    }
+}
+
 /// Row-major walkability grid (`idx = row * cols + col`).
 ///
 /// `origin` stores the minimum world-space horizontal corner: `(x, z)` in 3D or `(x, y)` in 2D.
@@ -47,6 +70,8 @@ pub struct NavGrid {
     pub rows: usize,
     pub walkable: Vec<bool>,
     pub heights: Vec<f32>,
+    #[serde(default)]
+    pub layers: Vec<Vec<NavSpan>>,
 }
 
 impl NavGrid {
@@ -160,6 +185,236 @@ impl NavGrid {
             rows,
             walkable,
             heights,
+            layers: Vec::new(),
+        }
+    }
+
+    /// Builds a deterministic multi-layer 3D walkability grid supporting stacked decks, bridges,
+    /// ramps, and underpasses.
+    ///
+    /// Every static walkable surface contributes its top face `max[1]`, deduplicated within `0.20 m`
+    /// (keeping the higher surface). Obstacles block only spans whose agent body vertical interval
+    /// `[y + 0.45, y + agent_height]` overlaps the obstacle's vertical range, preserving
+    /// climbable stair risers up to `0.40 m` under horizontal obstacle inflation while blocking
+    /// taller walls and barriers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_3d_layered(
+        bounds: &Bounds3,
+        cell_size: f32,
+        agent_radius: f32,
+        agent_height: f32,
+        surfaces: &[NavSurface],
+        obstacles: &[NavObstacle],
+        terrain: Option<&HeightfieldGrid>,
+        max_slope_deg: f32,
+    ) -> Self {
+        let cell_size = canonical_zero_f32(scrub_f32(cell_size).0.max(1e-3));
+        let radius = scrub_f32(agent_radius).0.max(0.0);
+        let height = scrub_f32(agent_height).0.max(0.5);
+        let max_slope = scrub_f32(max_slope_deg).0.clamp(0.0, 90.0);
+
+        let min_u = scrub_f32(bounds.min[0].min(bounds.max[0])).0;
+        let max_u = scrub_f32(bounds.min[0].max(bounds.max[0])).0;
+        let min_v = scrub_f32(bounds.min[2].min(bounds.max[2])).0;
+        let max_v = scrub_f32(bounds.min[2].max(bounds.max[2])).0;
+
+        let span_u = (max_u - min_u).max(cell_size);
+        let span_v = (max_v - min_v).max(cell_size);
+        let cols = ((span_u / cell_size).ceil() as usize).clamp(1, MAX_GRID_DIM);
+        let rows = ((span_v / cell_size).ceil() as usize).clamp(1, MAX_GRID_DIM);
+        let origin = [canonical_zero_f32(min_u), canonical_zero_f32(min_v)];
+
+        let total = cols * rows;
+        let mut layers: Vec<Vec<NavSpan>> = vec![Vec::new(); total];
+
+        if let Some(tf) = terrain {
+            for row in 0..rows {
+                let z = origin[1] + (row as f32 + 0.5) * cell_size;
+                for col in 0..cols {
+                    let x = origin[0] + (col as f32 + 0.5) * cell_size;
+                    let slope = scrub_f32(tf.slope_deg(x, z)).0;
+                    if slope <= max_slope {
+                        let y = canonical_zero_f32(scrub_f32(tf.sample_height(x, z)).0);
+                        layers[row * cols + col].push(NavSpan {
+                            y,
+                            clearance_top: canonical_zero_f32(y + 100.0),
+                        });
+                    }
+                }
+            }
+        }
+
+        for surf in surfaces {
+            let sx0 = scrub_f32(surf.min[0].min(surf.max[0])).0;
+            let sx1 = scrub_f32(surf.min[0].max(surf.max[0])).0;
+            let sz0 = scrub_f32(surf.min[2].min(surf.max[2])).0;
+            let sz1 = scrub_f32(surf.min[2].max(surf.max[2])).0;
+            let sy_top = canonical_zero_f32(scrub_f32(surf.min[1].max(surf.max[1])).0);
+            let width_x = sx1 - sx0;
+            let width_z = sz1 - sz0;
+            if width_x < 0.25 || width_z < 0.25 {
+                continue;
+            }
+            let u0 = sx0;
+            let u1 = sx1;
+            let v0 = sz0;
+            let v1 = sz1;
+            if u1 < origin[0]
+                || v1 < origin[1]
+                || u0 > origin[0] + cols as f32 * cell_size
+                || v0 > origin[1] + rows as f32 * cell_size
+            {
+                continue;
+            }
+            let raw_c0 = ((u0 - origin[0]) / cell_size - 0.5).ceil() as isize;
+            let raw_c1 = ((u1 - origin[0]) / cell_size - 0.5).floor() as isize;
+            let raw_r0 = ((v0 - origin[1]) / cell_size - 0.5).ceil() as isize;
+            let raw_r1 = ((v1 - origin[1]) / cell_size - 0.5).floor() as isize;
+            // Keep narrow bridges/treads centered along any sub-cell axis while preserving full span along the long axis.
+            let (c0, c1) = if raw_c0 > raw_c1 {
+                let mid = ((0.5 * (sx0 + sx1) - origin[0]) / cell_size).floor() as isize;
+                (mid, mid)
+            } else {
+                (raw_c0, raw_c1)
+            };
+            let (r0, r1) = if raw_r0 > raw_r1 {
+                let mid = ((0.5 * (sz0 + sz1) - origin[1]) / cell_size).floor() as isize;
+                (mid, mid)
+            } else {
+                (raw_r0, raw_r1)
+            };
+            let start_c = c0.max(0) as usize;
+            let end_c = c1.min(cols as isize - 1);
+            let start_r = r0.max(0) as usize;
+            let end_r = r1.min(rows as isize - 1);
+            if end_c < start_c as isize || end_r < start_r as isize {
+                continue;
+            }
+            for row in start_r..=end_r as usize {
+                let row_off = row * cols;
+                for col in start_c..=end_c as usize {
+                    layers[row_off + col].push(NavSpan {
+                        y: sy_top,
+                        clearance_top: canonical_zero_f32(sy_top + 100.0),
+                    });
+                }
+            }
+        }
+
+        // Sort & deduplicate spans within 0.20 m (keeping higher surface).
+        for cell_spans in &mut layers {
+            if cell_spans.is_empty() {
+                continue;
+            }
+            cell_spans.sort_by(|a, b| a.y.total_cmp(&b.y));
+            let mut dedup: Vec<NavSpan> = Vec::with_capacity(cell_spans.len());
+            for sp in cell_spans.drain(..) {
+                if let Some(last) = dedup.last_mut()
+                    && (sp.y - last.y).abs() <= 0.20
+                {
+                    *last = sp;
+                } else {
+                    dedup.push(sp);
+                }
+            }
+            *cell_spans = dedup;
+        }
+
+        // Filter spans using 3D vertical-overlap obstacles & record overhead clearance.
+        for obs in obstacles {
+            let (obs_min_u, obs_max_u, obs_min_v, obs_max_v) =
+                obs.horizontal_bounds(SceneSpace::ThreeD, radius);
+            if obs_max_u < origin[0]
+                || obs_max_v < origin[1]
+                || obs_min_u > origin[0] + cols as f32 * cell_size
+                || obs_min_v > origin[1] + rows as f32 * cell_size
+            {
+                continue;
+            }
+            let obs_min_y = scrub_f32(obs.min[1].min(obs.max[1])).0;
+            let obs_max_y = scrub_f32(obs.min[1].max(obs.max[1])).0;
+
+            let raw_c0 = ((obs_min_u - origin[0]) / cell_size - 0.5).ceil() as isize;
+            let raw_c1 = ((obs_max_u - origin[0]) / cell_size - 0.5).floor() as isize;
+            let raw_r0 = ((obs_min_v - origin[1]) / cell_size - 0.5).ceil() as isize;
+            let raw_r1 = ((obs_max_v - origin[1]) / cell_size - 0.5).floor() as isize;
+            let (c0, c1) = if raw_c0 > raw_c1 {
+                let mid =
+                    ((0.5 * (obs_min_u + obs_max_u) - origin[0]) / cell_size).floor() as isize;
+                (mid, mid)
+            } else {
+                (raw_c0, raw_c1)
+            };
+            let (r0, r1) = if raw_r0 > raw_r1 {
+                let mid =
+                    ((0.5 * (obs_min_v + obs_max_v) - origin[1]) / cell_size).floor() as isize;
+                (mid, mid)
+            } else {
+                (raw_r0, raw_r1)
+            };
+            let start_c = c0.max(0) as usize;
+            let end_c = c1.min(cols as isize - 1);
+            let start_r = r0.max(0) as usize;
+            let end_r = r1.min(rows as isize - 1);
+            if end_c < start_c as isize || end_r < start_r as isize {
+                continue;
+            }
+            for row in start_r..=end_r as usize {
+                let row_off = row * cols;
+                for col in start_c..=end_c as usize {
+                    let cell_spans = &mut layers[row_off + col];
+                    cell_spans.retain_mut(|sp| {
+                        // Allow climbable step risers up to 0.40 m (+0.05 m margin) under obstacle inflation,
+                        // while blocking genuinely taller walls/barriers.
+                        const STEP_CLEARANCE_M: f32 = 0.45;
+                        let body_bot = sp.y + STEP_CLEARANCE_M;
+                        let body_top = sp.y + height;
+                        if obs_max_y > body_bot && obs_min_y < body_top {
+                            return false;
+                        }
+                        if obs_min_y >= body_top && obs_min_y < sp.clearance_top {
+                            sp.clearance_top = canonical_zero_f32(obs_min_y);
+                        }
+                        true
+                    });
+                }
+            }
+        }
+
+        let mut walkable = vec![false; total];
+        let mut heights = vec![0.0_f32; total];
+        for (i, spans) in layers.iter().enumerate() {
+            if let Some(first) = spans.first() {
+                walkable[i] = true;
+                heights[i] = first.y;
+            }
+        }
+
+        Self {
+            space: SceneSpace::ThreeD,
+            origin,
+            cell_size,
+            cols,
+            rows,
+            walkable,
+            heights,
+            layers,
+        }
+    }
+
+    /// Recomputes legacy flat `walkable` and `heights` arrays from `layers`.
+    pub fn sync_summary_from_layers(&mut self) {
+        if self.layers.len() != self.cols * self.rows {
+            return;
+        }
+        for (i, spans) in self.layers.iter().enumerate() {
+            if let Some(first) = spans.first() {
+                self.walkable[i] = true;
+                self.heights[i] = first.y;
+            } else {
+                self.walkable[i] = false;
+                self.heights[i] = 0.0;
+            }
         }
     }
 

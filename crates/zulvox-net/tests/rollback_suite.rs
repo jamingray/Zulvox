@@ -31,6 +31,8 @@ fn mp_arena_scene(players: u8) -> SceneDocument {
                 is_trigger: false,
                 friction: Some(0.8),
                 restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             })),
         EntityDoc::new("cam_p1", "Camera P1")
             .with_position([0.0, 6.0, 12.0])
@@ -47,6 +49,15 @@ fn mp_arena_scene(players: u8) -> SceneDocument {
                 near: Some(0.1),
                 far: Some(500.0),
                 player_index: Some(0),
+                target_offset: None,
+                collision_pullback: None,
+                collision_margin: None,
+                mouse_sensitivity: None,
+                min_pitch_deg: None,
+                max_pitch_deg: None,
+                orbit_yaw_deg: None,
+                orbit_pitch_deg: None,
+                lock_cursor: None,
             })),
     ];
 
@@ -69,6 +80,8 @@ fn mp_arena_scene(players: u8) -> SceneDocument {
                     is_trigger: false,
                     friction: Some(0.0),
                     restitution: Some(0.0),
+                    collision_layer: 1,
+                    collision_mask: u32::MAX,
                 }))
                 .with_component(Component::Controller(ControllerComponent {
                     kind: ControllerKind::Character3d,
@@ -81,6 +94,9 @@ fn mp_arena_scene(players: u8) -> SceneDocument {
                     step_height: Some(0.3),
                     slope_limit_deg: Some(45.0),
                     player_index: Some(i),
+                    turn_speed_deg: None,
+                    face_movement: None,
+                    movement_space: None,
                 })),
         );
     }

@@ -1,6 +1,7 @@
 use zulvox_contract::{
-    GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, PresentMode, ProjectTemplate,
-    RayTracingMode, generate_template, parse_scene_json,
+    AudioAttenuation, AudioBus, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    PresentMode, ProjectKind, ProjectManifest, ProjectTemplate, RayTracingMode, WindowMode,
+    generate_template, parse_scene_json,
 };
 use zulvox_sim::{GraphicsCommand, InputCommand, World, verify_replay};
 
@@ -264,4 +265,374 @@ fn graphics_presentation_commands_and_bindings_leave_digest_invariant() {
     assert!(snap_val.get("pendingGraphicsCommands").is_none());
     w.restore(&baseline_snap).expect("restore succeeds");
     assert_eq!(w.digest(), baseline_digest);
+}
+
+#[test]
+fn display_presentation_ui_clicks_bindings_and_audio_cues_leave_digest_invariant() {
+    let scene = load_bench("benchmarks/physics-drop-3d/scenes/main.scene.json");
+    let mut manifest =
+        ProjectManifest::new("DisplayTest", ProjectKind::ThreeD, "scenes/main.scene.json");
+    manifest.window.window_mode = WindowMode::WindowedFullscreen;
+    manifest.window.width = 1600;
+    manifest.window.height = 900;
+    manifest.window.render_width = Some(1280);
+    manifest.window.render_height = Some(720);
+
+    let mut w_baseline = World::from_scene(scene.clone(), None, 42);
+    w_baseline.step_n(10);
+    let baseline_digest = w_baseline.digest();
+
+    let mut w = World::from_scene(scene, Some(&manifest), 42);
+    assert_eq!(w.window_mode, WindowMode::WindowedFullscreen);
+    assert_eq!(w.window_width, 1600);
+    assert_eq!(w.window_height, 900);
+    assert_eq!(w.manifest_render_width, Some(1280));
+    assert_eq!(w.manifest_render_height, Some(720));
+
+    let init_b = w.ui_bindings();
+    assert_eq!(init_b["graphics.windowMode"], "windowed_fullscreen");
+    assert_eq!(init_b["graphics.windowWidth"], "1600");
+    assert_eq!(init_b["graphics.windowHeight"], "900");
+    assert_eq!(init_b["graphics.renderWidth"], "1280");
+    assert_eq!(init_b["graphics.renderHeight"], "720");
+    assert_eq!(init_b["graphics.renderResolution"], "1280x720");
+
+    w.step_n(10);
+    assert_eq!(w.digest(), baseline_digest);
+
+    // Valid UI clicks update World display state & bindings synchronously.
+    let o_mode = w.dispatch_ui_click("btn_fs", Some("ui-graphics-window-mode:fullscreen"));
+    assert!(o_mode.builtin_handled);
+    assert_eq!(w.window_mode, WindowMode::Fullscreen);
+
+    let o_borderless = w.dispatch_ui_click(
+        "btn_bf",
+        Some("ui-graphics-window-mode:borderless_fullscreen"),
+    );
+    assert!(o_borderless.builtin_handled);
+    assert_eq!(w.window_mode, WindowMode::WindowedFullscreen);
+
+    let o_res = w.dispatch_ui_click("btn_res", Some("ui-graphics-resolution:2560x1440"));
+    assert!(o_res.builtin_handled);
+    assert_eq!((w.window_width, w.window_height), (2560, 1440));
+
+    let o_rres = w.dispatch_ui_click("btn_rres", Some("ui-graphics-render-res:1920x1080"));
+    assert!(o_rres.builtin_handled);
+    assert_eq!(
+        (
+            w.graphics_settings().render_width,
+            w.graphics_settings().render_height
+        ),
+        (Some(1920), Some(1080))
+    );
+    assert_eq!(
+        w.graphics_settings().quality_preset,
+        GraphicsQualityPreset::Custom
+    );
+
+    let b = w.ui_bindings();
+    assert_eq!(b["graphics.windowMode"], "windowed_fullscreen");
+    assert_eq!(b["graphics.windowWidth"], "2560");
+    assert_eq!(b["graphics.windowHeight"], "1440");
+    assert_eq!(b["graphics.renderWidth"], "1920");
+    assert_eq!(b["graphics.renderHeight"], "1080");
+    assert_eq!(b["graphics.renderResolution"], "1920x1080");
+
+    // Switching render-res back to auto clears graphics_state fixed dims and falls back to manifest.
+    let o_auto = w.dispatch_ui_click("btn_auto", Some("ui-graphics-render-res:auto"));
+    assert!(o_auto.builtin_handled);
+    assert_eq!(
+        (
+            w.graphics_settings().render_width,
+            w.graphics_settings().render_height
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        w.graphics_settings().quality_preset,
+        GraphicsQualityPreset::High
+    );
+    assert_eq!(w.ui_bindings()["graphics.renderResolution"], "1280x720");
+
+    // Without manifest render dims, auto reports "auto".
+    w.manifest_render_width = None;
+    w.manifest_render_height = None;
+    let b_auto = w.ui_bindings();
+    assert_eq!(b_auto["graphics.renderWidth"], "auto");
+    assert_eq!(b_auto["graphics.renderHeight"], "auto");
+    assert_eq!(b_auto["graphics.renderResolution"], "auto");
+
+    // Invalid / out-of-bounds strings remain unhandled (`builtin_handled == false`).
+    for bad_action in [
+        "ui-graphics-window-mode:cinema",
+        "ui-graphics-resolution:1280x0",
+        "ui-graphics-resolution:1280 x 720",
+        "ui-graphics-resolution:9999x1080",
+        "ui-graphics-resolution:32x32",
+        "ui-graphics-render-res:1280x720 ",
+        "ui-graphics-render-res:invalid",
+    ] {
+        let out = w.dispatch_ui_click("btn_bad", Some(bad_action));
+        assert!(
+            !out.builtin_handled,
+            "expected '{bad_action}' to be unhandled"
+        );
+    }
+
+    w.sync_display_presentation(WindowMode::Windowed, 1280, 720);
+    assert_eq!(w.window_mode, WindowMode::Windowed);
+    assert_eq!((w.window_width, w.window_height), (1280, 720));
+
+    let drained = w.drain_graphics_commands();
+    assert_eq!(
+        drained,
+        vec![
+            GraphicsCommand::SetWindowMode(WindowMode::Fullscreen),
+            GraphicsCommand::SetWindowMode(WindowMode::WindowedFullscreen),
+            GraphicsCommand::SetWindowResolution {
+                width: 2560,
+                height: 1440
+            },
+            GraphicsCommand::SetRenderResolution {
+                width: Some(1920),
+                height: Some(1080)
+            },
+            GraphicsCommand::SetRenderResolution {
+                width: None,
+                height: None
+            },
+        ]
+    );
+
+    // audio-play event parsing for bus, attenuation, refDistance, rolloff.
+    w.emit_event(
+        "audio-play",
+        Some("shrine".to_string()),
+        None,
+        serde_json::json!({
+            "asset": "ambient_hum",
+            "position": [1.0, 2.0, -3.0],
+            "volume": 0.65,
+            "spatial": true,
+            "loop": true,
+            "bus": "ambient",
+            "attenuation": "inverse",
+            "refDistance": 2.5,
+            "rolloff": 1.8
+        }),
+    );
+    w.emit_event(
+        "audio-play",
+        None,
+        None,
+        serde_json::json!({
+            "asset": "ui_blip",
+            "bus": "ui"
+        }),
+    );
+    let cues = w.drain_audio_cues();
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].asset, "ambient_hum");
+    assert_eq!(cues[0].bus, AudioBus::Ambient);
+    assert_eq!(cues[0].attenuation, AudioAttenuation::Inverse);
+    assert_eq!(cues[0].ref_distance, Some(2.5));
+    assert_eq!(cues[0].rolloff, Some(1.8));
+    assert!(cues[0].spatial && cues[0].looped);
+
+    assert_eq!(cues[1].asset, "ui_blip");
+    assert_eq!(cues[1].bus, AudioBus::Ui);
+    assert_eq!(cues[1].attenuation, AudioAttenuation::Linear);
+    assert_eq!(cues[1].ref_distance, None);
+    assert_eq!(cues[1].rolloff, None);
+
+    // Digest remains bit-exact after all display & audio operations!
+    assert_eq!(w.digest(), baseline_digest);
+}
+
+#[test]
+fn v22_joints_and_layers_determinism_snapshot_and_digest_isolation() {
+    use zulvox_contract::{
+        ColliderComponent, ColliderShape, Component, EntityDoc, JointComponent, JointKind,
+        RigidBodyComponent, RigidBodyKind,
+    };
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "DetJoints").scene;
+    scene.entities.push(
+        EntityDoc::new("post", "Post")
+            .with_position([0.0, 2.0, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Static,
+                mass: None,
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("wing", "Wing")
+            .with_position([1.0, 2.0, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Dynamic,
+                mass: Some(2.0),
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 0.0,
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([2.0, 1.0, 0.2]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 4,
+                collision_mask: 4,
+            }))
+            .with_component(Component::Joint(JointComponent {
+                kind: JointKind::Hinge,
+                target_entity: "post".to_string(),
+                local_anchor_a: [-1.0, 0.0, 0.0],
+                local_anchor_b: [0.0; 3],
+                axis: Some([0.0, 1.0, 0.0]),
+                limits: Some([0.0, 1.55]),
+                motor_target_velocity: None,
+                motor_target_position: Some(1.2),
+                motor_stiffness: Some(40.0),
+                motor_damping: Some(6.0),
+                motor_max_force: Some(120.0),
+                rest_length: None,
+                stiffness: None,
+                damping: None,
+                contacts_enabled: false,
+                enabled: true,
+            })),
+    );
+
+    let mut w1 = World::from_scene(scene.clone(), None, 7);
+    let mut w2 = World::from_scene(scene.clone(), None, 7);
+    w1.step_n(30);
+    let snap = w1.snapshot().expect("snapshot succeeds");
+    w1.step_n(60);
+    w2.step_n(90);
+    assert_eq!(w1.digest(), w2.digest());
+
+    let mut w3 = World::from_scene(scene, None, 999);
+    w3.restore(&snap).expect("restore succeeds");
+    w3.step_n(60);
+    assert_eq!(w3.digest(), w1.digest());
+
+    // Disabling joint updates StateDigest deterministically.
+    let before = w1.digest();
+    assert!(w1.set_joint_enabled("wing", false));
+    let after = w1.digest();
+    assert_ne!(before.physics, after.physics);
+}
+
+#[test]
+fn v23_anim_graph_events_and_ik_determinism() {
+    use zulvox_contract::{AnimatorComponent, Component, EntityDoc, IkChainSpec, parse_anim_graph_json};
+
+    let graph_json = r#"{
+        "schemaVersion": 1,
+        "id": "hero_loco",
+        "defaultState": "locomotion",
+        "parameters": {
+            "speed": { "type": "float", "default": 0.0 },
+            "grounded": { "type": "bool", "default": true }
+        },
+        "states": {
+            "locomotion": {
+                "blendTree": {
+                    "kind": "1d",
+                    "param": "speed",
+                    "children": [
+                        { "clip": "idle", "threshold": 0.0 },
+                        { "clip": "walk", "threshold": 2.0 }
+                    ]
+                },
+                "loop": true,
+                "events": [
+                    { "name": "footstep", "timeNorm": 0.25, "data": { "foot": "left" } },
+                    { "name": "footstep", "timeNorm": 0.75, "data": { "foot": "right" } }
+                ]
+            },
+            "jump": { "clip": "jump", "loop": false }
+        },
+        "transitions": [
+            {
+                "from": "locomotion",
+                "to": "jump",
+                "crossfadeS": 0.1,
+                "conditions": [{ "param": "grounded", "op": "eq", "boolValue": false }]
+            }
+        ]
+    }"#;
+    let graph = parse_anim_graph_json(graph_json).unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "Anim Graph Det").scene;
+    scene.entities.push(
+        EntityDoc::new("actor", "Actor")
+            .with_component(Component::Animator(AnimatorComponent {
+                clip: "idle".to_string(),
+                playing: true,
+                looped: true,
+                speed: 1.0,
+                blend_s: 0.15,
+                auto_locomotion: false,
+                run_speed_threshold: None,
+                graph: Some("hero_loco".to_string()),
+                ik_chains: vec![IkChainSpec {
+                    name: "foot_l".to_string(),
+                    root_joint: "leg_l".to_string(),
+                    mid_joint: None,
+                    tip_joint: "leg_l".to_string(),
+                    tip_offset: Some([0.0, -0.8, 0.0]),
+                    pole_vector: None,
+                    target: None,
+                    weight: 0.8,
+                    enabled: true,
+                }],
+            })),
+    );
+
+    let mut w1 = World::from_scene(scene.clone(), None, 5);
+    w1.register_anim_graph("hero_loco", graph.clone());
+    assert!(w1.set_anim_param_float("actor", "speed", 1.5));
+    assert!(w1.set_ik_target("actor", "foot_l", [0.0, 0.2, 0.3], Some(0.9)));
+
+    let mut w2 = World::from_scene(scene.clone(), None, 5);
+    w2.register_anim_graph("hero_loco", graph.clone());
+    assert!(w2.set_anim_param_float("actor", "speed", 1.5));
+    assert!(w2.set_ik_target("actor", "foot_l", [0.0, 0.2, 0.3], Some(0.9)));
+
+    w1.step_n(30);
+    let snap = w1.snapshot().unwrap();
+    w1.step_n(60);
+    w2.step_n(90);
+    assert_eq!(w1.digest(), w2.digest());
+
+    let steps = w1.events_since(0, None, 100).iter().filter(|e| e.name == "footstep").count();
+    assert!(steps >= 2, "expected >= 2 footstep events, got {steps}");
+
+    let mut w3 = World::from_scene(scene, None, 99);
+    w3.register_anim_graph("hero_loco", graph);
+    w3.restore(&snap).unwrap();
+    w3.step_n(60);
+    assert_eq!(w3.digest(), w1.digest());
+
+    // Changing IK target or anim param changes StateDigest deterministically.
+    let d_before = w1.digest();
+    assert!(w1.set_ik_target("actor", "foot_l", [0.2, 0.4, 0.5], Some(0.9)));
+    assert_ne!(w1.digest().scripts, d_before.scripts);
+    let d_ik = w1.digest();
+    assert!(w1.set_anim_param_bool("actor", "grounded", false));
+    assert_ne!(w1.digest().scripts, d_ik.scripts);
+    w1.step_n(2);
+    assert_eq!(w1.anim_state_name("actor").as_deref(), Some("jump"));
 }

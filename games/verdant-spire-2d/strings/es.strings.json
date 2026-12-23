@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "locale": "es",
+  "entries": {
+    "goal.shrine": "Despierta el Santuario del Dosel",
+    "hud.title": "Aguja Verdosa 2D",
+    "hud.objective": "Recoge la Semilla Solar en la cornisa",
+    "hud.progress": "Objetivos: {goalsReached}/{goalsTotal}",
+    "hud.displayTitle": "Pantalla y Resolucion",
+    "hud.windowMode": "Modo: {graphics.windowMode}",
+    "hud.renderRes": "Render: {graphics.renderResolution}",
+    "hud.modeWindowed": "Ventana",
+    "hud.modeBorderless": "Sin Bordes",
+    "hud.res720": "720p",
+    "hud.res900": "900p",
+    "hud.resAuto": "Auto",
+    "hud.controls": "Flechas Mover | Espacio Saltar",
+    "hud.pause": "Pausa",
+    "hud.reset": "Reiniciar"
+  }
+}

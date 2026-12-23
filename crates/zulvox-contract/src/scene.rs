@@ -42,6 +42,8 @@ pub enum AssetKind {
     Vfx,
     Shader,
     Tileset,
+    #[serde(rename = "animgraph", alias = "anim_graph")]
+    AnimGraph,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,6 +69,10 @@ pub struct FogConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 fn default_shadow_resolution() -> u32 {
@@ -436,6 +442,10 @@ pub struct VirtualGeometryConfig {
     pub error_threshold_px: f32,
     #[serde(default = "default_true")]
     pub frustum_cull: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub gpu_cull: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hi_z_occlusion: bool,
 }
 
 impl Default for VirtualGeometryConfig {
@@ -446,6 +456,8 @@ impl Default for VirtualGeometryConfig {
             lod_bias: 0.0,
             error_threshold_px: default_vg_error_threshold_px(),
             frustum_cull: true,
+            gpu_cull: true,
+            hi_z_occlusion: true,
         }
     }
 }

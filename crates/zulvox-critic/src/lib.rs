@@ -14,7 +14,9 @@ use zulvox_contract::{ProjectManifest, RuleSeverity};
 
 pub use shader_critic::{ShaderCheckReport, validate_wgsl_source};
 pub use static_rules::{validate_graphics_settings, validate_prefab, validate_scene};
-pub use ui_critic::{validate_scene_ui, validate_ui};
+pub use ui_critic::{
+    resolve_ui_validation_config, validate_scene_ui, validate_scene_ui_with_project, validate_ui,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

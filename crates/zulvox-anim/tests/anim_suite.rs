@@ -174,6 +174,9 @@ fn blend_poses_midpoint_is_strictly_between_idle_and_jump() {
         speed: 0.5,
         blend_s: 0.15,
         auto_locomotion: true,
+        run_speed_threshold: None,
+        graph: None,
+        ik_chains: Vec::new(),
     };
     assert_eq!(evaluate_animator(&asset, &anim, 0.5), jump);
 }
@@ -205,4 +208,86 @@ fn generation_is_deterministic_and_disk_probe_works() {
     assert!(load_skinned_gltf(&static_path).is_err());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rigged_characters_face_canonical_neg_z_forward() {
+    for style in ["hero", "guardian"] {
+        let spec = RiggedCharacterSpec::preset(style, 42);
+        let bytes = generate_rigged_character_glb(&spec).unwrap();
+        let asset = load_skinned_glb_bytes(&bytes).unwrap();
+        let rp = rest_pose(&asset);
+        let rest_verts = skin_mesh_vertices(&asset, &rp);
+
+        // Boots (y <= 0.145) must extend forward along canonical -Z.
+        let mut boot_min_z = f32::INFINITY;
+        let mut boot_max_z = f32::NEG_INFINITY;
+        let mut head_min_z = f32::INFINITY;
+        let mut head_max_z = f32::NEG_INFINITY;
+        let mut back_max_z = f32::NEG_INFINITY;
+        for (v, (pos, _)) in asset.vertices.iter().zip(rest_verts.iter()) {
+            let j = v.joints[0] as usize;
+            if pos[1] <= 0.145 {
+                boot_min_z = boot_min_z.min(pos[2]);
+                boot_max_z = boot_max_z.max(pos[2]);
+            }
+            if (1.48..=1.58).contains(&pos[1]) {
+                head_min_z = head_min_z.min(pos[2]);
+                head_max_z = head_max_z.max(pos[2]);
+            }
+            if (0.54..=1.31).contains(&pos[1]) && j == 1 {
+                back_max_z = back_max_z.max(pos[2]);
+            }
+            // Anatomical L (joints 3=arm_l, 5=leg_l) stays on -X; R (4=arm_r, 6=leg_r) stays on +X.
+            if j == 3 || j == 5 {
+                assert!(pos[0] < 0.0, "{style} left joint {j} had non-negative x={}", pos[0]);
+            } else if j == 4 || j == 6 {
+                assert!(pos[0] > 0.0, "{style} right joint {j} had non-positive x={}", pos[0]);
+            }
+        }
+        assert!(
+            boot_min_z < -0.15 && boot_max_z < 0.11,
+            "{style} boots should point along -Z: min_z={boot_min_z}, max_z={boot_max_z}"
+        );
+        if style == "guardian" {
+            // Visor protrudes forward on -Z; armored reactor pack sits on +Z back.
+            assert!(
+                head_min_z < -0.16 && back_max_z > 0.20,
+                "guardian visor/back mismatch: head_min_z={head_min_z}, back_max_z={back_max_z}"
+            );
+        } else {
+            // Hero eyes sit on -Z front; cape hangs on +Z back.
+            assert!(
+                head_min_z < -0.14 && back_max_z > 0.16,
+                "hero eyes/cape mismatch: head_min_z={head_min_z}, back_max_z={back_max_z}"
+            );
+        }
+
+        // In jump (t=0.25), hands swing forward overhead toward -Z and left leg swings forward (-Z).
+        let jump_pose = evaluate_clip(&asset, "jump", 0.25, false);
+        let jump_verts = skin_mesh_vertices(&asset, &jump_pose);
+        let mut avg_hand_z = 0.0_f32;
+        let mut hand_count = 0usize;
+        let mut leg_l_min_z = f32::INFINITY;
+        for (v, (pos, _)) in asset.vertices.iter().zip(jump_verts.iter()) {
+            let j = v.joints[0] as usize;
+            if (j == 3 || j == 4) && pos[1] > 1.5 {
+                avg_hand_z += pos[2];
+                hand_count += 1;
+            }
+            if j == 5 {
+                leg_l_min_z = leg_l_min_z.min(pos[2]);
+            }
+        }
+        assert!(hand_count > 0, "{style} expected raised hands above y=1.5 in jump");
+        avg_hand_z /= hand_count as f32;
+        assert!(
+            avg_hand_z < 0.0,
+            "{style} expected jump hands forward (-Z), got avg_hand_z={avg_hand_z}"
+        );
+        assert!(
+            leg_l_min_z < -0.25,
+            "{style} expected jump leg_l tucked forward (-Z), got min_z={leg_l_min_z}"
+        );
+    }
 }

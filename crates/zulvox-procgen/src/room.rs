@@ -176,6 +176,12 @@ fn generate_room_3d(
                 normal_scale: None,
                 emissive: None,
                 emissive_strength: None,
+                alpha_mode: None,
+                alpha_cutoff: None,
+                opacity: None,
+                transmission: None,
+                ior: None,
+                double_sided: None,
             }))
             .with_component(Component::Collider(ColliderComponent {
                 shape: ColliderShape::Capsule,
@@ -186,6 +192,8 @@ fn generate_room_3d(
                 is_trigger: false,
                 friction: Some(0.0),
                 restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             }))
             .with_component(Component::Controller(ControllerComponent {
                 kind: ControllerKind::Character3d,
@@ -198,6 +206,9 @@ fn generate_room_3d(
                 step_height: Some(0.35),
                 slope_limit_deg: Some(45.0),
                 player_index: None,
+                turn_speed_deg: None,
+                face_movement: None,
+                movement_space: None,
             })),
     );
 
@@ -271,6 +282,12 @@ fn generate_room_3d(
                     normal_scale: None,
                     emissive: None,
                     emissive_strength: None,
+                    alpha_mode: None,
+                    alpha_cutoff: None,
+                    opacity: None,
+                    transmission: None,
+                    ior: None,
+                    double_sided: None,
                 }))
                 .with_component(Component::Collider(ColliderComponent {
                     shape: ColliderShape::Cylinder,
@@ -281,6 +298,8 @@ fn generate_room_3d(
                     is_trigger: true,
                     friction: None,
                     restitution: None,
+                    collision_layer: 1,
+                    collision_mask: u32::MAX,
                 }))
                 .with_component(Component::Trigger(TriggerComponent {
                     event: "goal-reached".to_string(),
@@ -373,6 +392,9 @@ fn generate_room_2d(
                 flip_y: false,
                 opacity: 1.0,
                 visible: true,
+                normal_map: None,
+                lit: false,
+                occluder: false,
             }))
             .with_component(Component::Collider(ColliderComponent {
                 shape: ColliderShape::Circle2d,
@@ -383,6 +405,8 @@ fn generate_room_2d(
                 is_trigger: false,
                 friction: Some(0.0),
                 restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             }))
             .with_component(Component::Controller(ControllerComponent {
                 kind: ControllerKind::Topdown2d,
@@ -395,6 +419,9 @@ fn generate_room_2d(
                 step_height: None,
                 slope_limit_deg: None,
                 player_index: None,
+                turn_speed_deg: None,
+                face_movement: None,
+                movement_space: None,
             })),
     );
 
@@ -461,6 +488,9 @@ fn generate_room_2d(
                     flip_y: false,
                     opacity: 0.9,
                     visible: true,
+                    normal_map: None,
+                    lit: false,
+                    occluder: false,
                 }))
                 .with_component(Component::Collider(ColliderComponent {
                     shape: ColliderShape::Rect2d,
@@ -471,6 +501,8 @@ fn generate_room_2d(
                     is_trigger: true,
                     friction: None,
                     restitution: None,
+                    collision_layer: 1,
+                    collision_mask: u32::MAX,
                 }))
                 .with_component(Component::Trigger(TriggerComponent {
                     event: "goal-reached".to_string(),
@@ -520,6 +552,12 @@ fn static_box_3d(
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -539,6 +577,8 @@ fn static_box_3d(
             is_trigger: false,
             friction: Some(0.8),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }
 
@@ -565,6 +605,9 @@ fn static_rect_2d(
             flip_y: false,
             opacity: 1.0,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -584,5 +627,7 @@ fn static_rect_2d(
             is_trigger: false,
             friction: Some(0.8),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }

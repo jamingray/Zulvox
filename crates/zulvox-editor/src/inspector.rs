@@ -4,22 +4,26 @@ use std::collections::BTreeMap;
 
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use zulvox_contract::{
-    AssetKind, AudioComponent, BUILTIN_ASSETS, BloomConfig, CameraComponent, CameraKind,
-    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
-    ControllerKind, DeferredConfig, DofConfig, DxrConfig, FogConfig, GraphicsCapabilities,
-    GraphicsQualityPreset, GraphicsSettings, IblConfig, IblPreset, LightComponent, LightKind,
-    LowLatencyMode, MeshComponent, MotionBlurConfig, OceanConfig, PostFxConfig, PresentMode,
-    RayTracingMode, RigidBodyComponent, RigidBodyKind, RtGiConfig, ScriptComponent, ShadowConfig,
-    ShadowQuality, SpriteComponent, SsaoConfig, SsrConfig, TransformDoc, UpscalerMode,
-    UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig, VolumetricCloudsConfig,
+    AnimatorComponent, AssetKind, AudioAttenuation, AudioBus, AudioComponent, BUILTIN_ASSETS,
+    BloomConfig, CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape,
+    Component, ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig,
+    DxrConfig, FogConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig,
+    IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind,
+    LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, OceanConfig,
+    Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
+    ReflectionProbeShape, RigidBodyComponent, RigidBodyKind, RtGiConfig, ScriptComponent,
+    ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig, SsrConfig, TransformDoc,
+    UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig,
+    VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
 
-use crate::app::{EditorApp, InspectorTab, euler_deg_to_quat};
+use crate::app::{EditorApp, InspectorTab, PendingDialogKind, euler_deg_to_quat};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CARD, BG_INPUT, BORDER, GREEN, GREEN_BG, RED, TEXT_DIM, TEXT_MUTED,
-    TEXT_PRIMARY, card_frame, component_badge, hex_color_row, opt_hex_color_row,
-    opt_slider_f32_row, pill, slider_f32_row, slider_u32_row, toolbar_toggle, vec3_grid_row,
+    ACCENT, ACCENT_DIM, BG_CARD, BG_INPUT, BORDER, FONT_SM, FONT_XS, GREEN,
+    GREEN_BG, RED, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, card_frame, component_badge, hex_color_row,
+    opt_hex_color_row, opt_slider_f32_row, pill, slider_f32_row, slider_u32_row, toolbar_toggle,
+    vec3_grid_row,
 };
 
 pub const ADDABLE_COMPONENTS: &[&str] = &[
@@ -29,6 +33,11 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "script",
     "audio",
     "vfx",
+    "light2d",
+    "parallax2d",
+    "joint",
+    "decal",
+    "reflectionProbe",
     "collider",
     "rigidbody",
     "controller",
@@ -55,6 +64,12 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }),
         "light" => Component::Light(LightComponent {
             kind: LightKind::Point,
@@ -85,6 +100,15 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             near: Some(0.1),
             far: Some(160.0),
             player_index: None,
+            target_offset: None,
+            collision_pullback: None,
+            collision_margin: None,
+            mouse_sensitivity: None,
+            min_pitch_deg: None,
+            max_pitch_deg: None,
+            orbit_yaw_deg: None,
+            orbit_pitch_deg: None,
+            lock_cursor: None,
         }),
         "script" => Component::Script(ScriptComponent {
             module: "scripts/main.ts".to_string(),
@@ -97,6 +121,10 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             volume: 0.8,
             autoplay: false,
             range: Some(18.0),
+            bus: zulvox_contract::AudioBus::Sfx,
+            attenuation: zulvox_contract::AudioAttenuation::Linear,
+            ref_distance: None,
+            rolloff: None,
         }),
         "vfx" => Component::Vfx(VfxEmitterComponent {
             preset: Some("sparks".to_string()),
@@ -131,6 +159,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             is_trigger: false,
             friction: Some(0.6),
             restitution: Some(0.1),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }),
         "rigidbody" => Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -156,6 +186,67 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             step_height: Some(0.4),
             slope_limit_deg: Some(45.0),
             player_index: None,
+            turn_speed_deg: None,
+            face_movement: None,
+            movement_space: None,
+        }),
+        "light2d" => Component::Light2d(Light2dComponent {
+            kind: Light2dKind::Point,
+            color: "#ffb347".to_string(),
+            intensity: 1.8,
+            radius: 7.0,
+            cone_angle_deg: None,
+            direction: None,
+            cast_shadows: true,
+            shadow_softness: Some(0.1),
+            height: Some(1.2),
+        }),
+        "parallax2d" => Component::Parallax2d(Parallax2dComponent {
+            scroll_scale: [0.4, 0.2],
+            repeat_size: None,
+            autoscroll: None,
+            offset: None,
+        }),
+        "joint" => Component::Joint(JointComponent {
+            kind: JointKind::Hinge,
+            target_entity: String::new(),
+            local_anchor_a: [0.0; 3],
+            local_anchor_b: [0.0; 3],
+            axis: if is_2d { None } else { Some([0.0, 1.0, 0.0]) },
+            limits: None,
+            motor_target_velocity: None,
+            motor_target_position: None,
+            motor_stiffness: None,
+            motor_damping: None,
+            motor_max_force: None,
+            rest_length: None,
+            stiffness: None,
+            damping: None,
+            contacts_enabled: false,
+            enabled: true,
+        }),
+        "decal" => Component::Decal(DecalComponent {
+            texture: None,
+            color: "#ffffff".to_string(),
+            opacity: 1.0,
+            metallic: None,
+            roughness: None,
+            normal_angle_fade_deg: 65.0,
+            sort_order: 0,
+        }),
+        "reflectionProbe" => Component::ReflectionProbe(ReflectionProbeComponent {
+            shape: ReflectionProbeShape::Box,
+            extents: [6.0, 4.0, 6.0],
+            radius: 6.0,
+            blend_distance: 1.5,
+            intensity: 1.0,
+            priority: 0,
+            preset: IblPreset::Studio,
+            tint: None,
+            box_projection: true,
+            rotation_deg: 0.0,
+            resolution: 128,
+            enabled: true,
         }),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
@@ -169,6 +260,9 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             flip_y: false,
             opacity: 1.0,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }),
     }
 }
@@ -180,7 +274,7 @@ impl EditorApp {
                 RichText::new("INSPECTOR")
                     .color(TEXT_MUTED)
                     .strong()
-                    .size(10.5),
+                    .size(FONT_SM),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if toolbar_toggle(
@@ -251,20 +345,35 @@ impl EditorApp {
         let mut pending_remove: Option<String> = None;
         let mut pending_open_code: Option<String> = None;
         let mut pending_save_prefab = false;
+        let mut pending_rename: Option<String> = None;
+        let mut pending_import_target: Option<&'static str> = None;
 
         ScrollArea::vertical()
             .id_salt("entity_inspector_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Header card.
+                // Header card with inline editable name & visibility.
                 card_frame(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&ent_snapshot.name)
-                                .color(Color32::WHITE)
-                                .strong()
-                                .size(12.5),
+                        let name_resp = ui.add(
+                            TextEdit::singleline(&mut self.name_draft)
+                                .desired_width((ui.available_width() - 56.0).max(110.0)),
                         );
+                        if name_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && self.name_draft.trim() != ent_snapshot.name
+                            && !self.name_draft.trim().is_empty()
+                        {
+                            pending_rename = Some(self.name_draft.trim().to_string());
+                        }
+                        if self.name_draft.trim() != ent_snapshot.name
+                            && !self.name_draft.trim().is_empty()
+                            && ui
+                                .small_button(RichText::new("Set").color(ACCENT).size(FONT_XS))
+                                .clicked()
+                        {
+                            pending_rename = Some(self.name_draft.trim().to_string());
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let mut vis = ent_snapshot.visible;
                             if ui.checkbox(&mut vis, "Vis").changed()
@@ -279,11 +388,11 @@ impl EditorApp {
                             RichText::new(format!("id: {}", ent_snapshot.id))
                                 .monospace()
                                 .color(ACCENT)
-                                .size(10.0),
+                                .size(FONT_XS),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .small_button(RichText::new("Save Prefab").color(ACCENT).size(10.0))
+                                .small_button(RichText::new("Save Prefab").color(ACCENT).size(FONT_XS))
                                 .clicked()
                             {
                                 pending_save_prefab = true;
@@ -304,17 +413,25 @@ impl EditorApp {
                 // Transform card.
                 let mut transform_changed = false;
                 let mut commit_transform = false;
+                let mut reset_transform = false;
                 card_frame(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("TRANSFORM").color(ACCENT).strong().size(10.0));
+                        ui.label(RichText::new("TRANSFORM").color(ACCENT).strong().size(FONT_XS));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .small_button(
-                                    RichText::new("Commit").color(Color32::WHITE).size(10.0),
+                                    RichText::new("Commit").color(Color32::WHITE).size(FONT_XS),
                                 )
                                 .clicked()
                             {
                                 commit_transform = true;
+                            }
+                            if ui
+                                .small_button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
+                                .on_hover_text("Reset local transform to origin/identity")
+                                .clicked()
+                            {
+                                reset_transform = true;
                             }
                         });
                     });
@@ -331,6 +448,12 @@ impl EditorApp {
                         });
                 });
 
+                if reset_transform {
+                    self.pos_draft = [0.0, 0.0, 0.0];
+                    self.rot_deg_draft = [0.0, 0.0, 0.0];
+                    self.scale_draft = [1.0, 1.0, 1.0];
+                    transform_changed = true;
+                }
                 if transform_changed {
                     let next = TransformDoc {
                         position: self.pos_draft,
@@ -366,7 +489,7 @@ impl EditorApp {
 
                 ui.add_space(5.0);
 
-                // Interactive component cards.
+                // Collapsible interactive component cards.
                 let comp_keys: Vec<String> = ent_snapshot.components.keys().cloned().collect();
                 for key in comp_keys {
                     let Some(orig_comp) = ent_snapshot.components.get(&key).cloned() else {
@@ -376,70 +499,133 @@ impl EditorApp {
                     let mut live_changed = false;
                     let mut commit_comp = false;
                     let mut remove_comp = false;
+                    let mut reset_comp = false;
                     let (badge, col) = component_badge(&key);
+                    let collapsed = self.collapsed_components.contains(&key);
 
                     card_frame(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let arrow = if collapsed { ">" } else { "v" };
+                            if ui
+                                .small_button(RichText::new(arrow).monospace().color(TEXT_MUTED).size(FONT_XS))
+                                .clicked()
+                            {
+                                if collapsed {
+                                    self.collapsed_components.remove(&key);
+                                } else {
+                                    self.collapsed_components.insert(key.clone());
+                                }
+                            }
                             let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36);
                             pill(ui, badge, bg, col, col);
-                            ui.label(RichText::new(&key).color(TEXT_PRIMARY).strong().size(11.0));
+                            ui.label(RichText::new(&key).color(TEXT_PRIMARY).strong().size(FONT_SM));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .small_button(RichText::new("X").color(RED).size(9.5))
+                                    .small_button(RichText::new("X").color(RED).size(FONT_XS))
                                     .on_hover_text("Remove component")
                                     .clicked()
                                 {
                                     remove_comp = true;
                                 }
-                                if is_editable_component(&edited)
-                                    && ui
+                                if is_editable_component(&edited) {
+                                    if ui
                                         .small_button(
-                                            RichText::new("Commit").color(Color32::WHITE).size(9.5),
+                                            RichText::new("Commit").color(Color32::WHITE).size(FONT_XS),
                                         )
                                         .clicked()
-                                {
-                                    commit_comp = true;
+                                    {
+                                        commit_comp = true;
+                                    }
+                                    if ui
+                                        .small_button(
+                                            RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS),
+                                        )
+                                        .on_hover_text("Reset component to defaults")
+                                        .clicked()
+                                    {
+                                        reset_comp = true;
+                                    }
                                 }
                             });
                         });
-                        ui.add_space(2.0);
-                        match &mut edited {
-                            Component::Mesh(m) => {
-                                live_changed |= draw_mesh_editor(
-                                    ui,
-                                    &sel_id,
-                                    m,
-                                    &mesh_assets,
-                                    &tex_assets,
-                                    &shader_assets,
-                                    &mut pending_open_code,
-                                );
+                        if !collapsed {
+                            ui.add_space(3.0);
+                            match &mut edited {
+                                Component::Mesh(m) => {
+                                    live_changed |= draw_mesh_editor(
+                                        ui,
+                                        &sel_id,
+                                        m,
+                                        &mesh_assets,
+                                        &tex_assets,
+                                        &shader_assets,
+                                        &mut pending_open_code,
+                                        &mut pending_import_target,
+                                    );
+                                }
+                                Component::Light(l) => {
+                                    live_changed |= draw_light_editor(ui, &sel_id, l)
+                                }
+                                Component::Camera(c) => {
+                                    live_changed |= draw_camera_editor(ui, &sel_id, c);
+                                }
+                                Component::Script(s) => {
+                                    live_changed |= draw_script_editor(
+                                        ui,
+                                        s,
+                                        &mut pending_open_code,
+                                        &mut pending_import_target,
+                                    );
+                                }
+                                Component::Audio(a) => {
+                                    live_changed |= draw_audio_editor(
+                                        ui,
+                                        &sel_id,
+                                        a,
+                                        &mut pending_import_target,
+                                    )
+                                }
+                                Component::Vfx(v) => live_changed |= draw_vfx_editor(ui, v),
+                                Component::Controller(c) => {
+                                    live_changed |= draw_controller_editor(ui, &sel_id, c);
+                                }
+                                Component::RigidBody(r) => {
+                                    live_changed |= draw_rigidbody_editor(ui, &sel_id, r);
+                                }
+                                Component::Collider(c) => {
+                                    live_changed |= draw_collider_editor(ui, &sel_id, c);
+                                }
+                                Component::Sprite(s) => {
+                                    live_changed |= draw_sprite_editor(ui, s, &tex_assets);
+                                }
+                                Component::Light2d(l) => {
+                                    live_changed |= draw_light2d_editor(ui, &sel_id, l);
+                                }
+                                Component::Parallax2d(p) => {
+                                    live_changed |= draw_parallax2d_editor(ui, p);
+                                }
+                                Component::Joint(j) => {
+                                    live_changed |= draw_joint_editor(ui, &sel_id, j);
+                                }
+                                Component::Decal(d) => {
+                                    live_changed |= draw_decal_editor(ui, d, &tex_assets);
+                                }
+                                Component::ReflectionProbe(rp) => {
+                                    live_changed |= draw_reflection_probe_editor(ui, &sel_id, rp);
+                                }
+                                Component::Animator(a) => {
+                                    live_changed |= draw_animator_editor(ui, &sel_id, a);
+                                }
+                                other => render_readonly_component_summary(ui, other),
                             }
-                            Component::Light(l) => {
-                                live_changed |= draw_light_editor(ui, &sel_id, l)
-                            }
-                            Component::Camera(c) => {
-                                live_changed |= draw_camera_editor(ui, &sel_id, c);
-                            }
-                            Component::Script(s) => {
-                                live_changed |= draw_script_editor(ui, s, &mut pending_open_code);
-                            }
-                            Component::Audio(a) => live_changed |= draw_audio_editor(ui, a),
-                            Component::Vfx(v) => live_changed |= draw_vfx_editor(ui, v),
-                            Component::Controller(c) => {
-                                live_changed |= draw_controller_editor(ui, &sel_id, c);
-                            }
-                            Component::RigidBody(r) => {
-                                live_changed |= draw_rigidbody_editor(ui, &sel_id, r);
-                            }
-                            Component::Collider(c) => {
-                                live_changed |= draw_collider_editor(ui, &sel_id, c);
-                            }
-                            Component::Sprite(s) => live_changed |= draw_sprite_editor(ui, s),
-                            other => render_readonly_component_summary(ui, other),
                         }
                     });
 
+                    if reset_comp {
+                        edited = default_component_for_key(&key, self.is_2d);
+                        live_changed = true;
+                        commit_comp = true;
+                    }
                     if live_changed {
                         if let Some(ent) = self.world.entities.get_mut(&sel_id) {
                             ent.components.insert(key.clone(), edited.clone());
@@ -455,41 +641,97 @@ impl EditorApp {
                     ui.add_space(4.0);
                 }
 
-                // + Add Component bar.
+                // Searchable + Add Component card.
                 card_frame(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("ADD COMPONENT")
-                                .color(TEXT_MUTED)
+                            RichText::new("+ ADD COMPONENT")
+                                .color(ACCENT)
                                 .strong()
-                                .size(9.5),
+                                .size(FONT_XS),
                         );
-                        egui::ComboBox::from_id_salt("zulvox_add_component_combo")
-                            .selected_text(RichText::new(&self.add_component_key).size(10.5))
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                for &k in ADDABLE_COMPONENTS {
-                                    ui.selectable_value(
-                                        &mut self.add_component_key,
-                                        k.to_string(),
-                                        k,
-                                    );
-                                }
-                            });
-                        if ui
-                            .button(RichText::new("+ Add").color(ACCENT).size(10.5))
-                            .clicked()
-                        {
-                            let k = self.add_component_key.clone();
-                            let comp = default_component_for_key(&k, self.is_2d);
-                            pending_commit = Some((k, comp));
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if toolbar_toggle(
+                                ui,
+                                if self.add_component_popup_open {
+                                    "Hide"
+                                } else {
+                                    "Browse"
+                                },
+                                self.add_component_popup_open,
+                                ACCENT,
+                            ) {
+                                self.add_component_popup_open = !self.add_component_popup_open;
+                            }
+                        });
                     });
+                    if self.add_component_popup_open {
+                        ui.add_space(3.0);
+                        ui.add(
+                            TextEdit::singleline(&mut self.add_component_filter)
+                                .hint_text("Search component...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(3.0);
+                        let q = self.add_component_filter.trim().to_ascii_lowercase();
+                        ui.horizontal_wrapped(|ui| {
+                            for &k in ADDABLE_COMPONENTS {
+                                if !q.is_empty() && !k.contains(&q) {
+                                    continue;
+                                }
+                                let (badge, col) = component_badge(k);
+                                if ui
+                                    .button(
+                                        RichText::new(format!("{badge} {k}"))
+                                            .color(col)
+                                            .size(FONT_XS),
+                                    )
+                                    .clicked()
+                                {
+                                    let comp = default_component_for_key(k, self.is_2d);
+                                    pending_commit = Some((k.to_string(), comp));
+                                    self.add_component_popup_open = false;
+                                }
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("zulvox_add_component_combo")
+                                .selected_text(RichText::new(&self.add_component_key).size(FONT_SM))
+                                .width(115.0)
+                                .show_ui(ui, |ui| {
+                                    for &k in ADDABLE_COMPONENTS {
+                                        ui.selectable_value(
+                                            &mut self.add_component_key,
+                                            k.to_string(),
+                                            k,
+                                        );
+                                    }
+                                });
+                            if ui
+                                .button(RichText::new("+ Add").color(ACCENT).size(FONT_SM))
+                                .clicked()
+                            {
+                                let k = self.add_component_key.clone();
+                                let comp = default_component_for_key(&k, self.is_2d);
+                                pending_commit = Some((k, comp));
+                            }
+                        });
+                    }
                 });
             });
 
         if pending_save_prefab {
             self.save_selected_as_prefab();
+        }
+        if let Some(new_name) = pending_rename {
+            let _ = self.rename_entity(&sel_id, &new_name);
+        }
+        if let Some(target_comp) = pending_import_target {
+            self.request_dialog(PendingDialogKind::ImportAsset {
+                entity_id: Some(sel_id.clone()),
+                target_comp: Some(target_comp),
+            });
         }
         if let Some(path) = pending_open_code {
             let _ = self.open_code_file(&path);
@@ -513,16 +755,16 @@ impl EditorApp {
             } else {
                 "Environment"
             };
-            ui.label(RichText::new(dirty_lbl).color(ACCENT).strong().size(11.0));
+            ui.label(RichText::new(dirty_lbl).color(ACCENT).strong().size(FONT_SM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button(RichText::new("Reset").color(TEXT_MUTED).size(10.0))
+                    .button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
                     .clicked()
                 {
                     reset_env = true;
                 }
                 if ui
-                    .button(RichText::new("Commit Env").color(Color32::WHITE).size(10.0))
+                    .button(RichText::new("Commit Env").color(Color32::WHITE).size(FONT_XS))
                     .clicked()
                 {
                     commit_env = true;
@@ -592,7 +834,7 @@ impl EditorApp {
                         if let Some(ref mut sh) = env.shadows {
                             changed |= ui.checkbox(&mut sh.enabled, "Active").changed();
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Resolution").color(TEXT_MUTED).size(10.5));
+                                ui.label(RichText::new("Resolution").color(TEXT_MUTED).size(FONT_SM));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("env_shadow_res")
                                         .selected_text(format!("{}", sh.resolution))
@@ -640,7 +882,7 @@ impl EditorApp {
                             changed |= ui.checkbox(&mut ibl.enabled, "Enabled").changed();
                             changed |= ui.checkbox(&mut ibl.skybox, "Show Skybox").changed();
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Preset").color(TEXT_MUTED).size(10.5));
+                                ui.label(RichText::new("Preset").color(TEXT_MUTED).size(FONT_SM));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("env_ibl_preset")
                                         .selected_text(format!("{:?}", ibl.preset))
@@ -876,7 +1118,7 @@ impl EditorApp {
                         if let Some(ref mut dxr) = env.dxr {
                             changed |= ui.checkbox(&mut dxr.enabled, "Enabled").changed();
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Mode").color(TEXT_MUTED).size(10.5));
+                                ui.label(RichText::new("Mode").color(TEXT_MUTED).size(FONT_SM));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("env_dxr_mode")
                                         .selected_text(format!("{:?}", dxr.mode))
@@ -972,7 +1214,7 @@ impl EditorApp {
                         RichText::new("QUALITY PRESETS")
                             .color(ACCENT)
                             .strong()
-                            .size(10.0),
+                            .size(FONT_XS),
                     );
                     ui.horizontal_wrapped(|ui| {
                         let scene_active = self.graphics_override.is_none();
@@ -1002,17 +1244,17 @@ impl EditorApp {
                         RichText::new("RUNTIME OVERRIDES")
                             .color(ACCENT)
                             .strong()
-                            .size(10.0),
+                            .size(FONT_XS),
                     );
                     if self.graphics_override.is_none() {
                         ui.label(
                             RichText::new("Scene defaults active (edit to override)")
                                 .color(TEXT_DIM)
-                                .size(9.5),
+                                .size(FONT_XS),
                         );
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Ray Tracing").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Ray Tracing").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("gfx_rt_mode")
                                 .selected_text(format!("{:?}", settings.ray_tracing))
@@ -1041,7 +1283,7 @@ impl EditorApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Upscaler").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Upscaler").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("gfx_upscaler")
                                 .selected_text(format!("{:?}", settings.upscaler))
@@ -1066,36 +1308,47 @@ impl EditorApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Up. Quality").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Up. Quality").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            egui::ComboBox::from_id_salt("gfx_up_qual")
-                                .selected_text(format!("{:?}", settings.upscaler_quality))
-                                .width(108.0)
-                                .show_ui(ui, |ui| {
-                                    for q in [
-                                        UpscalerQuality::Performance,
-                                        UpscalerQuality::Balanced,
-                                        UpscalerQuality::Quality,
-                                        UpscalerQuality::UltraQuality,
-                                        UpscalerQuality::Native,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut settings.upscaler_quality,
-                                                q,
-                                                format!("{q:?}"),
-                                            )
-                                            .changed()
-                                        {
-                                            settings.quality_preset = GraphicsQualityPreset::Custom;
-                                            changed = true;
+                            if settings.render_width.is_some() && settings.render_height.is_some() {
+                                ui.label(
+                                    RichText::new("N/A (Fixed Res)")
+                                        .color(TEXT_DIM)
+                                        .size(FONT_XS),
+                                );
+                            } else if settings.upscaler == UpscalerMode::Off {
+                                ui.label(RichText::new("N/A").color(TEXT_DIM).size(FONT_XS));
+                            } else {
+                                egui::ComboBox::from_id_salt("gfx_up_qual")
+                                    .selected_text(format!("{:?}", settings.upscaler_quality))
+                                    .width(108.0)
+                                    .show_ui(ui, |ui| {
+                                        for q in [
+                                            UpscalerQuality::Performance,
+                                            UpscalerQuality::Balanced,
+                                            UpscalerQuality::Quality,
+                                            UpscalerQuality::UltraQuality,
+                                            UpscalerQuality::Native,
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut settings.upscaler_quality,
+                                                    q,
+                                                    format!("{q:?}"),
+                                                )
+                                                .changed()
+                                            {
+                                                settings.quality_preset =
+                                                    GraphicsQualityPreset::Custom;
+                                                changed = true;
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                            }
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Shadows").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Shadows").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("gfx_shadow_q")
                                 .selected_text(format!("{:?}", settings.shadow_quality))
@@ -1124,7 +1377,7 @@ impl EditorApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Reflex / LL").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Reflex / LL").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("gfx_low_latency")
                                 .selected_text(format!("{:?}", settings.low_latency))
@@ -1151,7 +1404,7 @@ impl EditorApp {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Present").color(TEXT_MUTED).size(10.5));
+                        ui.label(RichText::new("Present").color(TEXT_MUTED).size(FONT_SM));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("gfx_present")
                                 .selected_text(format!("{:?}", settings.present_mode))
@@ -1203,14 +1456,14 @@ impl EditorApp {
                             .button(
                                 RichText::new("Save settings.json")
                                     .color(Color32::WHITE)
-                                    .size(10.5),
+                                    .size(FONT_SM),
                             )
                             .clicked()
                         {
                             save_disk = true;
                         }
                         if ui
-                            .button(RichText::new("Reset to Scene").color(TEXT_MUTED).size(10.5))
+                            .button(RichText::new("Reset to Scene").color(TEXT_MUTED).size(FONT_SM))
                             .clicked()
                         {
                             reset_scene = true;
@@ -1226,7 +1479,7 @@ impl EditorApp {
                         RichText::new("GPU & STREAMLINE CAPABILITIES")
                             .color(ACCENT)
                             .strong()
-                            .size(10.0),
+                            .size(FONT_XS),
                     );
                     if let Some(ref caps) = self.cached_caps {
                         draw_caps_rows(ui, caps);
@@ -1234,7 +1487,7 @@ impl EditorApp {
                         ui.label(
                             RichText::new("Initializing GPU adapter probe...")
                                 .color(TEXT_MUTED)
-                                .size(10.0),
+                                .size(FONT_XS),
                         );
                     }
                 });
@@ -1251,14 +1504,14 @@ impl EditorApp {
             self.graphics_dirty = true;
             self.set_status("Graphics reset to scene defaults", false);
         }
-        if save_disk {
-            let mut doc = load_project_settings(Some(self.workspace.root()));
+        if save_disk && let Some(ws) = self.workspace.as_ref() {
+            let mut doc = load_project_settings(Some(ws.root()));
             doc.graphics = Some(
                 self.graphics_override
                     .clone()
                     .unwrap_or_else(|| GraphicsSettings::from_preset(GraphicsQualityPreset::High)),
             );
-            match save_project_settings(Some(self.workspace.root()), &doc) {
+            match save_project_settings(Some(ws.root()), &doc) {
                 Ok(path) => self.set_status(format!("Saved {}", path.display()), false),
                 Err(e) => self.set_status(format!("Save settings failed: {e}"), true),
             }
@@ -1271,7 +1524,7 @@ fn draw_caps_rows(ui: &mut Ui, caps: &GraphicsCapabilities) {
         RichText::new(format!("{} ({})", caps.adapter, caps.backend))
             .color(TEXT_PRIMARY)
             .monospace()
-            .size(10.0),
+            .size(FONT_XS),
     );
     ui.horizontal(|ui| {
         cap_pill(ui, "DXR 1.1", caps.dxr_inline_rt);
@@ -1294,11 +1547,11 @@ fn draw_caps_rows(ui: &mut Ui, caps: &GraphicsCapabilities) {
             RichText::new(format!("{k}: {v}"))
                 .monospace()
                 .color(TEXT_MUTED)
-                .size(9.5),
+                .size(FONT_XS),
         );
     }
     for note in &caps.notes {
-        ui.label(RichText::new(note).color(TEXT_DIM).size(9.5));
+        ui.label(RichText::new(note).color(TEXT_DIM).size(FONT_XS));
     }
 }
 
@@ -1323,6 +1576,12 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::RigidBody(_)
             | Component::Collider(_)
             | Component::Sprite(_)
+            | Component::Light2d(_)
+            | Component::Parallax2d(_)
+            | Component::Joint(_)
+            | Component::Decal(_)
+            | Component::ReflectionProbe(_)
+            | Component::Animator(_)
     )
 }
 
@@ -1334,14 +1593,22 @@ fn draw_mesh_editor(
     tex_assets: &[String],
     shader_assets: &[(String, String)],
     pending_open_code: &mut Option<String>,
+    pending_import_target: &mut Option<&'static str>,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Asset").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Asset").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .small_button(RichText::new("Import...").color(ACCENT).size(FONT_XS))
+                .on_hover_text("Import mesh via native file picker")
+                .clicked()
+            {
+                *pending_import_target = Some("mesh");
+            }
             egui::ComboBox::from_id_salt(("mesh_asset", sel_id))
-                .selected_text(RichText::new(&m.asset).monospace().size(10.0))
-                .width(142.0)
+                .selected_text(RichText::new(&m.asset).monospace().size(FONT_XS))
+                .width(106.0)
                 .show_ui(ui, |ui| {
                     for a in mesh_assets {
                         changed |= ui.selectable_value(&mut m.asset, a.clone(), a).changed();
@@ -1367,7 +1634,7 @@ fn draw_mesh_editor(
         changed |= ui.checkbox(&mut m.receive_shadow, "Recv Shad.").changed();
     });
 
-    egui::CollapsingHeader::new(RichText::new("PBR Maps").color(TEXT_MUTED).size(10.0))
+    egui::CollapsingHeader::new(RichText::new("PBR Maps").color(TEXT_MUTED).size(FONT_XS))
         .id_salt(("mesh_pbr_maps", sel_id))
         .default_open(
             m.albedo_map.is_some()
@@ -1409,10 +1676,10 @@ fn draw_mesh_editor(
         });
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Shader").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Shader").color(TEXT_MUTED).size(FONT_XS));
         let cur = m.shader.as_deref().unwrap_or("(Standard PBR)");
         egui::ComboBox::from_id_salt(("mesh_shader", sel_id))
-            .selected_text(RichText::new(cur).monospace().size(10.0))
+            .selected_text(RichText::new(cur).monospace().size(FONT_XS))
             .width(110.0)
             .show_ui(ui, |ui| {
                 changed |= ui
@@ -1427,7 +1694,7 @@ fn draw_mesh_editor(
         if let Some(ref sk) = m.shader
             && let Some((_, path)) = shader_assets.iter().find(|(k, _)| k == sk)
             && ui
-                .small_button(RichText::new("Edit").color(ACCENT).size(9.5))
+                .small_button(RichText::new("Edit").color(ACCENT).size(FONT_XS))
                 .clicked()
         {
             *pending_open_code = Some(path.clone());
@@ -1435,12 +1702,12 @@ fn draw_mesh_editor(
     });
 
     if !m.shader_params.is_empty() {
-        egui::CollapsingHeader::new(RichText::new("Shader Params").color(TEXT_MUTED).size(10.0))
+        egui::CollapsingHeader::new(RichText::new("Shader Params").color(TEXT_MUTED).size(FONT_XS))
             .id_salt(("mesh_sh_params", sel_id))
             .default_open(false)
             .show(ui, |ui| {
                 for (pname, vals) in &mut m.shader_params {
-                    ui.label(RichText::new(pname).monospace().color(TEXT_DIM).size(9.5));
+                    ui.label(RichText::new(pname).monospace().color(TEXT_DIM).size(FONT_XS));
                     ui.horizontal(|ui| {
                         for v in vals.iter_mut() {
                             changed |= ui
@@ -1466,11 +1733,11 @@ fn opt_asset_combo(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(TEXT_MUTED).size(9.5));
+        ui.label(RichText::new(label).color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let cur = slot.as_deref().unwrap_or("(none)");
             egui::ComboBox::from_id_salt(salt)
-                .selected_text(RichText::new(cur).monospace().size(9.5))
+                .selected_text(RichText::new(cur).monospace().size(FONT_XS))
                 .width(118.0)
                 .show_ui(ui, |ui| {
                     changed |= ui.selectable_value(slot, None, "(none)").changed();
@@ -1486,7 +1753,7 @@ fn opt_asset_combo(
 fn draw_light_editor(ui: &mut Ui, sel_id: &str, l: &mut LightComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(("light_kind", sel_id))
                 .selected_text(format!("{:?}", l.kind))
@@ -1515,7 +1782,7 @@ fn draw_light_editor(ui: &mut Ui, sel_id: &str, l: &mut LightComponent) -> bool 
 fn draw_camera_editor(ui: &mut Ui, sel_id: &str, c: &mut CameraComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(("cam_kind", sel_id))
                 .selected_text(format!("{:?}", c.kind))
@@ -1537,11 +1804,64 @@ fn draw_camera_editor(ui: &mut Ui, sel_id: &str, c: &mut CameraComponent) -> boo
         });
     });
     changed |= ui.checkbox(&mut c.primary, "Primary").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Target").color(TEXT_MUTED).size(FONT_XS));
+        let mut tgt = c.target.clone().unwrap_or_default();
+        if ui
+            .add(
+                TextEdit::singleline(&mut tgt)
+                    .hint_text("entity id (e.g. player)")
+                    .desired_width(136.0),
+            )
+            .changed()
+        {
+            c.target = (!tgt.trim().is_empty()).then(|| tgt.trim().to_string());
+            changed = true;
+        }
+    });
+    changed |= opt_slider_f32_row(ui, "Distance", &mut c.distance, 6.0, 0.5..=40.0);
     changed |= opt_slider_f32_row(ui, "FOV", &mut c.fov, 55.0, 20.0..=110.0);
     changed |= opt_slider_f32_row(ui, "Ortho Size", &mut c.ortho_size, 12.0, 2.0..=60.0);
     changed |= opt_slider_f32_row(ui, "Near", &mut c.near, 0.1, 0.01..=5.0);
     changed |= opt_slider_f32_row(ui, "Far", &mut c.far, 150.0, 10.0..=1000.0);
     changed |= draw_player_index_row(ui, ("cam_pidx", sel_id), &mut c.player_index);
+
+    egui::CollapsingHeader::new(RichText::new("Controls & Orbit").color(TEXT_MUTED).size(FONT_XS))
+        .id_salt(("cam_controls", sel_id))
+        .default_open(matches!(
+            c.kind,
+            CameraKind::FirstPerson | CameraKind::ThirdPerson | CameraKind::Orbit
+        ))
+        .show(ui, |ui| {
+            let mut pb = c.collision_pullback.unwrap_or(true);
+            if ui.checkbox(&mut pb, "Spring-Arm Pullback").changed() {
+                c.collision_pullback = Some(pb);
+                changed = true;
+            }
+            let mut lock = c.lock_cursor.unwrap_or(c.kind == CameraKind::FirstPerson);
+            if ui.checkbox(&mut lock, "Lock Cursor in Play").changed() {
+                c.lock_cursor = Some(lock);
+                changed = true;
+            }
+            changed |= opt_slider_f32_row(ui, "Mouse Sens.", &mut c.mouse_sensitivity, 0.15, 0.02..=1.5);
+            changed |= opt_slider_f32_row(ui, "Min Pitch", &mut c.min_pitch_deg, -55.0, -89.0..=0.0);
+            changed |= opt_slider_f32_row(ui, "Max Pitch", &mut c.max_pitch_deg, 75.0, 0.0..=89.0);
+            changed |= opt_slider_f32_row(ui, "Orbit Yaw", &mut c.orbit_yaw_deg, 0.0, -180.0..=180.0);
+            changed |= opt_slider_f32_row(ui, "Orbit Pitch", &mut c.orbit_pitch_deg, 22.0, -80.0..=80.0);
+            let mut off_on = c.target_offset.is_some();
+            if ui.checkbox(&mut off_on, "Target Offset").changed() {
+                c.target_offset = off_on.then_some([0.0, 1.4, 0.0]);
+                changed = true;
+            }
+            if let Some(ref mut off) = c.target_offset {
+                egui::Grid::new(("cam_target_off", sel_id))
+                    .num_columns(4)
+                    .spacing(Vec2::new(3.0, 3.0))
+                    .show(ui, |ui| {
+                        changed |= vec3_grid_row(ui, "Offset", off, 0.05);
+                    });
+            }
+        });
     changed
 }
 
@@ -1560,7 +1880,7 @@ fn draw_player_index_row(
         Some(_) => "Custom",
     };
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Player Slot").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Player Slot").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(salt)
                 .selected_text(label)
@@ -1585,18 +1905,25 @@ fn draw_script_editor(
     ui: &mut Ui,
     s: &mut ScriptComponent,
     pending_open_code: &mut Option<String>,
+    pending_import_target: &mut Option<&'static str>,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Module").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Module").color(TEXT_MUTED).size(FONT_XS));
         changed |= ui
-            .add(TextEdit::singleline(&mut s.module).desired_width(126.0))
+            .add(TextEdit::singleline(&mut s.module).desired_width(105.0))
             .changed();
         if ui
-            .small_button(RichText::new("Edit").color(ACCENT).size(9.5))
+            .small_button(RichText::new("Edit").color(ACCENT).size(FONT_XS))
             .clicked()
         {
             *pending_open_code = Some(s.module.clone());
+        }
+        if ui
+            .small_button(RichText::new("Import...").color(ACCENT).size(FONT_XS))
+            .clicked()
+        {
+            *pending_import_target = Some("script");
         }
     });
     if !s.props.is_empty() {
@@ -1604,22 +1931,75 @@ fn draw_script_editor(
             RichText::new(format!("props: {} entries", s.props.len()))
                 .monospace()
                 .color(TEXT_DIM)
-                .size(9.5),
+                .size(FONT_XS),
         );
     }
     changed
 }
 
-fn draw_audio_editor(ui: &mut Ui, a: &mut AudioComponent) -> bool {
+fn draw_audio_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    a: &mut AudioComponent,
+    pending_import_target: &mut Option<&'static str>,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Asset").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Asset").color(TEXT_MUTED).size(FONT_XS));
         changed |= ui
-            .add(TextEdit::singleline(&mut a.asset).desired_width(145.0))
+            .add(TextEdit::singleline(&mut a.asset).desired_width(115.0))
             .changed();
+        if ui
+            .small_button(RichText::new("Import...").color(ACCENT).size(FONT_XS))
+            .clicked()
+        {
+            *pending_import_target = Some("audio");
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Bus").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("audio_bus", sel_id))
+                .selected_text(format!("{:?}", a.bus))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for b in [
+                        AudioBus::Master,
+                        AudioBus::Music,
+                        AudioBus::Sfx,
+                        AudioBus::Ambient,
+                        AudioBus::Ui,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut a.bus, b, format!("{b:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Attenuation").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("audio_atten", sel_id))
+                .selected_text(format!("{:?}", a.attenuation))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for m in [
+                        AudioAttenuation::Linear,
+                        AudioAttenuation::Inverse,
+                        AudioAttenuation::Exponential,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut a.attenuation, m, format!("{m:?}"))
+                            .changed();
+                    }
+                });
+        });
     });
     changed |= slider_f32_row(ui, "Volume", &mut a.volume, 0.0..=1.5);
     changed |= opt_slider_f32_row(ui, "Range", &mut a.range, 18.0, 1.0..=100.0);
+    changed |= opt_slider_f32_row(ui, "Ref Dist.", &mut a.ref_distance, 1.0, 0.1..=50.0);
+    changed |= opt_slider_f32_row(ui, "Rolloff", &mut a.rolloff, 1.0, 0.0..=8.0);
     ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut a.spatial, "Spatial").changed();
         changed |= ui.checkbox(&mut a.looped, "Loop").changed();
@@ -1646,7 +2026,7 @@ fn draw_vfx_editor(ui: &mut Ui, v: &mut VfxEmitterComponent) -> bool {
 fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(("ctrl_kind", sel_id))
                 .selected_text(format!("{:?}", c.kind))
@@ -1667,6 +2047,35 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
     changed |= slider_f32_row(ui, "Speed", &mut c.speed, 0.0..=25.0);
     changed |= slider_f32_row(ui, "Jump", &mut c.jump, 0.0..=25.0);
     changed |= opt_slider_f32_row(ui, "Step H.", &mut c.step_height, 0.4, 0.0..=2.0);
+    changed |= opt_slider_f32_row(ui, "Turn deg/s", &mut c.turn_speed_deg, 720.0, 60.0..=1440.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Move Space").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let ms = c.movement_space.unwrap_or(MovementSpace::Auto);
+            egui::ComboBox::from_id_salt(("ctrl_mspace", sel_id))
+                .selected_text(format!("{ms:?}"))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for sp in [
+                        MovementSpace::Auto,
+                        MovementSpace::CameraRelative,
+                        MovementSpace::World,
+                    ] {
+                        if ui.selectable_label(ms == sp, format!("{sp:?}")).clicked() {
+                            c.movement_space = Some(sp);
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    });
+    ui.horizontal(|ui| {
+        let mut face = c.face_movement.unwrap_or(true);
+        if ui.checkbox(&mut face, "Face Movement").changed() {
+            c.face_movement = Some(face);
+            changed = true;
+        }
+    });
     changed |= draw_player_index_row(ui, ("ctrl_pidx", sel_id), &mut c.player_index);
     changed
 }
@@ -1674,7 +2083,7 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
 fn draw_rigidbody_editor(ui: &mut Ui, sel_id: &str, r: &mut RigidBodyComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(("rb_kind", sel_id))
                 .selected_text(format!("{:?}", r.kind))
@@ -1701,7 +2110,7 @@ fn draw_rigidbody_editor(ui: &mut Ui, sel_id: &str, r: &mut RigidBodyComponent) 
 fn draw_collider_editor(ui: &mut Ui, sel_id: &str, c: &mut ColliderComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(("col_shape", sel_id))
                 .selected_text(format!("{:?}", c.shape))
@@ -1727,15 +2136,45 @@ fn draw_collider_editor(ui: &mut Ui, sel_id: &str, c: &mut ColliderComponent) ->
     changed |= opt_slider_f32_row(ui, "Radius", &mut c.radius, 0.5, 0.05..=10.0);
     changed |= opt_slider_f32_row(ui, "Height", &mut c.height, 1.0, 0.1..=20.0);
     changed |= opt_slider_f32_row(ui, "Friction", &mut c.friction, 0.6, 0.0..=2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Layer").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add_sized(
+                Vec2::new(62.0, 18.0),
+                egui::DragValue::new(&mut c.collision_layer).range(1..=u32::MAX),
+            )
+            .changed();
+        ui.label(
+            RichText::new(format!("0x{:X}", c.collision_layer))
+                .monospace()
+                .color(TEXT_DIM)
+                .size(FONT_XS),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Mask").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add_sized(
+                Vec2::new(72.0, 18.0),
+                egui::DragValue::new(&mut c.collision_mask),
+            )
+            .changed();
+        ui.label(
+            RichText::new(format!("0x{:X}", c.collision_mask))
+                .monospace()
+                .color(TEXT_DIM)
+                .size(FONT_XS),
+        );
+    });
     changed
 }
 
-fn draw_sprite_editor(ui: &mut Ui, s: &mut SpriteComponent) -> bool {
+fn draw_sprite_editor(ui: &mut Ui, s: &mut SpriteComponent, tex_assets: &[String]) -> bool {
     let mut changed = false;
     changed |= opt_hex_color_row(ui, "Color", &mut s.color, "#ffffff");
     changed |= slider_f32_row(ui, "Opacity", &mut s.opacity, 0.0..=1.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Size").color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new("Size").color(TEXT_MUTED).size(FONT_XS));
         changed |= ui
             .add_sized(
                 Vec2::new(50.0, 18.0),
@@ -1754,21 +2193,388 @@ fn draw_sprite_editor(ui: &mut Ui, s: &mut SpriteComponent) -> bool {
             .changed();
     });
     ui.horizontal(|ui| {
+        ui.label(RichText::new("Normal Map").color(TEXT_MUTED).size(FONT_XS));
+        let cur = s.normal_map.as_deref().unwrap_or("(none)").to_string();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("sprite_normal_map_combo")
+                .selected_text(cur)
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(s.normal_map.is_none(), "(none)")
+                        .clicked()
+                    {
+                        s.normal_map = None;
+                        changed = true;
+                    }
+                    for key in tex_assets {
+                        if ui
+                            .selectable_label(s.normal_map.as_deref() == Some(key.as_str()), key)
+                            .clicked()
+                        {
+                            s.normal_map = Some(key.clone());
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    });
+    ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut s.flip_x, "Flip X").changed();
         changed |= ui.checkbox(&mut s.flip_y, "Flip Y").changed();
         changed |= ui.checkbox(&mut s.visible, "Visible").changed();
     });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut s.lit, "Lit 2D").changed();
+        changed |= ui.checkbox(&mut s.occluder, "Occluder").changed();
+    });
+    changed
+}
+
+fn draw_light2d_editor(ui: &mut Ui, sel_id: &str, l: &mut Light2dComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("light2d_kind", sel_id))
+                .selected_text(format!("{:?}", l.kind))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for k in [
+                        Light2dKind::Point,
+                        Light2dKind::Spot,
+                        Light2dKind::Directional,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut l.kind, k, format!("{k:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    changed |= hex_color_row(ui, "Color", &mut l.color);
+    changed |= slider_f32_row(ui, "Intensity", &mut l.intensity, 0.0..=8.0);
+    if l.kind != Light2dKind::Directional {
+        changed |= slider_f32_row(ui, "Radius", &mut l.radius, 0.2..=40.0);
+    }
+    if l.kind == Light2dKind::Spot {
+        changed |= opt_slider_f32_row(ui, "Cone°", &mut l.cone_angle_deg, 60.0, 5.0..=360.0);
+    }
+    changed |= opt_slider_f32_row(ui, "Height", &mut l.height, 1.2, 0.0..=10.0);
+    changed |= ui.checkbox(&mut l.cast_shadows, "Cast 2D Shadows").changed();
+    if l.cast_shadows {
+        changed |= opt_slider_f32_row(ui, "Softness", &mut l.shadow_softness, 0.1, 0.0..=1.5);
+    }
+    changed
+}
+
+fn draw_parallax2d_editor(ui: &mut Ui, p: &mut Parallax2dComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Scroll Scale").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut p.scroll_scale[0])
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+        changed |= ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut p.scroll_scale[1])
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+    });
+    let mut rep = p.repeat_size.unwrap_or([0.0, 0.0]);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Repeat Size").color(TEXT_MUTED).size(FONT_XS));
+        let r0 = ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut rep[0])
+                    .speed(0.5)
+                    .range(0.0..=200.0)
+                    .max_decimals(2),
+            )
+            .changed();
+        let r1 = ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut rep[1])
+                    .speed(0.5)
+                    .range(0.0..=200.0)
+                    .max_decimals(2),
+            )
+            .changed();
+        if r0 || r1 {
+            p.repeat_size = if rep[0] > 0.0 || rep[1] > 0.0 {
+                Some(rep)
+            } else {
+                None
+            };
+            changed = true;
+        }
+    });
+    let mut auto = p.autoscroll.unwrap_or([0.0, 0.0]);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Autoscroll").color(TEXT_MUTED).size(FONT_XS));
+        let a0 = ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut auto[0])
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+        let a1 = ui
+            .add_sized(
+                Vec2::new(50.0, 18.0),
+                egui::DragValue::new(&mut auto[1])
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+        if a0 || a1 {
+            p.autoscroll = if auto[0].abs() > 1e-4 || auto[1].abs() > 1e-4 {
+                Some(auto)
+            } else {
+                None
+            };
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn draw_joint_editor(ui: &mut Ui, sel_id: &str, j: &mut JointComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("joint_kind", sel_id))
+                .selected_text(format!("{:?}", j.kind))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for k in [
+                        JointKind::Fixed,
+                        JointKind::Hinge,
+                        JointKind::Slider,
+                        JointKind::Spring,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut j.kind, k, format!("{k:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Target").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut j.target_entity).desired_width(120.0))
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut j.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut j.contacts_enabled, "Contacts").changed();
+    });
+    changed |= vec3_grid_row(ui, "Anchor A", &mut j.local_anchor_a, 0.05);
+    changed |= vec3_grid_row(ui, "Anchor B", &mut j.local_anchor_b, 0.05);
+    if matches!(j.kind, JointKind::Hinge | JointKind::Slider) {
+        let mut ax = j.axis.unwrap_or(if j.kind == JointKind::Hinge {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        });
+        if vec3_grid_row(ui, "Axis", &mut ax, 0.05) {
+            j.axis = Some(ax);
+            changed = true;
+        }
+        changed |= opt_slider_f32_row(ui, "Motor Vel", &mut j.motor_target_velocity, 0.0, -20.0..=20.0);
+        changed |= opt_slider_f32_row(ui, "Motor Pos", &mut j.motor_target_position, 0.0, -3.14..=3.14);
+        changed |= opt_slider_f32_row(ui, "Max Force", &mut j.motor_max_force, 50.0, 0.0..=500.0);
+    }
+    if j.kind == JointKind::Spring {
+        changed |= opt_slider_f32_row(ui, "Rest Len", &mut j.rest_length, 1.5, 0.0..=20.0);
+        changed |= opt_slider_f32_row(ui, "Stiffness", &mut j.stiffness, 20.0, 0.0..=200.0);
+        changed |= opt_slider_f32_row(ui, "Damping", &mut j.damping, 2.0, 0.0..=50.0);
+    }
+    changed
+}
+
+fn draw_decal_editor(ui: &mut Ui, d: &mut DecalComponent, tex_assets: &[String]) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Texture").color(TEXT_MUTED).size(FONT_XS));
+        let mut tex_str = d.texture.clone().unwrap_or_default();
+        if ui
+            .add(TextEdit::singleline(&mut tex_str).desired_width(130.0))
+            .changed()
+        {
+            d.texture = if tex_str.trim().is_empty() {
+                None
+            } else {
+                Some(tex_str.trim().to_string())
+            };
+            changed = true;
+        }
+    });
+    if !tex_assets.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for t in tex_assets.iter().take(4) {
+                if ui.small_button(RichText::new(t).size(FONT_XS)).clicked() {
+                    d.texture = Some(t.clone());
+                    changed = true;
+                }
+            }
+        });
+    }
+    changed |= hex_color_row(ui, "Color", &mut d.color);
+    changed |= slider_f32_row(ui, "Opacity", &mut d.opacity, 0.0..=1.0);
+    changed |= opt_slider_f32_row(ui, "Metallic", &mut d.metallic, 0.0, 0.0..=1.0);
+    changed |= opt_slider_f32_row(ui, "Roughness", &mut d.roughness, 0.5, 0.0..=1.0);
+    changed |= slider_f32_row(ui, "Angle Fade", &mut d.normal_angle_fade_deg, 1.0..=89.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Sort Order").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut d.sort_order).speed(1)).changed();
+    });
+    changed
+}
+
+fn draw_reflection_probe_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    rp: &mut ReflectionProbeComponent,
+) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut rp.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("probe_shape", sel_id))
+                .selected_text(format!("{:?}", rp.shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [ReflectionProbeShape::Box, ReflectionProbeShape::Sphere] {
+                        changed |= ui
+                            .selectable_value(&mut rp.shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    if rp.shape == ReflectionProbeShape::Box {
+        changed |= vec3_grid_row(ui, "Extents", &mut rp.extents, 0.1);
+    } else {
+        changed |= slider_f32_row(ui, "Radius", &mut rp.radius, 0.5..=64.0);
+    }
+    changed |= slider_f32_row(ui, "Blend Dist", &mut rp.blend_distance, 0.0..=16.0);
+    changed |= slider_f32_row(ui, "Intensity", &mut rp.intensity, 0.0..=4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut rp.priority).speed(1)).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Preset").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("probe_preset", sel_id))
+                .selected_text(format!("{:?}", rp.preset))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for p in [
+                        IblPreset::ProceduralSky,
+                        IblPreset::Studio,
+                        IblPreset::Sunset,
+                        IblPreset::Night,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut rp.preset, p, format!("{p:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    changed |= opt_hex_color_row(ui, "Tint", &mut rp.tint, "#ffe4b5");
+    changed |= ui.checkbox(&mut rp.box_projection, "Box Projection").changed();
+    changed |= slider_f32_row(ui, "Rotation", &mut rp.rotation_deg, -180.0..=180.0);
+    changed |= slider_u32_row(ui, "Resolution", &mut rp.resolution, 32..=512);
+    changed
+}
+
+fn draw_animator_editor(ui: &mut Ui, sel_id: &str, a: &mut AnimatorComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Clip").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut a.clip).desired_width(120.0))
+            .changed();
+    });
+    changed |= slider_f32_row(ui, "Speed", &mut a.speed, 0.0..=4.0);
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut a.playing, "Playing").changed();
+        changed |= ui.checkbox(&mut a.looped, "Loop").changed();
+        changed |= ui.checkbox(&mut a.auto_locomotion, "Auto Loco").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Graph").color(TEXT_MUTED).size(FONT_XS));
+        let mut graph_str = a.graph.clone().unwrap_or_default();
+        if ui
+            .add(TextEdit::singleline(&mut graph_str).desired_width(130.0))
+            .changed()
+        {
+            a.graph = if graph_str.trim().is_empty() {
+                None
+            } else {
+                Some(graph_str.trim().to_string())
+            };
+            changed = true;
+        }
+    });
+    if !a.ik_chains.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("IK Chains ({})", a.ik_chains.len()))
+                .color(ACCENT)
+                .size(FONT_XS),
+        );
+        for (idx, chain) in a.ik_chains.iter_mut().enumerate() {
+            ui.push_id((sel_id, "ik_chain", idx), |ui| {
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut chain.enabled, &chain.name).changed();
+                });
+                changed |= slider_f32_row(ui, "Weight", &mut chain.weight, 0.0..=1.0);
+                let mut has_target = chain.target.is_some();
+                if ui.checkbox(&mut has_target, "Static Target").changed() {
+                    chain.target = if has_target { Some([0.0; 3]) } else { None };
+                    changed = true;
+                }
+                if let Some(ref mut tgt) = chain.target {
+                    changed |= vec3_grid_row(ui, "Target", tgt, 0.05);
+                }
+            });
+        }
+    }
     changed
 }
 
 fn render_readonly_component_summary(ui: &mut Ui, comp: &Component) {
     let lines: Vec<String> = match comp {
-        Component::Tilemap(t) => vec![format!(
-            "layers: {}  cell: [{:.2}, {:.2}]",
-            t.layers.len(),
-            t.cell_size[0],
-            t.cell_size[1]
-        )],
+        Component::Tilemap(t) => vec![
+            format!(
+                "layers: {}  cell: [{:.2}, {:.2}]",
+                t.layers.len(),
+                t.cell_size[0],
+                t.cell_size[1]
+            ),
+            format!(
+                "lit: {}  occluders: {}  normal: {:?}",
+                t.lit, t.occluders, t.normal_tileset
+            ),
+        ],
         Component::Terrain(t) => vec![
             format!(
                 "grid: {}x{}  size: [{:.1}, {:.1}]",
@@ -1791,7 +2597,7 @@ fn render_readonly_component_summary(ui: &mut Ui, comp: &Component) {
         _ => vec![],
     };
     for line in lines {
-        ui.label(RichText::new(line).monospace().color(TEXT_MUTED).size(10.0));
+        ui.label(RichText::new(line).monospace().color(TEXT_MUTED).size(FONT_XS));
     }
     let _ = ACCENT_DIM;
 }

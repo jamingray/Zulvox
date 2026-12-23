@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "name": "Aether Observatory 3D",
+  "kind": "3d",
+  "startupScene": "scenes/observatory.scene.json",
+  "engineVersion": "2.1.0",
+  "physics": {
+    "gravity": [0.0, -9.81, 0.0],
+    "tickRate": 60
+  },
+  "render": {
+    "profile": "hd",
+    "clearColor": [0.36, 0.58, 0.84, 1.0],
+    "pixelsPerUnit": 16.0
+  },
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "title": "Aether Observatory 3D",
+    "presentMode": "vsync",
+    "windowMode": "windowed",
+    "resizable": true,
+    "renderWidth": 1280,
+    "renderHeight": 720,
+    "builtinGraphicsOverlay": "button"
+  },
+  "ui": {
+    "scaleMode": "dpi",
+    "sampleBindings": {
+      "goalsReached": "0",
+      "goalsTotal": "1",
+      "graphics.windowMode": "windowed_fullscreen",
+      "graphics.renderResolution": "1920x1080"
+    }
+  },
+  "input": {
+    "defaultContext": "gameplay",
+    "contexts": {
+      "gameplay": {
+        "move": {
+          "kind": "axis2",
+          "keys": ["KeyW", "KeyS", "KeyA", "KeyD"],
+          "gamepad": "left-stick"
+        },
+        "jump": {
+          "kind": "button",
+          "keys": ["Space"],
+          "gamepad": "south"
+        },
+        "interact": {
+          "kind": "button",
+          "keys": ["KeyE"],
+          "gamepad": "west"
+        },
+        "look": {
+          "kind": "axis2",
+          "keys": [],
+          "mouse": "delta",
+          "gamepad": "right-stick"
+        }
+      }
+    }
+  },
+  "application": {
+    "id": "dev.zulvox.aether-observatory-3d",
+    "displayName": "Aether Observatory 3D",
+    "executableName": "aether-observatory-3d"
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "hero_locomotion",
+  "defaultState": "locomotion",
+  "parameters": {
+    "speed": { "type": "float", "default": 0.0 },
+    "grounded": { "type": "bool", "default": true },
+    "velY": { "type": "float", "default": 0.0 }
+  },
+  "states": {
+    "locomotion": {
+      "blendTree": {
+        "kind": "1d",
+        "param": "speed",
+        "children": [
+          { "clip": "idle", "threshold": 0.0, "speed": 1.0 },
+          { "clip": "walk", "threshold": 2.5, "speed": 1.0 }
+        ]
+      },
+      "loop": true,
+      "speed": 1.0,
+      "events": [
+        { "name": "footstep", "timeNorm": 0.25, "data": { "foot": "left" } },
+        { "name": "footstep", "timeNorm": 0.75, "data": { "foot": "right" } }
+      ]
+    },
+    "jump": {
+      "clip": "jump",
+      "loop": false,
+      "speed": 1.0
+    }
+  },
+  "transitions": [
+    {
+      "from": "locomotion",
+      "to": "jump",
+      "crossfadeS": 0.1,
+      "priority": 10,
+      "conditions": [
+        { "param": "grounded", "op": "eq", "boolValue": false }
+      ]
+    },
+    {
+      "from": "jump",
+      "to": "locomotion",
+      "crossfadeS": 0.15,
+      "priority": 10,
+      "conditions": [
+        { "param": "grounded", "op": "eq", "boolValue": true }
+      ]
+    }
+  ]
+}

@@ -29,6 +29,12 @@ fn simple_mesh(asset: &str, color: &str) -> Component {
         normal_scale: None,
         emissive: None,
         emissive_strength: None,
+        alpha_mode: None,
+        alpha_cutoff: None,
+        opacity: None,
+        transmission: None,
+        ior: None,
+        double_sided: None,
     })
 }
 
@@ -72,6 +78,15 @@ fn split_test_scene(players: u8, layout: SplitScreenLayout) -> SceneDocument {
                     near: Some(0.1),
                     far: Some(100.0),
                     player_index: Some(i as u8),
+                    target_offset: None,
+                    collision_pullback: None,
+                    collision_margin: None,
+                    mouse_sensitivity: None,
+                    min_pitch_deg: None,
+                    max_pitch_deg: None,
+                    orbit_yaw_deg: None,
+                    orbit_pitch_deg: None,
+                    lock_cursor: None,
                 })),
         );
     }

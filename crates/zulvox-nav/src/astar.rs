@@ -1,11 +1,64 @@
 //! Deterministic 8-neighbor A* pathfinding with supercover string-pulling smoothing.
 
-use std::collections::BTreeSet;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{SceneSpace, canonical_zero_f32, scrub_f32};
 
 use crate::grid::NavGrid;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct OpenNode2D {
+    f_bits: u32,
+    g_bits: u32,
+    row: usize,
+    col: usize,
+}
+
+impl Ord for OpenNode2D {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.f_bits, self.g_bits, self.row, self.col).cmp(&(
+            other.f_bits,
+            other.g_bits,
+            other.row,
+            other.col,
+        ))
+    }
+}
+
+impl PartialOrd for OpenNode2D {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+struct OpenNode3D {
+    f_bits: u32,
+    g_bits: u32,
+    row: usize,
+    col: usize,
+    layer: usize,
+}
+
+impl Ord for OpenNode3D {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.f_bits, self.g_bits, self.row, self.col, self.layer).cmp(&(
+            other.f_bits,
+            other.g_bits,
+            other.row,
+            other.col,
+            other.layer,
+        ))
+    }
+}
+
+impl PartialOrd for OpenNode3D {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// Result of a grid-based path query.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +103,9 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
     if !from.iter().all(|v| v.is_finite()) || !to.iter().all(|v| v.is_finite()) {
         return NavPathResult::not_found(0);
     }
+    if grid.space == SceneSpace::ThreeD && !grid.layers.is_empty() {
+        return find_path_3d_layered(grid, from, to);
+    }
 
     let snap_radius_m = (grid.cell_size * 4.0).max(1.5);
     let snap_cells = (snap_radius_m / grid.cell_size).ceil().clamp(2.0, 6.0) as usize;
@@ -83,22 +139,24 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
     let mut closed = vec![false; total];
     let mut came_from: Vec<Option<(usize, usize)>> = vec![None; total];
     // Key: (f_bits, g_bits, row, col). Non-negative canonical f32 bits preserve numeric order.
-    let mut open: BTreeSet<(u32, u32, usize, usize)> = BTreeSet::new();
+    let mut open: BinaryHeap<Reverse<OpenNode2D>> = BinaryHeap::new();
 
     let start_idx = grid.index(start_cell.0, start_cell.1);
     let start_h = canonical_zero_f32(octile_heuristic(start_cell, goal_cell, grid.cell_size));
     g_score[start_idx] = 0.0;
-    open.insert((
-        start_h.to_bits(),
-        0.0_f32.to_bits(),
-        start_cell.1,
-        start_cell.0,
-    ));
+    open.push(Reverse(OpenNode2D {
+        f_bits: start_h.to_bits(),
+        g_bits: 0.0_f32.to_bits(),
+        row: start_cell.1,
+        col: start_cell.0,
+    }));
 
     let mut expanded = 0usize;
     let mut reached = false;
 
-    while let Some((_, _, row, col)) = open.pop_first() {
+    while let Some(Reverse(node)) = open.pop() {
+        let row = node.row;
+        let col = node.col;
         let idx = grid.index(col, row);
         if closed[idx] {
             continue;
@@ -146,7 +204,12 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
                 g_score[n_idx] = tentative_g;
                 let h = octile_heuristic((nc, nr), goal_cell, grid.cell_size);
                 let f = canonical_zero_f32(tentative_g + h);
-                open.insert((f.to_bits(), tentative_g.to_bits(), nr, nc));
+                open.push(Reverse(OpenNode2D {
+                    f_bits: f.to_bits(),
+                    g_bits: tentative_g.to_bits(),
+                    row: nr,
+                    col: nc,
+                }));
             }
         }
     }
@@ -277,5 +340,539 @@ fn segment_length(space: SceneSpace, a: [f32; 3], b: [f32; 3]) -> f32 {
             (dx * dx + dy * dy + dz * dz).sqrt()
         }
         SceneSpace::TwoD => horiz_dist(space, a, b),
+    }
+}
+
+type Node3D = (usize, usize, usize); // (col, row, layer_idx)
+
+fn max_step_for_grid(grid: &NavGrid) -> f32 {
+    0.75 * (grid.cell_size / 0.5).max(1.0)
+}
+
+fn find_reachable_layer(grid: &NavGrid, col: usize, row: usize, ref_y: f32, max_step: f32) -> Option<usize> {
+    if !grid.in_bounds(col, row) {
+        return None;
+    }
+    let spans = &grid.layers[grid.index(col, row)];
+    let mut best: Option<(f32, usize)> = None;
+    for (li, sp) in spans.iter().enumerate() {
+        let dy = (sp.y - ref_y).abs();
+        if dy <= max_step && best.is_none_or(|(bd, _)| dy < bd) {
+            best = Some((dy, li));
+        }
+    }
+    best.map(|(_, li)| li)
+}
+
+fn snap_endpoint_3d(
+    grid: &NavGrid,
+    pos: [f32; 3],
+    snap_radius_m: f32,
+    snap_cells: usize,
+) -> Option<(Node3D, bool)> {
+    let clamped = grid.world_to_cell_clamped(pos)?;
+    let exact_cell = grid.world_to_cell(pos);
+    if let Some((ec, er)) = exact_cell {
+        let spans = &grid.layers[grid.index(ec, er)];
+        if !spans.is_empty() {
+            let mut best: Option<(f32, usize)> = None;
+            for (li, sp) in spans.iter().enumerate() {
+                let dy = (sp.y - pos[1]).abs();
+                if dy <= 2.5 && best.is_none_or(|(bd, _)| dy < bd) {
+                    best = Some((dy, li));
+                }
+            }
+            if let Some((_, li)) = best {
+                return Some(((ec, er, li), true));
+            }
+        }
+    }
+
+    let base_world = grid.cell_to_world(clamped);
+    if exact_cell.is_none() && horiz_dist(grid.space, pos, base_world) > snap_radius_m {
+        return None;
+    }
+    let min_c = clamped.0.saturating_sub(snap_cells);
+    let max_c = (clamped.0 + snap_cells).min(grid.cols - 1);
+    let min_r = clamped.1.saturating_sub(snap_cells);
+    let max_r = (clamped.1 + snap_cells).min(grid.rows - 1);
+    let mut best: Option<(u32, usize, usize, usize)> = None;
+    for r in min_r..=max_r {
+        for c in min_c..=max_c {
+            let spans = &grid.layers[grid.index(c, r)];
+            if spans.is_empty() {
+                continue;
+            }
+            let wx = grid.origin[0] + (c as f32 + 0.5) * grid.cell_size;
+            let wz = grid.origin[1] + (r as f32 + 0.5) * grid.cell_size;
+            let hdist = ((wx - pos[0]).powi(2) + (wz - pos[2]).powi(2)).sqrt();
+            if hdist > snap_radius_m + grid.cell_size {
+                continue;
+            }
+            for (li, sp) in spans.iter().enumerate() {
+                let cost = canonical_zero_f32(scrub_f32(hdist + (sp.y - pos[1]).abs() * 2.0).0);
+                let cand = (cost.to_bits(), r, c, li);
+                if best.is_none_or(|b| cand < b) {
+                    best = Some(cand);
+                }
+            }
+        }
+    }
+    best.map(|(_, r, c, li)| ((c, r, li), false))
+}
+
+fn node3d_to_world(grid: &NavGrid, n: Node3D) -> [f32; 3] {
+    let x = canonical_zero_f32(grid.origin[0] + (n.0 as f32 + 0.5) * grid.cell_size);
+    let z = canonical_zero_f32(grid.origin[1] + (n.1 as f32 + 0.5) * grid.cell_size);
+    let y = grid.layers[grid.index(n.0, n.1)][n.2].y;
+    [x, canonical_zero_f32(y), z]
+}
+
+fn line_of_sight_3d(grid: &NavGrid, a: Node3D, b: Node3D, max_step: f32) -> bool {
+    let ya = grid.layers[grid.index(a.0, a.1)][a.2].y;
+    let yb = grid.layers[grid.index(b.0, b.1)][b.2].y;
+    if a.0 == b.0 && a.1 == b.1 {
+        return a.2 == b.2;
+    }
+    let dx = b.0 as isize - a.0 as isize;
+    let dy = b.1 as isize - a.1 as isize;
+    let nx = dx.unsigned_abs();
+    let ny = dy.unsigned_abs();
+    let total_steps = (nx + ny).max(1) as f32;
+    let step_x: isize = if dx > 0 { 1 } else { -1 };
+    let step_y: isize = if dy > 0 { 1 } else { -1 };
+
+    let mut x = a.0 as isize;
+    let mut y = a.1 as isize;
+    let mut ix = 0usize;
+    let mut iy = 0usize;
+    let mut prev_y = ya;
+
+    while ix < nx || iy < ny {
+        let lhs = (2 * ix + 1) * ny;
+        let rhs = (2 * iy + 1) * nx;
+        let t_next = ((ix + iy + 1) as f32 / total_steps).clamp(0.0, 1.0);
+        let exp_y = ya + (yb - ya) * t_next;
+        if lhs == rhs {
+            let cx = (x + step_x) as usize;
+            let cy = y as usize;
+            let dx_c = x as usize;
+            let dy_c = (y + step_y) as usize;
+            if find_reachable_layer(grid, cx, cy, prev_y, max_step).is_none()
+                || find_reachable_layer(grid, dx_c, dy_c, prev_y, max_step).is_none()
+            {
+                return false;
+            }
+            x += step_x;
+            y += step_y;
+            ix += 1;
+            iy += 1;
+        } else if lhs < rhs {
+            x += step_x;
+            ix += 1;
+        } else {
+            y += step_y;
+            iy += 1;
+        }
+        let Some(li) = find_reachable_layer(grid, x as usize, y as usize, exp_y, max_step) else {
+            return false;
+        };
+        let cur_y = grid.layers[grid.index(x as usize, y as usize)][li].y;
+        if (cur_y - prev_y).abs() > max_step {
+            return false;
+        }
+        prev_y = cur_y;
+    }
+    (prev_y - yb).abs() <= max_step
+}
+
+fn smooth_path_3d(grid: &NavGrid, nodes: &[Node3D], max_step: f32) -> Vec<Node3D> {
+    if nodes.len() <= 2 {
+        return nodes.to_vec();
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut anchor = 0usize;
+    out.push(nodes[0]);
+    while anchor + 1 < nodes.len() {
+        let mut furthest = anchor + 1;
+        for candidate in (anchor + 2..nodes.len()).rev() {
+            if line_of_sight_3d(grid, nodes[anchor], nodes[candidate], max_step) {
+                furthest = candidate;
+                break;
+            }
+        }
+        out.push(nodes[furthest]);
+        anchor = furthest;
+    }
+    out
+}
+
+fn find_path_3d_layered(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult {
+    let snap_radius_m = (grid.cell_size * 4.0).max(1.5);
+    let snap_cells = (snap_radius_m / grid.cell_size).ceil().clamp(2.0, 6.0) as usize;
+    let max_step = max_step_for_grid(grid);
+
+    let Some((start, start_exact)) = snap_endpoint_3d(grid, from, snap_radius_m, snap_cells) else {
+        return NavPathResult::not_found(0);
+    };
+    let Some((goal, goal_exact)) = snap_endpoint_3d(grid, to, snap_radius_m, snap_cells) else {
+        return NavPathResult::not_found(0);
+    };
+
+    if start == goal {
+        let start_y = grid.layers[grid.index(start.0, start.1)][start.2].y;
+        let wp = if goal_exact {
+            [
+                canonical_zero_f32(to[0]),
+                canonical_zero_f32(start_y),
+                canonical_zero_f32(to[2]),
+            ]
+        } else {
+            node3d_to_world(grid, goal)
+        };
+        let len = segment_length(SceneSpace::ThreeD, [from[0], start_y, from[2]], wp);
+        return NavPathResult {
+            found: true,
+            waypoints: vec![wp],
+            raw_cells: 1,
+            length_m: canonical_zero_f32(scrub_f32(len).0),
+            expanded: 1,
+        };
+    }
+
+    let total_cells = grid.cols * grid.rows;
+    let mut cell_offset = Vec::with_capacity(total_cells);
+    let mut total_spans = 0usize;
+    for spans in &grid.layers {
+        cell_offset.push(total_spans);
+        total_spans += spans.len();
+    }
+    if total_spans == 0 {
+        return NavPathResult::not_found(0);
+    }
+
+    let goal_y = grid.layers[grid.index(goal.0, goal.1)][goal.2].y;
+    let heur_y = |col: usize, row: usize, y: f32| -> f32 {
+        let h = octile_heuristic((col, row), (goal.0, goal.1), grid.cell_size);
+        canonical_zero_f32(h + (y - goal_y).abs() * 0.25)
+    };
+
+    let mut g_score = vec![f32::INFINITY; total_spans];
+    let mut closed = vec![false; total_spans];
+    let mut came_from: Vec<Option<Node3D>> = vec![None; total_spans];
+    let mut open: BinaryHeap<Reverse<OpenNode3D>> = BinaryHeap::new();
+
+    let start_span = cell_offset[grid.index(start.0, start.1)] + start.2;
+    let start_y = grid.layers[grid.index(start.0, start.1)][start.2].y;
+    g_score[start_span] = 0.0;
+    open.push(Reverse(OpenNode3D {
+        f_bits: heur_y(start.0, start.1, start_y).to_bits(),
+        g_bits: 0.0_f32.to_bits(),
+        row: start.1,
+        col: start.0,
+        layer: start.2,
+    }));
+
+    let mut expanded = 0usize;
+    let mut reached = false;
+    while let Some(Reverse(node)) = open.pop() {
+        let col = node.col;
+        let row = node.row;
+        let li = node.layer;
+        let cur: Node3D = (col, row, li);
+        let cur_cell = grid.index(col, row);
+        let cur_span = cell_offset[cur_cell] + li;
+        if closed[cur_span] {
+            continue;
+        }
+        closed[cur_span] = true;
+        expanded += 1;
+        if cur == goal {
+            reached = true;
+            break;
+        }
+        let cur_g = g_score[cur_span];
+        let cur_y = grid.layers[cur_cell][li].y;
+
+        for &(dc, dr, step_scale) in &NEIGHBORS {
+            let nc_i = col as isize + dc;
+            let nr_i = row as isize + dr;
+            if nc_i < 0 || nr_i < 0 {
+                continue;
+            }
+            let nc = nc_i as usize;
+            let nr = nr_i as usize;
+            if !grid.in_bounds(nc, nr) {
+                continue;
+            }
+            // No corner-cutting across missing cardinal spans at cur_y.
+            if dc != 0
+                && dr != 0
+                && (find_reachable_layer(grid, nc, row, cur_y, max_step).is_none()
+                    || find_reachable_layer(grid, col, nr, cur_y, max_step).is_none())
+            {
+                continue;
+            }
+            let n_cell = grid.index(nc, nr);
+            let n_base = cell_offset[n_cell];
+            let n_spans = &grid.layers[n_cell];
+            for (nli, n_sp) in n_spans.iter().enumerate() {
+                let dy = (n_sp.y - cur_y).abs();
+                if dy > max_step {
+                    continue;
+                }
+                let next_span = n_base + nli;
+                if closed[next_span] {
+                    continue;
+                }
+                let step_cost = step_scale * grid.cell_size + dy * 0.25;
+                let tentative_g = canonical_zero_f32(cur_g + step_cost);
+                if tentative_g < g_score[next_span] {
+                    came_from[next_span] = Some(cur);
+                    g_score[next_span] = tentative_g;
+                    let f = canonical_zero_f32(tentative_g + heur_y(nc, nr, n_sp.y));
+                    open.push(Reverse(OpenNode3D {
+                        f_bits: f.to_bits(),
+                        g_bits: tentative_g.to_bits(),
+                        row: nr,
+                        col: nc,
+                        layer: nli,
+                    }));
+                }
+            }
+        }
+    }
+
+    if !reached {
+        return NavPathResult::not_found(expanded);
+    }
+
+    let mut raw_nodes = Vec::new();
+    let mut cur = goal;
+    raw_nodes.push(cur);
+    while cur != start {
+        let span_idx = cell_offset[grid.index(cur.0, cur.1)] + cur.2;
+        match came_from[span_idx] {
+            Some(prev) => {
+                raw_nodes.push(prev);
+                cur = prev;
+            }
+            None => return NavPathResult::not_found(expanded),
+        }
+    }
+    raw_nodes.reverse();
+
+    let raw_count = raw_nodes.len();
+    let smoothed = smooth_path_3d(grid, &raw_nodes, max_step);
+    let mut waypoints: Vec<[f32; 3]> = smoothed.iter().map(|&n| node3d_to_world(grid, n)).collect();
+    if start_exact && let Some(first) = waypoints.first_mut() {
+        let sy = grid.layers[grid.index(start.0, start.1)][start.2].y;
+        *first = [
+            canonical_zero_f32(from[0]),
+            canonical_zero_f32(sy),
+            canonical_zero_f32(from[2]),
+        ];
+    }
+    if goal_exact && let Some(last) = waypoints.last_mut() {
+        let gy = grid.layers[grid.index(goal.0, goal.1)][goal.2].y;
+        *last = [
+            canonical_zero_f32(to[0]),
+            canonical_zero_f32(gy),
+            canonical_zero_f32(to[2]),
+        ];
+    }
+
+    let mut length_m = 0.0_f32;
+    for pair in waypoints.windows(2) {
+        length_m += segment_length(SceneSpace::ThreeD, pair[0], pair[1]);
+    }
+    NavPathResult {
+        found: true,
+        waypoints,
+        raw_cells: raw_count,
+        length_m: canonical_zero_f32(scrub_f32(length_m).0),
+        expanded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{NavObstacle, NavSurface};
+    use zulvox_contract::Bounds3;
+
+    #[test]
+    fn stacked_bridges_ramp_and_layer_scoped_obstacle() {
+        let bounds = Bounds3 {
+            min: [-6.0, -1.0, -12.0],
+            max: [6.0, 12.0, 12.0],
+        };
+        let mut surfaces = vec![
+            // Ground slab at y = 0.0
+            NavSurface::new([-5.0, -0.5, -10.0], [5.0, 0.0, 10.0]),
+            // Lower bridge at y = 4.0
+            NavSurface::new([-3.0, 3.6, -10.0], [3.0, 4.0, 10.0]),
+            // Upper bridge at y = 7.5
+            NavSurface::new([-3.0, 7.1, -10.0], [3.0, 7.5, 10.0]),
+        ];
+        // Stepped ramp from y=0.0 up to y=4.0 on the side (x = 3.0..5.0, z = -4..4).
+        for step in 1..=8 {
+            let y_top = step as f32 * 0.5;
+            let z0 = -4.0 + (step - 1) as f32 * 1.0;
+            surfaces.push(NavSurface::new([3.0, y_top - 0.5, z0], [5.0, y_top, z0 + 1.1]));
+        }
+        let obstacles = vec![
+            // Bridge slabs themselves as 3D obstacles (must NOT block their own tops or underpasses).
+            NavObstacle::new([-3.0, 3.6, -10.0], [3.0, 4.0, 10.0]),
+            NavObstacle::new([-3.0, 7.1, -10.0], [3.0, 7.5, 10.0]),
+            // Wall across only the lower bridge at z = 0 (y = 4.0..7.0).
+            NavObstacle::new([-3.5, 4.0, -0.4], [3.5, 7.0, 0.4]),
+        ];
+        let grid = NavGrid::build_3d_layered(&bounds, 0.5, 0.3, 1.75, &surfaces, &obstacles, None, 40.0);
+
+        // Upper bridge path stays unobstructed at y ≈ 7.5.
+        let upper = find_path(&grid, [0.0, 7.6, -6.0], [0.0, 7.6, 6.0]);
+        assert!(upper.found, "expected upper bridge path");
+        assert!(
+            upper.waypoints.iter().all(|p| (p[1] - 7.5).abs() < 0.05),
+            "upper bridge waypoints should stay at y=7.5, got {:?}",
+            upper.waypoints
+        );
+
+        // Lower bridge is blocked at z = 0 across [-3.5, 3.5].
+        let lower_blocked = find_path(&grid, [0.0, 4.1, -6.0], [0.0, 4.1, 6.0]);
+        assert!(
+            !lower_blocked.found || lower_blocked.waypoints.iter().any(|p| p[0].abs() > 3.2),
+            "lower bridge direct center path should be blocked by wall: {:?}",
+            lower_blocked.waypoints
+        );
+
+        // Lower bridge segment south of wall remains walkable at y ≈ 4.0.
+        let lower_seg = find_path(&grid, [0.0, 4.1, -8.0], [0.0, 4.1, -3.0]);
+        assert!(lower_seg.found, "expected lower bridge south segment path");
+        assert!(
+            lower_seg.waypoints.iter().all(|p| (p[1] - 4.0).abs() < 0.05),
+            "lower bridge waypoints should stay at y=4.0, got {:?}",
+            lower_seg.waypoints
+        );
+
+        // Ramp connects y = 0.0 to y = 4.0.
+        let ramp_climb = find_path(&grid, [4.0, 0.1, -5.0], [4.0, 4.1, 5.0]);
+        assert!(ramp_climb.found, "expected ramp path from y=0 to y=4");
+        assert!(ramp_climb.waypoints.last().unwrap()[1] >= 3.9);
+    }
+
+    #[test]
+    fn z08_stepped_staircase_030m_and_040m_risers_with_obstacles_succeeds() {
+        for riser in [0.30_f32, 0.40_f32] {
+            let tread = 0.80_f32;
+            let steps = 12usize;
+            let top_y = steps as f32 * riser;
+            let stairs_end_z = steps as f32 * tread;
+            let bounds = Bounds3 {
+                min: [-4.0, -1.0, -4.0],
+                max: [4.0, top_y + 3.0, stairs_end_z + 4.0],
+            };
+            let mut surfaces = vec![
+                // Bottom landing
+                NavSurface::new([-3.0, -0.5, -4.0], [3.0, 0.0, 0.0]),
+                // Top landing
+                NavSurface::new([-3.0, top_y - 0.5, stairs_end_z], [3.0, top_y, stairs_end_z + 4.0]),
+            ];
+            let mut obstacles = vec![
+                NavObstacle::new([-3.0, -0.5, -4.0], [3.0, 0.0, 0.0]),
+                NavObstacle::new([-3.0, top_y - 0.5, stairs_end_z], [3.0, top_y, stairs_end_z + 4.0]),
+            ];
+            for s in 1..=steps {
+                let y = s as f32 * riser;
+                let z0 = (s - 1) as f32 * tread;
+                let z1 = s as f32 * tread;
+                surfaces.push(NavSurface::new([-2.0, 0.0, z0], [2.0, y, z1]));
+                obstacles.push(NavObstacle::new([-2.0, 0.0, z0], [2.0, y, z1]));
+            }
+
+            let grid = NavGrid::build_3d_layered(
+                &bounds,
+                0.5,
+                0.5,
+                1.75,
+                &surfaces,
+                &obstacles,
+                None,
+                40.0,
+            );
+
+            let path = find_path(&grid, [0.0, 0.0, -2.0], [0.0, top_y, stairs_end_z + 2.0]);
+            assert!(
+                path.found,
+                "12-step staircase with {riser}m riser / {tread}m tread and agent_radius=0.5 should be traversable"
+            );
+            assert!(
+                (path.waypoints.last().unwrap()[1] - top_y).abs() < 0.05,
+                "expected top landing y={top_y}, got {:?}",
+                path.waypoints
+            );
+
+            // Verify a genuinely tall barrier wall across the bottom landing still blocks traversal.
+            let mut blocked_obstacles = obstacles;
+            blocked_obstacles.push(NavObstacle::new([-3.5, 0.0, -1.2], [3.5, 1.0, -0.7]));
+            let blocked_grid = NavGrid::build_3d_layered(
+                &bounds,
+                0.5,
+                0.5,
+                1.75,
+                &surfaces,
+                &blocked_obstacles,
+                None,
+                40.0,
+            );
+            let blocked_path =
+                find_path(&blocked_grid, [0.0, 0.0, -2.5], [0.0, top_y, stairs_end_z + 2.0]);
+            assert!(
+                !blocked_path.found,
+                "1.0m wall barrier across landing must still block path"
+            );
+        }
+    }
+
+    #[test]
+    fn z08_narrow_05m_and_035m_bridges_are_walkable() {
+        for bridge_w in [0.50_f32, 0.35_f32] {
+            let half_w = bridge_w * 0.5;
+            let bounds = Bounds3 {
+                min: [-4.0, -1.0, -6.0],
+                max: [4.0, 4.0, 6.0],
+            };
+            let surfaces = vec![
+                NavSurface::new([-3.0, -0.5, -5.5], [3.0, 0.0, -2.0]),
+                NavSurface::new([-half_w, -0.5, -2.0], [half_w, 0.0, 2.0]),
+                NavSurface::new([-3.0, -0.5, 2.0], [3.0, 0.0, 5.5]),
+            ];
+            let obstacles = vec![
+                NavObstacle::new([-3.0, -0.5, -5.5], [3.0, 0.0, -2.0]),
+                NavObstacle::new([-half_w, -0.5, -2.0], [half_w, 0.0, 2.0]),
+                NavObstacle::new([-3.0, -0.5, 2.0], [3.0, 0.0, 5.5]),
+            ];
+            let grid = NavGrid::build_3d_layered(
+                &bounds,
+                0.5,
+                0.5,
+                1.75,
+                &surfaces,
+                &obstacles,
+                None,
+                40.0,
+            );
+            let path = find_path(&grid, [0.0, 0.0, -4.0], [0.0, 0.0, 4.0]);
+            assert!(
+                path.found,
+                "narrow {bridge_w}m bridge with agent_radius=0.5 should be traversable"
+            );
+            assert!(
+                path.waypoints.iter().all(|p| p[0].abs() <= 0.6),
+                "path should cross along bridge centerline, got {:?}",
+                path.waypoints
+            );
+        }
     }
 }

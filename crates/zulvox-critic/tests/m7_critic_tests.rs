@@ -245,6 +245,12 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         })),
     );
     let rep_ok = validate_scene(&ok_scene, Some(&dir), None);
@@ -291,6 +297,12 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         })),
     );
     ref_err_scene.entities.push(
@@ -312,6 +324,12 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         })),
     );
     let rep_ref = validate_scene(&ref_err_scene, Some(&dir), None);

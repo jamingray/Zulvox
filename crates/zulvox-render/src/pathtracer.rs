@@ -14,7 +14,7 @@ use crate::postfx::HDR_COLOR_FORMAT;
 use crate::renderer::GpuLight;
 
 pub const MAX_EMISSIVE_EMITTERS: usize = 64;
-const MAX_PT_LIGHTS: usize = 16;
+const MAX_PT_LIGHTS: usize = 48;
 const MAX_ATROUS_PASSES: usize = 5;
 const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const ILLUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -54,11 +54,12 @@ struct PtUniforms {
     frame_dims: [u32; 4], // [width, height, spp, frame_index]
     pt_params: [u32; 4],  // [bounces, acc_frames, light_count, emissive_count]
     pt_extra: [u32; 4],   // [mis_emissive, svgf_enabled, scene_changed, pad]
-    pt_scalars: [f32; 4], // [max_dist, total_emissive_power, 0, 0]
+    pt_scalars: [f32; 4], // [max_dist, total_emissive_power, primary_max_dist, 0]
+    ibl_params: [f32; 4], // [ibl_intensity, max_prefilter_lod, cos_rot, sin_rot]
     lights: [GpuLight; MAX_PT_LIGHTS],
 }
 
-const _: () = assert!(std::mem::size_of::<PtUniforms>() == 1360);
+const _: () = assert!(std::mem::size_of::<PtUniforms>() == 3424);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -78,6 +79,7 @@ struct AtrousUniforms {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ModulateUniforms {
     dims: [u32; 4], // [width, height, 0, 0]
+    fog_color_density: [f32; 4],
 }
 
 #[repr(C)]
@@ -87,6 +89,7 @@ struct RrPackUniforms {
     camera_pos: [f32; 4],
     dims: [u32; 4],    // [width, height, 0, 0]
     scalars: [f32; 4], // [max_dist, 0, 0, 0]
+    fog_color_density: [f32; 4],
 }
 
 /// Read-only path-traced G-buffer and noisy HDR guide textures for native NVIDIA DLSS-RR.
@@ -125,7 +128,8 @@ struct PtUniforms {
     pt_params: vec4<u32>,
     pt_extra: vec4<u32>,
     pt_scalars: vec4<f32>,
-    lights: array<GpuLight, 16>,
+    ibl_params: vec4<f32>,
+    lights: array<GpuLight, 48>,
 }
 
 struct DxrVertex {
@@ -141,6 +145,7 @@ struct DxrInstanceMeta {
     normal_row1: vec4<f32>,
     normal_row2: vec4<f32>,
     mesh_info: vec4<u32>,
+    tex_indices: vec4<u32>,
 }
 
 struct DxrEmissiveEmitter {
@@ -163,6 +168,18 @@ struct DxrEmissiveEmitter {
 @group(1) @binding(3) var out_spec_raw: texture_storage_2d<rgba32float, write>;
 @group(1) @binding(4) var out_motion: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(5) var out_reflected_gbuf: texture_storage_2d<rgba32float, write>;
+
+@group(2) @binding(0) var t_tex_bank: texture_2d_array<f32>;
+@group(2) @binding(1) var s_tex_bank: sampler;
+@group(2) @binding(2) var t_ibl_prefilter: texture_cube<f32>;
+@group(2) @binding(3) var s_ibl: sampler;
+@group(2) @binding(4) var t_hdr_src: texture_2d<f32>;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((max(c, vec3<f32>(0.0)) + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
 
 const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
@@ -327,14 +344,80 @@ fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
     return sanitize_vec3(col, 24.0);
 }
 
+fn rotate_ibl_dir(d: vec3<f32>) -> vec3<f32> {
+    let c = u.ibl_params.z;
+    let s = u.ibl_params.w;
+    return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+
+fn env_radiance(dir: vec3<f32>, lod: f32) -> vec3<f32> {
+    if ((u.pt_extra.w & 2u) != 0u) {
+        let rdir = rotate_ibl_dir(normalize(dir));
+        let max_lod = max(u.ibl_params.y, 0.0);
+        let ibl_c = textureSampleLevel(t_ibl_prefilter, s_ibl, rdir, clamp(lod, 0.0, max_lod)).rgb
+            * max(u.ibl_params.x, 0.0);
+        return sanitize_vec3(ibl_c, 24.0);
+    }
+    return sky_radiance(dir);
+}
+
+fn candidate_alpha_pass(inst_id: u32, prim_idx: u32, bary: vec2<f32>) -> bool {
+    let inst_count = arrayLength(&instances);
+    if (inst_count == 0u) {
+        return true;
+    }
+    let safe_inst = min(inst_id, inst_count - 1u);
+    let inst_meta = instances[safe_inst];
+    let tex_flags = inst_meta.tex_indices.w;
+    if ((tex_flags & 16u) == 0u) {
+        return true;
+    }
+    let v_off = inst_meta.mesh_info.x;
+    let i_off = inst_meta.mesh_info.y;
+    let tri_count = max(inst_meta.mesh_info.z, 1u);
+    let safe_prim = min(prim_idx, tri_count - 1u);
+
+    let idx_len = arrayLength(&indices);
+    let vert_len = arrayLength(&vertices);
+    let base_i = i_off + safe_prim * 3u;
+    let i0 = min(v_off + indices[min(base_i + 0u, idx_len - 1u)], vert_len - 1u);
+    let i1 = min(v_off + indices[min(base_i + 1u, idx_len - 1u)], vert_len - 1u);
+    let i2 = min(v_off + indices[min(base_i + 2u, idx_len - 1u)], vert_len - 1u);
+
+    let v0 = vertices[i0];
+    let v1 = vertices[i1];
+    let v2 = vertices[i2];
+    let w0 = 1.0 - bary.x - bary.y;
+    let w1 = bary.x;
+    let w2 = bary.y;
+
+    let uv0 = vec2<f32>(v0.pos_pad.w, v0.normal_pad.w);
+    let uv1 = vec2<f32>(v1.pos_pad.w, v1.normal_pad.w);
+    let uv2 = vec2<f32>(v2.pos_pad.w, v2.normal_pad.w);
+    let hit_uv = fract(uv0 * w0 + uv1 * w1 + uv2 * w2);
+
+    var alpha = v0.color.a * w0 + v1.color.a * w1 + v2.color.a * w2;
+    if ((tex_flags & 1u) != 0u) {
+        alpha = alpha * textureSampleLevel(t_tex_bank, s_tex_bank, hit_uv, i32(inst_meta.tex_indices.x), 0.0).a;
+    }
+    let cutoff = f32(inst_meta.mesh_info.w & 0xFFFFu) / 65535.0;
+    return alpha >= cutoff;
+}
+
 fn trace_occluded(origin: vec3<f32>, dir: vec3<f32>, tmax: f32) -> bool {
     var rq: ray_query;
     rayQueryInitialize(
         &rq,
         tlas,
-        RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.015, max(tmax, 0.05), origin, dir),
+        RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xFFu, 0.015, max(tmax, 0.05), origin, dir),
     );
-    while (rayQueryProceed(&rq)) {}
+    while (rayQueryProceed(&rq)) {
+        let cand = rayQueryGetCandidateIntersection(&rq);
+        if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE
+            && candidate_alpha_pass(cand.instance_custom_data, cand.primitive_index, cand.barycentrics)) {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
     let hit = rayQueryGetCommittedIntersection(&rq);
     return hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE;
 }
@@ -345,9 +428,16 @@ fn trace_occluded_skip(origin: vec3<f32>, dir: vec3<f32>, tmax: f32, skip_inst: 
     rayQueryInitialize(
         &rq,
         tlas,
-        RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.015, max(tmax, 0.05), origin, dir),
+        RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xFFu, 0.015, max(tmax, 0.05), origin, dir),
     );
-    while (rayQueryProceed(&rq)) {}
+    while (rayQueryProceed(&rq)) {
+        let cand = rayQueryGetCandidateIntersection(&rq);
+        if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE
+            && cand.instance_custom_data != skip_inst
+            && candidate_alpha_pass(cand.instance_custom_data, cand.primitive_index, cand.barycentrics)) {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
     let hit = rayQueryGetCommittedIntersection(&rq);
     if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
         return false;
@@ -365,6 +455,7 @@ struct HitSurface {
     roughness: f32,
     t: f32,
     inst_id: u32,
+    is_custom: bool,
 }
 
 fn decode_hit(origin: vec3<f32>, dir: vec3<f32>, t: f32, inst_id: u32, prim_idx: u32, bary: vec2<f32>) -> HitSurface {
@@ -410,11 +501,35 @@ fn decode_hit(origin: vec3<f32>, dir: vec3<f32>, t: f32, inst_id: u32, prim_idx:
     }
 
     let vcol = v0.color.rgb * w0 + v1.color.rgb * w1 + v2.color.rgb * w2;
+    let uv0 = vec2<f32>(v0.pos_pad.w, v0.normal_pad.w);
+    let uv1 = vec2<f32>(v1.pos_pad.w, v1.normal_pad.w);
+    let uv2 = vec2<f32>(v2.pos_pad.w, v2.normal_pad.w);
+    let hit_uv = fract(uv0 * w0 + uv1 * w1 + uv2 * w2);
+    let tex_flags = inst_meta.tex_indices.w;
+
+    var albedo = inst_meta.albedo_metallic.rgb * vcol;
+    if ((tex_flags & 1u) != 0u) {
+        let tex_srgb = textureSampleLevel(t_tex_bank, s_tex_bank, hit_uv, i32(inst_meta.tex_indices.x), 0.0).rgb;
+        albedo = albedo * srgb_to_linear(tex_srgb);
+    }
+    var metallic = clamp(inst_meta.albedo_metallic.a, 0.0, 1.0);
+    var roughness = clamp(inst_meta.emissive_roughness.a, 0.04, 1.0);
+    if ((tex_flags & 2u) != 0u) {
+        let mr = textureSampleLevel(t_tex_bank, s_tex_bank, hit_uv, i32(inst_meta.tex_indices.y), 0.0);
+        roughness = clamp(roughness * mr.g, 0.04, 1.0);
+        metallic = clamp(metallic * mr.b, 0.0, 1.0);
+    }
+    var emissive = inst_meta.emissive_roughness.rgb;
+    if ((tex_flags & 4u) != 0u) {
+        let em_srgb = textureSampleLevel(t_tex_bank, s_tex_bank, hit_uv, i32(inst_meta.tex_indices.z), 0.0).rgb;
+        emissive = emissive * srgb_to_linear(em_srgb);
+    }
     surf.normal = wn;
-    surf.albedo = clamp(inst_meta.albedo_metallic.rgb * vcol, vec3<f32>(0.0), vec3<f32>(1.0));
-    surf.metallic = clamp(inst_meta.albedo_metallic.a, 0.0, 1.0);
-    surf.roughness = clamp(inst_meta.emissive_roughness.a, 0.04, 1.0);
-    surf.emissive = sanitize_vec3(inst_meta.emissive_roughness.rgb, 24.0);
+    surf.albedo = clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    surf.metallic = metallic;
+    surf.roughness = roughness;
+    surf.emissive = sanitize_vec3(emissive, 24.0);
+    surf.is_custom = (tex_flags & 8u) != 0u;
     return surf;
 }
 
@@ -423,7 +538,8 @@ struct LightSplit {
     spec: vec3<f32>,
 }
 
-fn eval_direct_lights_split(surf: HitSurface, view_dir: vec3<f32>, eval_spec: bool) -> LightSplit {
+// shadow_mode: 0u = analytic (no shadow rays), 1u = directional sun shadow only, 2u = all lights shadowed.
+fn eval_direct_lights_split(surf: HitSurface, view_dir: vec3<f32>, eval_spec: bool, shadow_mode: u32) -> LightSplit {
     var out = LightSplit(vec3<f32>(0.0), vec3<f32>(0.0));
     let n = surf.normal;
     let origin = surf.pos + n * 0.02;
@@ -433,9 +549,9 @@ fn eval_direct_lights_split(surf: HitSurface, view_dir: vec3<f32>, eval_spec: bo
     let diff_col = surf.albedo * (1.0 - surf.metallic) * (vec3<f32>(1.0) - fres);
     let alpha = max(surf.roughness * surf.roughness, 0.0025);
     let max_dist = max(u.pt_scalars.x, 4.0);
-    let l_count = min(u.pt_params.z, 16u);
+    let l_count = min(u.pt_params.z, 48u);
 
-    for (var i = 0u; i < 16u; i = i + 1u) {
+    for (var i = 0u; i < 48u; i = i + 1u) {
         if (i >= l_count) {
             break;
         }
@@ -456,14 +572,15 @@ fn eval_direct_lights_split(surf: HitSurface, view_dir: vec3<f32>, eval_spec: bo
                 continue;
             }
             l_dir = to_l / d;
-            dist_to_light = max(d - 0.05, 0.05);
-            let fall = clamp(1.0 - (d / range) * (d / range), 0.0, 1.0);
-            atten = (fall * fall) / max(d * d * 0.35 + 1.0, 0.25);
+            let light_radius = min(0.80, d * 0.30);
+            dist_to_light = max(d - light_radius, 0.05);
+            let fall = clamp(1.0 - d / range, 0.0, 1.0);
+            atten = (fall * fall) / (1.0 + 0.09 * d + 0.032 * d * d);
             if (kind == 2) {
                 let spot_cos = dot(-l_dir, normalize(light.dir_range.xyz));
                 let outer_c = light.spot_pad.x;
-                let inner_c = min(outer_c + 0.12, 0.999);
-                atten = atten * smoothstep(outer_c, inner_c, spot_cos);
+                let inner_c = min(outer_c + 0.15, 0.999);
+                atten = atten * clamp((spot_cos - outer_c) / max(inner_c - outer_c, 0.001), 0.0, 1.0);
             }
         }
 
@@ -471,7 +588,8 @@ fn eval_direct_lights_split(surf: HitSurface, view_dir: vec3<f32>, eval_spec: bo
         if (ndl <= 0.0 || atten <= 0.001) {
             continue;
         }
-        if (trace_occluded(origin, l_dir, dist_to_light)) {
+        let do_shadow = shadow_mode == 2u || (shadow_mode == 1u && kind == 0);
+        if (do_shadow && trace_occluded(origin, l_dir, dist_to_light)) {
             continue;
         }
 
@@ -651,6 +769,7 @@ fn trace_continuation_path(
     start_throughput: vec3<f32>,
     start_bsdf_pdf: f32,
     start_was_mirror: bool,
+    start_roughness: f32,
     primary_hit_t: f32,
     max_bounces: u32,
     seed: ptr<function, u32>,
@@ -660,6 +779,7 @@ fn trace_continuation_path(
     var throughput = start_throughput;
     var prev_bsdf_pdf = start_bsdf_pdf;
     var prev_was_mirror = start_was_mirror;
+    var prev_roughness = start_roughness;
     var diffuse_depth = select(1u, 0u, start_was_mirror);
     let max_dist = max(u.pt_scalars.x, 4.0);
     var acc = vec3<f32>(0.0);
@@ -674,13 +794,51 @@ fn trace_continuation_path(
         rayQueryInitialize(
             &rq,
             tlas,
-            RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.005, max_dist, ro, rd),
+            RayDesc(0u, 0xFFu, 0.005, max_dist, ro, rd),
         );
-        while (rayQueryProceed(&rq)) {}
+        while (rayQueryProceed(&rq)) {
+            let cand = rayQueryGetCandidateIntersection(&rq);
+            if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE
+                && candidate_alpha_pass(cand.instance_custom_data, cand.primitive_index, cand.barycentrics)) {
+                rayQueryConfirmIntersection(&rq);
+            }
+        }
         let hit = rayQueryGetCommittedIntersection(&rq);
-        if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
-            let sky_cap = select(3.5, 16.0, diffuse_depth < 2u);
-            acc = acc + sanitize_vec3(throughput * sky_radiance(rd), sky_cap);
+        let tri_hit = hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE;
+        let ocean_enabled = (u.pt_extra.w & 1u) != 0u;
+        let ocean_level = u.ambient_ground.w;
+        var hit_ocean = false;
+        var t_ocean = max_dist + 1.0;
+        if (ocean_enabled && rd.y < -0.001 && ro.y > ocean_level) {
+            let tc = (ocean_level - ro.y) / rd.y;
+            if (tc > 0.01 && tc < max_dist && (!tri_hit || tc < hit.t)) {
+                hit_ocean = true;
+                t_ocean = tc;
+            }
+        }
+        if (hit_ocean) {
+            if (b == 1u) {
+                spec_hit_dist = t_ocean;
+            }
+            let o_pos = ro + rd * t_ocean;
+            let f_ocean = clamp(0.02 + 0.98 * pow(1.0 - max(-rd.y, 0.0), 5.0), 0.02, 0.96);
+            let deep = vec3<f32>(0.012, 0.055, 0.125) * max(u.ambient_sky.w, 0.25);
+            acc = acc + sanitize_vec3(throughput * deep * (1.0 - f_ocean), 6.0);
+            throughput = throughput * max(f_ocean, 0.08);
+            ro = o_pos + vec3<f32>(0.0, 0.02, 0.0);
+            rd = normalize(vec3<f32>(rd.x, -rd.y, rd.z));
+            prev_was_mirror = true;
+            prev_bsdf_pdf = 1e6;
+            continue;
+        }
+        if (!tri_hit) {
+            let env_lod = select(
+                select(prev_roughness * max(u.ibl_params.y, 0.0), max(u.ibl_params.y, 0.0), diffuse_depth >= 1u),
+                0.0,
+                prev_was_mirror,
+            );
+            let sky_cap = select(6.0, 16.0, diffuse_depth < 2u);
+            acc = acc + sanitize_vec3(throughput * env_radiance(rd, env_lod), sky_cap);
             break;
         }
 
@@ -719,9 +877,11 @@ fn trace_continuation_path(
 
         let v = -rd;
         let eval_spec_direct = surf.roughness > MIRROR_ROUGHNESS;
-        let direct = eval_direct_lights_split(surf, v, eval_spec_direct);
-        let non_em_cap = select(6.0, 3.5, diffuse_depth >= 2u);
-        acc = acc + sanitize_vec3(throughput * (direct.diff + direct.spec), non_em_cap);
+        let shadow_mode = select(select(0u, 1u, b == 1u), 2u, b == 1u && start_was_mirror);
+        let direct = eval_direct_lights_split(surf, v, eval_spec_direct, shadow_mode);
+        let gi_boost = select(1.0, 1.60, diffuse_depth >= 1u);
+        let non_em_cap = select(6.0, 4.5, diffuse_depth >= 2u);
+        acc = acc + sanitize_vec3(throughput * (direct.diff + direct.spec) * gi_boost, non_em_cap);
 
         let ndv = max(dot(surf.normal, v), 1e-4);
         let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
@@ -734,16 +894,32 @@ fn trace_continuation_path(
             0.85,
         );
 
-        let em_nee = eval_emissive_nee_split(
-            surf,
-            v,
-            true,
-            !is_mirror,
-            true,
-            spec_prob,
-            seed,
-        );
-        acc = acc + sanitize_vec3(throughput * (em_nee.diff + em_nee.spec), non_em_cap);
+        if (b == 1u) {
+            let em_nee = eval_emissive_nee_split(
+                surf,
+                v,
+                true,
+                !is_mirror,
+                true,
+                spec_prob,
+                seed,
+            );
+            acc = acc + sanitize_vec3(throughput * (em_nee.diff + em_nee.spec) * gi_boost, non_em_cap);
+        }
+
+        if (b == 1u && !prev_was_mirror && (u.pt_extra.w & 2u) != 0u) {
+            let dist_open = clamp((hit.t - 0.15) / 1.85, 0.0, 1.0);
+            let env_fill_lod = select(
+                prev_roughness * max(u.ibl_params.y, 0.0),
+                max(u.ibl_params.y, 0.0),
+                diffuse_depth >= 1u,
+            );
+            let fill_w = select(0.40, 0.55, diffuse_depth >= 1u) * dist_open;
+            acc = acc + sanitize_vec3(
+                throughput * env_radiance(rd, env_fill_lod) * fill_w,
+                non_em_cap,
+            );
+        }
 
         if (b == max_bounces) {
             let hemi_t = clamp(surf.normal.y * 0.5 + 0.5, 0.0, 1.0);
@@ -752,7 +928,11 @@ fn trace_continuation_path(
                 max(u.ambient_sky.rgb, vec3<f32>(0.016, 0.024, 0.045)),
                 hemi_t,
             );
-            let tail = surf.albedo * (1.0 - surf.metallic * 0.7) * hemi_col * max(u.ambient_sky.w, 0.14);
+            var tail_irr = hemi_col * max(u.ambient_sky.w, 0.14);
+            if ((u.pt_extra.w & 2u) != 0u) {
+                tail_irr = tail_irr + env_radiance(surf.normal, u.ibl_params.y) * 0.45;
+            }
+            let tail = surf.albedo * (1.0 - surf.metallic * 0.7) * tail_irr;
             acc = acc + sanitize_vec3(throughput * tail, non_em_cap);
             break;
         }
@@ -816,6 +996,7 @@ fn trace_continuation_path(
         rd = next_dir;
         prev_bsdf_pdf = next_pdf;
         prev_was_mirror = next_is_mirror;
+        prev_roughness = surf.roughness;
 
         if (max(throughput.r, max(throughput.g, throughput.b)) < 0.015) {
             break;
@@ -845,6 +1026,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let spp = clamp(u.frame_dims.z, 1u, 16u);
     let max_bounces = clamp(u.pt_params.x, 1u, 8u);
     let max_dist = max(u.pt_scalars.x, 4.0);
+    let primary_max_dist = max(u.pt_scalars.z, max_dist);
     let frame_idx = u.frame_dims.w;
 
     let pix_hash = pcg_hash(gid.x * 1973u + gid.y * 9277u + 911u);
@@ -856,16 +1038,23 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     rayQueryInitialize(
         &rq0,
         tlas,
-        RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.005, max_dist, center_ray[0], center_ray[1]),
+        RayDesc(0u, 0xFFu, 0.005, primary_max_dist, center_ray[0], center_ray[1]),
     );
-    while (rayQueryProceed(&rq0)) {}
+    while (rayQueryProceed(&rq0)) {
+        let cand = rayQueryGetCandidateIntersection(&rq0);
+        if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE
+            && candidate_alpha_pass(cand.instance_custom_data, cand.primitive_index, cand.barycentrics)) {
+            rayQueryConfirmIntersection(&rq0);
+        }
+    }
     let hit0 = rayQueryGetCommittedIntersection(&rq0);
 
     if (hit0.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
+        let raster_hdr = sanitize_vec3(textureLoad(t_hdr_src, coord, 0).rgb, 24.0);
         textureStore(out_albedo, coord, vec4<f32>(-1.0, -1.0, -1.0, -1.0));
         textureStore(out_gbuf, coord, vec4<f32>(0.0, 0.0, -1.0, 1.0));
         textureStore(out_diff_raw, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        textureStore(out_spec_raw, coord, vec4<f32>(sky_radiance(center_ray[1]), 1.0));
+        textureStore(out_spec_raw, coord, vec4<f32>(raster_hdr, 1.0));
         textureStore(out_motion, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
         textureStore(out_reflected_gbuf, coord, vec4<f32>(0.0, 0.0, -1.0, 1.0));
         return;
@@ -879,8 +1068,18 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         hit0.primitive_index,
         hit0.barycentrics,
     );
+    if (surf0.is_custom) {
+        let raster_hdr = sanitize_vec3(textureLoad(t_hdr_src, coord, 0).rgb, 24.0);
+        textureStore(out_albedo, coord, vec4<f32>(-1.0, -1.0, -1.0, -1.0));
+        textureStore(out_gbuf, coord, vec4<f32>(0.0, 0.0, -1.0, 1.0));
+        textureStore(out_diff_raw, coord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(out_spec_raw, coord, vec4<f32>(raster_hdr, 1.0));
+        textureStore(out_motion, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(out_reflected_gbuf, coord, vec4<f32>(0.0, 0.0, -1.0, 1.0));
+        return;
+    }
     let albedo_rgb = surf0.albedo * (1.0 - surf0.metallic * 0.85);
-    let albedo_factor = max(albedo_rgb, vec3<f32>(0.05));
+    let albedo_factor = max(albedo_rgb, vec3<f32>(0.005));
     let cam_dist = length(u.camera_pos.xyz - surf0.pos);
 
     let prev_clip = u.prev_view_proj * vec4<f32>(surf0.pos, 1.0);
@@ -902,6 +1101,8 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid_x = u32(ceil(sqrt(f32(spp))));
     let grid_y = max((spp + grid_x - 1u) / grid_x, 1u);
 
+    let direct0 = eval_direct_lights_split(surf0, -center_ray[1], !is_mirror0, 2u);
+
     var diff_sum = vec3<f32>(0.0);
     var spec_sum = vec3<f32>(0.0);
     var refl_gbuf_out = vec4<f32>(0.0, 0.0, -1.0, 1.0);
@@ -914,6 +1115,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         var surf = surf0;
         var rd = center_ray[1];
+        var reuse_direct0 = true;
         if (!is_mirror0 && s > 0u) {
             let sx = f32(s % grid_x);
             let sy = f32(s / grid_x);
@@ -925,13 +1127,22 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             rayQueryInitialize(
                 &rq_s,
                 tlas,
-                RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 0.005, max_dist, r_s[0], r_s[1]),
+                RayDesc(0u, 0xFFu, 0.005, primary_max_dist, r_s[0], r_s[1]),
             );
-            while (rayQueryProceed(&rq_s)) {}
+            while (rayQueryProceed(&rq_s)) {
+                let cand = rayQueryGetCandidateIntersection(&rq_s);
+                if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE
+                    && candidate_alpha_pass(cand.instance_custom_data, cand.primitive_index, cand.barycentrics)) {
+                    rayQueryConfirmIntersection(&rq_s);
+                }
+            }
             let hit_s = rayQueryGetCommittedIntersection(&rq_s);
             if (hit_s.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
                 let cand = decode_hit(r_s[0], r_s[1], hit_s.t, hit_s.instance_custom_data, hit_s.primitive_index, hit_s.barycentrics);
                 if (dot(cand.normal, surf0.normal) > 0.85 && abs(cand.t - surf0.t) / max(surf0.t, 0.1) < 0.08) {
+                    reuse_direct0 = cand.inst_id == surf0.inst_id
+                        && dot(cand.normal, surf0.normal) > 0.94
+                        && abs(cand.t - surf0.t) < 0.03;
                     surf = cand;
                     rd = r_s[1];
                 }
@@ -948,10 +1159,19 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         let alpha = max(surf.roughness * surf.roughness, 0.0025);
         let sample_seq = frame_idx * spp + s;
 
-        // 1. Direct analytic lights (split diffuse & specular).
-        let direct = eval_direct_lights_split(surf, v, !is_mirror);
+        // 1. Direct analytic lights (split diffuse & specular; reuse pixel-center visibility when subpixel stays coplanar).
+        var direct = direct0;
+        if (!reuse_direct0) {
+            direct = eval_direct_lights_split(surf, v, !is_mirror, 2u);
+        }
         var s_diff = direct.diff;
         var s_spec = primary_em + direct.spec;
+
+        if ((u.pt_extra.w & 2u) != 0u) {
+            let hemi = surf.normal.y * 0.5 + 0.5;
+            let amb_col = u.ambient_ground.rgb * max(u.ambient_sky.w, 0.0) * mix(0.45, 1.15, hemi);
+            s_diff = s_diff + amb_col * diff_tint * 0.35;
+        }
 
         // 2. Explicit Emissive Area-Light NEE (with per-lobe MIS power heuristic).
         let em_nee = eval_emissive_nee_split(
@@ -973,7 +1193,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let d_ndl = max(dot(surf.normal, d_dir), 0.0);
             if (d_ndl > 1e-4) {
                 let d_pdf = d_ndl / PI;
-                let d_res = trace_continuation_path(origin, d_dir, diff_tint, d_pdf, false, surf.t, max_bounces, &seed);
+                let d_res = trace_continuation_path(origin, d_dir, diff_tint, d_pdf, false, surf.roughness, surf.t, max_bounces, &seed);
                 s_diff = s_diff + d_res.rad;
             }
         }
@@ -983,7 +1203,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (is_mirror) {
                 let m_dir = reflect(rd, surf.normal);
                 if (dot(m_dir, surf.normal) > 0.0) {
-                    let m_res = trace_continuation_path(origin, m_dir, fres, 1e6, true, surf.t, max_bounces, &seed);
+                    let m_res = trace_continuation_path(origin, m_dir, fres, 1e6, true, 0.0, surf.t, max_bounces, &seed);
                     s_spec = s_spec + m_res.rad;
                     if (s == 0u) {
                         refl_gbuf_out = m_res.refl_gbuf;
@@ -1002,8 +1222,15 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let lv = smith_lambda(ndv, alpha);
                     let ll = smith_lambda(l_ndl, alpha);
                     let g2_over_g1 = (1.0 + lv) / max(1.0 + lv + ll, 1e-5);
+                    let ms_boost = 1.0 + surf.roughness * (0.35 + 0.35 * surf.metallic);
+                    let spec_weight = min(f_h * g2_over_g1 * ms_boost, vec3<f32>(2.5));
                     let pdf_s = pdf_ggx_vndf(surf.normal, v, l_dir, alpha);
-                    let s_res = trace_continuation_path(origin, l_dir, f_h * g2_over_g1, pdf_s, false, surf.t, max_bounces, &seed);
+                    let spec_bounces = select(
+                        max_bounces,
+                        1u,
+                        surf.roughness > 0.45 && max(fres.r, max(fres.g, fres.b)) < 0.12,
+                    );
+                    let s_res = trace_continuation_path(origin, l_dir, spec_weight, pdf_s, false, surf.roughness, surf.t, spec_bounces, &seed);
                     s_spec = s_spec + s_res.rad;
                     spec_hit_sum = spec_hit_sum + s_res.spec_hit_dist;
                     spec_hit_cnt = spec_hit_cnt + 1.0;
@@ -1012,7 +1239,7 @@ fn cs_pt_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Demodulate diffuse by albedo_factor and firefly-clamp indirect/sample illumination.
-        let demod_diff = sanitize_vec3(s_diff / albedo_factor, 12.0);
+        let demod_diff = sanitize_vec3(s_diff / albedo_factor, 16.0);
         let prim_cap = select(12.0, 16.0, is_prim_em || (is_mirror0 && refl_gbuf_out.z < 0.0));
         let clean_spec = sanitize_vec3(s_spec, prim_cap);
         diff_sum = diff_sum + demod_diff;
@@ -1182,8 +1409,8 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (nbr_cnt >= 3.0) {
             let inv_nbr = 1.0 / nbr_cnt;
-            let d_cap = max(nbr_d_max * 1.5, nbr_d_sum * inv_nbr * 2.5 + vec3<f32>(0.18));
-            let s_cap = max(nbr_s_max * 1.5, nbr_s_sum * inv_nbr * 2.5 + vec3<f32>(0.18));
+            let d_cap = max(nbr_d_max * 2.0, nbr_d_sum * inv_nbr * 3.5 + vec3<f32>(0.35));
+            let s_cap = max(nbr_s_max * 2.0, nbr_s_sum * inv_nbr * 3.5 + vec3<f32>(0.35));
             curr_diff = min(curr_diff, d_cap);
             if (!is_mirror || curr_refl.z > 0.0) {
                 curr_spec = min(curr_spec, s_cap);
@@ -1469,13 +1696,31 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
     let depth_denom = max(z_c * u.params.y, 0.04) * step_f;
     let diff_l_denom = phi_l * std_l + 0.025;
 
-    let filter_spec = rough_c > MIRROR_ROUGHNESS && (step_i <= 2 || rough_c > 0.15);
+    let filter_spec = rough_c > MIRROR_ROUGHNESS
+        && (step_i <= 2 || (rough_c > 0.20 && step_i <= 4) || rough_c > 0.28);
     let filter_mirror_refl = has_refl_geom && step_i <= 4;
+    let gloss_t = clamp((rough_c - MIRROR_ROUGHNESS) / 0.18, 0.0, 1.0);
     let rough_t = clamp((rough_c - MIRROR_ROUGHNESS) / 0.45, 0.0, 1.0);
-    let spec_phi_n = mix(64.0, 24.0, rough_t);
-    let spec_l_denom = mix(1.4, 3.2, rough_t) * max(spec_luma_c * 0.28, 0.16) + 0.05;
+    let spec_phi_n = mix(96.0, 12.0, rough_t);
+    let spec_r_sigma = mix(0.05, 0.20, rough_t);
+    let spec_l_denom = mix(0.65, 3.5, gloss_t * rough_t) * max(spec_luma_c * 0.25, 0.14) + 0.04;
     let mirror_z_denom = max(refl_c.z * 0.03 * step_f, 0.04);
     let mirror_l_denom = mix(1.8, 0.75, conv_t) * max(spec_luma_c * 0.35, 0.22) + 0.06;
+
+    // Soft neighborhood firefly clamp for rough specular lobes.
+    var spec_clamp_max = 32.0;
+    if (filter_spec && rough_c > 0.22) {
+        var sl_acc = 0.0;
+        var sl_cnt = 0.0;
+        for (var fy = -1; fy <= 1; fy = fy + 1) {
+            for (var fx = -1; fx <= 1; fx = fx + 1) {
+                let fc = clamp(coord + vec2<i32>(fx, fy), vec2<i32>(0), dim_i - vec2<i32>(1));
+                sl_acc = sl_acc + luma(sanitize(textureLoad(t_spec_in, fc, 0).rgb));
+                sl_cnt = sl_cnt + 1.0;
+            }
+        }
+        spec_clamp_max = max((sl_acc / max(sl_cnt, 1.0)) * 3.5, 2.5);
+    }
 
     var diff_sum = vec3<f32>(0.0);
     var diff_wsum = 0.0;
@@ -1503,8 +1748,12 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             diff_wsum = diff_wsum + w_d;
 
             if (filter_spec) {
-                let spec_q = sanitize(textureLoad(t_spec_in, sc, 0).rgb);
-                let w_r = exp(-abs(rough_c - clamp(g_q.w, 0.04, 1.0)) / 0.12);
+                var spec_q = sanitize(textureLoad(t_spec_in, sc, 0).rgb);
+                let sq_l = luma(spec_q);
+                if (sq_l > spec_clamp_max) {
+                    spec_q = spec_q * (spec_clamp_max / max(sq_l, 1e-4));
+                }
+                let w_r = exp(-abs(rough_c - clamp(g_q.w, 0.04, 1.0)) / spec_r_sigma);
                 let w_sl = exp(-abs(spec_luma_c - luma(spec_q)) / spec_l_denom);
                 let w_s = k * pow(ndot, spec_phi_n) * w_z * w_r * w_sl;
                 spec_sum = spec_sum + spec_q * w_s;
@@ -1542,6 +1791,7 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
 const SVGF_MODULATE_WGSL: &str = r#"
 struct ModulateUniforms {
     dims: vec4<u32>,
+    fog_color_density: vec4<f32>,
 }
 
 struct FullscreenOut {
@@ -1588,7 +1838,12 @@ fn fs_svgf_modulate(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     let diff = sanitize_hdr(textureLoad(t_diff, coord, 0).rgb);
-    let hdr = diff * max(alb.rgb, vec3<f32>(0.0)) + spec;
+    var hdr = diff * max(alb.rgb, vec3<f32>(0.0)) + spec;
+    let fog_density = u.fog_color_density.w;
+    if (fog_density > 0.0) {
+        let fog_factor = 1.0 - exp(-fog_density * max(g.z, 0.0));
+        hdr = mix(hdr, u.fog_color_density.rgb, clamp(fog_factor, 0.0, 1.0));
+    }
     return vec4<f32>(sanitize_hdr(hdr), 1.0);
 }
 "#;
@@ -1599,6 +1854,7 @@ struct RrPackUniforms {
     camera_pos: vec4<f32>,
     dims: vec4<u32>,
     scalars: vec4<f32>,
+    fog_color_density: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RrPackUniforms;
@@ -1679,7 +1935,13 @@ fn cs_pt_dlss_rr_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let hdr = sanitize_hdr(diff * max(alb.rgb, vec3<f32>(0.0)) + spec);
+    var hdr = diff * max(alb.rgb, vec3<f32>(0.0)) + spec;
+    let fog_density = u.fog_color_density.w;
+    if (fog_density > 0.0) {
+        let fog_factor = 1.0 - exp(-fog_density * max(g.z, 0.0));
+        hdr = mix(hdr, u.fog_color_density.rgb, clamp(fog_factor, 0.0, 1.0));
+    }
+    hdr = sanitize_hdr(hdr);
     let n = oct_decode(g.xy);
     let rough = clamp(g.w, 0.04, 1.0);
     let metallic = clamp(alb.a, 0.0, 1.0);
@@ -1762,7 +2024,7 @@ pub struct PathTracerSvgfPass {
 }
 
 impl PathTracerSvgfPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, tex_ibl_bgl: &wgpu::BindGroupLayout) -> Self {
         let pt_ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("zulvox-pt-ubo"),
             contents: bytemuck::bytes_of(&PtUniforms::zeroed()),
@@ -2004,7 +2266,7 @@ impl PathTracerSvgfPass {
 
         let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-pt-trace-layout"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&trace_io_bgl)],
+            bind_group_layouts: &[Some(&scene_bgl), Some(&trace_io_bgl), Some(tex_ibl_bgl)],
             immediate_size: 0,
         });
         let temporal_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2407,6 +2669,7 @@ impl PathTracerSvgfPass {
         instance_buf: &wgpu::Buffer,
         vertex_buf: &wgpu::Buffer,
         index_buf: &wgpu::Buffer,
+        tex_ibl_bg: &wgpu::BindGroup,
         scene_rev: u64,
         cfg: &DxrConfig,
         draws: &[&DxrMeshDraw<'_>],
@@ -2420,6 +2683,11 @@ impl PathTracerSvgfPass {
         sky_color: [f32; 3],
         ambient_color: [f32; 3],
         ambient_intensity: f32,
+        camera_far: f32,
+        ocean_level: Option<f32>,
+        ibl_enabled: bool,
+        ibl_params: [f32; 4],
+        fog_color_density: [f32; 4],
         hdr_color_view: &wgpu::TextureView,
         pfx_generation: u64,
         acc_frames: u32,
@@ -2431,6 +2699,9 @@ impl PathTracerSvgfPass {
     ) {
         let w = width.max(1);
         let h = height.max(1);
+        if acc_frames > 1 {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
 
         let recreated_targets = self.ensure_targets(device, w, h, pfx_generation);
         let need_scene_bg = self
@@ -2477,10 +2748,38 @@ impl PathTracerSvgfPass {
 
         let mut gpu_lights = [GpuLight::zeroed(); MAX_PT_LIGHTS];
         let l_count = lights.len().min(MAX_PT_LIGHTS);
-        gpu_lights[..l_count].copy_from_slice(&lights[..l_count]);
+        if lights.len() <= MAX_PT_LIGHTS {
+            gpu_lights[..l_count].copy_from_slice(&lights[..l_count]);
+        } else {
+            let cam_v = Vec3::from_array(camera_pos);
+            let mut ranked: Vec<usize> = (0..lights.len()).collect();
+            ranked.sort_by(|&a, &b| {
+                let a_dir = lights[a].pos_kind[3] < 0.5;
+                let b_dir = lights[b].pos_kind[3] < 0.5;
+                if a_dir != b_dir {
+                    return b_dir.cmp(&a_dir);
+                }
+                let da = Vec3::new(
+                    lights[a].pos_kind[0],
+                    lights[a].pos_kind[1],
+                    lights[a].pos_kind[2],
+                )
+                .distance_squared(cam_v);
+                let db = Vec3::new(
+                    lights[b].pos_kind[0],
+                    lights[b].pos_kind[1],
+                    lights[b].pos_kind[2],
+                )
+                .distance_squared(cam_v);
+                da.total_cmp(&db)
+            });
+            for (dst, src) in ranked.into_iter().take(MAX_PT_LIGHTS).enumerate() {
+                gpu_lights[dst] = lights[src];
+            }
+        }
 
         let spp = if acc_frames <= 1 {
-            cfg.path_trace_spp.max(4).clamp(1, 16)
+            cfg.path_trace_spp.max(2).clamp(1, 16)
         } else {
             cfg.path_trace_spp.clamp(1, 16)
         };
@@ -2492,6 +2791,9 @@ impl PathTracerSvgfPass {
             0
         };
 
+        let pt_flags = u32::from(ocean_level.is_some()) | (u32::from(ibl_enabled) << 1);
+        let max_dist = cfg.max_distance.max(4.0);
+        let primary_max_dist = camera_far.max(max_dist).max(4.0);
         let pt_u = PtUniforms {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             view_proj: view_proj.to_cols_array_2d(),
@@ -2505,16 +2807,22 @@ impl PathTracerSvgfPass {
             ],
             sun_color_intensity,
             ambient_sky: [sky_color[0], sky_color[1], sky_color[2], ambient_intensity],
-            ambient_ground: [ambient_color[0], ambient_color[1], ambient_color[2], 0.0],
+            ambient_ground: [
+                ambient_color[0],
+                ambient_color[1],
+                ambient_color[2],
+                ocean_level.unwrap_or(0.0),
+            ],
             frame_dims: [w, h, spp, frame_index],
             pt_params: [bounces, acc_frames, l_count as u32, emissive_count],
             pt_extra: [
                 u32::from(cfg.mis_emissive_sampling),
                 u32::from(cfg.svgf_enabled),
                 u32::from(reset_hist),
-                0,
+                pt_flags,
             ],
-            pt_scalars: [cfg.max_distance.max(4.0), total_emissive_power, 0.0, 0.0],
+            pt_scalars: [max_dist, total_emissive_power, primary_max_dist, 0.0],
+            ibl_params,
             lights: gpu_lights,
         };
         queue.write_buffer(&self.pt_ubo, 0, bytemuck::bytes_of(&pt_u));
@@ -2525,7 +2833,10 @@ impl PathTracerSvgfPass {
         };
         queue.write_buffer(&self.temporal_ubo, 0, bytemuck::bytes_of(&temporal_u));
 
-        let modulate_u = ModulateUniforms { dims: [w, h, 0, 0] };
+        let modulate_u = ModulateUniforms {
+            dims: [w, h, 0, 0],
+            fog_color_density,
+        };
         queue.write_buffer(&self.modulate_ubo, 0, bytemuck::bytes_of(&modulate_u));
 
         for (pass_idx, ubo_buf) in self
@@ -2557,6 +2868,7 @@ impl PathTracerSvgfPass {
             cpass.set_pipeline(&self.trace_pipeline);
             cpass.set_bind_group(0, scene_bg, &[]);
             cpass.set_bind_group(1, &targets.trace_io_bg, &[]);
+            cpass.set_bind_group(2, tex_ibl_bg, &[]);
             cpass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
@@ -2630,6 +2942,7 @@ impl PathTracerSvgfPass {
                 camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 1.0],
                 dims: [w, h, 0, 0],
                 scalars: [cfg.max_distance.max(4.0), 0.0, 0.0, 0.0],
+                fog_color_density,
             };
             queue.write_buffer(&self.rr_pack_ubo, 0, bytemuck::bytes_of(&rr_u));
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2698,7 +3011,19 @@ pub fn extract_emissive_emitters(
 ) -> ([DxrEmissiveEmitter; MAX_EMISSIVE_EMITTERS], u32, f32) {
     let mut found: Vec<DxrEmissiveEmitter> = Vec::new();
     for (inst_idx, d) in draws.iter().enumerate() {
-        let max_em = d.emissive[0].max(d.emissive[1]).max(d.emissive[2]);
+        if d.has_emissive_map && d.emissive_coverage < 0.25 {
+            continue;
+        }
+        let eff_em = if d.has_emissive_map {
+            [
+                d.emissive[0] * d.emissive_mean_rgb[0],
+                d.emissive[1] * d.emissive_mean_rgb[1],
+                d.emissive[2] * d.emissive_mean_rgb[2],
+            ]
+        } else {
+            d.emissive
+        };
+        let max_em = eff_em[0].max(eff_em[1]).max(eff_em[2]);
         if !max_em.is_finite() || max_em <= 0.01 || d.positions.is_empty() {
             continue;
         }
@@ -2726,11 +3051,7 @@ pub fn extract_emissive_emitters(
         let center = (wmin + wmax) * 0.5;
         let half = ((wmax - wmin) * 0.5).max(Vec3::splat(0.02));
         let area = (8.0 * (half.x * half.y + half.y * half.z + half.z * half.x)).max(0.01);
-        let em = [
-            d.emissive[0].max(0.0),
-            d.emissive[1].max(0.0),
-            d.emissive[2].max(0.0),
-        ];
+        let em = [eff_em[0].max(0.0), eff_em[1].max(0.0), eff_em[2].max(0.0)];
         let luma = 0.2126 * em[0] + 0.7152 * em[1] + 0.0722 * em[2];
         let power = (luma * area).max(0.001);
         found.push(DxrEmissiveEmitter {
@@ -2754,4 +3075,101 @@ pub fn extract_emissive_emitters(
         total_power += e.emissive_power[3];
     }
     (out, found.len() as u32, total_power)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pt_wgsl_contracts_and_mr_scaling() {
+        assert!(
+            !PT_TRACE_WGSL.contains("RAY_FLAG_FORCE_OPAQUE"),
+            "PT_TRACE_WGSL must not contain RAY_FLAG_FORCE_OPAQUE"
+        );
+        assert!(
+            PT_TRACE_WGSL.contains("RAY_FLAG_TERMINATE_ON_FIRST_HIT"),
+            "trace_occluded must preserve RAY_FLAG_TERMINATE_ON_FIRST_HIT"
+        );
+        assert_eq!(
+            PT_TRACE_WGSL.matches("candidate_alpha_pass(").count(),
+            6,
+            "1 fn definition + 5 rayQueryProceed calls must invoke candidate_alpha_pass"
+        );
+        assert!(
+            PT_TRACE_WGSL.contains("roughness = clamp(roughness * mr.g, 0.04, 1.0);"),
+            "PT_TRACE_WGSL must multiply roughness by mr.g"
+        );
+        assert!(
+            PT_TRACE_WGSL.contains("metallic = clamp(metallic * mr.b, 0.0, 1.0);"),
+            "PT_TRACE_WGSL must multiply metallic by mr.b"
+        );
+        assert!(
+            PT_TRACE_WGSL.contains("if (surf0.is_custom)")
+                && PT_TRACE_WGSL.contains("textureLoad(t_hdr_src, coord, 0)"),
+            "PT_TRACE_WGSL must preserve custom shader HDR passthrough"
+        );
+        assert!(
+            SVGF_MODULATE_WGSL.contains("if (alb.a < 0.0 || g.z < 0.0)"),
+            "SVGF_MODULATE_WGSL must pass through custom/sky spec undisturbed"
+        );
+        assert!(
+            SVGF_ATROUS_WGSL.contains("rough_c > 0.28"),
+            "SVGF_ATROUS_WGSL must limit specular À-Trous steps on glossy dielectric floors"
+        );
+    }
+
+    #[test]
+    fn pt_shaders_validate_with_naga_wgpu() {
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        if let Ok((device, _)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        {
+            for (name, src) in [
+                ("SVGF_TEMPORAL_WGSL", SVGF_TEMPORAL_WGSL),
+                ("SVGF_ATROUS_WGSL", SVGF_ATROUS_WGSL),
+                ("SVGF_MODULATE_WGSL", SVGF_MODULATE_WGSL),
+                ("PT_DLSS_RR_PACK_WGSL", PT_DLSS_RR_PACK_WGSL),
+            ] {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+                if let Some(err) = pollster::block_on(scope.pop()) {
+                    panic!("{name} WGSL validation failed: {err}");
+                }
+            }
+        }
+        let rq_features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        if adapter.features().contains(rq_features) {
+            let mut required_limits =
+                wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
+            required_limits.max_storage_textures_per_shader_stage = required_limits
+                .max_storage_textures_per_shader_stage
+                .max(adapter.limits().max_storage_textures_per_shader_stage);
+            if let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("zulvox-pt-trace-test-dev"),
+                required_features: rq_features,
+                required_limits,
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                ..wgpu::DeviceDescriptor::default()
+            })) {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("PT_TRACE_WGSL"),
+                    source: wgpu::ShaderSource::Wgsl(PT_TRACE_WGSL.into()),
+                });
+                if let Some(err) = pollster::block_on(scope.pop()) {
+                    panic!("PT_TRACE_WGSL WGSL validation failed: {err}");
+                }
+            }
+        }
+    }
 }

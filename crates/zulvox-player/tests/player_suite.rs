@@ -274,3 +274,76 @@ fn macos_app_bundle_resources_pak_auto_discovery() {
     let pak_st_json = parse_stdout_json(&pak_st_out.stdout);
     assert_eq!(pak_st_json["digest"], st_json["digest"]);
 }
+
+#[test]
+fn cli_rejects_unpaired_or_invalid_render_resolution_and_window_mode() {
+    let project = workspace_root().join("benchmarks/key-door-3d");
+
+    let unpaired = Command::new(PLAYER_BIN)
+        .arg("--project")
+        .arg(&project)
+        .arg("--render-width")
+        .arg("1280")
+        .output()
+        .expect("run zulvox-player with unpaired --render-width");
+    assert_eq!(unpaired.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unpaired.stderr).contains("--render-height"));
+
+    let out_of_range = Command::new(PLAYER_BIN)
+        .arg("--project")
+        .arg(&project)
+        .arg("--render-width")
+        .arg("8000")
+        .arg("--render-height")
+        .arg("720")
+        .output()
+        .expect("run zulvox-player with out-of-range --render-width");
+    assert_eq!(out_of_range.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_of_range.stderr).contains("64 and 7680"));
+
+    let bad_mode = Command::new(PLAYER_BIN)
+        .arg("--project")
+        .arg(&project)
+        .arg("--window-mode")
+        .arg("invalid_mode")
+        .output()
+        .expect("run zulvox-player with invalid --window-mode");
+    assert_eq!(bad_mode.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_mode.stderr).contains("--window-mode"));
+}
+
+#[cfg(feature = "window")]
+#[test]
+fn offscreen_screenshot_supports_decoupled_render_resolution() {
+    let project = workspace_root().join("benchmarks/key-door-3d");
+    let temp = TempDirGuard::new("player-decoupled-render");
+    let png_path = temp.path().join("frame.png");
+
+    let out = Command::new(PLAYER_BIN)
+        .arg("--project")
+        .arg(&project)
+        .arg("--offscreen")
+        .arg("--frames")
+        .arg("1")
+        .arg("--width")
+        .arg("320")
+        .arg("--height")
+        .arg("180")
+        .arg("--render-width")
+        .arg("640")
+        .arg("--render-height")
+        .arg("360")
+        .arg("--screenshot")
+        .arg(&png_path)
+        .output()
+        .expect("run zulvox-player offscreen screenshot with decoupled render res");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = fs::read(&png_path).expect("screenshot exists");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+}

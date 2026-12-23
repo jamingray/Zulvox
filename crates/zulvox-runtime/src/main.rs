@@ -16,11 +16,14 @@ use zulvox_contract::{
     AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
     LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
     SaveSlotDocument, SceneSpace, ShadowQuality, SplitScreenConfig, SplitScreenLayout,
-    UpscalerMode, UpscalerQuality, build_contract_freeze_snapshot, default_input_map_2d,
-    default_input_map_3d, generate_template, list_shader_templates, parse_manifest_json,
-    parse_scene_json, render_for_ai_markdown,
+    UpscalerMode, UpscalerQuality, WindowMode, build_contract_freeze_snapshot,
+    default_input_map_2d, default_input_map_3d, generate_template, list_shader_templates,
+    parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
-use zulvox_critic::{validate_scene_json, validate_scene_ui, validate_wgsl_source};
+use zulvox_critic::{
+    resolve_ui_validation_config, validate_scene_json, validate_scene_ui_with_project,
+    validate_wgsl_source,
+};
 use zulvox_export::{
     ExportConfig, ExportProfile, ExportTarget, SigningConfig, default_benchmark_cases,
     execute_signing_plan, export_project, probe_signing_tools, run_export_matrix,
@@ -38,9 +41,9 @@ use zulvox_query::{
     QueryServerConfig, RenderBackend, RenderFrameRequest, SessionKind, start_query_server,
 };
 use zulvox_render::{
-    GraphicsOverlayState, NetWindowConfig, NetWindowMode, SharedWgpuRenderer, WgpuRenderer,
-    WindowRunOptions, build_settings_overlay_doc, graphics_settings_from_scene,
-    load_project_settings, run_play_window,
+    NetWindowConfig, NetWindowMode, SharedWgpuRenderer, WgpuRenderer, WindowRunOptions,
+    build_settings_overlay_doc, graphics_settings_from_scene_with_profile,
+    load_project_settings_with_presence, resolve_initial_overlay_state, run_play_window,
 };
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
 use zulvox_sim::{ReplayFile, World, verify_replay_world};
@@ -728,15 +731,27 @@ struct RunArgs {
     /// Swapchain presentation mode for --window (`vsync`, `mailbox`, `immediate`).
     #[arg(long)]
     present_mode: Option<String>,
+    /// Window presentation mode override (`windowed`, `windowed_fullscreen`, `fullscreen`).
+    #[arg(long)]
+    window_mode: Option<String>,
+    /// Override whether the native Play window is resizable (`true` or `false`).
+    #[arg(long)]
+    resizable: Option<bool>,
     /// Optional render FPS cap for --window (omit for uncapped).
     #[arg(long)]
     fps_cap: Option<u32>,
     /// Viewport or screenshot width in pixels.
-    #[arg(long, default_value_t = 1280)]
-    width: u32,
+    #[arg(long)]
+    width: Option<u32>,
     /// Viewport or screenshot height in pixels.
-    #[arg(long, default_value_t = 720)]
-    height: u32,
+    #[arg(long)]
+    height: Option<u32>,
+    /// Decoupled internal render width in pixels (`64..=7680`, paired with `--render-height`).
+    #[arg(long)]
+    render_width: Option<u32>,
+    /// Decoupled internal render height in pixels (`64..=4320`, paired with `--render-width`).
+    #[arg(long)]
+    render_height: Option<u32>,
     /// Optional PNG output path captured via the offscreen wgpu renderer.
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -859,6 +874,44 @@ fn parse_present_mode(raw: &str) -> Result<PresentMode, String> {
     }
 }
 
+fn parse_window_mode(raw: &str) -> Result<WindowMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windowed" => Ok(WindowMode::Windowed),
+        "windowed_fullscreen" | "borderless_fullscreen" | "borderless" => {
+            Ok(WindowMode::WindowedFullscreen)
+        }
+        "fullscreen" => Ok(WindowMode::Fullscreen),
+        other => Err(format!(
+            "unknown --window-mode '{other}'; expected one of: windowed, windowed_fullscreen, fullscreen"
+        )),
+    }
+}
+
+fn validate_render_resolution_pair(
+    render_width: Option<u32>,
+    render_height: Option<u32>,
+) -> Result<Option<(u32, u32)>, String> {
+    match (render_width, render_height) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => {
+            Err("--render-width and --render-height must be specified together".to_string())
+        }
+        (Some(w), Some(h)) => {
+            if !(64..=7680).contains(&w) {
+                return Err(format!(
+                    "--render-width must be between 64 and 7680 (got {w})"
+                ));
+            }
+            if !(64..=4320).contains(&h) {
+                return Err(format!(
+                    "--render-height must be between 64 and 4320 (got {h})"
+                ));
+            }
+            Ok(Some((w, h)))
+        }
+    }
+}
+
 fn parse_graphics_preset(raw: &str) -> Result<GraphicsQualityPreset, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "low" => Ok(GraphicsQualityPreset::Low),
@@ -914,6 +967,7 @@ fn scene_preserving_graphics_defaults() -> GraphicsSettings {
         upscaler: UpscalerMode::Off,
         upscaler_quality: UpscalerQuality::Quality,
         render_scale: 1.0,
+        anti_aliasing: zulvox_contract::AntiAliasingMode::Fxaa,
         ray_tracing: RayTracingMode::Off,
         shadow_quality: ShadowQuality::High,
         ssao: true,
@@ -921,11 +975,13 @@ fn scene_preserving_graphics_defaults() -> GraphicsSettings {
         bloom: true,
         volumetric_clouds: true,
         ocean: true,
-        dof: true,
+        dof: false,
         motion_blur: false,
         low_latency: LowLatencyMode::Off,
         frame_gen: false,
         present_mode: PresentMode::Mailbox,
+        render_width: None,
+        render_height: None,
     }
 }
 
@@ -975,6 +1031,23 @@ fn resolve_graphics_override(
         settings.quality_preset = GraphicsQualityPreset::Custom;
     }
     Some(settings)
+}
+
+fn clamp_graphics_for_render_profile(
+    settings: &mut GraphicsSettings,
+    render_profile: Option<&str>,
+) {
+    if render_profile.is_some_and(|p| p.eq_ignore_ascii_case("standard")) {
+        settings.ray_tracing = RayTracingMode::Off;
+        settings.ssao = false;
+        settings.ssr = false;
+        settings.bloom = false;
+        settings.dof = false;
+        settings.volumetric_clouds = false;
+        settings.ocean = false;
+        settings.motion_blur = false;
+        settings.sync_quality_preset();
+    }
 }
 
 fn main() -> ExitCode {
@@ -1061,9 +1134,13 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 offscreen,
                 window,
                 present_mode,
+                window_mode,
+                resizable,
                 fps_cap,
                 width,
                 height,
+                render_width,
+                render_height,
                 screenshot,
                 max_render_frames,
                 serve,
@@ -1097,9 +1174,13 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 offscreen,
                 window,
                 present_mode.as_deref(),
+                window_mode.as_deref(),
+                resizable,
                 fps_cap,
                 width,
                 height,
+                render_width,
+                render_height,
                 screenshot.as_deref(),
                 max_render_frames,
                 serve,
@@ -1558,11 +1639,14 @@ fn detect_project_root(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_screenshot(
     renderer: &SharedWgpuRenderer,
     world: &World,
     width: u32,
     height: u32,
+    render_width: Option<u32>,
+    render_height: Option<u32>,
     pt_frames: u32,
     split_screen: Option<&SplitScreenConfig>,
     out_path: &Path,
@@ -1570,6 +1654,8 @@ fn write_screenshot(
     let req = RenderFrameRequest {
         width: Some(width.max(64)),
         height: Some(height.max(64)),
+        render_width,
+        render_height,
         split_screen: split_screen.cloned(),
         ..Default::default()
     };
@@ -1595,9 +1681,13 @@ async fn cmd_run(
     offscreen: bool,
     window: bool,
     present_mode_arg: Option<&str>,
+    window_mode_arg: Option<&str>,
+    resizable_override: Option<bool>,
     fps_cap_arg: Option<u32>,
-    width: u32,
-    height: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    render_width: Option<u32>,
+    render_height: Option<u32>,
     screenshot: Option<&Path>,
     max_render_frames: Option<u64>,
     serve: bool,
@@ -1626,6 +1716,8 @@ async fn cmd_run(
     max_rollback: u32,
 ) -> Result<DispatchOutcome, String> {
     let present_mode_override = present_mode_arg.map(parse_present_mode).transpose()?;
+    let window_mode_override = window_mode_arg.map(parse_window_mode).transpose()?;
+    let render_res = validate_render_resolution_pair(render_width, render_height)?;
     let split_screen_override = split_screen_arg.map(parse_split_screen_spec).transpose()?;
     let net_window_cfg = if let Some(host_addr) = net_host_arg {
         Some(NetWindowConfig {
@@ -1661,20 +1753,43 @@ async fn cmd_run(
 
     let (resolved_root, manifest, scene_path) = resolve_target(path)?;
     let project_root = detect_project_root(explicit_project_root, resolved_root, &scene_path);
-    let saved_graphics = load_project_settings(project_root.as_deref()).graphics;
-    let graphics_override = resolve_graphics_override(
-        saved_graphics.clone(),
+
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let render_profile = manifest.as_ref().map(|m| m.render.profile.as_str());
+    let (saved_settings, settings_present) =
+        load_project_settings_with_presence(project_root.as_deref());
+    let saved_graphics = saved_settings.graphics.clone();
+    let screenshot_width = width
+        .unwrap_or(if settings_present && saved_settings.width >= 64 {
+            saved_settings.width
+        } else {
+            manifest.as_ref().map(|m| m.window.width).unwrap_or(1280)
+        })
+        .max(64);
+    let screenshot_height = height
+        .unwrap_or(if settings_present && saved_settings.height >= 64 {
+            saved_settings.height
+        } else {
+            manifest.as_ref().map(|m| m.window.height).unwrap_or(720)
+        })
+        .max(64);
+    let base_graphics = saved_graphics
+        .clone()
+        .unwrap_or_else(|| graphics_settings_from_scene_with_profile(&scene, render_profile));
+    let mut graphics_override = resolve_graphics_override(
+        Some(base_graphics),
         graphics_preset,
         ray_tracing_override,
         upscaler_override,
         upscaler_quality_override,
         present_mode_override,
     );
-
-    let raw = fs::read_to_string(&scene_path)
-        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
-    let scene = parse_scene_json(&raw)
-        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    if let Some(ref mut gfx) = graphics_override {
+        clamp_graphics_for_render_profile(gfx, render_profile);
+    }
     let scene_name = scene.meta.name.clone();
     let scene_space = scene.meta.space;
     let has_scripts = scene
@@ -1683,6 +1798,8 @@ async fn cmd_run(
         .any(|e| e.components.contains_key("script"));
 
     let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    let autoload_saves = self_test.is_none() && save_replay.is_none();
+    world.set_project_save_root(project_root.clone(), autoload_saves);
     if has_scripts || serve {
         let engine = QuickJsScriptEngine::new(project_root.clone(), ScriptConfig::default())?;
         world.attach_script_engine(Box::new(engine))?;
@@ -1700,25 +1817,68 @@ async fn cmd_run(
                 .0
                 .lock()
                 .map_err(|_| "renderer mutex poisoned".to_string())?;
-            if let Some(ref gfx) = graphics_override {
-                renderer.set_graphics_settings(Some(gfx.clone()));
+            let scene_graphics = graphics_settings_from_scene_with_profile(
+                &world.scene,
+                world.render_profile.as_deref(),
+            );
+            let manifest_resizable = manifest
+                .as_ref()
+                .map(|m| m.window.resizable)
+                .unwrap_or(true);
+            let offscreen_opts = WindowRunOptions {
+                present_mode: present_mode_override.unwrap_or_else(|| {
+                    manifest
+                        .as_ref()
+                        .map(|m| m.window.present_mode)
+                        .unwrap_or(PresentMode::Mailbox)
+                }),
+                fps_cap: fps_cap_arg.or_else(|| manifest.as_ref().and_then(|m| m.window.fps_cap)),
+                width: width.map(|w| w.max(64)),
+                height: height.map(|h| h.max(64)),
+                window_mode: window_mode_override,
+                resizable: resizable_override,
+                render_width: render_res.map(|(rw, _)| rw),
+                render_height: render_res.map(|(_, rh)| rh),
+                graphics_preset,
+                initial_graphics: graphics_override.clone(),
+                open_settings_overlay: settings_overlay,
+                ..WindowRunOptions::default()
+            };
+            let (mut overlay_state, _resizable) = resolve_initial_overlay_state(
+                &world,
+                scene_graphics,
+                &saved_settings,
+                settings_present,
+                manifest_resizable,
+                &offscreen_opts,
+            );
+            clamp_graphics_for_render_profile(
+                &mut overlay_state.settings,
+                world.render_profile.as_deref(),
+            );
+            let active_settings = overlay_state.settings.clone();
+            if graphics_override.is_some()
+                || saved_graphics.is_some()
+                || render_res.is_some()
+                || (active_settings.render_width.is_some()
+                    && active_settings.render_height.is_some())
+                || world
+                    .render_profile
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("standard"))
+            {
+                renderer.set_graphics_settings(Some(active_settings.clone()));
             }
             renderer.sync_scene_dxr_hint(&world.scene);
-            let active_settings = graphics_override
-                .clone()
-                .or_else(|| saved_graphics.clone())
-                .unwrap_or_else(|| graphics_settings_from_scene(&world.scene));
             let caps = renderer.graphics_capabilities();
-            world.sync_graphics_presentation(active_settings.clone(), Some(caps.clone()));
+            world.sync_display_presentation(
+                overlay_state.window_mode,
+                overlay_state.window_width,
+                overlay_state.window_height,
+            );
+            world.sync_graphics_presentation(active_settings, Some(caps.clone()));
             if settings_overlay {
-                renderer.overlay_doc = Some(build_settings_overlay_doc(
-                    &GraphicsOverlayState {
-                        open: true,
-                        settings: active_settings,
-                        ..GraphicsOverlayState::default()
-                    },
-                    &caps,
-                ));
+                renderer.overlay_doc = Some(build_settings_overlay_doc(&overlay_state, &caps));
             }
         }
         Some(Arc::new(shared))
@@ -1750,8 +1910,10 @@ async fn cmd_run(
             write_screenshot(
                 r,
                 &world,
-                width,
-                height,
+                screenshot_width,
+                screenshot_height,
+                render_res.map(|(rw, _)| rw),
+                render_res.map(|(_, rh)| rh),
                 pt_frames,
                 split_screen_override.as_ref(),
                 spath,
@@ -1814,6 +1976,16 @@ async fn cmd_run(
                 .await
                 .map_err(|e| format!("failed to start Query API: {e}"))?;
         }
+        let window_initial_graphics = graphics_override.or_else(|| {
+            if render_profile.is_some_and(|p| p.eq_ignore_ascii_case("standard")) {
+                saved_graphics.clone().map(|mut sg| {
+                    clamp_graphics_for_render_profile(&mut sg, render_profile);
+                    sg
+                })
+            } else {
+                None
+            }
+        });
         return Ok(DispatchOutcome::RunWindow(Box::new(WindowLaunch {
             world: shared,
             project_root,
@@ -1821,12 +1993,16 @@ async fn cmd_run(
             opts: WindowRunOptions {
                 present_mode,
                 fps_cap,
-                width: width.max(64),
-                height: height.max(64),
+                width: width.map(|w| w.max(64)),
+                height: height.map(|h| h.max(64)),
+                window_mode: window_mode_override,
+                resizable: resizable_override,
+                render_width: render_res.map(|(rw, _)| rw),
+                render_height: render_res.map(|(_, rh)| rh),
                 title,
                 max_frames: max_render_frames,
                 graphics_preset,
-                initial_graphics: graphics_override,
+                initial_graphics: window_initial_graphics,
                 open_settings_overlay: settings_overlay,
                 builtin_graphics_overlay: manifest
                     .as_ref()
@@ -1905,8 +2081,10 @@ async fn cmd_run(
         write_screenshot(
             r,
             &world,
-            width,
-            height,
+            screenshot_width,
+            screenshot_height,
+            render_res.map(|(rw, _)| rw),
+            render_res.map(|(_, rh)| rh),
             pt_frames,
             split_screen_override.as_ref(),
             spath,
@@ -1956,6 +2134,7 @@ fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, Stri
         .iter()
         .any(|e| e.components.contains_key("script"));
     let mut world = World::from_scene(scene, manifest.as_ref(), replay.seed);
+    world.set_project_save_root(project_root.clone(), false);
     if has_scripts {
         let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
         world.attach_script_engine(Box::new(engine))?;
@@ -2005,13 +2184,13 @@ fn parse_scale_vec3(raw: &str) -> Result<[f32; 3], String> {
 }
 
 fn cmd_ui_check(path: &Path, json: bool, width: u32, height: u32) -> Result<ExitCode, String> {
-    let (_project_root, _manifest, scene_path) = resolve_target(path)?;
+    let (project_root, manifest, scene_path) = resolve_target(path)?;
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
 
-    let mut viewports = DEFAULT_VIEWPORTS.to_vec();
+    let (mut viewports, _sample_bindings) = resolve_ui_validation_config(manifest.as_ref());
     let custom = (width.max(1) as f32, height.max(1) as f32);
     if !viewports
         .iter()
@@ -2020,7 +2199,13 @@ fn cmd_ui_check(path: &Path, json: bool, width: u32, height: u32) -> Result<Exit
         viewports.push(custom);
     }
 
-    let report = validate_scene_ui(&scene, &BTreeMap::new(), Some(&viewports));
+    let report = validate_scene_ui_with_project(
+        &scene,
+        manifest.as_ref(),
+        project_root.as_deref(),
+        &BTreeMap::new(),
+        Some(&viewports),
+    );
     if json {
         let out = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize UI report: {e}"))?;
@@ -2445,12 +2630,22 @@ fn cmd_ui_compile(args: UiCompileArgs) -> Result<ExitCode, String> {
     }
 
     if args.check {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum StringsFileInput {
+            Catalog(zulvox_contract::StringsCatalog),
+            Flat(BTreeMap<String, String>),
+        }
         let strings: BTreeMap<String, String> = match args.strings.as_deref() {
             Some(path) => {
                 let raw = fs::read_to_string(path)
                     .map_err(|e| format!("failed to read strings {}: {e}", path.display()))?;
-                serde_json::from_str(&raw)
-                    .map_err(|e| format!("invalid strings JSON {}: {e}", path.display()))?
+                let parsed: StringsFileInput = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid strings JSON {}: {e}", path.display()))?;
+                match parsed {
+                    StringsFileInput::Catalog(cat) => cat.entries,
+                    StringsFileInput::Flat(map) => map,
+                }
             }
             None => BTreeMap::new(),
         };
@@ -3858,7 +4053,7 @@ mod tests {
         assert!(rt_only.bloom);
         assert!(rt_only.volumetric_clouds);
         assert!(rt_only.ocean);
-        assert!(rt_only.dof);
+        assert!(!rt_only.dof);
         assert!(!rt_only.motion_blur);
         assert_eq!(rt_only.low_latency, LowLatencyMode::Off);
         assert!(!rt_only.frame_gen);
@@ -3884,5 +4079,532 @@ mod tests {
         );
         assert_eq!(preset_and_upscaler.present_mode, PresentMode::Vsync);
         assert!(!preset_and_upscaler.bloom);
+    }
+
+    #[test]
+    fn scene_preserving_defaults_disable_dof() {
+        let defaults = scene_preserving_graphics_defaults();
+        assert!(!defaults.dof);
+    }
+
+    #[test]
+    fn scene_first_cli_resolution_and_standard_profile_clamp() {
+        let hd_scene = parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": {
+                    "name": "hd_scene",
+                    "space": "3d",
+                    "environment": {
+                        "dxr": { "enabled": true, "mode": "rtx_lighting" },
+                        "clouds": { "enabled": true },
+                        "ocean": { "enabled": true },
+                        "postFx": {
+                            "bloom": { "enabled": true },
+                            "ssao": { "enabled": true },
+                            "ssr": { "enabled": true },
+                            "dof": { "enabled": false }
+                        }
+                    }
+                },
+                "entities": []
+            }"#,
+        )
+        .expect("valid HD scene");
+
+        let hd_base = graphics_settings_from_scene_with_profile(&hd_scene, Some("hd"));
+        assert_eq!(hd_base.ray_tracing, RayTracingMode::RtxLighting);
+        assert!(!hd_base.dof);
+        assert!(hd_base.ssr);
+        assert!(hd_base.bloom);
+        assert!(hd_base.volumetric_clouds);
+        assert!(hd_base.ocean);
+
+        let rt_off = resolve_graphics_override(
+            Some(hd_base.clone()),
+            None,
+            Some(RayTracingMode::Off),
+            None,
+            None,
+            None,
+        )
+        .expect("rt off override should be produced");
+        assert_eq!(rt_off.ray_tracing, RayTracingMode::Off);
+        assert!(!rt_off.dof);
+        assert!(rt_off.ssr);
+        assert!(rt_off.bloom);
+        assert!(rt_off.ocean);
+
+        let med = resolve_graphics_override(
+            Some(hd_base),
+            Some(GraphicsQualityPreset::Medium),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("medium preset override should be produced");
+        assert_eq!(med.quality_preset, GraphicsQualityPreset::Medium);
+        assert_eq!(med.ray_tracing, RayTracingMode::Off);
+        assert!(!med.ssr);
+        assert!(!med.volumetric_clouds);
+        assert!(!med.dof);
+
+        let mut clamped = GraphicsSettings::from_preset(GraphicsQualityPreset::Ultra);
+        clamp_graphics_for_render_profile(&mut clamped, Some("standard"));
+        assert_eq!(clamped.ray_tracing, RayTracingMode::Off);
+        assert!(!clamped.ssr);
+        assert!(!clamped.ssao);
+        assert!(!clamped.bloom);
+        assert!(!clamped.dof);
+        assert!(!clamped.volumetric_clouds);
+        assert!(!clamped.ocean);
+        assert!(!clamped.motion_blur);
+
+        let std_scene_gfx = graphics_settings_from_scene_with_profile(&hd_scene, Some("standard"));
+        assert_eq!(std_scene_gfx.ray_tracing, RayTracingMode::Off);
+        assert!(!std_scene_gfx.ssr);
+        assert!(!std_scene_gfx.ssao);
+    }
+
+    #[test]
+    fn self_test_and_replay_verify_ignore_disk_saves_for_determinism() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-replay-save-determinism-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let scenes_dir = dir.join("scenes");
+        let scripts_dir = dir.join("scripts");
+        let saves_dir = dir.join(".zulvox").join("saves");
+        std::fs::create_dir_all(&scenes_dir).unwrap();
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let generated = generate_template(ProjectTemplate::ThreeDEmpty, "Replay Save Determinism");
+        let mut scene = generated.scene;
+        let script_ent: zulvox_contract::EntityDoc = serde_json::from_value(serde_json::json!({
+            "id": "save_probe",
+            "name": "Save Probe",
+            "components": {
+                "script": { "module": "scripts/save_probe.ts" }
+            }
+        }))
+        .expect("valid EntityDoc");
+        scene.entities.push(script_ent);
+
+        std::fs::write(
+            dir.join("zulvox.project.json"),
+            serde_json::to_string_pretty(&generated.manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(&generated.scene_path),
+            scene.to_canonical_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            scripts_dir.join("save_probe.ts"),
+            r#"
+export function init(ctx: any) {
+  const existing = ctx.save.read("auto_checkpoint");
+  if (existing && existing.document && existing.document.data) {
+    ctx.state.status = "Loaded tick " + String(existing.document.tick);
+    ctx.log(ctx.state.status);
+  } else {
+    ctx.state.status = "Ready (E/F5)";
+    ctx.log(ctx.state.status);
+    ctx.save.write("auto_checkpoint", { checkpoint: 1 });
+  }
+}
+
+export function update(ctx: any) {
+  if (ctx.time.tick === 10) {
+    const cur = ctx.save.read("auto_checkpoint");
+    ctx.state.inMemCount = cur ? 1 : 0;
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let mut disk_save = SaveSlotDocument {
+            schema_version: zulvox_contract::SCHEMA_VERSION,
+            slot: "auto_checkpoint".to_string(),
+            scene: scene.meta.name.clone(),
+            tick: 215,
+            seed: 0,
+            timestamp_unix_s: 1700000000,
+            goals_reached: Vec::new(),
+            player_position: None,
+            data: BTreeMap::from([("checkpoint".to_string(), serde_json::json!(215))]),
+            state_digest: None,
+            checksum: String::new(),
+        };
+        disk_save.checksum = disk_save.compute_checksum();
+        let disk_save_path = saves_dir.join("auto_checkpoint.save.json");
+        std::fs::write(
+            &disk_save_path,
+            serde_json::to_string_pretty(&disk_save).unwrap(),
+        )
+        .unwrap();
+
+        let replay_path = dir.join("smoke.zreplay.json");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run_outcome = rt
+            .block_on(cmd_run(
+                &dir,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(640),
+                Some(360),
+                None,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                None,
+                Some(&replay_path),
+                None,
+                "standalone",
+                false,
+                Some("smoke"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                None,
+                None,
+                None,
+                "127.0.0.1:0",
+                1,
+                0,
+                0,
+                4,
+            ))
+            .expect("cmd_run self_test with save_replay should succeed");
+        match run_outcome {
+            DispatchOutcome::Exit(code) => assert_eq!(code, ExitCode::SUCCESS),
+            DispatchOutcome::RunWindow(_) => panic!("unexpected window launch"),
+        }
+
+        let verify_code =
+            cmd_replay_verify(&dir, &replay_path).expect("cmd_replay_verify should run cleanly");
+        assert_eq!(verify_code, ExitCode::SUCCESS);
+
+        // Verify disk save file was neither loaded nor overwritten during deterministic run/verify.
+        let disk_after: SaveSlotDocument =
+            serde_json::from_str(&std::fs::read_to_string(&disk_save_path).unwrap()).unwrap();
+        assert_eq!(disk_after.tick, 215);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_compile_strings_accepts_catalog_and_flat_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-ui-strings-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsx = dir.join("hud.tsx");
+        std::fs::write(
+            &tsx,
+            "export default () => <div id=\"root\" style={{ width: 320, height: 80 }}><span id=\"lbl\" style={{ width: 200, height: 40 }}>@hud.title</span></div>;",
+        )
+        .unwrap();
+        let cat = dir.join("en.strings.json");
+        std::fs::write(
+            &cat,
+            r#"{ "schemaVersion": 1, "locale": "en", "entries": { "hud.title": "Hello" } }"#,
+        )
+        .unwrap();
+        let flat = dir.join("flat.json");
+        std::fs::write(&flat, r#"{ "hud.title": "Hello" }"#).unwrap();
+
+        for strings_path in [cat, flat] {
+            let code = cmd_ui_compile(UiCompileArgs {
+                tsx_path: tsx.clone(),
+                css: None,
+                id: "hud".to_string(),
+                name: "HUD".to_string(),
+                out: None,
+                check: true,
+                strings: Some(strings_path),
+            })
+            .expect("cmd_ui_compile should accept strings file");
+            assert_eq!(code, ExitCode::SUCCESS);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_mode_and_render_resolution_validation() {
+        assert_eq!(parse_window_mode("windowed").unwrap(), WindowMode::Windowed);
+        assert_eq!(
+            parse_window_mode("windowed_fullscreen").unwrap(),
+            WindowMode::WindowedFullscreen
+        );
+        assert_eq!(
+            parse_window_mode("borderless_fullscreen").unwrap(),
+            WindowMode::WindowedFullscreen
+        );
+        assert_eq!(
+            parse_window_mode("FULLSCREEN").unwrap(),
+            WindowMode::Fullscreen
+        );
+        assert!(parse_window_mode("exclusive").is_err());
+
+        assert_eq!(validate_render_resolution_pair(None, None).unwrap(), None);
+        assert_eq!(
+            validate_render_resolution_pair(Some(1920), Some(1080)).unwrap(),
+            Some((1920, 1080))
+        );
+        assert!(validate_render_resolution_pair(Some(1920), None).is_err());
+        assert!(validate_render_resolution_pair(None, Some(1080)).is_err());
+        assert!(validate_render_resolution_pair(Some(32), Some(720)).is_err());
+        assert!(validate_render_resolution_pair(Some(8000), Some(720)).is_err());
+        assert!(validate_render_resolution_pair(Some(1280), Some(32)).is_err());
+        assert!(validate_render_resolution_pair(Some(1280), Some(5000)).is_err());
+    }
+
+    #[test]
+    fn run_args_preserve_option_precedence_and_offscreen_render_resolution() {
+        let parsed =
+            Cli::try_parse_from(["zulvox", "run", "./demo", "--window"]).expect("parse zulvox run");
+        match parsed.command {
+            Commands::Run(args) => {
+                assert_eq!(args.width, None);
+                assert_eq!(args.height, None);
+                assert_eq!(args.window_mode, None);
+                assert_eq!(args.resizable, None);
+                assert_eq!(args.render_width, None);
+                assert_eq!(args.render_height, None);
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        let parsed_flags = Cli::try_parse_from([
+            "zulvox",
+            "run",
+            "./demo",
+            "--window",
+            "--window-mode",
+            "borderless_fullscreen",
+            "--resizable",
+            "false",
+            "--render-width",
+            "1920",
+            "--render-height",
+            "1080",
+        ])
+        .expect("parse zulvox run with display overrides");
+        match parsed_flags.command {
+            Commands::Run(args) => {
+                assert_eq!(args.window_mode.as_deref(), Some("borderless_fullscreen"));
+                assert_eq!(args.resizable, Some(false));
+                assert_eq!(args.render_width, Some(1920));
+                assert_eq!(args.render_height, Some(1080));
+            }
+            _ => panic!("expected Commands::Run"),
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-run-precedence-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        let generated = generate_template(ProjectTemplate::ThreeDEmpty, "Precedence Test");
+        std::fs::write(
+            dir.join("zulvox.project.json"),
+            serde_json::to_string_pretty(&generated.manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(&generated.scene_path),
+            generated.scene.to_canonical_json().unwrap(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Without --width/--height/--window-mode/--resizable CLI flags, WindowRunOptions leaves them None
+        // so PlayApp respects CLI > settings.json > manifest.window precedence.
+        let win_outcome = rt
+            .block_on(cmd_run(
+                &dir,
+                None,
+                false,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(1),
+                false,
+                0,
+                0,
+                None,
+                None,
+                None,
+                "standalone",
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                None,
+                None,
+                None,
+                "127.0.0.1:0",
+                1,
+                0,
+                0,
+                4,
+            ))
+            .expect("cmd_run --window");
+        match win_outcome {
+            DispatchOutcome::RunWindow(launch) => {
+                assert_eq!(launch.opts.width, None);
+                assert_eq!(launch.opts.height, None);
+                assert_eq!(launch.opts.window_mode, None);
+                assert_eq!(launch.opts.resizable, None);
+                assert_eq!(launch.opts.render_width, None);
+                assert_eq!(launch.opts.render_height, None);
+            }
+            DispatchOutcome::Exit(_) => panic!("expected RunWindow"),
+        }
+
+        // Offscreen --screenshot with decoupled --render-width/--render-height renders cleanly at display width/height.
+        let png_path = dir.join("decoupled.png");
+        let offscreen_outcome = rt
+            .block_on(cmd_run(
+                &dir,
+                None,
+                true,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(320),
+                Some(180),
+                Some(640),
+                Some(360),
+                Some(&png_path),
+                None,
+                false,
+                0,
+                0,
+                Some(1),
+                None,
+                None,
+                "standalone",
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                None,
+                None,
+                None,
+                "127.0.0.1:0",
+                1,
+                0,
+                0,
+                4,
+            ))
+            .expect("cmd_run --offscreen --screenshot with decoupled render res");
+        match offscreen_outcome {
+            DispatchOutcome::Exit(code) => assert_eq!(code, ExitCode::SUCCESS),
+            DispatchOutcome::RunWindow(_) => panic!("expected Exit"),
+        }
+        let png_bytes = std::fs::read(&png_path).expect("screenshot exists");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Verify resolve_initial_overlay_state seeds manifest_render_width/height & window mode for offscreen overlay.
+        let mut manifest_with_render_res = generated.manifest.clone();
+        manifest_with_render_res.window.window_mode = WindowMode::WindowedFullscreen;
+        manifest_with_render_res.window.width = 1600;
+        manifest_with_render_res.window.height = 900;
+        manifest_with_render_res.window.render_width = Some(1280);
+        manifest_with_render_res.window.render_height = Some(720);
+        let world_with_res =
+            World::from_scene(generated.scene.clone(), Some(&manifest_with_render_res), 0);
+        let scene_gfx = graphics_settings_from_scene_with_profile(
+            &world_with_res.scene,
+            world_with_res.render_profile.as_deref(),
+        );
+        let (overlay_state, _) = resolve_initial_overlay_state(
+            &world_with_res,
+            scene_gfx,
+            &zulvox_contract::SettingsDocument::default(),
+            false,
+            manifest_with_render_res.window.resizable,
+            &WindowRunOptions {
+                open_settings_overlay: true,
+                ..WindowRunOptions::default()
+            },
+        );
+        assert_eq!(overlay_state.window_mode, WindowMode::WindowedFullscreen);
+        assert_eq!(overlay_state.window_width, 1600);
+        assert_eq!(overlay_state.window_height, 900);
+        assert_eq!(overlay_state.settings.render_width, Some(1280));
+        assert_eq!(overlay_state.settings.render_height, Some(720));
+        let caps = zulvox_contract::GraphicsCapabilities {
+            adapter: "TestGPU".to_string(),
+            backend: "dx12".to_string(),
+            vendor_id: 0x10de,
+            vendor_name: "NVIDIA".to_string(),
+            is_nvidia: true,
+            dxr_inline_rt: false,
+            streamline_interposer: false,
+            streamline_bridge_compiled: false,
+            dlss_sr_available: false,
+            dlss_rr_available: false,
+            dlss_fg_available: false,
+            reflex_sdk_available: false,
+            active_upscaler: "off".to_string(),
+            active_ray_tracing: "off".to_string(),
+            active_low_latency: "off".to_string(),
+            active_frame_gen: "off".to_string(),
+            notes: Vec::new(),
+        };
+        let overlay_doc = build_settings_overlay_doc(&overlay_state, &caps);
+        let overlay_json = serde_json::to_string(&overlay_doc).unwrap();
+        assert!(
+            overlay_json.contains("1280x720") && overlay_json.contains("N/A (Fixed Render Res)"),
+            "expected seeded fixed render resolution in offscreen overlay doc: {overlay_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

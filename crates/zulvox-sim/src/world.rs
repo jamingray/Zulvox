@@ -1,17 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    Bounds3, ColliderShape, Component, ControllerKind, EntityDoc, GraphicsCapabilities,
-    GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, NavAgentMode, PresentMode,
-    ProjectManifest, RayTracingMode, RigidBodyKind, SceneDocument, SceneSpace, ShadowQuality,
-    TransformDoc, UpscalerMode, UpscalerQuality, apply_scene_patch, canonical_zero_f32, scrub_quat,
-    scrub_vec3,
+    AudioAttenuation, AudioBus, Bounds3, CameraComponent, CameraKind, ColliderShape, Component,
+    ControllerKind, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    LowLatencyMode, MovementSpace, NavAgentMode, PresentMode, ProjectManifest, ProjectUiConfig,
+    RayTracingMode, RigidBodyKind, SCHEMA_VERSION, SaveSlotDocument, SceneDocument, SceneSpace,
+    ShadowQuality, TransformDoc, UpscalerMode, UpscalerQuality, WindowMode, apply_scene_patch,
+    canonical_zero_f32, scrub_quat, scrub_vec3,
 };
 use zulvox_critic::ValidationReport;
+use zulvox_nav::agent::compute_agent_steering_with_id;
 use zulvox_nav::{
-    NavAgentState, NavGrid, NavObstacle, NavPathResult, compute_agent_steering, find_path,
+    NavAgentState, NavGrid, NavObstacle, NavPathResult, NavSpan, NavSurface, find_path,
 };
 use zulvox_physics::{ContactEventKind, PhysicsSnapshot, PhysicsWorld, RaycastHit};
 use zulvox_profiler::{
@@ -33,6 +37,10 @@ const MAX_SCRIPT_ERRORS: usize = 256;
 
 fn default_true() -> bool {
     true
+}
+
+fn is_zero_vec2(v: &[f32; 2]) -> bool {
+    v[0] == 0.0 && v[1] == 0.0
 }
 
 #[derive(Debug, Error)]
@@ -76,8 +84,14 @@ pub struct EntityState {
     pub collider_enabled: bool,
     /// Previous tick transform for smooth unlocked-FPS render interpolation (M3+).
     pub prev_transform: TransformDoc,
-    /// Current authoritative tick transform.
+    /// Current authoritative tick transform (local to `parent` if set).
     pub transform: TransformDoc,
+    /// Previous tick composed world transform (not included in `StateDigest`).
+    #[serde(default)]
+    pub prev_world_transform: TransformDoc,
+    /// Current composed world transform (not included in `StateDigest`).
+    #[serde(default)]
+    pub world_transform: TransformDoc,
     pub linear_velocity: [f32; 3],
     pub grounded: bool,
     pub components: BTreeMap<String, Component>,
@@ -90,6 +104,28 @@ pub struct EntityState {
     pub anim_time: f32,
     #[serde(default)]
     pub anim_playing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_prev_clip: Option<String>,
+    #[serde(default)]
+    pub anim_prev_time: f32,
+    #[serde(default)]
+    pub anim_blend_elapsed: f32,
+    #[serde(default)]
+    pub anim_blend_duration: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_loop_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_auto_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_speed_override: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_motor_target: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_graph_state: Option<zulvox_anim::AnimGraphState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ik_overrides: BTreeMap<String, zulvox_anim::IkTargetOverride>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +156,14 @@ pub struct AudioCue {
     pub volume: f32,
     pub spatial: bool,
     pub looped: bool,
+    #[serde(default)]
+    pub bus: AudioBus,
+    #[serde(default)]
+    pub attenuation: AudioAttenuation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolloff: Option<f32>,
 }
 
 /// Non-digested graphics presentation command queued by scripts for the active renderer/window.
@@ -127,10 +171,33 @@ pub struct AudioCue {
 pub enum GraphicsCommand {
     SetPreset(GraphicsQualityPreset),
     Apply(GraphicsSettings),
+    SetUiScale(Option<f32>),
+    SetWindowMode(WindowMode),
+    SetWindowResolution {
+        width: u32,
+        height: u32,
+    },
+    SetRenderResolution {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     Save,
     Reset,
     OpenOverlay,
     CloseOverlay,
+}
+
+/// Summary returned after dispatching a UI node click through `World::dispatch_ui_click`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiClickOutcome {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    pub builtin_handled: bool,
+    pub reset_performed: bool,
+    pub overlay_open: bool,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,6 +220,9 @@ pub struct InputState {
     pub buttons_pressed: BTreeSet<String>,
     pub buttons_released: BTreeSet<String>,
     pub axes: BTreeMap<String, [f32; 2]>,
+    /// Unclamped per-tick raw mouse pixel delta accumulated from `"look_delta"` commands.
+    #[serde(default, skip_serializing_if = "is_zero_vec2")]
+    pub look_delta: [f32; 2],
     /// Remaining held ticks for timed button holds (action -> ticks left).
     pub button_timers: BTreeMap<String, u64>,
     /// Remaining held ticks for timed axis holds (action -> ticks left).
@@ -173,6 +243,15 @@ impl InputState {
     }
 
     pub fn apply_command(&mut self, cmd: &InputCommand) {
+        if cmd.action == "look_delta"
+            && let Some(axis) = cmd.axis
+        {
+            let dx = if axis[0].is_finite() { axis[0] } else { 0.0 };
+            let dy = if axis[1].is_finite() { axis[1] } else { 0.0 };
+            self.look_delta[0] += dx;
+            self.look_delta[1] += dy;
+            return;
+        }
         if let Some(axis) = cmd.axis {
             let clean = [
                 if axis[0].is_finite() {
@@ -221,6 +300,7 @@ impl InputState {
     fn end_tick(&mut self) {
         self.buttons_pressed.clear();
         self.buttons_released.clear();
+        self.look_delta = [0.0, 0.0];
 
         let expired_btns: Vec<String> = self
             .button_timers
@@ -280,6 +360,8 @@ pub struct WorldSnapshot {
     pub player_vertical_vel: BTreeMap<String, f32>,
     pub player_fell_out: BTreeSet<String>,
     pub next_event_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_script_event_seq: Option<u64>,
     pub events: Vec<SimEvent>,
     pub state_revision: u64,
     pub nonfinite_scrubbed: u64,
@@ -297,6 +379,10 @@ pub struct WorldSnapshot {
     pub vfx: Option<VfxSystem>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nav_agent_states: BTreeMap<String, NavAgentState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub camera_orbit: BTreeMap<String, [f32; 2]>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub script_rotated_entities: BTreeSet<String>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -318,6 +404,8 @@ pub struct WorldSummary {
 
 pub struct World {
     pub scene: SceneDocument,
+    /// Render profile declared by `zulvox.project.json` (e.g. `"standard"`, `"pbr"`, `"hd"`).
+    pub render_profile: Option<String>,
     pub clock: SimClock,
     pub seed: u64,
     pub rng: DeterministicRng,
@@ -327,6 +415,9 @@ pub struct World {
     pub terrain_grids: BTreeMap<String, HeightfieldGrid>,
     pub nav_grid: Option<NavGrid>,
     nav_agent_states: BTreeMap<String, NavAgentState>,
+    camera_orbit: BTreeMap<String, [f32; 2]>,
+    script_rotated_entities: BTreeSet<String>,
+    in_script_step: bool,
     pub input: InputState,
     /// Per-player input states for players `1..=3` (player `0` lives in `input` for compatibility).
     pub player_inputs: BTreeMap<u8, InputState>,
@@ -335,6 +426,7 @@ pub struct World {
     player_vertical_vel: BTreeMap<String, f32>,
     player_fell_out: BTreeSet<String>,
     next_event_seq: u64,
+    last_script_event_seq: u64,
     events: VecDeque<SimEvent>,
     pub state_revision: u64,
     pub nonfinite_scrubbed: u64,
@@ -352,12 +444,42 @@ pub struct World {
     graphics_state: GraphicsSettings,
     /// Non-digested GPU/DXR/Streamline capabilities synchronized from the renderer/window.
     graphics_capabilities: Option<GraphicsCapabilities>,
+    /// Non-digested project UI scaling/validation config from `zulvox.project.json`.
+    pub ui_config: ProjectUiConfig,
+    /// Non-digested state tracking whether the built-in graphics settings overlay is open.
+    pub builtin_overlay_open: bool,
+    /// Non-digested pause state captured immediately before opening the built-in overlay.
+    pub was_paused_before_overlay: bool,
+    /// Non-digested user UI scale override (`None` = Auto / follow DPI or `ui.scaleMode`).
+    pub ui_scale_override: Option<f32>,
+    /// Non-digested window presentation mode (from `manifest.window.window_mode`, default `Windowed`).
+    pub window_mode: WindowMode,
+    /// Non-digested window width in logical pixels (from `manifest.window.width`, default `1280`).
+    pub window_width: u32,
+    /// Non-digested window height in logical pixels (from `manifest.window.height`, default `720`).
+    pub window_height: u32,
+    /// Non-digested manifest default internal render width (`manifest.window.render_width`).
+    pub manifest_render_width: Option<u32>,
+    /// Non-digested manifest default internal render height (`manifest.window.render_height`).
+    pub manifest_render_height: Option<u32>,
+    /// Non-digested tick-0 snapshot used by `ui-reset` and `POST /reset`.
+    initial_snapshot: Option<WorldSnapshot>,
     /// Pending graphics UI/settings commands awaiting renderer consumption (excluded from `WorldSnapshot` and `StateDigest`).
     pending_graphics_commands: Vec<GraphicsCommand>,
     /// Non-digested tick flight recorder (intentionally excluded from `WorldSnapshot` and `StateDigest`).
     pub profiler: FlightRecorder,
     /// Non-digested networking status (intentionally excluded from `WorldSnapshot` and `StateDigest`).
     net_status: Option<NetUiStatus>,
+    /// In-memory gameplay save slots written via script `ctx.save` (excluded from `StateDigest`).
+    pub in_memory_saves: BTreeMap<String, SaveSlotDocument>,
+    /// Optional project root directory for syncing `ctx.save` slots to `.zulvox/saves/`.
+    pub project_root: Option<PathBuf>,
+    /// When true and `project_root` is set, `ctx.save` persists slots atomically to disk.
+    pub save_disk_enabled: bool,
+    /// Loaded `*.anim.json` animation state machines keyed by asset key or relative path (excluded from `StateDigest`).
+    pub anim_graphs: BTreeMap<String, zulvox_contract::AnimGraphDocument>,
+    /// Optional per-asset clip duration tables keyed by asset key (populated from `.glb` or host).
+    pub anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -374,14 +496,37 @@ impl World {
         let mut entities = BTreeMap::new();
         let mut terrain_grids = BTreeMap::new();
         let mut vfx = VfxSystem::new();
+        let mut camera_orbit = BTreeMap::new();
         let mut has_nav_agent = false;
         let mut max_nav_radius = 0.0_f32;
 
         for ent in &scene.entities {
+            let mut local_transform = ent.transform;
             let (anim_clip, anim_playing) = match ent.components.get("animator") {
                 Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
                 _ => (None, false),
             };
+            if let Some(Component::Camera(cam)) = ent.components.get("camera")
+                && (cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some())
+            {
+                let (min_p, max_p) = camera_pitch_limits(cam);
+                let default_p = if cam.kind == CameraKind::FirstPerson {
+                    0.0
+                } else {
+                    22.0
+                };
+                let yaw = canonical_zero_f32(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
+                let pitch = canonical_zero_f32(
+                    cam.orbit_pitch_deg
+                        .unwrap_or(default_p)
+                        .to_radians()
+                        .clamp(min_p, max_p),
+                );
+                camera_orbit.insert(ent.id.clone(), [yaw, pitch]);
+                if cam.kind == CameraKind::FirstPerson {
+                    local_transform.rotation = scrub_quat(quat_from_yxz(yaw, pitch)).0;
+                }
+            }
             if scene.meta.space == SceneSpace::ThreeD
                 && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
             {
@@ -409,8 +554,10 @@ impl World {
                     alive: true,
                     visible: true,
                     collider_enabled: true,
-                    prev_transform: ent.transform,
-                    transform: ent.transform,
+                    prev_transform: local_transform,
+                    transform: local_transform,
+                    prev_world_transform: local_transform,
+                    world_transform: local_transform,
                     linear_velocity: [0.0, 0.0, 0.0],
                     grounded: false,
                     components: ent.components.0.clone(),
@@ -418,20 +565,26 @@ impl World {
                     anim_clip,
                     anim_time: 0.0,
                     anim_playing,
+                    anim_prev_clip: None,
+                    anim_prev_time: 0.0,
+                    anim_blend_elapsed: 0.0,
+                    anim_blend_duration: 0.0,
+                    anim_loop_override: None,
+                    anim_auto_override: None,
+                    anim_speed_override: None,
+                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => Some(j.enabled),
+                        _ => None,
+                    }),
+                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
+                        _ => None,
+                    }),
+                    anim_graph_state: None,
+                    ik_overrides: BTreeMap::new(),
                 },
             );
         }
-
-        let nav_grid = if has_nav_agent {
-            let radius = if max_nav_radius > 0.0 {
-                max_nav_radius
-            } else {
-                0.45
-            };
-            Some(build_nav_grid(&scene, &entities, &terrain_grids, radius))
-        } else {
-            None
-        };
 
         let default_context = scene
             .meta
@@ -449,8 +602,10 @@ impl World {
         let mut profiler = FlightRecorder::new(DEFAULT_RING_CAPACITY);
         profiler.set_budget_ms(1000.0 / tick_rate as f64);
 
-        Self {
+        let mut world = Self {
+            ui_config: manifest.and_then(|m| m.ui.clone()).unwrap_or_default(),
             scene,
+            render_profile: manifest.map(|m| m.render.profile.clone()),
             clock: SimClock {
                 tick: 0,
                 tick_rate,
@@ -465,8 +620,11 @@ impl World {
             physics,
             vfx,
             terrain_grids,
-            nav_grid,
+            nav_grid: None,
             nav_agent_states: BTreeMap::new(),
+            camera_orbit,
+            script_rotated_entities: BTreeSet::new(),
+            in_script_step: false,
             input,
             player_inputs: BTreeMap::new(),
             goals_reached: BTreeSet::new(),
@@ -474,6 +632,7 @@ impl World {
             player_vertical_vel: BTreeMap::new(),
             player_fell_out: BTreeSet::new(),
             next_event_seq: 1,
+            last_script_event_seq: 0,
             events: VecDeque::with_capacity(MAX_EVENT_HISTORY),
             state_revision: 0,
             nonfinite_scrubbed: 0,
@@ -488,14 +647,43 @@ impl World {
             next_audio_seq: 1,
             graphics_state: GraphicsSettings::default(),
             graphics_capabilities: None,
+            builtin_overlay_open: false,
+            was_paused_before_overlay: false,
+            ui_scale_override: None,
+            window_mode: manifest.map_or(WindowMode::Windowed, |m| m.window.window_mode),
+            window_width: manifest.map_or(1280, |m| m.window.width),
+            window_height: manifest.map_or(720, |m| m.window.height),
+            manifest_render_width: manifest.and_then(|m| m.window.render_width),
+            manifest_render_height: manifest.and_then(|m| m.window.render_height),
+            initial_snapshot: None,
             pending_graphics_commands: Vec::new(),
             profiler,
             net_status: None,
+            in_memory_saves: BTreeMap::new(),
+            project_root: None,
+            save_disk_enabled: false,
+            anim_graphs: BTreeMap::new(),
+            anim_clip_durations: BTreeMap::new(),
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
             recorded_checkpoints: Vec::new(),
+        };
+        world.refresh_world_transforms_inner(true);
+        if has_nav_agent {
+            let radius = if max_nav_radius > 0.0 {
+                max_nav_radius
+            } else {
+                0.45
+            };
+            world.nav_grid = Some(build_nav_grid(
+                &world.scene,
+                &world.entities,
+                &world.terrain_grids,
+                radius,
+            ));
         }
+        world
     }
 
     /// Attaches a deterministic scripting backend and initializes all scripted entities in the scene.
@@ -503,8 +691,12 @@ impl World {
         &mut self,
         mut engine: Box<dyn ScriptEngine>,
     ) -> Result<(), String> {
-        engine.init_world(self)?;
+        self.in_script_step = true;
+        let res = engine.init_world(self);
+        self.in_script_step = false;
+        res?;
         self.script_engine = Some(engine);
+        self.refresh_world_transforms();
         Ok(())
     }
 
@@ -559,18 +751,467 @@ impl World {
         self.rng.next_f64(stream_id, self.clock.tick, idx)
     }
 
+    /// Recomputes `world_transform` for every entity using cycle-safe parent-child composition
+    /// and pushes world poses to physics for non-dynamic, non-controller parented colliders.
+    pub fn refresh_world_transforms(&mut self) {
+        self.refresh_world_transforms_inner(false);
+    }
+
+    fn refresh_world_transforms_inner(&mut self, sync_prev: bool) {
+        let computed: BTreeMap<String, TransformDoc> = self
+            .entities
+            .keys()
+            .map(|id| {
+                (
+                    id.clone(),
+                    resolve_world_transform_in_map(&self.entities, id, false),
+                )
+            })
+            .collect();
+        let computed_prev: Option<BTreeMap<String, TransformDoc>> = if sync_prev {
+            Some(
+                self.entities
+                    .keys()
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            resolve_world_transform_in_map(&self.entities, id, true),
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut any_pushed = false;
+        for (id, wt) in computed {
+            if let Some(ent) = self.entities.get_mut(&id) {
+                ent.world_transform = wt;
+                if let Some(ref prev_map) = computed_prev
+                    && let Some(&pwt) = prev_map.get(&id)
+                {
+                    ent.prev_world_transform = pwt;
+                }
+                let is_dynamic = matches!(
+                    ent.components.get("rigidbody"),
+                    Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+                );
+                let is_controller = ent.components.contains_key("controller");
+                let has_phys = ent.components.contains_key("collider")
+                    || ent.components.contains_key("rigidbody");
+                if ent.parent.is_some() && has_phys && !is_dynamic && !is_controller {
+                    self.physics.set_pose(&id, wt.position, wt.rotation);
+                    any_pushed = true;
+                }
+            }
+        }
+        if any_pushed {
+            self.physics.sync_query_pipeline();
+        }
+    }
+
+    pub fn set_project_save_root(&mut self, root: Option<PathBuf>, disk_enabled: bool) {
+        if let Some(ref r) = root {
+            self.load_anim_graphs_from_root(r);
+        }
+        self.project_root = root;
+        self.save_disk_enabled = disk_enabled;
+    }
+
+    /// Loads any `animgraph` assets declared in `scene.assets` (or entity `animator.graph` paths) from `root`.
+    pub fn load_anim_graphs_from_root(&mut self, root: &std::path::Path) {
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::AnimGraph {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+                {
+                    self.anim_graphs.insert(key.clone(), doc);
+                }
+            } else if decl.kind == zulvox_contract::AssetKind::Mesh {
+                let path = root.join(&decl.path);
+                if path.is_file()
+                    && zulvox_anim::is_skinned_gltf(&path)
+                    && let Ok(asset) = zulvox_anim::load_skinned_gltf(&path)
+                {
+                    let durs: BTreeMap<String, f32> = asset
+                        .clips
+                        .iter()
+                        .map(|(k, c)| (k.clone(), c.duration_s))
+                        .collect();
+                    self.anim_clip_durations.insert(key.clone(), durs);
+                }
+            }
+        }
+        let extra_paths: Vec<String> = self
+            .entities
+            .values()
+            .filter_map(|e| match e.components.get("animator") {
+                Some(Component::Animator(a)) => a.graph.clone(),
+                _ => None,
+            })
+            .filter(|k| !self.anim_graphs.contains_key(k))
+            .collect();
+        for gpath in extra_paths {
+            let full = root.join(&gpath);
+            if let Ok(text) = fs::read_to_string(&full)
+                && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+            {
+                self.anim_graphs.insert(gpath, doc);
+            }
+        }
+    }
+
+    /// Registers an [`zulvox_contract::AnimGraphDocument`] programmatically under `key`.
+    pub fn register_anim_graph(
+        &mut self,
+        key: impl Into<String>,
+        graph: zulvox_contract::AnimGraphDocument,
+    ) {
+        self.anim_graphs.insert(key.into(), graph);
+    }
+
+    /// Returns a loaded animation graph document by asset key or path.
+    pub fn anim_graph(&self, key: &str) -> Option<&zulvox_contract::AnimGraphDocument> {
+        self.anim_graphs.get(key)
+    }
+
+    /// Returns the active animation graph state name for `id`, falling back to `anim_clip`.
+    pub fn anim_state_name(&self, id: &str) -> Option<String> {
+        let ent = self.entities.get(id)?;
+        ent.anim_graph_state
+            .as_ref()
+            .map(|gs| gs.current_state.clone())
+            .or_else(|| ent.anim_clip.clone())
+    }
+
+    fn ensure_entity_anim_graph_state(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if ent.anim_graph_state.is_some() {
+            return true;
+        }
+        let Some(Component::Animator(anim)) = ent.components.get("animator") else {
+            return false;
+        };
+        let Some(ref gkey) = anim.graph else {
+            return false;
+        };
+        let Some(graph) = self.anim_graphs.get(gkey) else {
+            return false;
+        };
+        ent.anim_graph_state = Some(zulvox_anim::AnimGraphState::from_graph(graph));
+        true
+    }
+
+    /// Sets a float parameter on an entity's animation graph.
+    pub fn set_anim_param_float(&mut self, id: &str, name: &str, value: f32) -> bool {
+        if !self.ensure_entity_anim_graph_state(id) {
+            return false;
+        }
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if let Some(ref mut gs) = ent.anim_graph_state {
+            gs.set_float(name, value);
+            self.state_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Sets a bool parameter on an entity's animation graph.
+    pub fn set_anim_param_bool(&mut self, id: &str, name: &str, value: bool) -> bool {
+        if !self.ensure_entity_anim_graph_state(id) {
+            return false;
+        }
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if let Some(ref mut gs) = ent.anim_graph_state {
+            gs.set_bool(name, value);
+            self.state_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Reads a parameter value from an entity's animation graph.
+    pub fn get_anim_param(&self, id: &str, name: &str) -> Option<zulvox_anim::AnimParamValue> {
+        self.entities
+            .get(id)?
+            .anim_graph_state
+            .as_ref()?
+            .params
+            .get(name)
+            .copied()
+    }
+
+    /// Sets a world-space target override (and optional blend weight) for an entity IK chain.
+    pub fn set_ik_target(
+        &mut self,
+        id: &str,
+        chain: &str,
+        target: [f32; 3],
+        weight: Option<f32>,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if !ent.alive || chain.trim().is_empty() {
+            return false;
+        }
+        let (clean_t, scrubbed) = scrub_vec3(target);
+        self.nonfinite_scrubbed += scrubbed;
+        let entry = ent.ik_overrides.entry(chain.to_string()).or_default();
+        entry.target = Some(clean_t);
+        entry.enabled = Some(true);
+        if let Some(w) = weight
+            && w.is_finite()
+        {
+            entry.weight = Some(w.clamp(0.0, 1.0));
+        }
+        self.state_revision += 1;
+        true
+    }
+
+    /// Clears the target override on an entity IK chain.
+    pub fn clear_ik_target(&mut self, id: &str, chain: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let removed = ent.ik_overrides.remove(chain).is_some();
+        if removed {
+            self.state_revision += 1;
+        }
+        removed
+    }
+
+    /// Sets the blend weight (`0..=1`) for an entity IK chain.
+    pub fn set_ik_weight(&mut self, id: &str, chain: &str, weight: f32) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if !ent.alive || chain.trim().is_empty() || !weight.is_finite() {
+            return false;
+        }
+        let entry = ent.ik_overrides.entry(chain.to_string()).or_default();
+        entry.weight = Some(weight.clamp(0.0, 1.0));
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn save_list(&self) -> Vec<SaveSlotDocument> {
+        let mut merged: BTreeMap<String, SaveSlotDocument> = BTreeMap::new();
+        if self.save_disk_enabled
+            && let Some(ref root) = self.project_root
+        {
+            let dir = root.join(".zulvox").join("saves");
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                        && fname.ends_with(".save.json")
+                        && let Ok(raw) = fs::read_to_string(&path)
+                        && let Ok(doc) = serde_json::from_str::<SaveSlotDocument>(&raw)
+                    {
+                        merged.insert(doc.slot.clone(), doc);
+                    }
+                }
+            }
+        }
+        for (slot, doc) in &self.in_memory_saves {
+            merged.insert(slot.clone(), doc.clone());
+        }
+        merged.into_values().collect()
+    }
+
+    pub fn save_read(&self, slot: &str) -> Result<Option<(SaveSlotDocument, bool)>, String> {
+        if !is_valid_save_slot(slot) {
+            return Err(format!("invalid save slot name '{slot}'"));
+        }
+        if let Some(doc) = self.in_memory_saves.get(slot) {
+            return Ok(Some((doc.clone(), doc.verify_checksum())));
+        }
+        if self.save_disk_enabled
+            && let Some(ref root) = self.project_root
+        {
+            let path = root
+                .join(".zulvox")
+                .join("saves")
+                .join(format!("{slot}.save.json"));
+            if path.is_file() {
+                let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let doc: SaveSlotDocument =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                let valid = doc.verify_checksum();
+                return Ok(Some((doc, valid)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn save_write(
+        &mut self,
+        slot: &str,
+        data: BTreeMap<String, serde_json::Value>,
+    ) -> Result<SaveSlotDocument, String> {
+        if !is_valid_save_slot(slot) {
+            return Err(format!("invalid save slot name '{slot}'"));
+        }
+        let player_position = self
+            .entities
+            .values()
+            .find(|e| {
+                e.alive
+                    && (e.components.contains_key("controller")
+                        || e.tags.iter().any(|t| t == "player"))
+            })
+            .map(|e| e.world_transform.position);
+        let timestamp_unix_s = if self.save_disk_enabled {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut doc = SaveSlotDocument {
+            schema_version: SCHEMA_VERSION,
+            slot: slot.to_string(),
+            scene: self.scene.meta.name.clone(),
+            tick: self.clock.tick,
+            seed: self.seed,
+            timestamp_unix_s,
+            goals_reached: self.goals_reached.iter().cloned().collect(),
+            player_position,
+            data,
+            state_digest: Some(self.digest().overall),
+            checksum: String::new(),
+        };
+        doc.checksum = doc.compute_checksum();
+        if self.save_disk_enabled
+            && let Some(ref root) = self.project_root
+        {
+            let dir = root.join(".zulvox").join("saves");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join(format!("{slot}.save.json"));
+            let tmp = dir.join(format!("{slot}.save.json.tmp"));
+            let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+            fs::write(&tmp, format!("{json}\n")).map_err(|e| e.to_string())?;
+            if let Err(_e) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&path);
+                fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            }
+        }
+        self.in_memory_saves.insert(slot.to_string(), doc.clone());
+        Ok(doc)
+    }
+
+    pub fn save_delete(&mut self, slot: &str) -> Result<bool, String> {
+        if !is_valid_save_slot(slot) {
+            return Err(format!("invalid save slot name '{slot}'"));
+        }
+        let mut removed = self.in_memory_saves.remove(slot).is_some();
+        if self.save_disk_enabled
+            && let Some(ref root) = self.project_root
+        {
+            let path = root
+                .join(".zulvox")
+                .join("saves")
+                .join(format!("{slot}.save.json"));
+            if path.is_file() {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn play_anim(
+        &mut self,
+        id: &str,
+        clip: &str,
+        looped: Option<bool>,
+        speed: Option<f32>,
+        blend_s: Option<f32>,
+        restart: bool,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if !ent.alive || clip.trim().is_empty() {
+            return false;
+        }
+        let default_blend = match ent.components.get("animator") {
+            Some(Component::Animator(a)) => a.blend_s,
+            _ => 0.15,
+        };
+        let changed = ent.anim_clip.as_deref() != Some(clip);
+        if changed || restart {
+            if changed {
+                ent.anim_prev_clip = ent.anim_clip.clone();
+                ent.anim_prev_time = ent.anim_time;
+                ent.anim_blend_elapsed = 0.0;
+                ent.anim_blend_duration = blend_s.unwrap_or(default_blend).max(0.0);
+            }
+            ent.anim_clip = Some(clip.to_string());
+            ent.anim_time = 0.0;
+        }
+        if let Some(l) = looped {
+            ent.anim_loop_override = Some(l);
+        }
+        if let Some(s) = speed
+            && s.is_finite()
+        {
+            ent.anim_speed_override = Some(s.max(0.0));
+        }
+        ent.anim_auto_override = Some(false);
+        ent.anim_playing = true;
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn stop_anim(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        ent.anim_playing = false;
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn set_auto_locomotion(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        ent.anim_auto_override = Some(enabled);
+        if enabled {
+            ent.anim_loop_override = None;
+            ent.anim_speed_override = None;
+            ent.anim_playing = true;
+        }
+        self.state_revision += 1;
+        true
+    }
+
     pub fn set_entity_position(&mut self, id: &str, position: [f32; 3]) -> Result<(), SimError> {
         let (clean_pos, scrubbed) = scrub_vec3(position);
         self.nonfinite_scrubbed += scrubbed;
-        let rot = {
+        let (rot, has_parent) = {
             let ent = self
                 .entities
                 .get_mut(id)
                 .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
             ent.transform.position = clean_pos;
-            ent.transform.rotation
+            (ent.transform.rotation, ent.parent.is_some())
         };
-        self.physics.set_pose(id, clean_pos, rot);
+        if !has_parent {
+            self.physics.set_pose(id, clean_pos, rot);
+        }
+        self.refresh_world_transforms();
         self.state_revision += 1;
         Ok(())
     }
@@ -578,15 +1219,22 @@ impl World {
     pub fn set_entity_rotation(&mut self, id: &str, rotation: [f32; 4]) -> Result<(), SimError> {
         let (clean_rot, scrubbed) = scrub_quat(rotation);
         self.nonfinite_scrubbed += scrubbed;
-        let pos = {
+        let has_parent = {
             let ent = self
                 .entities
                 .get_mut(id)
                 .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
             ent.transform.rotation = clean_rot;
-            ent.transform.position
+            ent.parent.is_some()
         };
-        self.physics.set_pose(id, pos, clean_rot);
+        if !has_parent {
+            self.physics.set_body_rotation(id, clean_rot);
+        }
+        self.camera_orbit.remove(id);
+        if self.in_script_step {
+            self.script_rotated_entities.insert(id.to_string());
+        }
+        self.refresh_world_transforms();
         self.state_revision += 1;
         Ok(())
     }
@@ -599,6 +1247,7 @@ impl World {
             .get_mut(id)
             .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
         ent.transform.scale = clean_scale;
+        self.refresh_world_transforms();
         self.state_revision += 1;
         Ok(())
     }
@@ -659,6 +1308,121 @@ impl World {
 
     pub fn overlaps(&self, id: &str) -> Vec<String> {
         self.physics.overlaps(id)
+    }
+
+    pub fn overlaps_with_mask(&self, id: &str, layer_mask: Option<u32>) -> Vec<String> {
+        self.physics.overlaps_with_mask(id, layer_mask)
+    }
+
+    pub fn set_collision_groups(&mut self, id: &str, layer: u32, mask: u32) -> bool {
+        let ok = self.physics.set_collision_groups(id, layer, mask);
+        if ok
+            && let Some(ent) = self.entities.get_mut(id)
+            && let Some(Component::Collider(c)) = ent.components.get_mut("collider")
+        {
+            c.collision_layer = layer;
+            c.collision_mask = mask;
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn set_joint_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let ok = self.physics.set_joint_enabled(id, enabled);
+        if ok && let Some(ent) = self.entities.get_mut(id) {
+            ent.joint_enabled = Some(enabled);
+            if let Some(Component::Joint(j)) = ent.components.get_mut("joint") {
+                j.enabled = enabled;
+            }
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn set_joint_motor(
+        &mut self,
+        id: &str,
+        target_vel: f32,
+        max_force: Option<f32>,
+        damping: Option<f32>,
+    ) -> bool {
+        let (clean_vel, s1) = zulvox_contract::scrub_f32(target_vel);
+        self.nonfinite_scrubbed += u64::from(s1);
+        let clean_mf = max_force.map(|v| {
+            let (cv, s) = zulvox_contract::scrub_f32(v);
+            self.nonfinite_scrubbed += u64::from(s);
+            cv
+        });
+        let clean_damp = damping.map(|v| {
+            let (cv, s) = zulvox_contract::scrub_f32(v);
+            self.nonfinite_scrubbed += u64::from(s);
+            cv
+        });
+        let ok = self
+            .physics
+            .set_joint_motor(id, clean_vel, clean_mf, clean_damp);
+        if ok && let Some(ent) = self.entities.get_mut(id) {
+            ent.joint_motor_target = Some(clean_vel);
+            if let Some(Component::Joint(j)) = ent.components.get_mut("joint") {
+                j.motor_target_velocity = Some(clean_vel);
+                j.motor_target_position = None;
+                if let Some(mf) = clean_mf {
+                    j.motor_max_force = Some(mf);
+                }
+                if let Some(d) = clean_damp {
+                    j.motor_damping = Some(d);
+                }
+            }
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    pub fn set_joint_motor_position(
+        &mut self,
+        id: &str,
+        target_pos: f32,
+        stiffness: Option<f32>,
+        damping: Option<f32>,
+        max_force: Option<f32>,
+    ) -> bool {
+        let (clean_pos, s1) = zulvox_contract::scrub_f32(target_pos);
+        self.nonfinite_scrubbed += u64::from(s1);
+        let clean_stiff = stiffness.map(|v| {
+            let (cv, s) = zulvox_contract::scrub_f32(v);
+            self.nonfinite_scrubbed += u64::from(s);
+            cv
+        });
+        let clean_damp = damping.map(|v| {
+            let (cv, s) = zulvox_contract::scrub_f32(v);
+            self.nonfinite_scrubbed += u64::from(s);
+            cv
+        });
+        let clean_mf = max_force.map(|v| {
+            let (cv, s) = zulvox_contract::scrub_f32(v);
+            self.nonfinite_scrubbed += u64::from(s);
+            cv
+        });
+        let ok =
+            self.physics
+                .set_joint_motor_position(id, clean_pos, clean_stiff, clean_damp, clean_mf);
+        if ok && let Some(ent) = self.entities.get_mut(id) {
+            ent.joint_motor_target = Some(clean_pos);
+            if let Some(Component::Joint(j)) = ent.components.get_mut("joint") {
+                j.motor_target_position = Some(clean_pos);
+                if let Some(st) = clean_stiff {
+                    j.motor_stiffness = Some(st);
+                }
+                if let Some(d) = clean_damp {
+                    j.motor_damping = Some(d);
+                }
+                if let Some(mf) = clean_mf {
+                    j.motor_max_force = Some(mf);
+                }
+            }
+            self.state_revision += 1;
+        }
+        ok
     }
 
     pub fn reach_goal(
@@ -730,6 +1494,16 @@ impl World {
             self.nav_grid = None;
         }
 
+        let (joint_enabled, joint_motor_target) = match doc.components.get("joint") {
+            Some(Component::Joint(j)) => {
+                self.physics.upsert_joint(&doc.id, j);
+                (
+                    Some(j.enabled),
+                    j.motor_target_position.or(j.motor_target_velocity),
+                )
+            }
+            _ => (None, None),
+        };
         let id = doc.id.clone();
         self.entities.insert(
             id.clone(),
@@ -743,6 +1517,8 @@ impl World {
                 collider_enabled: true,
                 prev_transform: doc.transform,
                 transform: doc.transform,
+                prev_world_transform: doc.transform,
+                world_transform: doc.transform,
                 linear_velocity: [0.0, 0.0, 0.0],
                 grounded: false,
                 components: doc.components.0,
@@ -750,8 +1526,20 @@ impl World {
                 anim_clip,
                 anim_time: 0.0,
                 anim_playing,
+                anim_prev_clip: None,
+                anim_prev_time: 0.0,
+                anim_blend_elapsed: 0.0,
+                anim_blend_duration: 0.0,
+                anim_loop_override: None,
+                anim_auto_override: None,
+                anim_speed_override: None,
+                joint_enabled,
+                joint_motor_target,
+                anim_graph_state: None,
+                ik_overrides: BTreeMap::new(),
             },
         );
+        self.refresh_world_transforms_inner(true);
         self.state_revision += 1;
         Ok(id)
     }
@@ -769,6 +1557,8 @@ impl World {
         self.physics.remove_entity(id);
         self.vfx.remove_emitter(id);
         self.nav_agent_states.remove(id);
+        self.camera_orbit.remove(id);
+        self.script_rotated_entities.remove(id);
         self.nav_grid = None;
         self.script_initialized.remove(id);
         self.active_sensor_pairs.retain(|(a, b)| a != id && b != id);
@@ -885,6 +1675,46 @@ impl World {
         }
     }
 
+    /// Reads the accumulated raw pixel look delta for `player_index` in the current tick.
+    pub fn player_look_delta(&self, player_index: u8) -> [f32; 2] {
+        self.player_input(player_index).look_delta
+    }
+
+    /// Accumulates raw mouse pixel look delta for `player_index` without clamping to `[-1, 1]`.
+    pub fn apply_player_look_delta(&mut self, player_index: u8, dx: f32, dy: f32) {
+        self.apply_player_input(
+            player_index,
+            InputCommand {
+                action: "look_delta".to_string(),
+                pressed: None,
+                axis: Some([dx, dy]),
+                frames: None,
+            },
+        );
+    }
+
+    /// Returns runtime camera orbit `[yaw_rad, pitch_rad]` if driven by look input or `orbit_yaw_deg`/`orbit_pitch_deg`.
+    pub fn camera_orbit_angles(&self, entity_id: &str) -> Option<[f32; 2]> {
+        self.camera_orbit.get(entity_id).copied()
+    }
+
+    /// Sets runtime camera orbit angles `[yaw_rad, pitch_rad]` for `entity_id`.
+    pub fn set_camera_orbit_angles(&mut self, entity_id: &str, yaw_rad: f32, pitch_rad: f32) {
+        let yaw = canonical_zero_f32(if yaw_rad.is_finite() {
+            wrap_angle_rad(yaw_rad)
+        } else {
+            0.0
+        });
+        let pitch = canonical_zero_f32(if pitch_rad.is_finite() {
+            pitch_rad
+        } else {
+            0.0
+        });
+        self.camera_orbit
+            .insert(entity_id.to_string(), [yaw, pitch]);
+        self.state_revision += 1;
+    }
+
     /// Returns the number of configured/active players in this scene (`1..=4`).
     pub fn active_player_count(&self) -> u8 {
         if let Some(ref mp) = self.scene.meta.multiplayer {
@@ -939,6 +1769,32 @@ impl World {
         spatial: bool,
         looped: bool,
     ) -> u64 {
+        self.play_sound_with_options(
+            asset,
+            position,
+            volume,
+            spatial,
+            looped,
+            AudioBus::Sfx,
+            AudioAttenuation::Linear,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_sound_with_options(
+        &mut self,
+        asset: impl Into<String>,
+        position: Option<[f32; 3]>,
+        volume: f32,
+        spatial: bool,
+        looped: bool,
+        bus: AudioBus,
+        attenuation: AudioAttenuation,
+        ref_distance: Option<f32>,
+        rolloff: Option<f32>,
+    ) -> u64 {
         let seq = self.next_audio_seq;
         self.next_audio_seq += 1;
         let clean_pos = position.map(|p| scrub_vec3(p).0);
@@ -947,6 +1803,8 @@ impl World {
         } else {
             0.0
         };
+        let clean_ref = ref_distance.filter(|v| v.is_finite() && *v > 0.0);
+        let clean_rolloff = rolloff.filter(|v| v.is_finite() && *v >= 0.0);
         self.pending_audio_cues.push(AudioCue {
             seq,
             tick: self.clock.tick,
@@ -955,6 +1813,10 @@ impl World {
             volume: clean_vol,
             spatial,
             looped,
+            bus,
+            attenuation,
+            ref_distance: clean_ref,
+            rolloff: clean_rolloff,
         });
         seq
     }
@@ -970,6 +1832,12 @@ impl World {
     ) {
         self.graphics_state = settings;
         self.graphics_capabilities = caps;
+    }
+
+    pub fn sync_display_presentation(&mut self, window_mode: WindowMode, width: u32, height: u32) {
+        self.window_mode = window_mode;
+        self.window_width = width;
+        self.window_height = height;
     }
 
     pub fn graphics_settings(&self) -> &GraphicsSettings {
@@ -993,12 +1861,241 @@ impl World {
             }
             GraphicsCommand::Reset => {
                 self.graphics_state = GraphicsSettings::default();
+                self.ui_scale_override = None;
             }
-            GraphicsCommand::Save
-            | GraphicsCommand::OpenOverlay
-            | GraphicsCommand::CloseOverlay => {}
+            GraphicsCommand::SetUiScale(scale) => {
+                self.ui_scale_override = scale.filter(|v| v.is_finite()).map(|v| v.clamp(0.5, 4.0));
+            }
+            GraphicsCommand::SetWindowMode(mode) => {
+                self.window_mode = *mode;
+            }
+            GraphicsCommand::SetWindowResolution { width, height } => {
+                self.window_width = (*width).clamp(64, 7680);
+                self.window_height = (*height).clamp(64, 4320);
+            }
+            GraphicsCommand::SetRenderResolution { width, height } => {
+                let (rw, rh) = match (width, height) {
+                    (Some(w), Some(h)) => (Some((*w).clamp(64, 7680)), Some((*h).clamp(64, 4320))),
+                    _ => (None, None),
+                };
+                self.graphics_state.render_width = rw;
+                self.graphics_state.render_height = rh;
+                self.graphics_state.sync_quality_preset();
+            }
+            GraphicsCommand::OpenOverlay => {
+                self.builtin_overlay_open = true;
+            }
+            GraphicsCommand::CloseOverlay => {
+                self.builtin_overlay_open = false;
+            }
+            GraphicsCommand::Save => {}
         }
         self.pending_graphics_commands.push(cmd);
+    }
+
+    /// Captures the current world state as the reset baseline for `ui-reset` and `POST /reset`.
+    pub fn capture_initial_snapshot(&mut self) -> Result<(), SimError> {
+        self.initial_snapshot = Some(self.snapshot()?);
+        Ok(())
+    }
+
+    pub fn has_initial_snapshot(&self) -> bool {
+        self.initial_snapshot.is_some()
+    }
+
+    pub fn initial_snapshot(&self) -> Option<&WorldSnapshot> {
+        self.initial_snapshot.as_ref()
+    }
+
+    /// Restores `snap`, clears `paused` and `builtin_overlay_open`, and invokes script `onReset(ctx)`.
+    ///
+    /// Unlike raw `World::restore` (which stays pure for deterministic rollback networking), this
+    /// helper implements explicit player-facing gameplay restart semantics.
+    pub fn reset_to_snapshot(&mut self, snap: &WorldSnapshot) -> Result<(), SimError> {
+        self.restore(snap)?;
+        self.clock.paused = false;
+        self.builtin_overlay_open = false;
+        if let Some(mut engine) = self.script_engine.take() {
+            self.in_script_step = true;
+            let res = engine.on_world_reset(self);
+            self.in_script_step = false;
+            self.script_engine = Some(engine);
+            res.map_err(SimError::Script)?;
+        }
+        self.refresh_world_transforms();
+        Ok(())
+    }
+
+    /// Resets the world to the captured initial snapshot if present.
+    pub fn reset_to_initial(&mut self) -> Result<bool, SimError> {
+        let Some(snap) = self.initial_snapshot.clone() else {
+            return Ok(false);
+        };
+        self.reset_to_snapshot(&snap)?;
+        Ok(true)
+    }
+
+    /// Dispatches a UI node click through the single canonical path shared by `window.rs`,
+    /// Query API `POST /ui/click`, and `selftest` `{ "uiClick": "<nodeId>" }` steps.
+    pub fn dispatch_ui_click(&mut self, node_id: &str, action: Option<&str>) -> UiClickOutcome {
+        self.emit_event(
+            "ui-click",
+            Some("ui".to_string()),
+            Some(node_id.to_string()),
+            serde_json::json!({ "nodeId": node_id, "action": action }),
+        );
+        let mut builtin_handled = false;
+        let mut reset_performed = false;
+        if let Some(act) = action {
+            self.emit_event(
+                act.to_string(),
+                Some("ui".to_string()),
+                Some(node_id.to_string()),
+                serde_json::json!({ "nodeId": node_id }),
+            );
+            match act {
+                "ui-toggle-pause" => {
+                    self.clock.paused = !self.clock.paused;
+                    builtin_handled = true;
+                }
+                "ui-reset" => {
+                    if self.reset_to_initial().unwrap_or(false) {
+                        reset_performed = true;
+                        builtin_handled = true;
+                    }
+                }
+                "ui-open-graphics-settings" => {
+                    if !self.builtin_overlay_open {
+                        self.was_paused_before_overlay = self.clock.paused;
+                    }
+                    self.builtin_overlay_open = true;
+                    self.clock.paused = true;
+                    self.enqueue_graphics_command(GraphicsCommand::OpenOverlay);
+                    builtin_handled = true;
+                }
+                "ui-close-graphics-settings" => {
+                    self.builtin_overlay_open = false;
+                    if !self.was_paused_before_overlay {
+                        self.clock.paused = false;
+                    }
+                    self.enqueue_graphics_command(GraphicsCommand::CloseOverlay);
+                    builtin_handled = true;
+                }
+                "ui-graphics-save" => {
+                    self.enqueue_graphics_command(GraphicsCommand::Save);
+                    builtin_handled = true;
+                }
+                "ui-graphics-reset" => {
+                    let keep_pm = self.graphics_state.present_mode;
+                    self.graphics_state = GraphicsSettings {
+                        present_mode: keep_pm,
+                        ..GraphicsSettings::default()
+                    };
+                    self.ui_scale_override = None;
+                    self.enqueue_graphics_command(GraphicsCommand::Reset);
+                    builtin_handled = true;
+                }
+                _ => {
+                    if let Some(preset_s) = act.strip_prefix("ui-graphics-preset:") {
+                        let preset = match preset_s {
+                            "low" => Some(GraphicsQualityPreset::Low),
+                            "medium" => Some(GraphicsQualityPreset::Medium),
+                            "high" => Some(GraphicsQualityPreset::High),
+                            "ultra" => Some(GraphicsQualityPreset::Ultra),
+                            _ => None,
+                        };
+                        if let Some(p) = preset {
+                            self.enqueue_graphics_command(GraphicsCommand::SetPreset(p));
+                            builtin_handled = true;
+                        }
+                    } else if let Some(rt_s) = act.strip_prefix("ui-graphics-rt:") {
+                        let rt = match rt_s {
+                            "off" => Some(RayTracingMode::Off),
+                            "shadows" => Some(RayTracingMode::Shadows),
+                            "reflections" => Some(RayTracingMode::Reflections),
+                            "rtx_lighting" => Some(RayTracingMode::RtxLighting),
+                            "path_tracing" => Some(RayTracingMode::PathTracing),
+                            _ => None,
+                        };
+                        if let Some(r) = rt {
+                            let mut next = self.graphics_state.clone();
+                            next.ray_tracing = r;
+                            next.quality_preset = GraphicsQualityPreset::Custom;
+                            self.enqueue_graphics_command(GraphicsCommand::Apply(next));
+                            builtin_handled = true;
+                        }
+                    } else if let Some(up_s) = act.strip_prefix("ui-graphics-upscaler:") {
+                        let up = match up_s {
+                            "off" => Some(UpscalerMode::Off),
+                            "tsr" => Some(UpscalerMode::Tsr),
+                            "dlss" => Some(UpscalerMode::Dlss),
+                            _ => None,
+                        };
+                        if let Some(u) = up {
+                            let mut next = self.graphics_state.clone();
+                            next.upscaler = u;
+                            next.quality_preset = GraphicsQualityPreset::Custom;
+                            self.enqueue_graphics_command(GraphicsCommand::Apply(next));
+                            builtin_handled = true;
+                        }
+                    } else if let Some(scale_s) = act.strip_prefix("ui-graphics-ui-scale:") {
+                        if scale_s == "auto" {
+                            self.enqueue_graphics_command(GraphicsCommand::SetUiScale(None));
+                            builtin_handled = true;
+                        } else if let Ok(val) = scale_s.parse::<f32>()
+                            && val.is_finite()
+                            && (0.5..=4.0).contains(&val)
+                        {
+                            self.enqueue_graphics_command(GraphicsCommand::SetUiScale(Some(val)));
+                            builtin_handled = true;
+                        }
+                    } else if let Some(mode_s) = act.strip_prefix("ui-graphics-window-mode:") {
+                        let mode = match mode_s {
+                            "windowed" => Some(WindowMode::Windowed),
+                            "windowed_fullscreen" | "borderless_fullscreen" => {
+                                Some(WindowMode::WindowedFullscreen)
+                            }
+                            "fullscreen" => Some(WindowMode::Fullscreen),
+                            _ => None,
+                        };
+                        if let Some(m) = mode {
+                            self.enqueue_graphics_command(GraphicsCommand::SetWindowMode(m));
+                            builtin_handled = true;
+                        }
+                    } else if let Some(res_s) = act.strip_prefix("ui-graphics-resolution:") {
+                        if let Some((w, h)) = parse_strict_res_pair(res_s) {
+                            self.enqueue_graphics_command(GraphicsCommand::SetWindowResolution {
+                                width: w,
+                                height: h,
+                            });
+                            builtin_handled = true;
+                        }
+                    } else if let Some(res_s) = act.strip_prefix("ui-graphics-render-res:") {
+                        if res_s == "auto" {
+                            self.enqueue_graphics_command(GraphicsCommand::SetRenderResolution {
+                                width: None,
+                                height: None,
+                            });
+                            builtin_handled = true;
+                        } else if let Some((w, h)) = parse_strict_res_pair(res_s) {
+                            self.enqueue_graphics_command(GraphicsCommand::SetRenderResolution {
+                                width: Some(w),
+                                height: Some(h),
+                            });
+                            builtin_handled = true;
+                        }
+                    }
+                }
+            }
+        }
+        UiClickOutcome {
+            node_id: node_id.to_string(),
+            action: action.map(ToOwned::to_owned),
+            builtin_handled,
+            reset_performed,
+            overlay_open: self.builtin_overlay_open,
+            paused: self.clock.paused,
+        }
     }
 
     pub fn drain_graphics_commands(&mut self) -> Vec<GraphicsCommand> {
@@ -1070,6 +2167,32 @@ impl World {
             "graphics.presentMode".to_string(),
             fmt_present_mode(gs.present_mode).to_string(),
         );
+        out.insert(
+            "graphics.windowMode".to_string(),
+            fmt_window_mode(self.window_mode).to_string(),
+        );
+        out.insert(
+            "graphics.windowWidth".to_string(),
+            self.window_width.to_string(),
+        );
+        out.insert(
+            "graphics.windowHeight".to_string(),
+            self.window_height.to_string(),
+        );
+        let effective_render_res = match (gs.render_width, gs.render_height) {
+            (Some(w), Some(h)) => Some((w, h)),
+            _ => match (self.manifest_render_width, self.manifest_render_height) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => None,
+            },
+        };
+        let (rw_str, rh_str, rres_str) = match effective_render_res {
+            Some((w, h)) => (w.to_string(), h.to_string(), format!("{w}x{h}")),
+            None => ("auto".to_string(), "auto".to_string(), "auto".to_string()),
+        };
+        out.insert("graphics.renderWidth".to_string(), rw_str);
+        out.insert("graphics.renderHeight".to_string(), rh_str);
+        out.insert("graphics.renderResolution".to_string(), rres_str);
         let caps = self.graphics_capabilities.as_ref();
         out.insert(
             "graphics.dxrSupported".to_string(),
@@ -1156,7 +2279,33 @@ impl World {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let looped = data.get("loop").and_then(|v| v.as_bool()).unwrap_or(false);
-            self.play_sound(asset, position, volume, spatial, looped);
+            let bus = data
+                .get("bus")
+                .and_then(|v| serde_json::from_value::<AudioBus>(v.clone()).ok())
+                .unwrap_or(AudioBus::Sfx);
+            let attenuation = data
+                .get("attenuation")
+                .and_then(|v| serde_json::from_value::<AudioAttenuation>(v.clone()).ok())
+                .unwrap_or(AudioAttenuation::Linear);
+            let ref_distance = data
+                .get("refDistance")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let rolloff = data
+                .get("rolloff")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            self.play_sound_with_options(
+                asset,
+                position,
+                volume,
+                spatial,
+                looped,
+                bus,
+                attenuation,
+                ref_distance,
+                rolloff,
+            );
         }
         if name == "vfx-burst" {
             let pos = data
@@ -1246,11 +2395,16 @@ impl World {
         let (clean_rot, c2) = scrub_quat(rotation.unwrap_or(ent.transform.rotation));
         self.nonfinite_scrubbed += c1 + c2;
         ent.prev_transform = ent.transform;
+        ent.prev_world_transform = ent.world_transform;
         ent.transform.position = clean_pos;
         ent.transform.rotation = clean_rot;
         ent.linear_velocity = [0.0, 0.0, 0.0];
+        let has_parent = ent.parent.is_some();
         self.player_vertical_vel.insert(id.to_string(), 0.0);
-        self.physics.set_pose(id, clean_pos, clean_rot);
+        if !has_parent {
+            self.physics.set_pose(id, clean_pos, clean_rot);
+        }
+        self.refresh_world_transforms();
         self.state_revision += 1;
         Ok(())
     }
@@ -1359,6 +2513,41 @@ impl World {
         self.physics.raycast(from, dir, max_dist, exclude)
     }
 
+    pub fn raycast_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
+        self.physics
+            .raycast_with_mask(from, dir, max_dist, exclude, layer_mask)
+    }
+
+    /// Raycast excluding sensor/trigger colliders so grounding and camera probes ignore triggers.
+    pub fn raycast_solid(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude: Option<&str>,
+    ) -> Option<RaycastHit> {
+        self.physics.raycast_solid(from, dir, max_dist, exclude)
+    }
+
+    pub fn raycast_solid_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
+        self.physics
+            .raycast_solid_with_mask(from, dir, max_dist, exclude, layer_mask)
+    }
+
     /// Advances the simulation by exactly one deterministic fixed tick.
     pub fn step_tick(&mut self) {
         let tick_start = std::time::Instant::now();
@@ -1366,6 +2555,7 @@ impl World {
         // 1. Preserve previous transforms for unlocked-FPS render interpolation (M3+).
         for ent in self.entities.values_mut() {
             ent.prev_transform = ent.transform;
+            ent.prev_world_transform = ent.world_transform;
         }
         self.script_rng_draws.clear();
 
@@ -1373,6 +2563,9 @@ impl World {
         self.clock.tick += 1;
         self.clock.sim_time = (self.clock.tick as f64) * self.clock.fixed_dt;
         let dt = self.clock.fixed_dt as f32;
+
+        // 2b. Step active FirstPerson / ThirdPerson / Orbit / Follow cameras from look input.
+        self.step_cameras(dt);
 
         // 3. Drive built-in character controllers from InputState (works before M2 scripting).
         let t_physics = std::time::Instant::now();
@@ -1394,6 +2587,8 @@ impl World {
 
         for (cid, ctrl) in controller_ids {
             let pidx = ctrl.player_index.unwrap_or(0);
+            let active_cam = self.active_camera_for_player(pidx);
+            let active_cam_kind = active_cam.as_ref().map(|(_, c)| c.kind);
             let pin = self.player_input(pidx);
             let move_axis = pin.axis("move");
             let jump_pressed = pin.pressed("jump") || pin.held("jump");
@@ -1404,6 +2599,7 @@ impl World {
             let step_h = ctrl.step_height.unwrap_or(0.3);
             let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
 
+            let mut facing_rot_to_apply: Option<[f32; 4]> = None;
             let desired_delta = match ctrl.kind {
                 ControllerKind::Character3d => {
                     if grounded_before && jump_pressed && ctrl.jump > 0.0 {
@@ -1413,9 +2609,108 @@ impl World {
                     } else {
                         vy = (vy - grav * dt).max(-max_fall);
                     }
-                    // +Y axis input moves forward along -Z in right-handed 3D.
-                    let dx = move_axis[0] * ctrl.speed * dt;
-                    let dz = -move_axis[1] * ctrl.speed * dt;
+                    let raw_mx = if move_axis[0].is_finite() {
+                        move_axis[0]
+                    } else {
+                        0.0
+                    };
+                    let raw_my = if move_axis[1].is_finite() {
+                        move_axis[1]
+                    } else {
+                        0.0
+                    };
+                    let raw_mag = raw_mx.hypot(raw_my);
+                    let (mx, my) = if raw_mag > 1.0 {
+                        (raw_mx / raw_mag, raw_my / raw_mag)
+                    } else {
+                        (raw_mx, raw_my)
+                    };
+
+                    let eff_space = match ctrl.movement_space.unwrap_or(MovementSpace::Auto) {
+                        MovementSpace::Auto => {
+                            if matches!(
+                                active_cam_kind,
+                                Some(
+                                    CameraKind::FirstPerson
+                                        | CameraKind::ThirdPerson
+                                        | CameraKind::Orbit
+                                        | CameraKind::Follow
+                                )
+                            ) {
+                                MovementSpace::CameraRelative
+                            } else {
+                                MovementSpace::World
+                            }
+                        }
+                        other => other,
+                    };
+
+                    let (move_dir_x, move_dir_z) = match eff_space {
+                        MovementSpace::CameraRelative => {
+                            let cam_yaw = active_cam
+                                .as_ref()
+                                .map(|(cam_id, cam)| self.camera_yaw_for(cam_id, cam))
+                                .unwrap_or(0.0);
+                            let (s, c) = cam_yaw.sin_cos();
+                            let fwd_xz = [-s, -c];
+                            let right_xz = [c, -s];
+                            (
+                                right_xz[0] * mx + fwd_xz[0] * my,
+                                right_xz[1] * mx + fwd_xz[1] * my,
+                            )
+                        }
+                        MovementSpace::World | MovementSpace::Auto => (mx, -my),
+                    };
+
+                    let should_face_movement = ctrl.face_movement.unwrap_or(matches!(
+                        active_cam_kind,
+                        Some(CameraKind::ThirdPerson | CameraKind::Orbit)
+                    ));
+                    if should_face_movement
+                        && raw_mag > 0.05
+                        && !self.script_rotated_entities.contains(&cid)
+                    {
+                        if let Some((ref cam_id, ref cam)) = active_cam
+                            && cam.kind == CameraKind::ThirdPerson
+                            && !self.camera_orbit.contains_key(cam_id)
+                        {
+                            let init_orb = self.initial_camera_orbit_for(cam_id, cam);
+                            self.camera_orbit.insert(
+                                cam_id.clone(),
+                                [
+                                    canonical_zero_f32(init_orb[0]),
+                                    canonical_zero_f32(init_orb[1]),
+                                ],
+                            );
+                        }
+                        let target_yaw = (-move_dir_x).atan2(-move_dir_z);
+                        let cur_yaw = self
+                            .entities
+                            .get(&cid)
+                            .map(|e| yaw_from_quat(e.transform.rotation))
+                            .unwrap_or(0.0);
+                        let mut diff = target_yaw - cur_yaw;
+                        while diff > std::f32::consts::PI {
+                            diff -= std::f32::consts::TAU;
+                        }
+                        while diff < -std::f32::consts::PI {
+                            diff += std::f32::consts::TAU;
+                        }
+                        let max_step =
+                            ctrl.turn_speed_deg.unwrap_or(720.0).max(0.0).to_radians() * dt;
+                        let next_yaw = if diff.abs() <= max_step {
+                            target_yaw
+                        } else {
+                            cur_yaw + diff.signum() * max_step
+                        };
+                        facing_rot_to_apply = Some(
+                            scrub_quat([0.0, (next_yaw * 0.5).sin(), 0.0, (next_yaw * 0.5).cos()])
+                                .0,
+                        );
+                    }
+
+                    let dx = move_dir_x * ctrl.speed * dt;
+                    let dz = move_dir_z * ctrl.speed * dt;
                     [dx, vy * dt, dz]
                 }
                 ControllerKind::Character2d => {
@@ -1446,8 +2741,14 @@ impl World {
                 let (clean_pos, c1) = scrub_vec3(res.position);
                 let (clean_vel, c2) = scrub_vec3(res.velocity);
                 self.nonfinite_scrubbed += c1 + c2;
+                if let Some(rot) = facing_rot_to_apply {
+                    self.physics.set_body_rotation(&cid, rot);
+                }
                 if let Some(ent) = self.entities.get_mut(&cid) {
                     ent.transform.position = clean_pos;
+                    if let Some(rot) = facing_rot_to_apply {
+                        ent.transform.rotation = rot;
+                    }
                     ent.linear_velocity = clean_vel;
                     ent.grounded = res.grounded;
                 }
@@ -1477,6 +2778,8 @@ impl World {
                 ent.grounded = pose.grounded;
             }
         }
+        self.refresh_world_transforms();
+        self.sync_first_person_camera_positions();
         let physics_us = t_physics.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 5b. Step deterministic NavAgent entities (only runs when at least one NavAgent is alive).
@@ -1532,17 +2835,18 @@ impl World {
                             && !e.components.contains_key("navAgent")
                     })
                 })
-                .map(|e| e.transform.position);
+                .map(|e| e.world_transform.position);
 
             for (nid, nav) in nav_agents {
-                let Some(agent_pos) = self.entities.get(&nid).map(|e| e.transform.position) else {
+                let Some(agent_pos) = self.entities.get(&nid).map(|e| e.world_transform.position)
+                else {
                     continue;
                 };
                 let target_pos = if let Some(ref tid) = nav.target {
                     self.entities
                         .get(tid)
                         .filter(|e| e.alive)
-                        .map(|e| e.transform.position)
+                        .map(|e| e.world_transform.position)
                 } else if matches!(nav.mode, NavAgentMode::Chase | NavAgentMode::Flee) {
                     fallback_player_pos
                 } else {
@@ -1552,13 +2856,14 @@ impl World {
                 let steer = {
                     let grid = self.nav_grid.as_ref().expect("nav_grid initialized");
                     let state = self.nav_agent_states.entry(nid.clone()).or_default();
-                    compute_agent_steering(
+                    compute_agent_steering_with_id(
                         agent_pos,
                         &nav,
                         state,
                         target_pos,
                         grid,
                         self.clock.tick,
+                        Some(&nid),
                     )
                 };
 
@@ -1663,20 +2968,86 @@ impl World {
         }
         let nav_us = t_nav.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
-        // 5c. Step deterministic Animator clip selection and playback time.
+        // 5c. Step deterministic Animator clip selection / AnimGraph state machines and playback time.
         let t_anim = std::time::Instant::now();
         let space = self.scene.meta.space;
-        for ent in self.entities.values_mut() {
+        let mut pending_anim_events: Vec<(String, zulvox_anim::FiredAnimEvent)> = Vec::new();
+        for (eid, ent) in &mut self.entities {
             if !ent.alive {
                 continue;
             }
             let Some(Component::Animator(anim)) = ent.components.get("animator") else {
                 continue;
             };
-            let next_clip = if anim.auto_locomotion {
-                let ctrl_kind = match ent.components.get("controller") {
-                    Some(Component::Controller(c)) => Some(c.kind),
-                    _ => None,
+            let auto_loco = ent.anim_auto_override.unwrap_or(anim.auto_locomotion);
+            let eff_speed = ent.anim_speed_override.unwrap_or(anim.speed);
+
+            if let Some(ref gkey) = anim.graph
+                && let Some(graph) = self.anim_graphs.get(gkey)
+            {
+                let gs = ent
+                    .anim_graph_state
+                    .get_or_insert_with(|| zulvox_anim::AnimGraphState::from_graph(graph));
+                if auto_loco {
+                    let ctrl_kind = match ent.components.get("controller") {
+                        Some(Component::Controller(c)) => Some(c.kind),
+                        _ => None,
+                    };
+                    let horiz_speed = match (space, ctrl_kind) {
+                        (SceneSpace::ThreeD, _) => {
+                            ent.linear_velocity[0].hypot(ent.linear_velocity[2])
+                        }
+                        (SceneSpace::TwoD, Some(ControllerKind::Topdown2d)) => {
+                            ent.linear_velocity[0].hypot(ent.linear_velocity[1])
+                        }
+                        (SceneSpace::TwoD, _) => ent.linear_velocity[0].abs(),
+                    };
+                    if matches!(
+                        graph.parameters.get("speed"),
+                        Some(zulvox_contract::AnimParamDef::Float { .. })
+                    ) {
+                        gs.set_float("speed", horiz_speed);
+                    }
+                    if matches!(
+                        graph.parameters.get("grounded"),
+                        Some(zulvox_contract::AnimParamDef::Bool { .. })
+                    ) {
+                        gs.set_bool("grounded", ent.grounded);
+                    }
+                    if matches!(
+                        graph.parameters.get("velY"),
+                        Some(zulvox_contract::AnimParamDef::Float { .. })
+                    ) {
+                        gs.set_float("velY", ent.linear_velocity[1]);
+                    }
+                }
+                if ent.anim_playing {
+                    let mesh_asset = match ent.components.get("mesh") {
+                        Some(Component::Mesh(m)) => Some(m.asset.as_str()),
+                        _ => None,
+                    };
+                    let empty_durs = BTreeMap::new();
+                    let durs = mesh_asset
+                        .and_then(|mk| self.anim_clip_durations.get(mk))
+                        .unwrap_or(&empty_durs);
+                    let fired = zulvox_anim::step_anim_graph(graph, gs, dt * eff_speed, durs);
+                    for ev in fired {
+                        pending_anim_events.push((eid.clone(), ev));
+                    }
+                }
+                ent.anim_clip = Some(gs.current_state.clone());
+                ent.anim_time = canonical_zero_f32(gs.state_time_s);
+                ent.anim_prev_clip = gs.prev_state.clone();
+                ent.anim_prev_time = canonical_zero_f32(gs.prev_time_s);
+                ent.anim_blend_elapsed = gs.crossfade_elapsed;
+                ent.anim_blend_duration = gs.crossfade_duration;
+                continue;
+            }
+
+            let next_clip = if auto_loco {
+                let (ctrl_kind, ctrl_speed) = match ent.components.get("controller") {
+                    Some(Component::Controller(c)) => (Some(c.kind), Some(c.speed)),
+                    _ => (None, None),
                 };
                 let horiz_speed = match (space, ctrl_kind) {
                     (SceneSpace::ThreeD, _) => ent.linear_velocity[0].hypot(ent.linear_velocity[2]),
@@ -1685,12 +3056,17 @@ impl World {
                     }
                     (SceneSpace::TwoD, _) => ent.linear_velocity[0].abs(),
                 };
+                let run_thresh = anim
+                    .run_speed_threshold
+                    .unwrap_or_else(|| ctrl_speed.map(|s| s * 0.65).unwrap_or(4.5));
                 if ctrl_kind.is_some()
                     && !matches!(ctrl_kind, Some(ControllerKind::Topdown2d))
                     && !ent.grounded
                     && ent.linear_velocity[1].abs() > 0.2
                 {
                     "jump".to_string()
+                } else if horiz_speed > run_thresh {
+                    "run".to_string()
                 } else if horiz_speed > 0.25 {
                     "walk".to_string()
                 } else {
@@ -1701,16 +3077,41 @@ impl World {
             };
 
             if ent.anim_clip.as_deref() != Some(next_clip.as_str()) {
+                ent.anim_prev_clip = ent.anim_clip.clone();
+                ent.anim_prev_time = ent.anim_time;
+                ent.anim_blend_elapsed = 0.0;
+                ent.anim_blend_duration = anim.blend_s.max(0.0);
                 ent.anim_clip = Some(next_clip);
                 ent.anim_time = 0.0;
             } else if ent.anim_playing {
-                let next_t = ent.anim_time + dt * anim.speed;
+                let next_t = ent.anim_time + dt * eff_speed;
                 ent.anim_time = canonical_zero_f32(if next_t.is_finite() {
                     next_t.max(0.0)
                 } else {
                     0.0
                 });
+                if ent.anim_blend_duration > 0.0 && ent.anim_prev_clip.is_some() {
+                    ent.anim_blend_elapsed =
+                        (ent.anim_blend_elapsed + dt).min(ent.anim_blend_duration);
+                    if ent.anim_blend_elapsed >= ent.anim_blend_duration {
+                        ent.anim_prev_clip = None;
+                    }
+                }
             }
+        }
+        for (eid, ev) in pending_anim_events {
+            let mut payload = serde_json::json!({
+                "state": ev.state,
+                "timeNorm": ev.time_norm,
+            });
+            if let (Some(obj), Some(serde_json::Value::Object(extra))) =
+                (payload.as_object_mut(), ev.data)
+            {
+                for (k, v) in extra {
+                    obj.insert(k, v);
+                }
+            }
+            self.emit_event(&ev.name, Some(eid), None, payload);
         }
         let anim_us = t_anim.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
@@ -1719,7 +3120,7 @@ impl World {
         if !self.vfx.emitters().is_empty() {
             for (id, ent) in &self.entities {
                 if ent.alive && ent.components.contains_key("vfx") {
-                    self.vfx.set_emitter_pose(id, ent.transform.position);
+                    self.vfx.set_emitter_pose(id, ent.world_transform.position);
                 }
             }
             self.vfx.step(dt);
@@ -1728,7 +3129,6 @@ impl World {
 
         // 6. Emit contact, trigger, and goal events deterministically.
         let t_events = std::time::Instant::now();
-        let events_before = self.latest_event_seq();
         let mut entered_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
         let mut exited_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
         for pe in physics_events {
@@ -1836,11 +3236,18 @@ impl World {
 
         // 7b. Run deterministic gameplay scripts (M2 QuickJS engine) via take-and-restore.
         let t_scripts = std::time::Instant::now();
-        let tick_events = self.events_since(events_before, None, MAX_EVENT_HISTORY);
+        let tick_events = self.events_since(self.last_script_event_seq, None, MAX_EVENT_HISTORY);
         if let Some(mut engine) = self.script_engine.take() {
+            self.script_rotated_entities.clear();
+            self.in_script_step = true;
             engine.step_scripts(self, dt, &tick_events);
+            self.in_script_step = false;
             self.script_engine = Some(engine);
+        } else {
+            self.script_rotated_entities.clear();
         }
+        self.last_script_event_seq = self.latest_event_seq();
+        self.refresh_world_transforms();
         let scripts_us = t_scripts.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 8. Clear per-tick input edge flags and tick timed holds.
@@ -1970,6 +3377,7 @@ impl World {
             player_vertical_vel: self.player_vertical_vel.clone(),
             player_fell_out: self.player_fell_out.clone(),
             next_event_seq: self.next_event_seq,
+            last_script_event_seq: Some(self.last_script_event_seq),
             events: self.events.iter().cloned().collect(),
             state_revision: self.state_revision,
             nonfinite_scrubbed: self.nonfinite_scrubbed,
@@ -1980,6 +3388,8 @@ impl World {
             next_spawn_seq: self.next_spawn_seq,
             vfx,
             nav_agent_states: self.nav_agent_states.clone(),
+            camera_orbit: self.camera_orbit.clone(),
+            script_rotated_entities: self.script_rotated_entities.clone(),
             physics,
         })
     }
@@ -1997,6 +3407,9 @@ impl World {
         self.player_vertical_vel = snap.player_vertical_vel.clone();
         self.player_fell_out = snap.player_fell_out.clone();
         self.next_event_seq = snap.next_event_seq;
+        self.last_script_event_seq = snap
+            .last_script_event_seq
+            .unwrap_or_else(|| snap.next_event_seq.saturating_sub(1));
         self.events = snap.events.iter().cloned().collect();
         self.state_revision = snap.state_revision;
         self.nonfinite_scrubbed = snap.nonfinite_scrubbed;
@@ -2007,7 +3420,10 @@ impl World {
         self.next_spawn_seq = snap.next_spawn_seq;
         self.vfx = snap.vfx.clone().unwrap_or_default();
         self.nav_agent_states = snap.nav_agent_states.clone();
+        self.camera_orbit = snap.camera_orbit.clone();
+        self.script_rotated_entities = snap.script_rotated_entities.clone();
         self.nav_grid = None;
+        self.refresh_world_transforms_inner(true);
         if let Some(mut engine) = self.script_engine.take() {
             let res = engine.on_world_restored(self);
             self.script_engine = Some(engine);
@@ -2080,6 +3496,8 @@ impl World {
                     collider_enabled: prev_col,
                     prev_transform: prev_t,
                     transform: ent.transform,
+                    prev_world_transform: prev_t,
+                    world_transform: ent.transform,
                     linear_velocity: [0.0, 0.0, 0.0],
                     grounded: false,
                     components: ent.components.0.clone(),
@@ -2087,6 +3505,23 @@ impl World {
                     anim_clip,
                     anim_time,
                     anim_playing,
+                    anim_prev_clip: None,
+                    anim_prev_time: 0.0,
+                    anim_blend_elapsed: 0.0,
+                    anim_blend_duration: 0.0,
+                    anim_loop_override: None,
+                    anim_auto_override: None,
+                    anim_speed_override: None,
+                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => Some(j.enabled),
+                        _ => None,
+                    }),
+                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
+                        _ => None,
+                    }),
+                    anim_graph_state: None,
+                    ik_overrides: BTreeMap::new(),
                 },
             );
         }
@@ -2095,6 +3530,12 @@ impl World {
         self.physics = PhysicsWorld::build_from_scene(&outcome.scene, gravity);
         self.terrain_grids = next_terrain_grids;
         self.vfx = next_vfx;
+        self.entities = next_entities;
+        self.camera_orbit
+            .retain(|id, _| self.entities.contains_key(id));
+        self.script_rotated_entities.clear();
+        self.scene = outcome.scene;
+        self.refresh_world_transforms_inner(true);
         self.nav_grid = if has_nav_agent {
             let r = if max_nav_radius > 0.0 {
                 max_nav_radius
@@ -2102,19 +3543,275 @@ impl World {
                 0.45
             };
             Some(build_nav_grid(
-                &outcome.scene,
-                &next_entities,
+                &self.scene,
+                &self.entities,
                 &self.terrain_grids,
                 r,
             ))
         } else {
             None
         };
-        self.entities = next_entities;
-        self.scene = outcome.scene;
         self.state_revision += 1;
 
         Ok((outcome.inverse_patch, report))
+    }
+
+    fn active_camera_for_player(&self, player_index: u8) -> Option<(String, CameraComponent)> {
+        let by_player = self
+            .entities
+            .values()
+            .find_map(|e| match e.components.get("camera") {
+                Some(Component::Camera(c)) if e.alive && c.player_index == Some(player_index) => {
+                    Some((e.id.clone(), c.clone()))
+                }
+                _ => None,
+            });
+        if by_player.is_some() || player_index != 0 {
+            return by_player;
+        }
+        self.entities
+            .values()
+            .find_map(|e| match e.components.get("camera") {
+                Some(Component::Camera(c)) if e.alive && c.primary => {
+                    Some((e.id.clone(), c.clone()))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.entities
+                    .values()
+                    .find_map(|e| match e.components.get("camera") {
+                        Some(Component::Camera(c)) if e.alive => Some((e.id.clone(), c.clone())),
+                        _ => None,
+                    })
+            })
+    }
+
+    fn initial_camera_orbit_for(&self, cam_id: &str, cam: &CameraComponent) -> [f32; 2] {
+        let (min_p, max_p) = camera_pitch_limits(cam);
+        if cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some() {
+            let default_p = if cam.kind == CameraKind::FirstPerson {
+                0.0
+            } else {
+                22.0
+            };
+            let yaw = wrap_angle_rad(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
+            let pitch = cam
+                .orbit_pitch_deg
+                .unwrap_or(default_p)
+                .to_radians()
+                .clamp(min_p, max_p);
+            return [yaw, pitch];
+        }
+        if cam.kind == CameraKind::FirstPerson {
+            let (yaw, pitch) = self
+                .entities
+                .get(cam_id)
+                .map(|e| quat_to_yxz(e.world_transform.rotation))
+                .unwrap_or((0.0, 0.0));
+            return [wrap_angle_rad(yaw), pitch.clamp(min_p, max_p)];
+        }
+        if let Some(cam_ent) = self.entities.get(cam_id) {
+            let cr = hier_quat_norm(cam_ent.transform.rotation);
+            if (1.0 - cr[3].abs()) > 1e-4 {
+                let (yaw, neg_pitch) = quat_to_yxz(cr);
+                return [wrap_angle_rad(yaw), (-neg_pitch).clamp(min_p, max_p)];
+            }
+        }
+        let init_yaw = if cam.kind == CameraKind::ThirdPerson {
+            cam.target
+                .as_deref()
+                .and_then(|tid| self.entities.get(tid))
+                .filter(|e| e.alive)
+                .map(|e| yaw_from_quat(e.world_transform.rotation))
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let init_pitch = 22.0_f32.to_radians().clamp(min_p, max_p);
+        [wrap_angle_rad(init_yaw), init_pitch]
+    }
+
+    fn camera_yaw_for(&self, cam_id: &str, cam: &CameraComponent) -> f32 {
+        if let Some([yaw, _]) = self.camera_orbit.get(cam_id) {
+            return *yaw;
+        }
+        if let Some(cam_ent) = self.entities.get(cam_id) {
+            let cr = hier_quat_norm(cam_ent.world_transform.rotation);
+            if cam.kind == CameraKind::FirstPerson || (1.0 - cr[3].abs()) > 1e-4 {
+                return yaw_from_quat(cr);
+            }
+        }
+        if cam.kind == CameraKind::ThirdPerson
+            && let Some(tid) = cam.target.as_deref()
+            && let Some(t_ent) = self.entities.get(tid)
+            && t_ent.alive
+        {
+            return yaw_from_quat(t_ent.world_transform.rotation);
+        }
+        0.0
+    }
+
+    fn step_cameras(&mut self, dt: f32) {
+        let has_primary_or_indexed = self.entities.values().any(|e| {
+            e.alive
+                && matches!(
+                    e.components.get("camera"),
+                    Some(Component::Camera(c)) if c.primary || c.player_index.is_some()
+                )
+        });
+        let cams: Vec<(String, CameraComponent)> = if has_primary_or_indexed {
+            self.entities
+                .values()
+                .filter_map(|e| match e.components.get("camera") {
+                    Some(Component::Camera(c))
+                        if e.alive
+                            && (c.primary || c.player_index.is_some())
+                            && matches!(
+                                c.kind,
+                                CameraKind::FirstPerson
+                                    | CameraKind::ThirdPerson
+                                    | CameraKind::Orbit
+                                    | CameraKind::Follow
+                            ) =>
+                    {
+                        Some((e.id.clone(), c.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            self.entities
+                .values()
+                .find_map(|e| match e.components.get("camera") {
+                    Some(Component::Camera(c)) if e.alive => Some((e.id.clone(), c.clone())),
+                    _ => None,
+                })
+                .into_iter()
+                .filter(|(_, c)| {
+                    matches!(
+                        c.kind,
+                        CameraKind::FirstPerson
+                            | CameraKind::ThirdPerson
+                            | CameraKind::Orbit
+                            | CameraKind::Follow
+                    )
+                })
+                .collect()
+        };
+
+        let mut any_transform_changed = false;
+        for (cam_id, cam) in cams {
+            let pidx = cam.player_index.unwrap_or(0);
+            let pin = self.player_input(pidx);
+            let delta_px = pin.look_delta;
+            let look_axis = pin.axis("look");
+            let sens = cam.mouse_sensitivity.unwrap_or(0.15).max(0.0);
+            let yaw_delta_deg = if delta_px[0].abs() > 1e-6 {
+                -delta_px[0] * sens
+            } else {
+                -look_axis[0] * 140.0 * dt
+            };
+            let pitch_input_deg = if delta_px[1].abs() > 1e-6 {
+                delta_px[1] * sens
+            } else {
+                look_axis[1] * 140.0 * dt
+            };
+            let has_look = yaw_delta_deg.abs() > 1e-6 || pitch_input_deg.abs() > 1e-6;
+            if !has_look {
+                continue;
+            }
+
+            let [mut yaw, mut pitch] = self
+                .camera_orbit
+                .get(&cam_id)
+                .copied()
+                .unwrap_or_else(|| self.initial_camera_orbit_for(&cam_id, &cam));
+            let (min_p, max_p) = camera_pitch_limits(&cam);
+            yaw = wrap_angle_rad(yaw + yaw_delta_deg.to_radians());
+            pitch = match cam.kind {
+                CameraKind::FirstPerson => {
+                    (pitch - pitch_input_deg.to_radians()).clamp(min_p, max_p)
+                }
+                CameraKind::ThirdPerson | CameraKind::Orbit | CameraKind::Follow => {
+                    (pitch + pitch_input_deg.to_radians()).clamp(min_p, max_p)
+                }
+                _ => pitch,
+            };
+            let clean_yaw = canonical_zero_f32(yaw);
+            let clean_pitch = canonical_zero_f32(pitch);
+            self.camera_orbit
+                .insert(cam_id.clone(), [clean_yaw, clean_pitch]);
+
+            if cam.kind == CameraKind::FirstPerson {
+                let cam_rot = scrub_quat(quat_from_yxz(clean_yaw, clean_pitch)).0;
+                if let Some(cam_ent) = self.entities.get_mut(&cam_id) {
+                    cam_ent.transform.rotation = cam_rot;
+                    any_transform_changed = true;
+                }
+                if let Some(ref tid) = cam.target
+                    && !self.script_rotated_entities.contains(tid)
+                {
+                    let update_target = self.entities.get(tid).is_some_and(|t| {
+                        t.alive
+                            && t.parent.is_none()
+                            && matches!(
+                                t.components.get("controller"),
+                                Some(Component::Controller(c)) if c.kind == ControllerKind::Character3d
+                            )
+                    });
+                    if update_target {
+                        let target_rot = scrub_quat(quat_from_yxz(clean_yaw, 0.0)).0;
+                        if let Some(t_ent) = self.entities.get_mut(tid) {
+                            t_ent.transform.rotation = target_rot;
+                        }
+                        self.physics.set_body_rotation(tid, target_rot);
+                        any_transform_changed = true;
+                    }
+                }
+            }
+        }
+
+        if any_transform_changed {
+            self.refresh_world_transforms();
+        }
+    }
+
+    fn sync_first_person_camera_positions(&mut self) {
+        let updates: Vec<(String, [f32; 3])> = self
+            .entities
+            .values()
+            .filter_map(|e| {
+                if !e.alive || e.parent.is_some() {
+                    return None;
+                }
+                let Some(Component::Camera(cam)) = e.components.get("camera") else {
+                    return None;
+                };
+                if cam.kind != CameraKind::FirstPerson {
+                    return None;
+                }
+                let tid = cam.target.as_deref()?;
+                let target_ent = self.entities.get(tid).filter(|t| t.alive)?;
+                let off = cam.target_offset.unwrap_or([0.0, 0.0, 0.0]);
+                let tp = target_ent.world_transform.position;
+                Some((
+                    e.id.clone(),
+                    [tp[0] + off[0], tp[1] + off[1], tp[2] + off[2]],
+                ))
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        for (cam_id, pos) in updates {
+            let (clean_pos, scrubbed) = scrub_vec3(pos);
+            self.nonfinite_scrubbed += scrubbed;
+            if let Some(ent) = self.entities.get_mut(&cam_id) {
+                ent.transform.position = clean_pos;
+            }
+        }
+        self.refresh_world_transforms();
     }
 }
 
@@ -2186,6 +3883,32 @@ fn fmt_present_mode(m: PresentMode) -> &'static str {
     }
 }
 
+fn fmt_window_mode(m: WindowMode) -> &'static str {
+    match m {
+        WindowMode::Windowed => "windowed",
+        WindowMode::WindowedFullscreen => "windowed_fullscreen",
+        WindowMode::Fullscreen => "fullscreen",
+    }
+}
+
+fn parse_strict_res_pair(raw: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw.split_once('x')?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if (64..=7680).contains(&w) && (64..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 fn quat_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
     let [x, y, z, w] = scrub_quat(q).0;
     let xx = x * x;
@@ -2220,6 +3943,92 @@ fn rotated_half_extents(m: [[f32; 3]; 3], h: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn is_valid_save_slot(slot: &str) -> bool {
+    !slot.is_empty()
+        && slot.len() <= 64
+        && slot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn hier_quat_norm(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len_sq > 1e-12 && len_sq.is_finite() {
+        let inv = len_sq.sqrt().recip();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn hier_quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    hier_quat_norm([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+fn hier_quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let m = quat_to_mat3(q);
+    rotate_vec3(m, v)
+}
+
+fn resolve_world_transform_in_map(
+    entities: &BTreeMap<String, EntityState>,
+    id: &str,
+    use_prev: bool,
+) -> TransformDoc {
+    let mut chain: Vec<&str> = Vec::with_capacity(8);
+    let mut cur = id;
+    while let Some(ent) = entities.get(cur) {
+        if chain.contains(&cur) {
+            break;
+        }
+        chain.push(cur);
+        match ent.parent.as_deref() {
+            Some(pid) if !pid.is_empty() && entities.contains_key(pid) => cur = pid,
+            _ => break,
+        }
+    }
+    let mut pos = [0.0_f32; 3];
+    let mut rot = [0.0_f32, 0.0, 0.0, 1.0];
+    let mut scale = [1.0_f32; 3];
+    for eid in chain.into_iter().rev() {
+        let Some(ent) = entities.get(eid) else {
+            break;
+        };
+        let local = if use_prev {
+            ent.prev_transform
+        } else {
+            ent.transform
+        };
+        let scaled = [
+            local.position[0] * scale[0],
+            local.position[1] * scale[1],
+            local.position[2] * scale[2],
+        ];
+        let rotated = hier_quat_rotate(rot, scaled);
+        pos = [
+            pos[0] + rotated[0],
+            pos[1] + rotated[1],
+            pos[2] + rotated[2],
+        ];
+        rot = hier_quat_mul(rot, hier_quat_norm(local.rotation));
+        scale = [
+            scale[0] * local.scale[0],
+            scale[1] * local.scale[1],
+            scale[2] * local.scale[2],
+        ];
+    }
+    TransformDoc {
+        position: pos,
+        rotation: rot,
+        scale,
+    }
+}
+
 fn build_nav_grid(
     scene: &SceneDocument,
     entities: &BTreeMap<String, EntityState>,
@@ -2229,27 +4038,11 @@ fn build_nav_grid(
     const MAX_GRID_SIDE: f32 = 160.0;
     const BASE_CELL_SIZE: f32 = 0.5;
     const MAX_SLOPE_DEG: f32 = 40.0;
+    const AGENT_HEIGHT_M: f32 = 1.75;
 
     let space = scene.meta.space;
-    let player_spawn_y = entities
-        .values()
-        .find(|e| {
-            e.alive
-                && matches!(
-                    e.components.get("spawn"),
-                    Some(Component::Spawn(sp)) if sp.for_kind == "player"
-                )
-        })
-        .or_else(|| {
-            entities
-                .values()
-                .find(|e| e.alive && e.components.contains_key("controller"))
-        })
-        .map(|e| e.transform.position[1])
-        .unwrap_or(0.5);
-
     let mut obstacles = Vec::new();
-    let mut ground_footprints: Vec<[f32; 4]> = Vec::new();
+    let mut surfaces = Vec::new();
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     let mut expand_bounds = |p: [f32; 3]| {
@@ -2265,21 +4058,20 @@ fn build_nav_grid(
         if !ent.alive {
             continue;
         }
-        expand_bounds(ent.transform.position);
-        let sx = ent.transform.scale[0].abs().max(0.001);
-        let sy = ent.transform.scale[1].abs().max(0.001);
-        let sz = ent.transform.scale[2].abs().max(0.001);
+        expand_bounds(ent.world_transform.position);
+        let sx = ent.world_transform.scale[0].abs().max(0.001);
+        let sy = ent.world_transform.scale[1].abs().max(0.001);
+        let sz = ent.world_transform.scale[2].abs().max(0.001);
 
         if let Some(grid) = terrain_grids.get(&ent.id) {
             let hx = grid.size[0] * sx * 0.5;
             let hz = grid.size[1] * sz * 0.5;
-            let tx0 = ent.transform.position[0] - hx;
-            let tx1 = ent.transform.position[0] + hx;
-            let tz0 = ent.transform.position[2] - hz;
-            let tz1 = ent.transform.position[2] + hz;
-            ground_footprints.push([tx0, tx1, tz0, tz1]);
-            expand_bounds([tx0, ent.transform.position[1], tz0]);
-            expand_bounds([tx1, ent.transform.position[1], tz1]);
+            let tx0 = ent.world_transform.position[0] - hx;
+            let tx1 = ent.world_transform.position[0] + hx;
+            let tz0 = ent.world_transform.position[2] - hz;
+            let tz1 = ent.world_transform.position[2] + hz;
+            expand_bounds([tx0, ent.world_transform.position[1], tz0]);
+            expand_bounds([tx1, ent.world_transform.position[1], tz1]);
         }
 
         if !ent.collider_enabled {
@@ -2330,12 +4122,12 @@ fn build_nav_grid(
             _ => continue,
         };
 
-        let rot_m = quat_to_mat3(ent.transform.rotation);
+        let rot_m = quat_to_mat3(ent.world_transform.rotation);
         let offset = rotate_vec3(rot_m, col.center);
         let center = [
-            ent.transform.position[0] + offset[0],
-            ent.transform.position[1] + offset[1],
-            ent.transform.position[2] + offset[2],
+            ent.world_transform.position[0] + offset[0],
+            ent.world_transform.position[1] + offset[1],
+            ent.world_transform.position[2] + offset[2],
         ];
         let ext = rotated_half_extents(rot_m, local_half);
         let min = [center[0] - ext[0], center[1] - ext[1], center[2] - ext[2]];
@@ -2343,14 +4135,17 @@ fn build_nav_grid(
         expand_bounds(min);
         expand_bounds(max);
 
-        if space == SceneSpace::ThreeD
-            && ent.tags.iter().any(|t| t == "ground" || t == "floor")
-            && max[1] <= player_spawn_y
-        {
-            ground_footprints.push([min[0], max[0], min[2], max[2]]);
-            continue;
+        let is_walkable_surface =
+            space == SceneSpace::ThreeD && max[0] - min[0] >= 0.25 && max[2] - min[2] >= 0.25;
+        if is_walkable_surface {
+            surfaces.push(NavSurface::new(min, max));
+            let obs_max_y = max[1] - 0.05;
+            if obs_max_y > min[1] {
+                obstacles.push(NavObstacle::new(min, [max[0], obs_max_y, max[2]]));
+            }
+        } else {
+            obstacles.push(NavObstacle::new(min, max));
         }
-        obstacles.push(NavObstacle::new(min, max));
     }
 
     let bounds = scene.meta.bounds.unwrap_or_else(|| {
@@ -2383,7 +4178,11 @@ fn build_nav_grid(
             if !ent.alive {
                 return None;
             }
-            Some((ent.transform.position, ent.transform.scale, grid))
+            Some((
+                ent.world_transform.position,
+                ent.world_transform.scale,
+                grid,
+            ))
         })
     } else {
         None
@@ -2398,11 +4197,24 @@ fn build_nav_grid(
             && (scale[2] - 1.0).abs() <= 1e-5
     });
 
-    let mut grid = NavGrid::build(
-        space,
+    if space == SceneSpace::TwoD {
+        return NavGrid::build(
+            space,
+            &bounds,
+            cell_size,
+            agent_radius,
+            &obstacles,
+            None,
+            MAX_SLOPE_DEG,
+        );
+    }
+
+    let mut grid = NavGrid::build_3d_layered(
         &bounds,
         cell_size,
         agent_radius,
+        AGENT_HEIGHT_M,
+        &surfaces,
         &obstacles,
         identity_terrain.map(|(_, _, g)| g),
         MAX_SLOPE_DEG,
@@ -2432,35 +4244,191 @@ fn build_nav_grid(
                     / (2.0 * eps);
                 let ny = 1.0 / (dhdx * dhdx + 1.0 + dhdz * dhdz).sqrt();
                 let slope = ny.clamp(-1.0, 1.0).acos().to_degrees();
-                let idx = grid.index(col, row);
-                grid.heights[idx] = canonical_zero_f32(if h.is_finite() { h } else { 0.0 });
-                if slope > MAX_SLOPE_DEG {
-                    grid.walkable[idx] = false;
+                if slope <= MAX_SLOPE_DEG && h.is_finite() {
+                    let y = canonical_zero_f32(h);
+                    let blocked = obstacles.iter().any(|obs| {
+                        let ox0 = obs.min[0].min(obs.max[0]) - agent_radius;
+                        let ox1 = obs.min[0].max(obs.max[0]) + agent_radius;
+                        let oz0 = obs.min[2].min(obs.max[2]) - agent_radius;
+                        let oz1 = obs.min[2].max(obs.max[2]) + agent_radius;
+                        let oy0 = obs.min[1].min(obs.max[1]);
+                        let oy1 = obs.min[1].max(obs.max[1]);
+                        x >= ox0
+                            && x <= ox1
+                            && z >= oz0
+                            && z <= oz1
+                            && oy1 > y + 0.45
+                            && oy0 < y + AGENT_HEIGHT_M
+                    });
+                    if !blocked {
+                        let idx = grid.index(col, row);
+                        let cell_spans = &mut grid.layers[idx];
+                        if !cell_spans.iter().any(|s| (s.y - y).abs() <= 0.20) {
+                            cell_spans.push(NavSpan {
+                                y,
+                                clearance_top: canonical_zero_f32(y + 100.0),
+                            });
+                            cell_spans.sort_by(|a, b| a.y.total_cmp(&b.y));
+                        }
+                    }
                 }
             }
         }
-    }
-
-    // In 3D scenes with explicit ground/terrain slabs, keep empty void outside those
-    // footprints unwalkable so A* never routes agents off the edge of floating arenas.
-    if space == SceneSpace::ThreeD && !ground_footprints.is_empty() {
-        for row in 0..grid.rows {
-            let z = grid.origin[1] + (row as f32 + 0.5) * grid.cell_size;
-            for col in 0..grid.cols {
-                let idx = grid.index(col, row);
-                if !grid.walkable[idx] {
-                    continue;
-                }
-                let x = grid.origin[0] + (col as f32 + 0.5) * grid.cell_size;
-                let on_ground = ground_footprints
-                    .iter()
-                    .any(|fp| x >= fp[0] && x <= fp[1] && z >= fp[2] && z <= fp[3]);
-                if !on_ground {
-                    grid.walkable[idx] = false;
-                }
-            }
-        }
+        grid.sync_summary_from_layers();
     }
 
     grid
+}
+
+fn camera_pitch_limits(cam: &CameraComponent) -> (f32, f32) {
+    let (def_min, def_max) = match cam.kind {
+        CameraKind::FirstPerson => (-80.0_f32, 80.0_f32),
+        _ => (-55.0_f32, 75.0_f32),
+    };
+    let a = cam.min_pitch_deg.unwrap_or(def_min).to_radians();
+    let b = cam.max_pitch_deg.unwrap_or(def_max).to_radians();
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn wrap_angle_rad(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn quat_from_yxz(yaw: f32, pitch: f32) -> [f32; 4] {
+    let (sy, cy) = (yaw * 0.5).sin_cos();
+    let (sx, cx) = (pitch * 0.5).sin_cos();
+    hier_quat_norm([cy * sx, sy * cx, -sy * sx, cy * cx])
+}
+
+fn quat_to_yxz(q: [f32; 4]) -> (f32, f32) {
+    let fwd = hier_quat_rotate(q, [0.0, 0.0, -1.0]);
+    let pitch = fwd[1].clamp(-1.0, 1.0).asin();
+    let len_xz = fwd[0].hypot(fwd[2]);
+    let yaw = if len_xz > 1e-4 {
+        (-fwd[0]).atan2(-fwd[2])
+    } else {
+        0.0
+    };
+    (yaw, pitch)
+}
+
+fn yaw_from_quat(q: [f32; 4]) -> f32 {
+    quat_to_yxz(q).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_hierarchy_composes_transforms_and_guards_cycles() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "Hier", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "parent",
+                    "name": "Parent",
+                    "transform": {
+                        "position": [10.0, 2.0, 0.0],
+                        "rotation": [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
+                        "scale": [2.0, 1.0, 2.0]
+                    },
+                    "components": {}
+                },
+                {
+                    "id": "child",
+                    "name": "Child",
+                    "parent": "parent",
+                    "transform": {
+                        "position": [0.0, 0.0, 1.0],
+                        "rotation": [0.0, 0.0, 0.0, 1.0],
+                        "scale": [1.0, 3.0, 1.0]
+                    },
+                    "components": {}
+                }
+            ]
+        });
+        let scene = zulvox_contract::parse_scene_json(&raw.to_string()).unwrap();
+        let mut world = World::from_scene(scene, None, 1);
+        let cw = world.entities["child"].world_transform;
+        // Parent rotates +90deg Y so local +Z (0,0,2 scaled) maps to +X (2,0,0).
+        assert!(
+            (cw.position[0] - 12.0).abs() < 1e-3,
+            "got {:?}",
+            cw.position
+        );
+        assert!((cw.position[1] - 2.0).abs() < 1e-3, "got {:?}", cw.position);
+        assert!(cw.position[2].abs() < 1e-3, "got {:?}", cw.position);
+        assert!((cw.scale[1] - 3.0).abs() < 1e-3, "got {:?}", cw.scale);
+
+        // Moving parent updates child world transform.
+        world
+            .set_entity_position("parent", [20.0, 2.0, 0.0])
+            .unwrap();
+        assert!((world.entities["child"].world_transform.position[0] - 22.0).abs() < 1e-3);
+
+        // Cycle must terminate cleanly without hanging.
+        world.entities.get_mut("parent").unwrap().parent = Some("child".to_string());
+        world.refresh_world_transforms();
+    }
+
+    #[test]
+    fn animator_run_selection_crossfade_and_save_slots() {
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "AnimSave", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "components": {
+                        "controller": { "kind": "character3d", "speed": 6.0, "jump": 6.0 },
+                        "animator": { "clip": "idle", "playing": true, "autoLocomotion": true, "blendS": 0.2 },
+                        "collider": { "shape": "capsule", "radius": 0.4, "height": 1.8 }
+                    }
+                }
+            ]
+        });
+        let scene = zulvox_contract::parse_scene_json(&raw.to_string()).unwrap();
+        let mut world = World::from_scene(scene, None, 42);
+        world.entities.get_mut("hero").unwrap().grounded = true;
+        world.entities.get_mut("hero").unwrap().linear_velocity = [5.0, 0.0, 0.0];
+        world.input.axes.insert("move".to_string(), [1.0, 0.0]);
+        world.step_tick();
+        let h = &world.entities["hero"];
+        assert_eq!(h.anim_clip.as_deref(), Some("run"));
+        assert_eq!(h.anim_prev_clip.as_deref(), Some("idle"));
+        assert!((h.anim_blend_duration - 0.2).abs() < 1e-4);
+
+        assert!(world.play_anim("hero", "wave", Some(false), Some(2.0), Some(0.1), true));
+        assert_eq!(world.entities["hero"].anim_clip.as_deref(), Some("wave"));
+        assert_eq!(world.entities["hero"].anim_auto_override, Some(false));
+        assert!(world.stop_anim("hero"));
+        assert!(!world.entities["hero"].anim_playing);
+
+        // Save slots round-trip and reject invalid names.
+        assert!(world.save_write("../escape", BTreeMap::new()).is_err());
+        let mut data = BTreeMap::new();
+        data.insert("score".to_string(), serde_json::json!(9001));
+        let doc = world.save_write("slot_1", data).unwrap();
+        assert!(doc.verify_checksum());
+        let (read_doc, valid) = world.save_read("slot_1").unwrap().unwrap();
+        assert!(valid);
+        assert_eq!(read_doc.data["score"], serde_json::json!(9001));
+        assert_eq!(world.save_list().len(), 1);
+        assert!(world.save_delete("slot_1").unwrap());
+        assert!(world.save_read("slot_1").unwrap().is_none());
+    }
 }

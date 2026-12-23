@@ -324,8 +324,14 @@ pub fn build_virtual_mesh(cpu: &CpuMesh, cluster_size: u32) -> VirtualMesh {
     keyed.sort_unstable_by_key(|&(code, idx, _)| (code, idx));
     let sorted_tris: Vec<[u32; 3]> = keyed.into_iter().map(|(_, _, t)| t).collect();
 
-    let mut clusters = Vec::with_capacity(sorted_tris.len().div_ceil(max_tris));
+    let num_clusters = sorted_tris.len().div_ceil(max_tris);
+    let mut clusters = Vec::with_capacity(num_clusters);
     let mut packed_indices = Vec::with_capacity(sorted_tris.len() * 6);
+    let mut lod1_staging: Vec<u32> = Vec::with_capacity(sorted_tris.len() * 2);
+    let mut lod2_staging: Vec<u32> = Vec::with_capacity(sorted_tris.len());
+    // Track whether each cluster's LOD1 / LOD2 used staged indices (true) vs aliased a prior LOD (false).
+    let mut lod1_staged: Vec<bool> = Vec::with_capacity(num_clusters);
+    let mut lod2_staged: Vec<bool> = Vec::with_capacity(num_clusters);
 
     for chunk in sorted_tris.chunks(max_tris) {
         let (center, radius, cone_axis, cone_cutoff) = compute_cluster_bounds(&positions, chunk);
@@ -351,10 +357,10 @@ pub fn build_virtual_mesh(cpu: &CpuMesh, cluster_size: u32) -> VirtualMesh {
             0.0,
             &[12, 10, 8, 6, 5, 4, 3, 2],
         );
-        let (lod1, lod1_tris_count) = if let Some((idx1, err1)) = lod1_data {
-            let off = packed_indices.len() as u32;
+        let (lod1, lod1_tris_count, is_lod1_staged) = if let Some((idx1, err1)) = lod1_data {
+            let off = lod1_staging.len() as u32;
             let count = idx1.len() as u32;
-            packed_indices.extend_from_slice(&idx1);
+            lod1_staging.extend_from_slice(&idx1);
             (
                 ClusterLod {
                     index_offset: off,
@@ -362,11 +368,13 @@ pub fn build_virtual_mesh(cpu: &CpuMesh, cluster_size: u32) -> VirtualMesh {
                     geom_error_m: err1,
                 },
                 (count / 3) as usize,
+                true,
             )
         } else {
             // Tiny/flat cluster: alias LOD0 cleanly so indices remain valid.
-            (lod0, lod0_tris)
+            (lod0, lod0_tris, false)
         };
+        lod1_staged.push(is_lod1_staged);
 
         let target_lod2 = (lod0_tris / 4).max(1);
         let lod2_data = build_simplified_lod(
@@ -378,18 +386,22 @@ pub fn build_virtual_mesh(cpu: &CpuMesh, cluster_size: u32) -> VirtualMesh {
             lod1.geom_error_m,
             &[6, 5, 4, 3, 2],
         );
-        let lod2 = if let Some((idx2, err2)) = lod2_data {
-            let off = packed_indices.len() as u32;
+        let (lod2, is_lod2_staged) = if let Some((idx2, err2)) = lod2_data {
+            let off = lod2_staging.len() as u32;
             let count = idx2.len() as u32;
-            packed_indices.extend_from_slice(&idx2);
-            ClusterLod {
-                index_offset: off,
-                index_count: count,
-                geom_error_m: err2,
-            }
+            lod2_staging.extend_from_slice(&idx2);
+            (
+                ClusterLod {
+                    index_offset: off,
+                    index_count: count,
+                    geom_error_m: err2,
+                },
+                true,
+            )
         } else {
-            lod1
+            (lod1, false)
         };
+        lod2_staged.push(is_lod2_staged);
 
         clusters.push(MeshletCluster {
             center,
@@ -400,11 +412,84 @@ pub fn build_virtual_mesh(cpu: &CpuMesh, cluster_size: u32) -> VirtualMesh {
         });
     }
 
+    // Group packed_indices strictly by LOD tier: [all LOD0, all LOD1, all LOD2].
+    let lod1_base = packed_indices.len() as u32;
+    packed_indices.extend_from_slice(&lod1_staging);
+    let lod2_base = packed_indices.len() as u32;
+    packed_indices.extend_from_slice(&lod2_staging);
+
+    for (i, c) in clusters.iter_mut().enumerate() {
+        if lod1_staged[i] {
+            c.lods[1].index_offset += lod1_base;
+        }
+        if lod2_staged[i] {
+            c.lods[2].index_offset += lod2_base;
+        } else {
+            c.lods[2] = c.lods[1];
+        }
+    }
+
     VirtualMesh {
         cluster_size: clamped_size,
         clusters,
         packed_indices,
     }
+}
+
+/// Coalesces adjacent contiguous cluster index ranges (`prev.first_index + prev.index_count == next.first_index`)
+/// into merged draw spans to reduce `draw_indexed` calls.
+pub fn coalesce_cluster_ranges(ranges: &[ClusterRange]) -> Vec<ClusterRange> {
+    let mut out: Vec<ClusterRange> = Vec::with_capacity(ranges.len());
+    for &r in ranges {
+        if r.index_count == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.first_index + last.index_count == r.first_index
+        {
+            last.index_count += r.index_count;
+            continue;
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// Transforms a local-space AABB into a tight world-space AABB under arbitrary affine `model`.
+pub fn transform_aabb(
+    model: Mat4,
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let mut w_min = model.w_axis.truncate();
+    let mut w_max = w_min;
+    let cols = [
+        model.x_axis.truncate(),
+        model.y_axis.truncate(),
+        model.z_axis.truncate(),
+    ];
+    for i in 0..3 {
+        let c = cols[i];
+        let a = c * local_min[i];
+        let b = c * local_max[i];
+        w_min += a.min(b);
+        w_max += a.max(b);
+    }
+    (w_min.to_array(), w_max.to_array())
+}
+
+/// Conservative world-space AABB vs 6-plane frustum intersection test.
+pub fn aabb_in_frustum(min: [f32; 3], max: [f32; 3], planes: &[[f32; 4]; 6]) -> bool {
+    const EPS: f32 = 0.05;
+    for p in planes {
+        let px = if p[0] >= 0.0 { max[0] } else { min[0] };
+        let py = if p[1] >= 0.0 { max[1] } else { min[1] };
+        let pz = if p[2] >= 0.0 { max[2] } else { min[2] };
+        if p[0] * px + p[1] * py + p[2] * pz + p[3] < -EPS {
+            return false;
+        }
+    }
+    true
 }
 
 /// Extracts 6 normalized inward-facing frustum planes for right-handed `[0, 1]` DX12/WGPU clip depth.
@@ -635,6 +720,8 @@ mod tests {
             lod_bias: 0.0,
             error_threshold_px: 1.5,
             frustum_cull: false,
+            gpu_cull: true,
+            hi_z_occlusion: true,
         };
         let planes = [[0.0, 0.0, 0.0, 1.0]; 6];
         let mut prev_tris = u32::MAX;
@@ -665,5 +752,100 @@ mod tests {
         assert!(saw_lod0, "close distance should select LOD0");
         assert!(saw_lod1, "mid distance should select LOD1");
         assert!(saw_lod2, "far distance should select LOD2");
+    }
+
+    #[test]
+    fn packed_indices_group_by_lod_and_coalesce_adjacent_ranges() {
+        let mesh = make_subdivided_grid(24, 24);
+        let vmesh = build_virtual_mesh(&mesh, 64);
+        assert!(vmesh.clusters.len() >= 8);
+
+        // Verify all LOD0 ranges are packed contiguously at the front of packed_indices.
+        let mut cursor = 0u32;
+        for c in &vmesh.clusters {
+            assert_eq!(c.lods[0].index_offset, cursor);
+            cursor += c.lods[0].index_count;
+        }
+        // Verify non-aliased LOD1 ranges follow contiguously after LOD0.
+        for c in &vmesh.clusters {
+            if c.lods[1].index_offset != c.lods[0].index_offset {
+                assert_eq!(c.lods[1].index_offset, cursor);
+                cursor += c.lods[1].index_count;
+            }
+        }
+        // Verify non-aliased LOD2 ranges follow contiguously after LOD1.
+        for c in &vmesh.clusters {
+            if c.lods[2].index_offset != c.lods[1].index_offset {
+                assert_eq!(c.lods[2].index_offset, cursor);
+                cursor += c.lods[2].index_count;
+            }
+        }
+        assert_eq!(cursor as usize, vmesh.packed_indices.len());
+
+        // Close view: all clusters at LOD0 coalesce into a single draw range.
+        let cfg = VirtualGeometryConfig {
+            enabled: true,
+            cluster_size: 64,
+            lod_bias: 0.0,
+            error_threshold_px: 1.5,
+            frustum_cull: false,
+            gpu_cull: true,
+            hi_z_occlusion: true,
+        };
+        let planes = [[0.0, 0.0, 0.0, 1.0]; 6];
+        let (ranges_close, stats_close) = select_visible_clusters(
+            &vmesh,
+            Mat4::IDENTITY,
+            &planes,
+            Vec3::new(0.0, 0.0, 0.5),
+            720.0,
+            45.0_f32.to_radians(),
+            &cfg,
+        );
+        assert_eq!(ranges_close.len() as u32, stats_close.visible_clusters);
+        let coalesced = coalesce_cluster_ranges(&ranges_close);
+        assert_eq!(
+            coalesced.len(),
+            1,
+            "contiguous LOD0 clusters should coalesce to 1 span"
+        );
+        assert_eq!(coalesced[0].index_count, stats_close.triangles_submitted * 3);
+    }
+
+    #[test]
+    fn aabb_transform_and_frustum_culling_work_accurately() {
+        let view = glam::camera::rh::view::look_at_mat4(
+            Vec3::new(0.0, 2.0, 10.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::Y,
+        );
+        let proj = glam::camera::rh::proj::directx::perspective(
+            45.0_f32.to_radians(),
+            16.0 / 9.0,
+            0.1,
+            50.0,
+        );
+        let planes = extract_frustum_planes(proj * view);
+
+        let (min_in, max_in) = transform_aabb(
+            Mat4::from_scale(Vec3::new(2.0, 1.0, 2.0)),
+            [-0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+        );
+        assert!(aabb_in_frustum(min_in, max_in, &planes));
+
+        let (min_out, max_out) = transform_aabb(
+            Mat4::from_translation(Vec3::new(80.0, 0.0, 0.0)),
+            [-0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+        );
+        assert!(!aabb_in_frustum(min_out, max_out, &planes));
+
+        let (min_behind, max_behind) = transform_aabb(
+            Mat4::from_translation(Vec3::new(0.0, 2.0, 20.0)),
+            [-0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+        );
+        assert!(!aabb_in_frustum(min_behind, max_behind, &planes));
     }
 }

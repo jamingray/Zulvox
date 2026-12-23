@@ -117,3 +117,225 @@ pub struct UiDocument {
     pub name: String,
     pub root: UiNode,
 }
+
+/// Metadata describing a built-in UI button action intercepted directly by the engine runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinUiActionMeta {
+    pub action: &'static str,
+    pub pattern: &'static str,
+    pub summary: &'static str,
+}
+
+/// Canonical list of all built-in UI actions handled directly by `zulvox-sim` / `zulvox-render`.
+pub const BUILTIN_UI_ACTIONS: &[BuiltinUiActionMeta] = &[
+    BuiltinUiActionMeta {
+        action: "ui-toggle-pause",
+        pattern: "ui-toggle-pause",
+        summary: "Toggle simulation pause state (`world.clock.paused`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-reset",
+        pattern: "ui-reset",
+        summary: "Restore the initial tick-0 snapshot, clear `paused`, close the built-in overlay, and invoke script `onReset(ctx)`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-open-graphics-settings",
+        pattern: "ui-open-graphics-settings",
+        summary: "Open the built-in Graphics Settings overlay modal (`gfx-overlay-modal`), save prior pause state, and pause simulation.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-close-graphics-settings",
+        pattern: "ui-close-graphics-settings",
+        summary: "Close the built-in Graphics Settings overlay modal and restore prior pause state.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-save",
+        pattern: "ui-graphics-save",
+        summary: "Persist active graphics settings and `uiScale` to `settings.json`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-reset",
+        pattern: "ui-graphics-reset",
+        summary: "Reset graphics settings to High preset defaults (preserving `presentMode`) and reset `uiScale` to Auto.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-preset:*",
+        pattern: "ui-graphics-preset:<low|medium|high|ultra>",
+        summary: "Switch graphics quality preset while preserving `presentMode`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-upscaler:*",
+        pattern: "ui-graphics-upscaler:<off|tsr|dlss>",
+        summary: "Switch upscaler mode (`off`, `tsr`, or `dlss`) and set preset to `custom`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-rt:*",
+        pattern: "ui-graphics-rt:<off|shadows|reflections|rtx_lighting|path_tracing>",
+        summary: "Switch DXR ray-tracing mode and set preset to `custom`.",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-ui-scale:*",
+        pattern: "ui-graphics-ui-scale:<auto|0.75|1.0|1.25|1.5|1.75|2.0|2.5|3.0>",
+        summary: "Override the effective UI scale factor (`auto` follows DPI / `ui.scaleMode`; finite values clamped to `0.5..=4.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-window-mode:*",
+        pattern: "ui-graphics-window-mode:<windowed|windowed_fullscreen|fullscreen>",
+        summary: "Switch native window presentation mode (`windowed`, `windowed_fullscreen` / `borderless_fullscreen`, or `fullscreen`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-resolution:*",
+        pattern: "ui-graphics-resolution:<W>x<H>",
+        summary: "Switch display window resolution (`W` in `64..=7680`, `H` in `64..=4320`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-graphics-render-res:*",
+        pattern: "ui-graphics-render-res:<auto|W>x<H>",
+        summary: "Switch decoupled internal render resolution (`auto` or `<W>x<H>` with `W` in `64..=7680`, `H` in `64..=4320`).",
+    },
+];
+
+fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw.split_once('x')?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if (64..=7680).contains(&w) && (64..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `action` matches one of the engine's built-in UI actions.
+pub fn is_builtin_ui_action(action: &str) -> bool {
+    if matches!(
+        action,
+        "ui-toggle-pause"
+            | "ui-reset"
+            | "ui-open-graphics-settings"
+            | "ui-close-graphics-settings"
+            | "ui-graphics-save"
+            | "ui-graphics-reset"
+    ) {
+        return true;
+    }
+    if let Some(p) = action.strip_prefix("ui-graphics-preset:") {
+        return matches!(p, "low" | "medium" | "high" | "ultra");
+    }
+    if let Some(u) = action.strip_prefix("ui-graphics-upscaler:") {
+        return matches!(u, "off" | "tsr" | "dlss");
+    }
+    if let Some(rt) = action.strip_prefix("ui-graphics-rt:") {
+        return matches!(
+            rt,
+            "off" | "shadows" | "reflections" | "rtx_lighting" | "path_tracing"
+        );
+    }
+    if let Some(scale) = action.strip_prefix("ui-graphics-ui-scale:") {
+        if scale == "auto" {
+            return true;
+        }
+        return scale
+            .parse::<f32>()
+            .is_ok_and(|v| v.is_finite() && (0.5..=4.0).contains(&v));
+    }
+    if let Some(mode) = action.strip_prefix("ui-graphics-window-mode:") {
+        return matches!(
+            mode,
+            "windowed" | "windowed_fullscreen" | "borderless_fullscreen" | "fullscreen"
+        );
+    }
+    if let Some(res) = action.strip_prefix("ui-graphics-resolution:") {
+        return parse_strict_resolution_pair(res).is_some();
+    }
+    if let Some(res) = action.strip_prefix("ui-graphics-render-res:") {
+        return res == "auto" || parse_strict_resolution_pair(res).is_some();
+    }
+    false
+}
+
+/// Metadata describing a built-in runtime event delivered to scripts and Query API consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeEventMeta {
+    pub name: &'static str,
+    pub source: &'static str,
+    pub payload_schema: &'static str,
+    pub summary: &'static str,
+}
+
+/// Canonical catalog of built-in runtime events emitted by the engine.
+pub const BUILTIN_RUNTIME_EVENTS: &[RuntimeEventMeta] = &[
+    RuntimeEventMeta {
+        name: "ui-click",
+        source: "ui",
+        payload_schema: r#"{ "nodeId": string, "action": string | null }"#,
+        summary: "Emitted when an interactive UI node is clicked (followed by an event named `<action>` when `action` is set). Preserved across ticks for QuickJS `onEvent`.",
+    },
+    RuntimeEventMeta {
+        name: "ui-escape",
+        source: "ui",
+        payload_schema: r#"{}"#,
+        summary: "Emitted when Escape is pressed and `window.builtinGraphicsOverlay` is `\"disabled\"`.",
+    },
+    RuntimeEventMeta {
+        name: "mouse-look-state",
+        source: "window",
+        payload_schema: r#"{ "captured": boolean }"#,
+        summary: "Emitted when pointer-lock / mouse-look capture changes state.",
+    },
+    RuntimeEventMeta {
+        name: "trigger-enter",
+        source: "physics",
+        payload_schema: r#"{ "isSensor": true }"#,
+        summary: "Emitted when a body enters a sensor/trigger collider (also invokes `onTrigger(ctx, other, \"enter\")`).",
+    },
+    RuntimeEventMeta {
+        name: "trigger-exit",
+        source: "physics",
+        payload_schema: r#"{ "isSensor": true }"#,
+        summary: "Emitted when a body exits a sensor/trigger collider (also invokes `onTrigger(ctx, other, \"exit\")`).",
+    },
+    RuntimeEventMeta {
+        name: "contact-start",
+        source: "physics",
+        payload_schema: r#"{ "isSensor": false }"#,
+        summary: "Emitted when two solid colliders begin touching (also invokes `onCollision(ctx, other, \"start\")`).",
+    },
+    RuntimeEventMeta {
+        name: "contact-end",
+        source: "physics",
+        payload_schema: r#"{ "isSensor": false }"#,
+        summary: "Emitted when two solid colliders stop touching (also invokes `onCollision(ctx, other, \"end\")`).",
+    },
+    RuntimeEventMeta {
+        name: "goal-reached",
+        source: "world",
+        payload_schema: r#"{ "goalId": string }"#,
+        summary: "Emitted the first time a player reaches a `goal` entity or script calls `ctx.world.reachGoal`.",
+    },
+    RuntimeEventMeta {
+        name: "fell-out",
+        source: "world",
+        payload_schema: r#"{ "minY": number }"#,
+        summary: "Emitted when a controllable player entity drops below `meta.bounds.min[1]`.",
+    },
+    RuntimeEventMeta {
+        name: "audio-play",
+        source: "script|world",
+        payload_schema: r#"{ "asset": string, "position"?: [number, number, number], "volume"?: number, "spatial"?: boolean, "loop"?: boolean, "bus"?: "master" | "music" | "sfx" | "ambient" | "ui", "attenuation"?: "linear" | "inverse" | "exponential", "refDistance"?: number, "rolloff"?: number }"#,
+        summary: "Queues a non-digested `AudioCue` for playback by the active audio backend.",
+    },
+    RuntimeEventMeta {
+        name: "vfx-burst",
+        source: "script|world",
+        payload_schema: r#"{ "id"?: string, "preset"?: string, "position"?: [number, number, number], "count"?: number, "seed"?: number }"#,
+        summary: "Triggers a deterministic one-shot VFX particle burst outside `StateDigest`.",
+    },
+];

@@ -90,6 +90,12 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 normal_scale: None,
                 emissive: None,
                 emissive_strength: None,
+                alpha_mode: None,
+                alpha_cutoff: None,
+                opacity: None,
+                transmission: None,
+                ior: None,
+                double_sided: None,
             },
         )));
     assert!(validate_scene(&s, None, None).has_code("dangling-asset"));
@@ -115,6 +121,12 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 normal_scale: None,
                 emissive: None,
                 emissive_strength: None,
+                alpha_mode: None,
+                alpha_cutoff: None,
+                opacity: None,
+                transmission: None,
+                ior: None,
+                double_sided: None,
             },
         )));
     assert!(validate_scene(&s2, None, None).has_code("asset-builtin-unknown"));
@@ -181,6 +193,15 @@ fn camera_and_spawn_rules() {
             near: Some(10.0),
             far: Some(5.0),
             player_index: None,
+            target_offset: None,
+            collision_pullback: None,
+            collision_margin: None,
+            mouse_sensitivity: None,
+            min_pitch_deg: None,
+            max_pitch_deg: None,
+            orbit_yaw_deg: None,
+            orbit_pitch_deg: None,
+            lock_cursor: None,
         })),
     );
     let rep = validate_scene(&s2, None, None);
@@ -224,6 +245,8 @@ fn physics_dimension_and_trigger_rules() {
                 is_trigger: false,
                 friction: None,
                 restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             })),
     );
     assert!(validate_scene(&s2, None, None).has_code("trigger-needs-trigger-collider"));
@@ -239,6 +262,8 @@ fn physics_dimension_and_trigger_rules() {
             is_trigger: false,
             friction: None,
             restitution: None,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         })),
     );
     assert!(validate_scene(&s3, None, None).has_code("collider-dimension-mismatch"));
@@ -254,6 +279,8 @@ fn physics_dimension_and_trigger_rules() {
             is_trigger: false,
             friction: None,
             restitution: None,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         })),
     );
     let rep = validate_scene(&s4, None, None);
@@ -276,6 +303,9 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
             step_height: None,
             slope_limit_deg: None,
             player_index: None,
+            turn_speed_deg: None,
+            face_movement: None,
+            movement_space: None,
         })),
     );
     s.entities.push(
@@ -360,6 +390,9 @@ fn m5_animator_rules_positive_and_negative() {
                     speed: 1.0,
                     blend_s: 0.15,
                     auto_locomotion: true,
+                    run_speed_threshold: None,
+                    graph: None,
+                    ik_chains: Vec::new(),
                 },
             )),
         );
@@ -376,6 +409,9 @@ fn m5_animator_rules_positive_and_negative() {
             speed: 1.0,
             blend_s: 0.0,
             auto_locomotion: false,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
         })),
     );
     assert!(validate_scene(&bad_clip, None, None).has_code("animator-invalid"));
@@ -389,6 +425,9 @@ fn m5_animator_rules_positive_and_negative() {
             speed: 0.0,
             blend_s: 0.1,
             auto_locomotion: true,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
         })),
     );
     assert!(validate_scene(&bad_speed, None, None).has_code("animator-invalid"));
@@ -402,6 +441,9 @@ fn m5_animator_rules_positive_and_negative() {
             speed: 1.0,
             blend_s: -0.05,
             auto_locomotion: true,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
         })),
     );
     assert!(validate_scene(&bad_blend, None, None).has_code("animator-invalid"));
@@ -415,6 +457,9 @@ fn m5_animator_rules_positive_and_negative() {
             speed: f32::NAN,
             blend_s: f32::INFINITY,
             auto_locomotion: true,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
         })),
     );
     assert!(validate_scene(&bad_nan, None, None).has_code("animator-invalid"));
@@ -878,6 +923,12 @@ fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
             normal_scale: Some(0.0),
             emissive: Some("#ffaa22".to_string()),
             emissive_strength: Some(0.0),
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         })),
     );
     let rep_ok = validate_scene(&ok_scene, None, None);
@@ -968,6 +1019,12 @@ fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
             normal_scale: Some(-0.5),
             emissive: Some("not-hex".to_string()),
             emissive_strength: Some(-2.0),
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         })),
     );
     let rep_pbr = validate_scene(&bad_pbr, None, None);
@@ -1197,6 +1254,8 @@ fn v14_hd_render_config_invalid_rules_positive_and_negative() {
         lod_bias: -4.0,
         error_threshold_px: 0.25,
         frustum_cull: false,
+        gpu_cull: true,
+        hi_z_occlusion: true,
     });
     lo_env.gi = Some(RtGiConfig {
         enabled: true,
@@ -1244,6 +1303,8 @@ fn v14_hd_render_config_invalid_rules_positive_and_negative() {
         lod_bias: 4.0,
         error_threshold_px: 16.0,
         frustum_cull: true,
+        gpu_cull: true,
+        hi_z_occlusion: true,
     });
     hi_env.gi = Some(RtGiConfig {
         enabled: true,
@@ -1292,6 +1353,8 @@ fn v14_hd_render_config_invalid_rules_positive_and_negative() {
         lod_bias: 4.5,
         error_threshold_px: 0.2,
         frustum_cull: true,
+        gpu_cull: true,
+        hi_z_occlusion: true,
     });
     bad_env.gi = Some(RtGiConfig {
         enabled: true,
@@ -1349,6 +1412,8 @@ fn v14_hd_render_config_invalid_rules_positive_and_negative() {
         lod_bias: f32::NAN,
         error_threshold_px: 16.5,
         frustum_cull: false,
+        gpu_cull: true,
+        hi_z_occlusion: true,
     });
     edge_env.gi = Some(RtGiConfig {
         enabled: true,
@@ -1643,6 +1708,15 @@ fn v19_multiplayer_config_validation() {
             near: Some(0.1),
             far: Some(500.0),
             player_index: Some(1),
+            target_offset: None,
+            collision_pullback: None,
+            collision_margin: None,
+            mouse_sensitivity: None,
+            min_pitch_deg: None,
+            max_pitch_deg: None,
+            orbit_yaw_deg: None,
+            orbit_pitch_deg: None,
+            lock_cursor: None,
         })),
     );
     let rep_good = validate_scene(&good, None, None);
@@ -1746,4 +1820,502 @@ fn v20_distribution_config_validation() {
         "expected 7 distribution-config-invalid findings, got {count}: {:?}",
         rep_bad.findings
     );
+}
+
+#[test]
+fn v21_window_audio_and_graphics_settings_validation() {
+    use zulvox_contract::{
+        AudioAttenuation, AudioBus, AudioComponent, GraphicsQualityPreset, GraphicsSettings,
+        WindowMode,
+    };
+    use zulvox_critic::validate_graphics_settings;
+
+    let tpl = generate_template(ProjectTemplate::ThreeDStarter, "V21 Validation");
+    let mut manifest = tpl.manifest;
+    let mut scene = tpl.scene;
+
+    // 1. Valid window config (with boundary values and paired renderWidth/renderHeight).
+    manifest.window.window_mode = WindowMode::WindowedFullscreen;
+    manifest.window.resizable = false;
+    manifest.window.width = 64;
+    manifest.window.height = 64;
+    manifest.window.render_width = Some(7680);
+    manifest.window.render_height = Some(4320);
+
+    // Valid audio component.
+    scene.assets.insert(
+        "sfx_hit".to_string(),
+        AssetDecl {
+            kind: AssetKind::Audio,
+            path: "assets/hit.wav".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("audio_ok", "AudioOk").with_component(Component::Audio(AudioComponent {
+            asset: "sfx_hit".to_string(),
+            spatial: true,
+            looped: false,
+            volume: 0.0,
+            autoplay: false,
+            range: Some(15.0),
+            bus: AudioBus::Ambient,
+            attenuation: AudioAttenuation::Inverse,
+            ref_distance: Some(1.5),
+            rolloff: Some(0.0),
+        })),
+    );
+    let rep_ok = validate_scene(&scene, None, Some(&manifest));
+    assert!(rep_ok.ok, "valid v2.1 scene failed: {:?}", rep_ok.findings);
+    assert!(!rep_ok.has_code("window-config-invalid"));
+    assert!(!rep_ok.has_code("audio-config-invalid"));
+
+    // 2. Invalid window config: out-of-range width/height + unpaired/out-of-range render dims.
+    let mut bad_win_manifest = manifest.clone();
+    bad_win_manifest.window.width = 63;
+    bad_win_manifest.window.height = 4321;
+    bad_win_manifest.window.render_width = Some(8000);
+    bad_win_manifest.window.render_height = None;
+    let rep_bad_win = validate_scene(&scene, None, Some(&bad_win_manifest));
+    assert!(!rep_bad_win.ok);
+    let win_count = rep_bad_win
+        .findings
+        .iter()
+        .filter(|f| f.code == "window-config-invalid")
+        .count();
+    assert_eq!(
+        win_count, 4,
+        "expected 4 window-config-invalid findings, got {win_count}: {:?}",
+        rep_bad_win.findings
+    );
+
+    let mut bad_win_h = manifest.clone();
+    bad_win_h.window.render_width = Some(1280);
+    bad_win_h.window.render_height = Some(63);
+    assert!(validate_scene(&scene, None, Some(&bad_win_h)).has_code("window-config-invalid"));
+
+    // 3. Invalid audio component: negative/NaN volume, non-positive range/ref_distance, negative rolloff.
+    let mut bad_audio_scene = scene.clone();
+    bad_audio_scene
+        .entities
+        .push(
+            EntityDoc::new("audio_bad", "AudioBad").with_component(Component::Audio(
+                AudioComponent {
+                    asset: "sfx_hit".to_string(),
+                    spatial: true,
+                    looped: false,
+                    volume: -0.1,
+                    autoplay: false,
+                    range: Some(0.0),
+                    bus: AudioBus::Sfx,
+                    attenuation: AudioAttenuation::Exponential,
+                    ref_distance: Some(-1.0),
+                    rolloff: Some(f32::NAN),
+                },
+            )),
+        );
+    let rep_bad_audio = validate_scene(&bad_audio_scene, None, Some(&manifest));
+    assert!(!rep_bad_audio.ok);
+    let audio_count = rep_bad_audio
+        .findings
+        .iter()
+        .filter(|f| f.code == "audio-config-invalid")
+        .count();
+    assert_eq!(
+        audio_count, 4,
+        "expected 4 audio-config-invalid findings, got {audio_count}: {:?}",
+        rep_bad_audio.findings
+    );
+
+    // 4. validate_graphics_settings: valid & invalid render_width / render_height.
+    let mut gfx_ok = GraphicsSettings::from_preset(GraphicsQualityPreset::High);
+    assert!(validate_graphics_settings(&gfx_ok).ok);
+    gfx_ok.render_width = Some(1920);
+    gfx_ok.render_height = Some(1080);
+    assert!(validate_graphics_settings(&gfx_ok).ok);
+
+    let mut gfx_unpaired = gfx_ok.clone();
+    gfx_unpaired.render_height = None;
+    let rep_unpaired = validate_graphics_settings(&gfx_unpaired);
+    assert!(!rep_unpaired.ok);
+    assert!(rep_unpaired.has_code("graphics-settings-invalid"));
+
+    let mut gfx_oob = gfx_ok.clone();
+    gfx_oob.render_width = Some(32);
+    gfx_oob.render_height = Some(5000);
+    let rep_oob = validate_graphics_settings(&gfx_oob);
+    assert!(!rep_oob.ok);
+    assert_eq!(
+        rep_oob
+            .findings
+            .iter()
+            .filter(|f| f.code == "graphics-settings-invalid")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn v22_light2d_parallax2d_joint_and_collision_layer_rules() {
+    use zulvox_contract::{JointComponent, JointKind, Light2dComponent, Light2dKind, Parallax2dComponent};
+
+    // Valid 2D scene with light2d, parallax2d, collisionLayer=4/mask=0, and joint linking two bodies.
+    let mut s2 = base_2d();
+    s2.entities.push(
+        EntityDoc::new("torch", "Torch").with_component(Component::Light2d(Light2dComponent {
+            kind: Light2dKind::Point,
+            color: "#ffb347".to_string(),
+            intensity: 2.0,
+            radius: 8.0,
+            cone_angle_deg: None,
+            direction: None,
+            cast_shadows: true,
+            shadow_softness: Some(0.1),
+            height: Some(1.2),
+        })),
+    );
+    s2.entities.push(
+        EntityDoc::new("bg_far", "BG").with_component(Component::Parallax2d(Parallax2dComponent {
+            scroll_scale: [0.25, 0.1],
+            repeat_size: Some([16.0, 0.0]),
+            autoscroll: Some([0.1, 0.0]),
+            offset: Some([0.0, 1.0]),
+        })),
+    );
+    s2.entities.push(
+        EntityDoc::new("sensor_orb", "Orb").with_component(Component::Collider(ColliderComponent {
+            shape: ColliderShape::Circle2d,
+            size: None,
+            radius: Some(0.5),
+            height: None,
+            center: [0.0, 0.0, 0.0],
+            is_trigger: true,
+            friction: None,
+            restitution: None,
+            collision_layer: 4,
+            collision_mask: 0, // raycast-only target is allowed
+        })),
+    );
+    s2.entities.push(
+        EntityDoc::new("anchor", "Anchor").with_component(Component::RigidBody(RigidBodyComponent {
+            kind: RigidBodyKind::Static,
+            mass: None,
+            friction: None,
+            restitution: None,
+            ccd: false,
+            lock_axes: None,
+            gravity_scale: 1.0,
+        })),
+    );
+    s2.entities.push(
+        EntityDoc::new("bob", "Bob")
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Dynamic,
+                mass: Some(1.0),
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Circle2d,
+                size: None,
+                radius: Some(0.3),
+                height: None,
+                center: [0.0, 0.0, 0.0],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 2,
+                collision_mask: 2,
+            }))
+            .with_component(Component::Joint(JointComponent {
+                kind: JointKind::Hinge,
+                target_entity: "anchor".to_string(),
+                local_anchor_a: [0.0, 1.0, 0.0],
+                local_anchor_b: [0.0, 0.0, 0.0],
+                axis: Some([0.0, 0.0, 1.0]),
+                limits: Some([-1.0, 1.0]),
+                motor_target_velocity: Some(1.0),
+                motor_target_position: None,
+                motor_stiffness: Some(10.0),
+                motor_damping: Some(1.0),
+                motor_max_force: Some(50.0),
+                rest_length: None,
+                stiffness: None,
+                damping: None,
+                contacts_enabled: false,
+                enabled: true,
+            })),
+    );
+    let rep_ok = validate_scene(&s2, None, None);
+    assert!(rep_ok.ok, "valid v2.2 scene failed: {:?}", rep_ok.findings);
+
+    // Invalid light2d/parallax2d in 3D + invalid fields.
+    let mut s3_bad = base_3d();
+    s3_bad.entities.push(
+        EntityDoc::new("bad_l2d", "BadL2d").with_component(Component::Light2d(Light2dComponent {
+            kind: Light2dKind::Spot,
+            color: "nope".to_string(),
+            intensity: -1.0,
+            radius: 0.0,
+            cone_angle_deg: Some(400.0),
+            direction: Some([0.0, 0.0]),
+            cast_shadows: false,
+            shadow_softness: Some(-0.5),
+            height: Some(-1.0),
+        })),
+    );
+    s3_bad.entities.push(
+        EntityDoc::new("bad_p2d", "BadP2d").with_component(Component::Parallax2d(
+            Parallax2dComponent {
+                scroll_scale: [f32::NAN, 1.0],
+                repeat_size: Some([-2.0, 0.0]),
+                autoscroll: Some([f32::INFINITY, 0.0]),
+                offset: Some([0.0, f32::NAN]),
+            },
+        )),
+    );
+    s3_bad.entities.push(
+        EntityDoc::new("bad_col", "BadCol").with_component(Component::Collider(ColliderComponent {
+            shape: ColliderShape::Box,
+            size: Some([1.0, 1.0, 1.0]),
+            radius: None,
+            height: None,
+            center: [0.0, 0.0, 0.0],
+            is_trigger: false,
+            friction: None,
+            restitution: None,
+            collision_layer: 0,
+            collision_mask: u32::MAX,
+        })),
+    );
+    s3_bad.entities.push(
+        EntityDoc::new("bad_joint_self", "BadJoint").with_component(Component::Joint(
+            JointComponent {
+                kind: JointKind::Slider,
+                target_entity: "bad_joint_self".to_string(),
+                local_anchor_a: [f32::NAN, 0.0, 0.0],
+                local_anchor_b: [0.0, 0.0, 0.0],
+                axis: Some([0.0, 0.0, 0.0]),
+                limits: Some([2.0, 1.0]),
+                motor_target_velocity: None,
+                motor_target_position: None,
+                motor_stiffness: Some(-1.0),
+                motor_damping: None,
+                motor_max_force: Some(-5.0),
+                rest_length: Some(-1.0),
+                stiffness: Some(-2.0),
+                damping: Some(-3.0),
+                contacts_enabled: false,
+                enabled: true,
+            },
+        )),
+    );
+    let mut s3_missing_body = s3_bad;
+    s3_missing_body.entities.push(
+        EntityDoc::new("empty_a", "A").with_component(Component::Joint(JointComponent {
+            kind: JointKind::Fixed,
+            target_entity: "empty_b".to_string(),
+            local_anchor_a: [0.0; 3],
+            local_anchor_b: [0.0; 3],
+            axis: None,
+            limits: None,
+            motor_target_velocity: None,
+            motor_target_position: None,
+            motor_stiffness: None,
+            motor_damping: None,
+            motor_max_force: None,
+            rest_length: None,
+            stiffness: None,
+            damping: None,
+            contacts_enabled: false,
+            enabled: true,
+        })),
+    );
+    s3_missing_body
+        .entities
+        .push(EntityDoc::new("empty_b", "B"));
+    let rep_bad = validate_scene(&s3_missing_body, None, None);
+    assert!(!rep_bad.ok);
+    assert!(rep_bad.has_code("light2d-config-invalid"));
+    assert!(rep_bad.has_code("parallax2d-config-invalid"));
+    assert!(rep_bad.has_code("collision-layer-invalid"));
+    assert!(rep_bad.has_code("joint-config-invalid"));
+}
+
+#[test]
+fn v23_anim_graph_ik_decal_and_probe_validation() {
+    use zulvox_contract::{
+        AnimatorComponent, DecalComponent, IblPreset, IkChainSpec, ReflectionProbeComponent,
+        ReflectionProbeShape,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "zulvox_v23_critic_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let ok_graph = r#"{
+        "schemaVersion": 1,
+        "id": "loco",
+        "defaultState": "idle",
+        "parameters": { "speed": { "type": "float", "default": 0.0 } },
+        "states": {
+            "idle": { "clip": "idle", "events": [{ "name": "step", "timeNorm": 0.5 }] },
+            "walk": { "blendTree": { "kind": "1d", "param": "speed", "children": [{ "clip": "walk", "threshold": 1.0 }] } }
+        },
+        "transitions": [
+            { "from": "idle", "to": "walk", "conditions": [{ "param": "speed", "op": "gt", "floatValue": 0.2 }] }
+        ]
+    }"#;
+    std::fs::write(dir.join("assets/loco.anim.json"), ok_graph).unwrap();
+    let bad_graph = r#"{
+        "schemaVersion": 1,
+        "id": "bad",
+        "defaultState": "missing",
+        "parameters": { "flag": { "type": "bool", "default": false } },
+        "states": {
+            "both": { "clip": "a", "blendTree": { "kind": "1d", "param": "flag", "children": [] }, "events": [{ "name": "e", "timeNorm": 1.5 }] }
+        },
+        "transitions": [
+            { "from": "both", "to": "nope", "crossfadeS": -1.0, "exitTime": 0.0, "conditions": [{ "param": "flag", "op": "eq", "floatValue": 1.0 }] }
+        ]
+    }"#;
+    std::fs::write(dir.join("assets/bad.anim.json"), bad_graph).unwrap();
+
+    // Positive 3D scene
+    let mut s_ok = base_3d();
+    s_ok.assets.insert(
+        "loco".to_string(),
+        AssetDecl {
+            kind: AssetKind::AnimGraph,
+            path: "assets/loco.anim.json".to_string(),
+        },
+    );
+    s_ok.entities.push(
+        EntityDoc::new("actor", "Actor").with_component(Component::Animator(AnimatorComponent {
+            clip: "idle".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.0,
+            blend_s: 0.15,
+            auto_locomotion: true,
+            run_speed_threshold: None,
+            graph: Some("loco".to_string()),
+            ik_chains: vec![IkChainSpec {
+                name: "foot_l".to_string(),
+                root_joint: "leg_l".to_string(),
+                mid_joint: None,
+                tip_joint: "leg_l".to_string(),
+                tip_offset: Some([0.0, -0.8, 0.0]),
+                pole_vector: Some([0.0, 0.0, 1.0]),
+                target: None,
+                weight: 0.8,
+                enabled: true,
+            }],
+        })),
+    );
+    s_ok.entities.push(
+        EntityDoc::new("decal_ok", "Decal").with_component(Component::Decal(DecalComponent {
+            texture: None,
+            color: "#d4a34a".to_string(),
+            opacity: 0.9,
+            metallic: Some(0.8),
+            roughness: Some(0.3),
+            normal_angle_fade_deg: 75.0,
+            sort_order: 0,
+        })),
+    );
+    s_ok.entities.push(EntityDoc::new("probe_ok", "Probe").with_component(
+        Component::ReflectionProbe(ReflectionProbeComponent {
+            shape: ReflectionProbeShape::Box,
+            extents: [5.0, 3.0, 5.0],
+            radius: 5.0,
+            blend_distance: 1.0,
+            intensity: 1.0,
+            priority: 1,
+            preset: IblPreset::Studio,
+            tint: Some("#ffe4b5".to_string()),
+            box_projection: true,
+            rotation_deg: 0.0,
+            resolution: 64,
+            enabled: true,
+        }),
+    ));
+    let rep_ok = validate_scene(&s_ok, Some(&dir), None);
+    assert!(rep_ok.ok, "unexpected findings: {:?}", rep_ok.findings);
+
+    // Negative 3D scene
+    let mut s_bad = base_3d();
+    s_bad.assets.insert(
+        "bad_g".to_string(),
+        AssetDecl {
+            kind: AssetKind::AnimGraph,
+            path: "assets/bad.anim.json".to_string(),
+        },
+    );
+    s_bad.entities.push(
+        EntityDoc::new("actor_bad", "Bad Actor").with_component(Component::Animator(
+            AnimatorComponent {
+                clip: "idle".to_string(),
+                playing: true,
+                looped: true,
+                speed: 1.0,
+                blend_s: 0.15,
+                auto_locomotion: true,
+                run_speed_threshold: None,
+                graph: Some("bad_g".to_string()),
+                ik_chains: vec![IkChainSpec {
+                    name: "".to_string(),
+                    root_joint: "".to_string(),
+                    mid_joint: None,
+                    tip_joint: "".to_string(),
+                    tip_offset: Some([f32::NAN, 0.0, 0.0]),
+                    pole_vector: None,
+                    target: None,
+                    weight: 1.5,
+                    enabled: true,
+                }],
+            },
+        )),
+    );
+    s_bad.entities.push(
+        EntityDoc::new("decal_bad", "Bad Decal").with_component(Component::Decal(DecalComponent {
+            texture: Some("missing_tex".to_string()),
+            color: "nope".to_string(),
+            opacity: 2.0,
+            metallic: Some(-0.1),
+            roughness: Some(1.2),
+            normal_angle_fade_deg: 0.0,
+            sort_order: 0,
+        })),
+    );
+    s_bad.entities.push(EntityDoc::new("probe_bad", "Bad Probe").with_component(
+        Component::ReflectionProbe(ReflectionProbeComponent {
+            shape: ReflectionProbeShape::Sphere,
+            extents: [0.0, 1.0, 1.0],
+            radius: -2.0,
+            blend_distance: -0.5,
+            intensity: -1.0,
+            priority: 0,
+            preset: IblPreset::Night,
+            tint: Some("bad".to_string()),
+            box_projection: false,
+            rotation_deg: f32::NAN,
+            resolution: 8,
+            enabled: true,
+        }),
+    ));
+    let rep_bad = validate_scene(&s_bad, Some(&dir), None);
+    assert!(!rep_bad.ok);
+    assert!(rep_bad.has_code("anim-graph-invalid"));
+    assert!(rep_bad.has_code("ik-chain-invalid"));
+    assert!(rep_bad.has_code("decal-config-invalid"));
+    assert!(rep_bad.has_code("reflection-probe-invalid"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

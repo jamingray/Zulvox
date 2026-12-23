@@ -67,6 +67,15 @@ export function update(ctx, _dt) {
                 near: Some(0.1),
                 far: Some(100.0),
                 player_index: Some(0),
+                target_offset: None,
+                collision_pullback: None,
+                collision_margin: None,
+                mouse_sensitivity: None,
+                min_pitch_deg: None,
+                max_pitch_deg: None,
+                orbit_yaw_deg: None,
+                orbit_pitch_deg: None,
+                lock_cursor: None,
             })),
             EntityDoc::new("reader", "Reader")
                 .with_component(Component::Spawn(SpawnComponent {

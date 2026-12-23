@@ -28,6 +28,17 @@ pub enum PresentMode {
     Immediate,
 }
 
+/// Window presentation mode for the native Play window (`v2.1.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    #[serde(alias = "borderless_fullscreen", alias = "borderless")]
+    WindowedFullscreen,
+    Fullscreen,
+}
+
 /// Controls whether and how the built-in graphics settings overlay is exposed (v1.6.0).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +115,15 @@ pub fn default_input_map_3d() -> InputMapConfig {
             keys: vec!["KeyE".to_string()],
             mouse: None,
             gamepad: Some("west".to_string()),
+        },
+    );
+    gameplay.insert(
+        "look".to_string(),
+        InputActionDecl {
+            kind: InputActionKind::Axis2,
+            keys: vec![],
+            mouse: Some("delta".to_string()),
+            gamepad: Some("right-stick".to_string()),
         },
     );
     let mut contexts = BTreeMap::new();
@@ -235,6 +255,18 @@ pub struct ProjectWindowConfig {
     /// Optional mode controlling the built-in graphics settings overlay (`None` defaults to `Button`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_graphics_overlay: Option<BuiltinGraphicsOverlayMode>,
+    /// Window presentation mode (`windowed`, `windowed_fullscreen`, or `fullscreen`).
+    #[serde(default)]
+    pub window_mode: WindowMode,
+    /// Whether the windowed frame can be resized by the user (`true` by default).
+    #[serde(default = "default_true")]
+    pub resizable: bool,
+    /// Optional decoupled internal render width in pixels (`None` = follow display/renderScale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_width: Option<u32>,
+    /// Optional decoupled internal render height in pixels (`None` = follow display/renderScale).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_height: Option<u32>,
 }
 
 impl Default for ProjectWindowConfig {
@@ -246,8 +278,16 @@ impl Default for ProjectWindowConfig {
             present_mode: PresentMode::Vsync,
             fps_cap: None,
             builtin_graphics_overlay: None,
+            window_mode: WindowMode::Windowed,
+            resizable: true,
+            render_width: None,
+            render_height: None,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_window_width() -> u32 {
@@ -356,6 +396,33 @@ impl Default for DistributionConfig {
     }
 }
 
+/// Controls how `scene.ui` and built-in overlays scale across monitor resolutions and OS DPI settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiScaleMode {
+    /// Follow the OS/window HiDPI scale factor (default).
+    #[default]
+    Dpi,
+    /// Scale proportionally to `physical_height / referenceHeight` (default 720).
+    ReferenceHeight,
+    /// Disable automatic DPI/resolution scaling (1.0 unless overridden in Settings).
+    Physical,
+}
+
+/// Optional project-level UI scaling and validation configuration (`zulvox.project.json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectUiConfig {
+    #[serde(default)]
+    pub scale_mode: UiScaleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_viewports: Option<Vec<[u32; 2]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sample_bindings: BTreeMap<String, String>,
+}
+
 /// Top-level `zulvox.project.json` project manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -372,6 +439,8 @@ pub struct ProjectManifest {
     pub render: ProjectRenderConfig,
     #[serde(default)]
     pub window: ProjectWindowConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<ProjectUiConfig>,
     #[serde(default)]
     pub input: InputMapConfig,
     #[serde(default)]
@@ -418,6 +487,7 @@ impl ProjectManifest {
                 title: "Zulvox Game".to_string(),
                 ..ProjectWindowConfig::default()
             },
+            ui: None,
             input,
             multiplayer: None,
             distribution: None,
@@ -442,5 +512,33 @@ pub fn slugify(name: &str) -> String {
         "game".to_string()
     } else {
         trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_input_map_3d_includes_look_action() {
+        let map = default_input_map_3d();
+        assert_eq!(map.default_context, "gameplay");
+        let gameplay = map
+            .contexts
+            .get("gameplay")
+            .expect("gameplay context present");
+        let look = gameplay.get("look").expect("look action present in 3D map");
+        assert_eq!(look.kind, InputActionKind::Axis2);
+        assert!(look.keys.is_empty());
+        assert_eq!(look.mouse.as_deref(), Some("delta"));
+        assert_eq!(look.gamepad.as_deref(), Some("right-stick"));
+
+        assert!(gameplay.contains_key("move"));
+        assert!(gameplay.contains_key("jump"));
+        assert!(gameplay.contains_key("interact"));
+
+        // 2D default map remains unaffected.
+        let map_2d = default_input_map_2d();
+        assert!(!map_2d.contexts["gameplay"].contains_key("look"));
     }
 }

@@ -1,25 +1,30 @@
 //! Main `EditorApp` UI state, viewport camera, picking, gizmo commits, and Supervisor panels.
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::net::IpAddr;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, PointerButton, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, TextureId, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, PointerButton, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureId, Ui, Vec2,
 };
 use glam::{EulerRot, Quat, Vec3};
 use zulvox_contract::{
-    Component, EntityDoc, EnvironmentConfig, GraphicsCapabilities, GraphicsQualityPreset,
-    GraphicsSettings, MeshComponent, SceneDocument, SceneSpace, TransformDoc,
+    AssetKind, CameraComponent, CameraKind, CameraProjection, Component, EntityDoc,
+    EnvironmentConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    LightComponent, LightKind, MeshComponent, SceneDocument, SceneMeta, SceneSpace,
+    ScriptComponent, TransformDoc, TriggerComponent,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 use zulvox_playtest::{PlaytestConfig, PlaytestReport, run_playtest};
-use zulvox_query::{CameraOverride, InspectRequest, resolve_camera_basis};
+use zulvox_query::{CameraOverride, InspectRequest, project_world_point, resolve_camera_basis};
 use zulvox_render::WgpuRenderer;
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
-use zulvox_sim::{World, WorldSnapshot};
+use zulvox_sim::{InputCommand, World, WorldSnapshot};
 use zulvox_workspace::{
     JournalEntry, NoteEntry, PresenceEntry, PresenceHeartbeatRequest, PresenceKind, RevisionRecord,
     Workspace, WorkspaceServiceClient, WorkspaceServiceHandle, start_workspace_service,
@@ -29,17 +34,20 @@ use crate::browser::{
     AssetCatalogEntry, AssetCategory, BrowserDragPayload, viewport_uv_to_world_pos,
 };
 use crate::code_editor::CodeEditorState;
+use crate::dialogs::{FileDialogProvider, NativeFileDialogProvider};
 use crate::egui_wgpu::EguiWgpuPainter;
 use crate::gizmo::{
     GizmoAxis, GizmoGeometry, GizmoMode, apply_gizmo_drag, draw_gizmo, pick_gizmo_axis,
     project_gizmo,
 };
+use crate::menus::{EntityCreateKind, HelpModalKind, NewProjectModalState};
+use crate::settings::{EditorPreferences, ProjectSettingsModalState, SettingsModalKind};
 pub use crate::theme::apply_studio_theme;
 use crate::theme::{
-    ACCENT, ACCENT_DIM, AMBER, BG_CARD, BG_CARD_ALT, BG_INPUT, BG_PANEL, BG_WINDOW, BORDER,
-    BORDER_SUBTLE, GREEN, GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW,
-    actor_style, card_frame, component_badge, finding_row, pill, pill_button, pill_with_tooltip,
-    toolbar_toggle,
+    ACCENT, ACCENT_DIM, AMBER, BG_BASE, BG_CARD, BG_CARD_ALT, BG_ELEVATED, BG_INPUT, BG_OVERLAY,
+    BG_PANEL, BORDER, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS, GREEN, GREEN_BG, RED, RED_BG,
+    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, actor_style, card_frame, component_badge,
+    finding_row, pill, pill_button, pill_with_tooltip, toolbar_toggle,
 };
 
 pub const VIEWPORT_TEX_ID: TextureId = TextureId::User(1);
@@ -73,15 +81,118 @@ pub enum SupervisorTab {
     CodeEditor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HierarchyFilter {
+    All,
+    Meshes,
+    Lights,
+    Cameras,
+    Gameplay,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingDialogKind {
+    BrowseNewProjectLocation,
+    OpenProject,
+    OpenScene,
+    ImportAsset {
+        entity_id: Option<String>,
+        target_comp: Option<&'static str>,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EditorPanelRects {
+    pub menu_bar: Option<Rect>,
+    pub toolbar: Option<Rect>,
+    pub hierarchy: Option<Rect>,
+    pub inspector: Option<Rect>,
+    pub supervisor: Option<Rect>,
+    pub viewport: Option<Rect>,
+}
+
+/// Optional workspace container supporting welcome-screen startup while keeping `Deref<Target = Workspace>`
+/// compatibility for downstream editor modules.
+pub struct WorkspaceSlot(Option<Workspace>);
+
+impl WorkspaceSlot {
+    pub fn empty() -> Self {
+        Self(None)
+    }
+
+    pub fn some(ws: Workspace) -> Self {
+        Self(Some(ws))
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn as_ref(&self) -> Option<&Workspace> {
+        self.0.as_ref()
+    }
+
+    pub fn as_mut(&mut self) -> Option<&mut Workspace> {
+        self.0.as_mut()
+    }
+
+    pub fn replace(&mut self, ws: Workspace) -> Option<Workspace> {
+        self.0.replace(ws)
+    }
+}
+
+impl Deref for WorkspaceSlot {
+    type Target = Workspace;
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("attempted to access Workspace while no project is open")
+    }
+}
+
+impl DerefMut for WorkspaceSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("attempted to mutably access Workspace while no project is open")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EditorConfig {
-    pub project_dir: PathBuf,
+    pub project_dir: Option<PathBuf>,
     pub initial_selection: Option<String>,
     pub width: u32,
     pub height: u32,
     pub initial_inspector_tab: Option<InspectorTab>,
     pub initial_supervisor_tab: Option<SupervisorTab>,
     pub initial_code_file: Option<String>,
+}
+
+impl EditorConfig {
+    pub fn welcome(width: u32, height: u32) -> Self {
+        Self {
+            project_dir: None,
+            initial_selection: None,
+            width,
+            height,
+            initial_inspector_tab: None,
+            initial_supervisor_tab: None,
+            initial_code_file: None,
+        }
+    }
+
+    pub fn for_project(project_dir: PathBuf) -> Self {
+        Self {
+            project_dir: Some(project_dir),
+            initial_selection: None,
+            width: 1280,
+            height: 720,
+            initial_inspector_tab: None,
+            initial_supervisor_tab: None,
+            initial_code_file: None,
+        }
+    }
 }
 
 struct ViewportTarget {
@@ -93,18 +204,19 @@ struct ViewportTarget {
 }
 
 pub struct EditorApp {
-    pub workspace: Workspace,
+    pub workspace: WorkspaceSlot,
     pub scene_doc: SceneDocument,
     pub world: World,
     edit_snapshot: Option<WorldSnapshot>,
 
     pub mode: EditorMode,
     pub gizmo_mode: GizmoMode,
+    pub gizmo_local_space: bool,
     pub snap_enabled: bool,
     pub graphics_preset: Option<GraphicsQualityPreset>,
     applied_graphics_preset: Option<GraphicsQualityPreset>,
     pub(crate) graphics_override: Option<GraphicsSettings>,
-    pub(crate) graphics_dirty: bool,
+    pub graphics_dirty: bool,
     pub(crate) cached_caps: Option<GraphicsCapabilities>,
     dxr_supported: bool,
     dxr_tooltip: String,
@@ -114,16 +226,42 @@ pub struct EditorApp {
     pub bottom_panel_expanded: bool,
     pub selected_entity: Option<String>,
     pub search_query: String,
+    pub hierarchy_filter: HierarchyFilter,
+    pub renaming_entity: Option<String>,
+    pub rename_buffer: String,
 
-    // v1.7.0 rich inspector, browser & code editor state.
+    // R3 UI overhaul: dialogs, preferences, modals, panels.
+    pub prefs: EditorPreferences,
+    pub persist_prefs: bool,
+    pub dialog_provider: Arc<dyn FileDialogProvider>,
+    pub owner_hwnd: Option<isize>,
+    pending_dialog: Option<PendingDialogKind>,
+    dialog_rx: Option<mpsc::Receiver<(PendingDialogKind, Option<PathBuf>)>>,
+    pub show_welcome_overlay: bool,
+    pub new_project_modal: NewProjectModalState,
+    pub active_settings_modal: Option<SettingsModalKind>,
+    pub project_settings_modal: Option<ProjectSettingsModalState>,
+    pub help_modal: Option<HelpModalKind>,
+    pub request_exit: bool,
+    pub show_hierarchy_panel: bool,
+    pub show_inspector_panel: bool,
+    pub show_supervisor_panel: bool,
+    pub play_cursor_captured: bool,
+    pub(crate) panel_rects: EditorPanelRects,
+
+    // Rich inspector, browser & code editor state.
     pub(crate) env_draft: EnvironmentConfig,
     pub(crate) env_dirty: bool,
     pub(crate) dirty_shader_reload: bool,
     pub(crate) dirty_temporal_reset: bool,
     pub(crate) add_component_key: String,
+    pub(crate) add_component_popup_open: bool,
+    pub(crate) add_component_filter: String,
+    pub(crate) collapsed_components: BTreeSet<String>,
     pub(crate) asset_category: AssetCategory,
+    pub(crate) asset_folder_filter: String,
     pub(crate) asset_search: String,
-    pub(crate) asset_catalog: Vec<AssetCatalogEntry>,
+    pub asset_catalog: Vec<AssetCatalogEntry>,
     pub(crate) active_drag: Option<BrowserDragPayload>,
     pub(crate) import_panel_open: bool,
     pub(crate) import_source_path: String,
@@ -153,6 +291,7 @@ pub struct EditorApp {
 
     // Inspector editing draft.
     pub(crate) draft_entity_id: Option<String>,
+    pub(crate) name_draft: String,
     pub(crate) pos_draft: [f32; 3],
     pub(crate) rot_deg_draft: [f32; 3],
     pub(crate) scale_draft: [f32; 3],
@@ -178,8 +317,30 @@ pub struct EditorApp {
 
     // Timing readout.
     pub fps_display: f32,
+    pub last_render_ms: f32,
     pub(crate) sim_accum_s: f64,
     pub(crate) prop_counter: u32,
+}
+
+fn empty_scene_doc() -> SceneDocument {
+    SceneDocument {
+        schema_version: zulvox_contract::SCHEMA_VERSION,
+        meta: SceneMeta {
+            name: "No Project".to_string(),
+            space: SceneSpace::ThreeD,
+            tick_rate: None,
+            bounds: None,
+            gravity: None,
+            environment: None,
+            strings: BTreeMap::new(),
+            input: None,
+            budgets: None,
+            multiplayer: None,
+        },
+        assets: BTreeMap::new(),
+        entities: Vec::new(),
+        ui: None,
+    }
 }
 
 fn build_world(workspace: &Workspace, scene_doc: &SceneDocument) -> World {
@@ -281,15 +442,12 @@ fn init_orbit_from_world(world: &World, is_2d: bool) -> (Vec3, f32, f32, f32, f3
         return (target, 0.0, 0.0, dist, basis.ortho_size.max(4.0));
     }
     if offset.length() < 2.5 {
-        // Fixed scene cameras store their look target 1m forward; project the orbit pivot
-        // into the scene so Edit mode does not start behind behind-camera geometry.
         let fwd = (target - eye).normalize_or(Vec3::NEG_Z);
         let pivot = eye + fwd * 12.0;
         let yaw = (-fwd.x).atan2(-fwd.z) + 0.14;
         let pitch = (-fwd.y).clamp(-0.95, 0.95).asin().clamp(0.10, 0.45);
         return (pivot, yaw, pitch, 12.0, basis.ortho_size.max(4.0));
     }
-    // Slight editorial 3/4 elevation offset when framing Edit mode so depth & gizmo read clearly.
     let yaw = offset.x.atan2(offset.z) + 0.28;
     let pitch = (offset.y / dist).clamp(-0.95, 0.95).asin().max(0.28);
     (
@@ -303,20 +461,7 @@ fn init_orbit_from_world(world: &World, is_2d: bool) -> (Vec3, f32, f32, f32, f3
 
 impl EditorApp {
     pub fn open(config: EditorConfig) -> Result<Self, String> {
-        let workspace = Workspace::open(&config.project_dir)
-            .map_err(|e| format!("failed to open workspace: {e}"))?;
-        let scene_doc = workspace
-            .read_scene(None)
-            .map_err(|e| format!("failed to read active scene: {e}"))?;
-        let is_2d = scene_doc.meta.space == SceneSpace::TwoD;
-        let world = build_world(&workspace, &scene_doc);
-        let validation_report = compute_validation(&scene_doc, &workspace, &world);
-        let selected_entity =
-            pick_default_selection(&scene_doc, config.initial_selection.as_deref());
-        let (orbit_target, orbit_yaw, orbit_pitch, orbit_distance, ortho_size) =
-            init_orbit_from_world(&world, is_2d);
-
-        let env_draft = scene_doc.meta.environment.clone().unwrap_or_default();
+        let prefs = EditorPreferences::load();
         let initial_inspector_tab = config.initial_inspector_tab.unwrap_or(InspectorTab::Entity);
         let initial_supervisor_tab = config
             .initial_supervisor_tab
@@ -327,14 +472,18 @@ impl EditorApp {
             SupervisorTab::AssetsPrefabs | SupervisorTab::CodeEditor
         ) || initial_code_file.is_some();
 
+        let empty_scene = empty_scene_doc();
+        let empty_world = World::from_scene(empty_scene.clone(), None, 42);
+
         let mut app = Self {
-            workspace,
-            scene_doc,
-            world,
+            workspace: WorkspaceSlot::empty(),
+            scene_doc: empty_scene,
+            world: empty_world,
             edit_snapshot: None,
             mode: EditorMode::Edit,
             gizmo_mode: GizmoMode::Translate,
-            snap_enabled: false,
+            gizmo_local_space: false,
+            snap_enabled: prefs.grid_snap,
             graphics_preset: None,
             applied_graphics_preset: None,
             graphics_override: None,
@@ -346,14 +495,38 @@ impl EditorApp {
             inspector_tab: initial_inspector_tab,
             supervisor_tab: initial_supervisor_tab,
             bottom_panel_expanded: expand_bottom,
-            selected_entity,
+            selected_entity: None,
             search_query: String::new(),
-            env_draft,
+            hierarchy_filter: HierarchyFilter::All,
+            renaming_entity: None,
+            rename_buffer: String::new(),
+            prefs,
+            persist_prefs: true,
+            dialog_provider: NativeFileDialogProvider::shared(),
+            owner_hwnd: None,
+            pending_dialog: None,
+            dialog_rx: None,
+            show_welcome_overlay: config.project_dir.is_none(),
+            new_project_modal: NewProjectModalState::default(),
+            active_settings_modal: None,
+            project_settings_modal: None,
+            help_modal: None,
+            request_exit: false,
+            show_hierarchy_panel: true,
+            show_inspector_panel: true,
+            show_supervisor_panel: true,
+            play_cursor_captured: false,
+            panel_rects: EditorPanelRects::default(),
+            env_draft: EnvironmentConfig::default(),
             env_dirty: false,
             dirty_shader_reload: false,
             dirty_temporal_reset: false,
             add_component_key: "light".to_string(),
+            add_component_popup_open: false,
+            add_component_filter: String::new(),
+            collapsed_components: BTreeSet::new(),
             asset_category: AssetCategory::All,
+            asset_folder_filter: String::new(),
             asset_search: String::new(),
             asset_catalog: Vec::new(),
             active_drag: None,
@@ -362,18 +535,18 @@ impl EditorApp {
             import_ground: false,
             import_tools_status: zulvox_workspace::probe_import_tools(),
             code_editor: CodeEditorState::default(),
-            orbit_target,
-            orbit_yaw,
-            orbit_pitch,
-            orbit_distance,
-            is_2d,
-            ortho_size,
+            orbit_target: Vec3::ZERO,
+            orbit_yaw: 0.4,
+            orbit_pitch: 0.35,
+            orbit_distance: 12.0,
+            is_2d: false,
+            ortho_size: 12.0,
             viewport_target: None,
             last_viewport_rect: Rect::from_min_size(
-                Pos2::new(232.0, 40.0),
+                Pos2::new(232.0, 68.0),
                 Vec2::new(
-                    (config.width as f32 - 540.0).max(200.0),
-                    (config.height as f32 - 212.0).max(160.0),
+                    (config.width as f32 - 552.0).max(200.0),
+                    (config.height as f32 - 240.0).max(160.0),
                 ),
             ),
             pending_pick: None,
@@ -383,6 +556,7 @@ impl EditorApp {
             drag_start_geom: None,
             drag_accum: Vec2::ZERO,
             draft_entity_id: None,
+            name_draft: String::new(),
             pos_draft: [0.0; 3],
             rot_deg_draft: [0.0; 3],
             scale_draft: [1.0; 3],
@@ -399,23 +573,312 @@ impl EditorApp {
             service_handle: None,
             last_service_sync: Instant::now(),
             status_toast: None,
-            validation_report,
+            validation_report: ValidationReport::from_findings(Vec::new()),
             playtest_report: None,
             fps_display: 60.0,
+            last_render_ms: 16.6,
             sim_accum_s: 0.0,
             prop_counter: 1,
         };
-        app.refresh_supervisor_caches();
-        app.refresh_asset_browser();
-        app.sync_inspector_draft();
-        if let Some(ref code_path) = initial_code_file {
-            let _ = app.open_code_file(code_path);
+
+        if let Some(dir) = config.project_dir {
+            app.open_workspace_with_selection(&dir, config.initial_selection.as_deref(), false)?;
+            if let Some(ref code_path) = initial_code_file {
+                let _ = app.open_code_file(code_path);
+            }
         }
         Ok(app)
     }
 
+    pub fn set_dialog_provider(&mut self, provider: Arc<dyn FileDialogProvider>) {
+        self.dialog_provider = provider;
+    }
+
+    pub fn set_owner_hwnd(&mut self, hwnd: Option<isize>) {
+        self.owner_hwnd = hwnd;
+    }
+
+    pub fn set_persist_prefs(&mut self, persist: bool) {
+        self.persist_prefs = persist;
+    }
+
+    pub fn request_dialog(&mut self, kind: PendingDialogKind) {
+        if self.dialog_rx.is_some() {
+            self.set_status("A file dialog is already open", false);
+            return;
+        }
+        if matches!(
+            kind,
+            PendingDialogKind::OpenScene | PendingDialogKind::ImportAsset { .. }
+        ) && !self.workspace.is_open()
+        {
+            self.set_status("Open a project first", true);
+            return;
+        }
+        self.pending_dialog = Some(kind);
+        self.set_status("Waiting for file dialog...", false);
+    }
+
+    pub fn is_dialog_in_flight(&self) -> bool {
+        self.dialog_rx.is_some()
+    }
+
+    pub fn take_pending_dialog(&mut self) -> Option<PendingDialogKind> {
+        self.pending_dialog.take()
+    }
+
+    /// Spawns the queued native OS file/folder dialog on a background worker thread so
+    /// `IFileOpenDialog::Show` never blocks inside `egui_ctx.run_ui()` or while holding a
+    /// swapchain frame.
+    pub fn spawn_pending_dialog(&mut self) {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let Some(kind) = self.pending_dialog.take() else {
+            return;
+        };
+        let provider = self.dialog_provider.clone();
+        let hwnd = self.owner_hwnd;
+        let initial_dir = match &kind {
+            PendingDialogKind::BrowseNewProjectLocation => {
+                let d = self.new_project_modal.location_dir.clone();
+                d.exists().then_some(d)
+            }
+            PendingDialogKind::OpenProject => None,
+            PendingDialogKind::OpenScene => self.workspace.as_ref().map(|ws| {
+                let scenes = ws.root().join("scenes");
+                if scenes.is_dir() {
+                    scenes
+                } else {
+                    ws.root().to_path_buf()
+                }
+            }),
+            PendingDialogKind::ImportAsset { .. } => {
+                self.workspace.as_ref().map(|ws| ws.root().to_path_buf())
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("zulvox-file-dialog".to_string())
+            .spawn(move || {
+                let picked = match &kind {
+                    PendingDialogKind::BrowseNewProjectLocation => provider.pick_folder(
+                        "Select Project Parent Directory",
+                        initial_dir.as_deref(),
+                        hwnd,
+                    ),
+                    PendingDialogKind::OpenProject => provider.pick_project_file(hwnd),
+                    PendingDialogKind::OpenScene => {
+                        provider.pick_scene_file(initial_dir.as_deref(), hwnd)
+                    }
+                    PendingDialogKind::ImportAsset { .. } => {
+                        provider.pick_import_asset(initial_dir.as_deref(), hwnd)
+                    }
+                };
+                let _ = tx.send((kind, picked));
+            });
+
+        match spawn_res {
+            Ok(_) => {
+                self.dialog_rx = Some(rx);
+            }
+            Err(err) => {
+                self.set_status(format!("Failed to open file dialog: {err}"), true);
+            }
+        }
+    }
+
+    /// Polls any in-flight background file dialog and applies its result on the UI thread.
+    pub fn poll_dialog_result(&mut self) {
+        let Some(ref rx) = self.dialog_rx else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(msg) => {
+                self.dialog_rx = None;
+                Some(msg)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.dialog_rx = None;
+                self.set_status("File dialog closed unexpectedly", true);
+                None
+            }
+        };
+        let Some((kind, picked)) = outcome else {
+            return;
+        };
+        if self
+            .status_toast
+            .as_ref()
+            .is_some_and(|(msg, is_err)| !*is_err && msg == "Waiting for file dialog...")
+        {
+            self.status_toast = None;
+        }
+        let Some(path) = picked else {
+            return;
+        };
+
+        match kind {
+            PendingDialogKind::BrowseNewProjectLocation => {
+                self.new_project_modal.location_dir = path;
+                self.new_project_modal.error = None;
+            }
+            PendingDialogKind::OpenProject => {
+                let project_dir = if path.is_dir() {
+                    path
+                } else {
+                    path.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(path)
+                };
+                if let Err(e) = self.open_workspace(&project_dir) {
+                    self.set_status(e, true);
+                }
+            }
+            PendingDialogKind::OpenScene => {
+                if let Err(e) = self.open_scene_file_path(&path) {
+                    self.set_status(e, true);
+                }
+            }
+            PendingDialogKind::ImportAsset {
+                entity_id,
+                target_comp,
+            } => match self.trigger_native_import_with(&path, self.import_ground) {
+                Ok(rel_path) => {
+                    if let (Some(sel_id), Some(comp_name)) = (entity_id, target_comp)
+                        && let Some(ent) = self.scene_doc.entity(&sel_id).cloned()
+                    {
+                        match comp_name {
+                            "mesh" => {
+                                if let Some(Component::Mesh(mut m)) =
+                                    ent.components.get("mesh").cloned()
+                                    && let Ok(key) =
+                                        self.ensure_asset_decl(AssetKind::Mesh, &rel_path)
+                                {
+                                    m.asset = key;
+                                    let _ = self.commit_entity_component(
+                                        &sel_id,
+                                        "mesh",
+                                        Component::Mesh(m),
+                                    );
+                                }
+                            }
+                            "script" => {
+                                let comp = Component::Script(ScriptComponent {
+                                    module: rel_path,
+                                    props: BTreeMap::new(),
+                                });
+                                let _ = self.commit_entity_component(&sel_id, "script", comp);
+                            }
+                            "audio" => {
+                                if let Some(Component::Audio(mut a)) =
+                                    ent.components.get("audio").cloned()
+                                    && let Ok(key) =
+                                        self.ensure_asset_decl(AssetKind::Audio, &rel_path)
+                                {
+                                    a.asset = key;
+                                    let _ = self.commit_entity_component(
+                                        &sel_id,
+                                        "audio",
+                                        Component::Audio(a),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) => self.set_status(e, true),
+            },
+        }
+    }
+
+    pub fn open_workspace(&mut self, project_dir: &Path) -> Result<(), String> {
+        self.open_workspace_with_selection(project_dir, None, true)
+    }
+
+    fn open_workspace_with_selection(
+        &mut self,
+        project_dir: &Path,
+        requested_selection: Option<&str>,
+        save_recent: bool,
+    ) -> Result<(), String> {
+        self.shutdown_service();
+
+        let workspace = Workspace::open(project_dir)
+            .map_err(|e| format!("failed to open workspace: {e}"))?;
+        let scene_doc = workspace
+            .read_scene(None)
+            .map_err(|e| format!("failed to read active scene: {e}"))?;
+        let is_2d = scene_doc.meta.space == SceneSpace::TwoD;
+        let world = build_world(&workspace, &scene_doc);
+        let validation_report = compute_validation(&scene_doc, &workspace, &world);
+        let selected_entity = pick_default_selection(&scene_doc, requested_selection);
+        let (orbit_target, orbit_yaw, orbit_pitch, orbit_distance, ortho_size) =
+            init_orbit_from_world(&world, is_2d);
+
+        self.workspace.replace(workspace);
+        self.scene_doc = scene_doc;
+        self.world = world;
+        self.edit_snapshot = None;
+        self.mode = EditorMode::Edit;
+        self.play_cursor_captured = false;
+        self.is_2d = is_2d;
+        self.orbit_target = orbit_target;
+        self.orbit_yaw = orbit_yaw;
+        self.orbit_pitch = orbit_pitch;
+        self.orbit_distance = orbit_distance;
+        self.ortho_size = ortho_size;
+        self.env_draft = self.scene_doc.meta.environment.clone().unwrap_or_default();
+        self.env_dirty = false;
+        self.validation_report = validation_report;
+        self.playtest_report = None;
+        self.selected_entity = selected_entity;
+        self.draft_entity_id = None;
+        self.renaming_entity = None;
+        self.code_editor = CodeEditorState::default();
+        self.active_settings_modal = None;
+        self.project_settings_modal = None;
+        self.show_welcome_overlay = false;
+        self.viewport_target = None;
+        self.dirty_shader_reload = true;
+        self.dirty_temporal_reset = true;
+
+        self.refresh_supervisor_caches();
+        self.refresh_asset_browser();
+        self.sync_inspector_draft();
+
+        if save_recent {
+            self.prefs.push_recent(project_dir);
+            if self.persist_prefs {
+                let _ = self.prefs.save();
+            }
+        }
+        Ok(())
+    }
+
+    fn shutdown_service(&mut self) {
+        if let (Some(rt), Some(client)) = (self.service_rt.take(), self.service_client.take()) {
+            let _ = rt.block_on(client.leave(&self.client_id));
+            if let Some(handle) = self.service_handle.take() {
+                handle.shutdown();
+                rt.block_on(handle.wait());
+            }
+        }
+    }
+
     pub fn last_viewport_rect(&self) -> Rect {
         self.last_viewport_rect
+    }
+
+    pub fn panel_rects(&self) -> &EditorPanelRects {
+        &self.panel_rects
+    }
+
+    pub fn clear_viewport_target(&mut self) {
+        self.viewport_target = None;
     }
 
     pub fn has_service(&self) -> bool {
@@ -425,7 +888,7 @@ impl EditorApp {
     /// Discovers an active `.zulvox/service.json` daemon or starts an embedded loopback
     /// Workspace Service, then announces `human-editor` presence.
     pub fn connect_or_start_service(&mut self) {
-        if self.service_client.is_some() {
+        if self.service_client.is_some() || !self.workspace.is_open() {
             return;
         }
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
@@ -476,11 +939,15 @@ impl EditorApp {
         else {
             return;
         };
+        let active_scene = self
+            .workspace
+            .as_ref()
+            .map(|w| w.active_scene_path().to_string());
         let req = PresenceHeartbeatRequest {
             client_id: self.client_id.clone(),
             kind: PresenceKind::HumanEditor,
             name: "Supervisor Editor".to_string(),
-            active_scene: Some(self.workspace.active_scene_path().to_string()),
+            active_scene,
             selected_entity: self.selected_entity.clone(),
             status: match self.mode {
                 EditorMode::Edit => "editing".to_string(),
@@ -535,7 +1002,7 @@ impl EditorApp {
             CameraOverride {
                 eye: eye.to_array(),
                 target: self.orbit_target.to_array(),
-                fov_deg: Some(54.0),
+                fov_deg: Some(self.prefs.viewport_fov_deg.clamp(25.0, 110.0)),
                 ortho_size: None,
             }
         }
@@ -550,8 +1017,14 @@ impl EditorApp {
     }
 
     pub fn refresh_supervisor_caches(&mut self) {
-        self.activity_cache = self.workspace.activity(40, None).unwrap_or_default();
-        self.notes_cache = self.workspace.read_notes(40).unwrap_or_default();
+        let Some(ws) = self.workspace.as_ref() else {
+            self.activity_cache.clear();
+            self.notes_cache.clear();
+            self.revision_cache = None;
+            return;
+        };
+        self.activity_cache = ws.activity(40, None).unwrap_or_default();
+        self.notes_cache = ws.read_notes(40).unwrap_or_default();
         if self.selected_revision.is_none()
             || !self
                 .activity_cache
@@ -561,28 +1034,31 @@ impl EditorApp {
             self.selected_revision = self.activity_cache.first().map(|e| e.revision_id.clone());
         }
         self.revision_cache = self.selected_revision.as_deref().and_then(|id| {
-            self.workspace
-                .read_revision(id)
+            ws.read_revision(id)
                 .ok()
-                .or_else(|| read_revision_record(self.workspace.root(), id))
+                .or_else(|| read_revision_record(ws.root(), id))
         });
     }
 
     pub(crate) fn reload_scene_from_disk(&mut self) {
-        if let Ok(doc) = self.workspace.read_scene(None) {
+        if let Some(ws) = self.workspace.as_ref()
+            && let Ok(doc) = ws.read_scene(None)
+        {
             self.scene_doc = doc;
+            self.is_2d = self.scene_doc.meta.space == SceneSpace::TwoD;
             self.env_draft = self.scene_doc.meta.environment.clone().unwrap_or_default();
             self.env_dirty = false;
-            self.world = build_world(&self.workspace, &self.scene_doc);
+            self.world = build_world(ws, &self.scene_doc);
             self.edit_snapshot = None;
             self.mode = EditorMode::Edit;
-            self.validation_report =
-                compute_validation(&self.scene_doc, &self.workspace, &self.world);
+            self.play_cursor_captured = false;
+            self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
             if let Some(ref sel) = self.selected_entity
                 && !self.scene_doc.entities.iter().any(|e| &e.id == sel)
             {
                 self.selected_entity = pick_default_selection(&self.scene_doc, None);
             }
+            self.draft_entity_id = None;
             self.sync_inspector_draft();
             self.dirty_temporal_reset = true;
         }
@@ -591,10 +1067,13 @@ impl EditorApp {
     }
 
     pub(crate) fn reload_script_engine(&mut self) {
-        let mut new_world = build_world(&self.workspace, &self.scene_doc);
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let mut new_world = build_world(ws, &self.scene_doc);
         new_world.entities = self.world.entities.clone();
         self.world = new_world;
-        self.validation_report = compute_validation(&self.scene_doc, &self.workspace, &self.world);
+        self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
     }
 
     pub fn commit_entity_component(
@@ -603,6 +1082,9 @@ impl EditorApp {
         key: &str,
         comp: Component,
     ) -> Result<String, String> {
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
         let val = comp.inner_value();
         let summary = format!("Updated component '{key}' on '{entity_id}'");
         let res = if let (Some(rt), Some(client)) =
@@ -617,8 +1099,7 @@ impl EditorApp {
                 Some(&summary),
             ))
         } else {
-            self.workspace
-                .entity_set_component("human", None, entity_id, key, val, Some(&summary))
+            ws.entity_set_component("human", None, entity_id, key, val, Some(&summary))
         };
         match res {
             Ok(outcome) => {
@@ -640,10 +1121,11 @@ impl EditorApp {
         entity_id: &str,
         key: &str,
     ) -> Result<String, String> {
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
         let summary = format!("Removed component '{key}' from '{entity_id}'");
-        let res =
-            self.workspace
-                .entity_remove_component("human", None, entity_id, key, Some(&summary));
+        let res = ws.entity_remove_component("human", None, entity_id, key, Some(&summary));
         match res {
             Ok(outcome) => {
                 self.selected_revision = Some(outcome.revision_id.clone());
@@ -660,12 +1142,10 @@ impl EditorApp {
     }
 
     pub fn commit_environment(&mut self, env: EnvironmentConfig) -> Result<String, String> {
-        let res = self.workspace.set_scene_environment(
-            "human",
-            None,
-            env,
-            Some("Updated scene environment"),
-        );
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
+        let res = ws.set_scene_environment("human", None, env, Some("Updated scene environment"));
         match res {
             Ok(outcome) => {
                 self.selected_revision = Some(outcome.revision_id.clone());
@@ -683,12 +1163,350 @@ impl EditorApp {
         }
     }
 
+    pub fn rename_entity(&mut self, entity_id: &str, new_name: &str) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("entity name must not be empty".to_string());
+        }
+        let Some(idx) = self
+            .scene_doc
+            .entities
+            .iter()
+            .position(|e| e.id == entity_id)
+        else {
+            return Err(format!("entity '{entity_id}' not found"));
+        };
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
+        let ops = serde_json::json!([
+            { "op": "replace", "path": format!("/entities/{idx}/name"), "value": trimmed }
+        ]);
+        let outcome = ws
+            .apply_scene_patch(
+                "human",
+                None,
+                &ops,
+                &format!("Renamed '{entity_id}' to '{trimmed}'"),
+                false,
+            )
+            .map_err(|e| format!("rename failed: {e}"))?;
+        self.selected_revision = Some(outcome.revision_id.clone());
+        self.reload_scene_from_disk();
+        self.set_status(format!("Renamed '{entity_id}'"), false);
+        Ok(outcome.revision_id)
+    }
+
+    pub fn reparent_entity(&mut self, entity_id: &str, parent: Option<&str>) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        if parent == Some(entity_id) {
+            self.set_status("Cannot parent an entity to itself", true);
+            return;
+        }
+        let summary = match parent {
+            Some(p) => format!("Reparented '{entity_id}' under '{p}'"),
+            None => format!("Reparented '{entity_id}' to root"),
+        };
+        match ws.entity_reparent("human", None, entity_id, parent, Some(&summary)) {
+            Ok(outcome) => {
+                self.selected_revision = Some(outcome.revision_id);
+                self.reload_scene_from_disk();
+                self.set_status(summary, false);
+            }
+            Err(e) => self.set_status(format!("Reparent failed: {e}"), true),
+        }
+    }
+
+    pub fn duplicate_selected_entity(&mut self) {
+        let Some(sel_id) = self.selected_entity.clone() else {
+            return;
+        };
+        self.duplicate_entity(&sel_id);
+    }
+
+    pub fn duplicate_entity(&mut self, entity_id: &str) {
+        let Some(orig) = self.scene_doc.entity(entity_id).cloned() else {
+            return;
+        };
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        let mut idx = 1u32;
+        let new_id = loop {
+            let cand = format!("{entity_id}_copy_{idx}");
+            if self.scene_doc.entity(&cand).is_none() {
+                break cand;
+            }
+            idx += 1;
+        };
+        let mut clone = orig;
+        clone.id = new_id.clone();
+        clone.name = format!("{} Copy", clone.name);
+        clone.transform.position[0] += 1.0;
+        let summary = format!("Duplicated '{entity_id}' as '{new_id}'");
+        match ws.entity_add("human", None, clone, Some(&summary)) {
+            Ok(outcome) => {
+                self.selected_entity = Some(new_id.clone());
+                self.selected_revision = Some(outcome.revision_id);
+                self.reload_scene_from_disk();
+                self.set_status(format!("Duplicated -> '{new_id}'"), false);
+            }
+            Err(e) => self.set_status(format!("Duplicate failed: {e}"), true),
+        }
+    }
+
+    pub fn create_entity_preset(&mut self, kind: EntityCreateKind, parent_id: Option<&str>) {
+        if !self.workspace.is_open() {
+            return;
+        }
+        let prefix = match kind {
+            EntityCreateKind::Empty => "empty",
+            EntityCreateKind::Box => "box",
+            EntityCreateKind::Sphere => "sphere",
+            EntityCreateKind::Capsule => "capsule",
+            EntityCreateKind::PointLight => "point_light",
+            EntityCreateKind::DirectionalLight => "dir_light",
+            EntityCreateKind::Camera => "camera",
+            EntityCreateKind::Trigger => "trigger",
+        };
+        let id = loop {
+            let candidate = format!("{prefix}_{}", self.prop_counter);
+            self.prop_counter += 1;
+            if self.scene_doc.entity(&candidate).is_none() {
+                break candidate;
+            }
+        };
+        let label = match kind {
+            EntityCreateKind::Empty => format!("Empty {id}"),
+            EntityCreateKind::Box => format!("Box {id}"),
+            EntityCreateKind::Sphere => format!("Sphere {id}"),
+            EntityCreateKind::Capsule => format!("Capsule {id}"),
+            EntityCreateKind::PointLight => format!("Point Light {id}"),
+            EntityCreateKind::DirectionalLight => format!("Directional Light {id}"),
+            EntityCreateKind::Camera => format!("Camera {id}"),
+            EntityCreateKind::Trigger => format!("Trigger {id}"),
+        };
+        let mut ent = EntityDoc::new(id.clone(), label);
+        ent.parent = parent_id.map(ToOwned::to_owned);
+        ent.transform.position = if parent_id.is_some() {
+            [0.0, 0.0, 0.0]
+        } else {
+            [
+                self.orbit_target.x,
+                self.orbit_target.y
+                    + match kind {
+                        EntityCreateKind::PointLight | EntityCreateKind::Camera => 2.5,
+                        EntityCreateKind::DirectionalLight => 8.0,
+                        _ if !self.is_2d => 0.5,
+                        _ => 0.0,
+                    },
+                self.orbit_target.z,
+            ]
+        };
+
+        let make_mesh = |asset: &str, color: &str| {
+            Component::Mesh(MeshComponent {
+                asset: asset.to_string(),
+                material: None,
+                color: Some(color.to_string()),
+                cast_shadow: true,
+                receive_shadow: true,
+                shader: None,
+                shader_params: BTreeMap::new(),
+                albedo_map: None,
+                normal_map: None,
+                metallic_roughness_map: None,
+                emissive_map: None,
+                ao_map: None,
+                metallic: Some(0.1),
+                roughness: Some(0.5),
+                normal_scale: None,
+                emissive: None,
+                emissive_strength: None,
+                alpha_mode: None,
+                alpha_cutoff: None,
+                opacity: None,
+                transmission: None,
+                ior: None,
+                double_sided: None,
+            })
+        };
+
+        match kind {
+            EntityCreateKind::Empty => {}
+            EntityCreateKind::Box => {
+                ent.tags.push("prop".to_string());
+                ent.components.insert(make_mesh("builtin:box", "#38bdf8"));
+            }
+            EntityCreateKind::Sphere => {
+                ent.tags.push("prop".to_string());
+                ent.components.insert(make_mesh("builtin:sphere", "#a855f7"));
+            }
+            EntityCreateKind::Capsule => {
+                ent.tags.push("prop".to_string());
+                ent.components
+                    .insert(make_mesh("builtin:capsule", "#2dd4bf"));
+            }
+            EntityCreateKind::PointLight => {
+                ent.tags.push("light".to_string());
+                ent.components.insert(Component::Light(LightComponent {
+                    kind: LightKind::Point,
+                    color: "#fde68a".to_string(),
+                    intensity: 5.0,
+                    range: Some(16.0),
+                    angle_deg: None,
+                    cast_shadow: false,
+                }));
+            }
+            EntityCreateKind::DirectionalLight => {
+                ent.tags.push("light".to_string());
+                ent.components.insert(Component::Light(LightComponent {
+                    kind: LightKind::Directional,
+                    color: "#fff7ed".to_string(),
+                    intensity: 2.5,
+                    range: None,
+                    angle_deg: None,
+                    cast_shadow: true,
+                }));
+            }
+            EntityCreateKind::Camera => {
+                ent.tags.push("camera".to_string());
+                ent.components.insert(Component::Camera(CameraComponent {
+                    kind: if self.is_2d {
+                        CameraKind::Ortho2d
+                    } else {
+                        CameraKind::ThirdPerson
+                    },
+                    projection: if self.is_2d {
+                        CameraProjection::Orthographic
+                    } else {
+                        CameraProjection::Perspective
+                    },
+                    fov: (!self.is_2d).then_some(58.0),
+                    ortho_size: self.is_2d.then_some(12.0),
+                    near: Some(0.1),
+                    far: Some(300.0),
+                    ..CameraComponent::default()
+                }));
+            }
+            EntityCreateKind::Trigger => {
+                ent.tags.push("trigger".to_string());
+                ent.components.insert(Component::Trigger(TriggerComponent {
+                    event: format!("trigger_{id}"),
+                    once: false,
+                }));
+            }
+        }
+
+        let summary = format!("Added entity '{id}'");
+        let res = self
+            .workspace
+            .as_mut()
+            .unwrap()
+            .entity_add("human", None, ent, Some(&summary));
+        match res {
+            Ok(outcome) => {
+                self.selected_entity = Some(id.clone());
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.reload_scene_from_disk();
+                self.set_status(format!("Added '{id}' ({})", outcome.revision_id), false);
+            }
+            Err(e) => self.set_status(format!("Add entity failed: {e}"), true),
+        }
+    }
+
+    pub fn focus_selected_entity(&mut self) {
+        if let Some(ref sel) = self.selected_entity
+            && let Some(ent) = self.world.entities.get(sel)
+        {
+            self.orbit_target = Vec3::from_array(ent.transform.position);
+            if !self.is_2d {
+                self.orbit_distance = self.orbit_distance.clamp(4.0, 12.0);
+            }
+            self.set_status(format!("Focused on '{sel}'"), false);
+        }
+    }
+
+    pub fn frame_scene_camera(&mut self) {
+        let (target, yaw, pitch, dist, ortho) = init_orbit_from_world(&self.world, self.is_2d);
+        self.orbit_target = target;
+        self.orbit_yaw = yaw;
+        self.orbit_pitch = pitch;
+        self.orbit_distance = dist;
+        self.ortho_size = ortho;
+    }
+
+    pub fn save_active_scene(&mut self) {
+        if !self.workspace.is_open() {
+            return;
+        }
+        if let Some(ref sel) = self.selected_entity.clone()
+            && let Some(ent) = self.world.entities.get(sel).cloned()
+            && let Some(saved) = self.scene_doc.entity(sel)
+            && saved.transform != ent.transform
+        {
+            self.commit_entity_transform(sel, ent.transform, "Saved transform");
+        }
+        if self.env_dirty {
+            let env = self.env_draft.clone();
+            let _ = self.commit_environment(env);
+        }
+        if self.prefs.auto_validate_on_save {
+            self.run_validation_now();
+        } else {
+            self.set_status("Scene saved", false);
+        }
+    }
+
+    pub fn run_validation_now(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
+        if self.validation_report.errors == 0 {
+            self.set_status(
+                format!(
+                    "Validation OK (0 errors, {} warnings)",
+                    self.validation_report.warnings
+                ),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!("Validation: {} errors", self.validation_report.errors),
+                true,
+            );
+            self.supervisor_tab = SupervisorTab::Diagnostics;
+        }
+    }
+
+    pub fn toggle_play_mode(&mut self) {
+        if self.mode == EditorMode::Play {
+            self.return_to_edit();
+        } else {
+            self.enter_play();
+        }
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.show_hierarchy_panel = true;
+        self.show_inspector_panel = true;
+        self.show_supervisor_panel = true;
+        self.bottom_panel_expanded = false;
+        self.inspector_tab = InspectorTab::Entity;
+        self.supervisor_tab = SupervisorTab::ActivityDiff;
+        self.set_status("Layout reset", false);
+    }
+
     fn sync_inspector_draft(&mut self) {
         if self.draft_entity_id != self.selected_entity {
             self.draft_entity_id = self.selected_entity.clone();
             if let Some(ref id) = self.selected_entity
                 && let Some(ent) = self.world.entities.get(id)
             {
+                self.name_draft = ent.name.clone();
                 self.pos_draft = ent.transform.position;
                 self.rot_deg_draft = quat_to_euler_deg(ent.transform.rotation);
                 self.scale_draft = ent.transform.scale;
@@ -700,6 +1518,7 @@ impl EditorApp {
         if let Some(ref id) = self.selected_entity
             && let Some(ent) = self.world.entities.get(id)
         {
+            self.name_draft = ent.name.clone();
             self.pos_draft = ent.transform.position;
             self.rot_deg_draft = quat_to_euler_deg(ent.transform.rotation);
             self.scale_draft = ent.transform.scale;
@@ -722,18 +1541,36 @@ impl EditorApp {
         }
     }
 
+    pub fn handle_play_device_mouse_motion(&mut self, dx: f64, dy: f64) {
+        if self.mode == EditorMode::Play && self.play_cursor_captured {
+            self.world.apply_player_look_delta(0, dx as f32, dy as f32);
+        }
+    }
+
     fn enter_play(&mut self) {
+        if !self.workspace.is_open() {
+            return;
+        }
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
             self.sim_accum_s = 0.0;
         }
         self.mode = EditorMode::Play;
         self.dragging_axis = None;
+        // Auto-capture cursor for FirstPerson cameras if lock_cursor != Some(false).
+        let is_fp = self.scene_doc.entities.iter().any(|e| {
+            matches!(
+                e.components.get("camera"),
+                Some(Component::Camera(c)) if c.primary && c.kind == CameraKind::FirstPerson && c.lock_cursor != Some(false)
+            )
+        });
+        self.play_cursor_captured = is_fp;
     }
 
     fn pause_play(&mut self) {
         if self.mode == EditorMode::Play {
             self.mode = EditorMode::Paused;
+            self.play_cursor_captured = false;
         }
     }
 
@@ -742,16 +1579,21 @@ impl EditorApp {
             let _ = self.world.restore(&snap);
         }
         self.mode = EditorMode::Edit;
+        self.play_cursor_captured = false;
         self.sim_accum_s = 0.0;
         self.force_sync_draft_from_world();
     }
 
     fn step_once(&mut self) {
+        if !self.workspace.is_open() {
+            return;
+        }
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
         }
         self.world.step_tick();
         self.mode = EditorMode::Paused;
+        self.play_cursor_captured = false;
         self.force_sync_draft_from_world();
     }
 
@@ -761,6 +1603,9 @@ impl EditorApp {
         transform: TransformDoc,
         summary: &str,
     ) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
         let Some(idx) = self
             .scene_doc
             .entities
@@ -774,8 +1619,7 @@ impl EditorApp {
         {
             rt.block_on(client.set_entity_transform(None, entity_id, transform, "human", summary))
         } else {
-            self.workspace
-                .set_entity_transform(None, entity_id, transform, "human", summary)
+            ws.set_entity_transform(None, entity_id, transform, "human", summary)
         };
         match res {
             Ok(outcome) => {
@@ -784,8 +1628,9 @@ impl EditorApp {
                     ent.prev_transform = transform;
                     ent.transform = transform;
                 }
-                self.validation_report =
-                    compute_validation(&self.scene_doc, &self.workspace, &self.world);
+                if let Some(ws_ref) = self.workspace.as_ref() {
+                    self.validation_report = compute_validation(&self.scene_doc, ws_ref, &self.world);
+                }
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.refresh_supervisor_caches();
                 self.force_sync_draft_from_world();
@@ -798,77 +1643,34 @@ impl EditorApp {
     }
 
     fn add_prop_entity(&mut self) {
-        let id = loop {
-            let candidate = format!("prop_{}", self.prop_counter);
-            self.prop_counter += 1;
-            if self.scene_doc.entity(&candidate).is_none() {
-                break candidate;
-            }
-        };
-        let mut ent = EntityDoc::new(id.clone(), format!("Prop {id}"));
-        ent.tags.push("prop".to_string());
-        let pos = [
-            self.orbit_target.x,
-            self.orbit_target.y + 0.5,
-            self.orbit_target.z,
-        ];
-        ent.transform.position = pos;
-        ent.components.insert(Component::Mesh(MeshComponent {
-            asset: "builtin:box".to_string(),
-            material: None,
-            color: Some("#38bdf8".to_string()),
-            cast_shadow: true,
-            receive_shadow: true,
-            shader: None,
-            shader_params: std::collections::BTreeMap::new(),
-            albedo_map: None,
-            normal_map: None,
-            metallic_roughness_map: None,
-            emissive_map: None,
-            ao_map: None,
-            metallic: None,
-            roughness: None,
-            normal_scale: None,
-            emissive: None,
-            emissive_strength: None,
-        }));
-        let summary = format!("Added prop '{id}'");
-        let res = if let (Some(rt), Some(client)) =
-            (self.service_rt.as_ref(), self.service_client.as_ref())
-        {
-            rt.block_on(client.entity_add(None, &ent, "human", Some(&summary)))
-        } else {
-            self.workspace
-                .entity_add("human", None, ent, Some(&summary))
-        };
-        match res {
-            Ok(outcome) => {
-                self.selected_entity = Some(id.clone());
-                self.selected_revision = Some(outcome.revision_id.clone());
-                self.reload_scene_from_disk();
-                self.set_status(format!("Added '{id}' ({})", outcome.revision_id), false);
-            }
-            Err(e) => self.set_status(format!("Add prop failed: {e}"), true),
-        }
+        self.create_entity_preset(EntityCreateKind::Box, None);
     }
 
-    fn delete_selected_entity(&mut self) {
+    pub(crate) fn delete_selected_entity(&mut self) {
         let Some(id) = self.selected_entity.clone() else {
+            return;
+        };
+        self.delete_entity_by_id(&id);
+    }
+
+    fn delete_entity_by_id(&mut self, id: &str) {
+        let Some(ws) = self.workspace.as_mut() else {
             return;
         };
         let summary = format!("Deleted entity '{id}'");
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
-            rt.block_on(client.entity_delete(None, &id, "human", Some(&summary)))
+            rt.block_on(client.entity_delete(None, id, "human", Some(&summary)))
         } else {
-            self.workspace
-                .entity_delete("human", None, &id, Some(&summary))
+            ws.entity_delete("human", None, id, Some(&summary))
         };
         match res {
             Ok(outcome) => {
                 self.selected_revision = Some(outcome.revision_id.clone());
-                self.selected_entity = None;
+                if self.selected_entity.as_deref() == Some(id) {
+                    self.selected_entity = None;
+                }
                 self.reload_scene_from_disk();
                 self.set_status(format!("Deleted '{id}' ({})", outcome.revision_id), false);
             }
@@ -876,8 +1678,11 @@ impl EditorApp {
         }
     }
 
-    fn run_scene_playtest(&mut self) {
-        let mut test_world = build_world(&self.workspace, &self.scene_doc);
+    pub(crate) fn run_scene_playtest(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let mut test_world = build_world(ws, &self.scene_doc);
         let report = run_playtest(&mut test_world, &PlaytestConfig::default());
         let summary = format!(
             "Playtest {}: {}/{} goals in {}t",
@@ -891,14 +1696,17 @@ impl EditorApp {
         self.supervisor_tab = SupervisorTab::Diagnostics;
     }
 
-    fn revert_revision(&mut self, rev_id: &str) {
+    pub(crate) fn revert_revision(&mut self, rev_id: &str) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
             rt.block_on(client.revert(rev_id, "human"))
                 .map(|r| r.revision_id)
         } else {
-            self.workspace.revert("human", rev_id)
+            ws.revert("human", rev_id)
         };
         match res {
             Ok(new_rev) => {
@@ -918,19 +1726,25 @@ impl EditorApp {
         painter: &mut EguiWgpuPainter,
         pixels_per_point: f32,
     ) {
+        let start = Instant::now();
         if self.dirty_shader_reload {
             renderer.invalidate_custom_shaders();
             self.dirty_shader_reload = false;
             self.dirty_temporal_reset = true;
         }
+        renderer.ignore_manifest_render_res = true;
         if self.graphics_dirty || self.applied_graphics_preset != self.graphics_preset {
-            let next_override = if self.graphics_dirty {
+            let mut next_override = if self.graphics_dirty {
                 self.graphics_override.clone()
             } else {
                 let ov = self.graphics_preset.map(GraphicsSettings::from_preset);
                 self.graphics_override = ov.clone();
                 ov
             };
+            if let Some(ref mut ov) = next_override {
+                ov.render_width = None;
+                ov.render_height = None;
+            }
             let caps = renderer.set_graphics_settings(next_override);
             self.applied_graphics_preset = self.graphics_preset;
             self.graphics_dirty = false;
@@ -950,6 +1764,11 @@ impl EditorApp {
             self.dirty_temporal_reset = false;
         }
 
+        if !self.workspace.is_open() {
+            self.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
+            return;
+        }
+
         let ppp = pixels_per_point.max(0.5);
         let vw = (self.last_viewport_rect.width() * ppp).round().max(64.0) as u32;
         let vh = (self.last_viewport_rect.height() * ppp).round().max(64.0) as u32;
@@ -959,6 +1778,9 @@ impl EditorApp {
             .as_ref()
             .is_none_or(|t| t.size != [vw, vh]);
         if needs_alloc {
+            if self.viewport_target.is_some() {
+                let _ = renderer.notify_streamline_resize_pre(None, vw, vh);
+            }
             let device = renderer.device();
             let color_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("zulvox-editor-viewport-color"),
@@ -1039,72 +1861,247 @@ impl EditorApp {
                 self.sync_inspector_draft();
             }
         }
+        self.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.egui_wants_keyboard_input();
+        let (
+            ctrl,
+            n,
+            o,
+            s,
+            i_key,
+            z,
+            d,
+            del,
+            f_key,
+            q_key,
+            w_key,
+            e_key,
+            r_key,
+            f5,
+            f7,
+            esc,
+            zoom_in,
+            zoom_out,
+            zoom_reset,
+        ) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl || i.modifiers.command,
+                i.key_pressed(Key::N),
+                i.key_pressed(Key::O),
+                i.key_pressed(Key::S),
+                i.key_pressed(Key::I),
+                i.key_pressed(Key::Z),
+                i.key_pressed(Key::D),
+                i.key_pressed(Key::Delete),
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::Q),
+                i.key_pressed(Key::W),
+                i.key_pressed(Key::E),
+                i.key_pressed(Key::R),
+                i.key_pressed(Key::F5),
+                i.key_pressed(Key::F7),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                i.key_pressed(Key::Minus),
+                i.key_pressed(Key::Num0),
+            )
+        });
+
+        if ctrl && (zoom_in || zoom_out || zoom_reset) {
+            let next = if zoom_reset {
+                1.0
+            } else if zoom_in {
+                ((self.prefs.ui_scale + 0.1) * 10.0).round() / 10.0
+            } else {
+                ((self.prefs.ui_scale - 0.1) * 10.0).round() / 10.0
+            };
+            self.prefs.ui_scale = next.clamp(0.8, 2.0);
+            ctx.set_zoom_factor(self.prefs.ui_scale);
+            if self.persist_prefs {
+                let _ = self.prefs.save();
+            }
+            self.set_status(
+                format!("UI Scale: {:.0}%", self.prefs.ui_scale * 100.0),
+                false,
+            );
+            return;
+        }
+        if ctrl && n {
+            self.open_new_project_wizard();
+            return;
+        }
+        if ctrl && o {
+            self.request_dialog(PendingDialogKind::OpenProject);
+            return;
+        }
+        if ctrl && s && self.workspace.is_open() {
+            self.save_active_scene();
+            return;
+        }
+        if ctrl && i_key && self.workspace.is_open() {
+            self.request_dialog(PendingDialogKind::ImportAsset {
+                entity_id: None,
+                target_comp: None,
+            });
+            return;
+        }
+        if f5 && self.workspace.is_open() {
+            self.toggle_play_mode();
+            return;
+        }
+        if f7 && self.workspace.is_open() {
+            self.run_validation_now();
+            return;
+        }
+        if esc && self.mode == EditorMode::Play && self.play_cursor_captured {
+            self.play_cursor_captured = false;
+            return;
+        }
+
+        if wants_kb {
+            return;
+        }
+
+        if ctrl && z {
+            if let Some(rev) = self.selected_revision.clone() {
+                self.revert_revision(&rev);
+            }
+            return;
+        }
+        if ctrl && d {
+            self.duplicate_selected_entity();
+            return;
+        }
+        if del && self.mode == EditorMode::Edit {
+            self.delete_selected_entity();
+            return;
+        }
+        if f_key && self.mode == EditorMode::Edit {
+            self.focus_selected_entity();
+            return;
+        }
+        if self.mode == EditorMode::Edit {
+            if q_key || w_key {
+                self.gizmo_mode = GizmoMode::Translate;
+            } else if e_key {
+                self.gizmo_mode = GizmoMode::Rotate;
+            } else if r_key {
+                self.gizmo_mode = GizmoMode::Scale;
+            }
+        }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // Multiply user UI scale on top of OS native DPI scaling instead of replacing it.
+        ctx.set_zoom_factor(self.prefs.ui_scale.clamp(0.8, 2.0));
+        self.handle_global_shortcuts(&ctx);
         self.sync_inspector_draft();
+        self.panel_rects = EditorPanelRects::default();
+
+        // Top Menu Bar.
+        let menu_resp = egui::Panel::top("zulvox_menu_bar")
+            .resizable(false)
+            .exact_size(30.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_BASE)
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+            )
+            .show(ui, |ui| self.draw_menu_bar(ui));
+        self.panel_rects.menu_bar = Some(menu_resp.response.rect);
+
+        if !self.workspace.is_open() || self.show_welcome_overlay {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG_BASE).inner_margin(Margin::same(0)))
+                .show(ui, |ui| self.draw_welcome_overlay(ui));
+            self.draw_new_project_wizard(ui);
+            self.draw_settings_modal(ui);
+            self.draw_help_modal(ui);
+            return;
+        }
 
         // Top Toolbar.
-        egui::Panel::top("zulvox_top_toolbar")
+        let tb_resp = egui::Panel::top("zulvox_top_toolbar")
             .resizable(false)
-            .exact_size(40.0)
+            .exact_size(42.0)
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
             )
             .show(ui, |ui| self.draw_top_toolbar(ui));
+        self.panel_rects.toolbar = Some(tb_resp.response.rect);
 
         // Bottom Supervisor Panel.
-        let bottom_default = if self.bottom_panel_expanded {
-            296.0
-        } else {
-            172.0
-        };
-        egui::Panel::bottom("zulvox_supervisor_panel")
-            .resizable(true)
-            .exact_size(bottom_default)
-            .frame(
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
-            )
-            .show(ui, |ui| self.draw_supervisor_panel(ui));
+        if self.show_supervisor_panel {
+            let bottom_default = if self.bottom_panel_expanded {
+                296.0
+            } else {
+                172.0
+            };
+            let sup_resp = egui::Panel::bottom("zulvox_supervisor_panel")
+                .resizable(true)
+                .exact_size(bottom_default)
+                .frame(
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                )
+                .show(ui, |ui| self.draw_supervisor_panel(ui));
+            self.panel_rects.supervisor = Some(sup_resp.response.rect);
+        }
 
         // Left Hierarchy Panel.
-        egui::Panel::left("zulvox_hierarchy_panel")
-            .resizable(true)
-            .default_size(232.0)
-            .min_size(180.0)
-            .max_size(340.0)
-            .frame(
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(8, 8))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
-            )
-            .show(ui, |ui| self.draw_hierarchy_panel(ui));
+        if self.show_hierarchy_panel {
+            let hier_resp = egui::Panel::left("zulvox_hierarchy_panel")
+                .resizable(true)
+                .default_size(236.0)
+                .min_size(180.0)
+                .max_size(340.0)
+                .frame(
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .inner_margin(Margin::symmetric(8, 8))
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                )
+                .show(ui, |ui| self.draw_hierarchy_panel(ui));
+            self.panel_rects.hierarchy = Some(hier_resp.response.rect);
+        }
 
         // Right Inspector Panel.
-        egui::Panel::right("zulvox_inspector_panel")
-            .resizable(true)
-            .default_size(308.0)
-            .min_size(250.0)
-            .max_size(420.0)
-            .frame(
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
-            )
-            .show(ui, |ui| self.draw_inspector_panel(ui));
+        if self.show_inspector_panel {
+            let insp_resp = egui::Panel::right("zulvox_inspector_panel")
+                .resizable(true)
+                .default_size(324.0)
+                .min_size(260.0)
+                .max_size(430.0)
+                .frame(
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                )
+                .show(ui, |ui| self.draw_inspector_panel(ui));
+            self.panel_rects.inspector = Some(insp_resp.response.rect);
+        }
 
         // Center Live Viewport.
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(0)))
+        let vp_resp = egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG_BASE).inner_margin(Margin::same(0)))
             .show(ui, |ui| self.draw_viewport_panel(ui));
+        self.panel_rects.viewport = Some(vp_resp.response.rect);
+
+        // Modals rendered above panels.
+        self.draw_new_project_wizard(ui);
+        self.draw_settings_modal(ui);
+        self.draw_help_modal(ui);
     }
 
     fn draw_top_toolbar(&mut self, ui: &mut Ui) {
@@ -1120,14 +2117,14 @@ impl EditorApp {
                     RichText::new("ZULVOX")
                         .color(Color32::WHITE)
                         .strong()
-                        .size(11.5),
+                        .size(FONT_SM),
                 );
             });
             ui.label(
                 RichText::new(&self.scene_doc.meta.name)
                     .color(TEXT_PRIMARY)
                     .strong()
-                    .size(12.0),
+                    .size(FONT_SECTION),
             );
             ui.separator();
 
@@ -1141,32 +2138,17 @@ impl EditorApp {
             if toolbar_toggle(ui, "Pause", self.mode == EditorMode::Paused, AMBER) {
                 self.pause_play();
             }
-            if ui.button(RichText::new("Step").size(11.5)).clicked() {
+            if ui.button(RichText::new("Step").size(FONT_SM)).clicked() {
                 self.step_once();
-            }
-            ui.separator();
-
-            // Gizmo mode toggles.
-            if toolbar_toggle(ui, "Move", self.gizmo_mode == GizmoMode::Translate, ACCENT) {
-                self.gizmo_mode = GizmoMode::Translate;
-            }
-            if toolbar_toggle(ui, "Rotate", self.gizmo_mode == GizmoMode::Rotate, ACCENT) {
-                self.gizmo_mode = GizmoMode::Rotate;
-            }
-            if toolbar_toggle(ui, "Scale", self.gizmo_mode == GizmoMode::Scale, ACCENT) {
-                self.gizmo_mode = GizmoMode::Scale;
-            }
-            if toolbar_toggle(ui, "Snap", self.snap_enabled, YELLOW) {
-                self.snap_enabled = !self.snap_enabled;
             }
             ui.separator();
 
             // Graphics preset selector + live DXR capability pill.
             egui::ComboBox::from_id_salt("zulvox_graphics_preset")
                 .selected_text(
-                    RichText::new(graphics_preset_label(self.graphics_preset)).size(11.0),
+                    RichText::new(graphics_preset_label(self.graphics_preset)).size(FONT_SM),
                 )
-                .width(68.0)
+                .width(66.0)
                 .show_ui(ui, |ui| {
                     for (value, label) in [
                         (None, "Scene"),
@@ -1188,23 +2170,25 @@ impl EditorApp {
             };
             pill_with_tooltip(ui, dxr_text, dxr_bg, dxr_border, dxr_fg, &self.dxr_tooltip);
 
+            if ui
+                .button(RichText::new("Settings").color(TEXT_MUTED).size(FONT_SM))
+                .on_hover_text("Open Project / Graphics / Editor Settings")
+                .clicked()
+            {
+                self.open_settings_modal(SettingsModalKind::ProjectSettings);
+            }
+
             // Right side status pills.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{:.0} FPS | {} Hz",
-                        self.fps_display, self.world.clock.tick_rate
-                    ))
-                    .monospace()
-                    .color(TEXT_MUTED)
-                    .size(11.0),
-                );
-
-                let head = self.workspace.head_revision().unwrap_or("rev_uncommitted");
+                let head = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.head_revision())
+                    .unwrap_or("rev_uncommitted");
                 pill(ui, head, BG_CARD, BORDER, TEXT_PRIMARY);
 
                 if ui
-                    .button(RichText::new("Playtest").color(Color32::WHITE).size(11.5))
+                    .button(RichText::new("Playtest").color(Color32::WHITE).size(FONT_SM))
                     .clicked()
                 {
                     self.run_scene_playtest();
@@ -1212,7 +2196,7 @@ impl EditorApp {
 
                 let err_count = self.validation_report.errors;
                 let (v_label, v_bg, v_fg, v_border) = if err_count == 0 {
-                    ("Validate: 0 errors".to_string(), GREEN_BG, GREEN, GREEN)
+                    ("Validate: 0 err".to_string(), GREEN_BG, GREEN, GREEN)
                 } else {
                     (format!("Validate: {err_count} err"), RED_BG, RED, RED)
                 };
@@ -1224,51 +2208,161 @@ impl EditorApp {
     }
 
     fn draw_hierarchy_panel(&mut self, ui: &mut Ui) {
+        let mut pending_create: Option<EntityCreateKind> = None;
+        let mut pending_create_child: Option<String> = None;
+        let mut pending_reparent_root: Option<String> = None;
+        let mut pending_duplicate: Option<String> = None;
+        let mut pending_delete: Option<String> = None;
+        let mut pending_focus: Option<String> = None;
+        let mut pending_rename_commit: Option<(String, String)> = None;
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SCENE HIERARCHY")
                     .color(TEXT_MUTED)
                     .strong()
-                    .size(10.5),
+                    .size(FONT_SM),
+            );
+            pill(
+                ui,
+                &format!("{}", self.scene_doc.entities.len()),
+                BG_INPUT,
+                BORDER_SUBTLE,
+                ACCENT,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{}", self.scene_doc.entities.len()))
-                        .monospace()
-                        .color(ACCENT)
-                        .size(10.5),
-                );
+                ui.menu_button(RichText::new("+ Add").color(ACCENT).size(FONT_SM), |ui| {
+                    for (lbl, kind) in [
+                        ("Empty Entity", EntityCreateKind::Empty),
+                        ("Box Prop", EntityCreateKind::Box),
+                        ("Sphere", EntityCreateKind::Sphere),
+                        ("Capsule", EntityCreateKind::Capsule),
+                        ("Point Light", EntityCreateKind::PointLight),
+                        ("Directional Light", EntityCreateKind::DirectionalLight),
+                        ("Camera", EntityCreateKind::Camera),
+                        ("Trigger Volume", EntityCreateKind::Trigger),
+                    ] {
+                        if ui.button(lbl).clicked() {
+                            pending_create = Some(kind);
+                            ui.close();
+                        }
+                    }
+                });
             });
         });
         ui.add_space(4.0);
 
         ui.add(
             TextEdit::singleline(&mut self.search_query)
-                .hint_text("Filter entities...")
+                .hint_text("Search id, name, tag...")
                 .desired_width(f32::INFINITY),
         );
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            for (flt, lbl) in [
+                (HierarchyFilter::All, "All"),
+                (HierarchyFilter::Meshes, "Mesh"),
+                (HierarchyFilter::Lights, "Light"),
+                (HierarchyFilter::Cameras, "Cam"),
+                (HierarchyFilter::Gameplay, "Play"),
+            ] {
+                if toolbar_toggle(ui, lbl, self.hierarchy_filter == flt, ACCENT) {
+                    self.hierarchy_filter = flt;
+                }
+            }
+        });
         ui.add_space(4.0);
 
         let query = self.search_query.trim().to_ascii_lowercase();
+        let flt = self.hierarchy_filter;
+        let matches_filter = |ent: &EntityDoc| -> bool {
+            let text_ok = query.is_empty()
+                || ent.id.to_ascii_lowercase().contains(&query)
+                || ent.name.to_ascii_lowercase().contains(&query)
+                || ent.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
+                || ent
+                    .components
+                    .0
+                    .keys()
+                    .any(|k| k.to_ascii_lowercase().contains(&query));
+            if !text_ok {
+                return false;
+            }
+            match flt {
+                HierarchyFilter::All => true,
+                HierarchyFilter::Meshes => {
+                    ent.components.contains_key("mesh") || ent.components.contains_key("sprite")
+                }
+                HierarchyFilter::Lights => ent.components.contains_key("light"),
+                HierarchyFilter::Cameras => ent.components.contains_key("camera"),
+                HierarchyFilter::Gameplay => {
+                    ent.components.contains_key("controller")
+                        || ent.components.contains_key("spawn")
+                        || ent.components.contains_key("trigger")
+                        || ent.components.contains_key("goal")
+                        || ent.components.contains_key("navAgent")
+                }
+            }
+        };
+
+        // Build flattened indented tree order when not filtering, or flat filtered list.
+        let ordered_rows: Vec<(EntityDoc, usize)> = if query.is_empty() && flt == HierarchyFilter::All {
+            let mut by_parent: BTreeMap<Option<String>, Vec<EntityDoc>> = BTreeMap::new();
+            let all_ids: HashSet<&str> = self.scene_doc.entities.iter().map(|e| e.id.as_str()).collect();
+            for ent in &self.scene_doc.entities {
+                let valid_parent = ent
+                    .parent
+                    .as_ref()
+                    .filter(|p| all_ids.contains(p.as_str()) && p.as_str() != ent.id.as_str())
+                    .cloned();
+                by_parent.entry(valid_parent).or_default().push(ent.clone());
+            }
+            let mut out = Vec::with_capacity(self.scene_doc.entities.len());
+            let mut visited = HashSet::new();
+            fn walk_tree(
+                parent: Option<&str>,
+                depth: usize,
+                by_parent: &BTreeMap<Option<String>, Vec<EntityDoc>>,
+                visited: &mut HashSet<String>,
+                out: &mut Vec<(EntityDoc, usize)>,
+            ) {
+                let key = parent.map(ToOwned::to_owned);
+                if let Some(children) = by_parent.get(&key) {
+                    for child in children {
+                        if visited.insert(child.id.clone()) {
+                            out.push((child.clone(), depth));
+                            walk_tree(Some(&child.id), depth + 1, by_parent, visited, out);
+                        }
+                    }
+                }
+            }
+            walk_tree(None, 0, &by_parent, &mut visited, &mut out);
+            for ent in &self.scene_doc.entities {
+                if visited.insert(ent.id.clone()) {
+                    out.push((ent.clone(), 0));
+                }
+            }
+            out
+        } else {
+            self.scene_doc
+                .entities
+                .iter()
+                .filter(|e| matches_filter(e))
+                .cloned()
+                .map(|e| (e, 0))
+                .collect()
+        };
+
         let footer_h = 34.0;
         let list_h = (ui.available_height() - footer_h).max(60.0);
-
         let mut clicked_id: Option<String> = None;
+
         ScrollArea::vertical()
+            .id_salt("hierarchy_tree_scroll")
             .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for ent in &self.scene_doc.entities {
-                    if !query.is_empty()
-                        && !ent.id.to_ascii_lowercase().contains(&query)
-                        && !ent.name.to_ascii_lowercase().contains(&query)
-                        && !ent
-                            .tags
-                            .iter()
-                            .any(|t| t.to_ascii_lowercase().contains(&query))
-                    {
-                        continue;
-                    }
+                for (ent, depth) in &ordered_rows {
                     let selected = self.selected_entity.as_deref() == Some(ent.id.as_str());
                     let row_bg = if selected {
                         Color32::from_rgb(0x16, 0x33, 0x52)
@@ -1280,6 +2374,8 @@ impl EditorApp {
                     } else {
                         Stroke::NONE
                     };
+                    let indent_px = (*depth as f32).min(4.0) * 12.0;
+
                     let resp = Frame::new()
                         .fill(row_bg)
                         .stroke(row_stroke)
@@ -1288,18 +2384,35 @@ impl EditorApp {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&ent.id)
-                                        .color(if selected {
-                                            Color32::WHITE
-                                        } else {
-                                            TEXT_PRIMARY
-                                        })
-                                        .monospace()
-                                        .size(11.0),
-                                );
+                                if indent_px > 0.0 {
+                                    ui.add_space(indent_px);
+                                    ui.label(RichText::new("|-").monospace().color(TEXT_DIM).size(FONT_XS));
+                                }
+                                if self.renaming_entity.as_deref() == Some(ent.id.as_str()) {
+                                    let edit_resp = ui.add(
+                                        TextEdit::singleline(&mut self.rename_buffer)
+                                            .desired_width(115.0),
+                                    );
+                                    if edit_resp.lost_focus() {
+                                        if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                            pending_rename_commit =
+                                                Some((ent.id.clone(), self.rename_buffer.clone()));
+                                        }
+                                        self.renaming_entity = None;
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(&ent.id)
+                                            .color(if selected {
+                                                Color32::WHITE
+                                            } else {
+                                                TEXT_PRIMARY
+                                            })
+                                            .monospace()
+                                            .size(FONT_SM),
+                                    );
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    // Show up to 2 crisp component badges.
                                     for (key, _) in ent.components.iter().take(2) {
                                         let (tag, col) = component_badge(key);
                                         let bg = Color32::from_rgba_unmultiplied(
@@ -1315,27 +2428,84 @@ impl EditorApp {
                         })
                         .response
                         .interact(Sense::click());
+
                     if resp.clicked() {
                         clicked_id = Some(ent.id.clone());
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            self.renaming_entity = Some(ent.id.clone());
+                            self.rename_buffer = ent.name.clone();
+                            ui.close();
+                        }
+                        if ui.button("Duplicate (Ctrl+D)").clicked() {
+                            pending_duplicate = Some(ent.id.clone());
+                            ui.close();
+                        }
+                        if ui.button("Focus Camera (F)").clicked() {
+                            pending_focus = Some(ent.id.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Create Child Entity").clicked() {
+                            pending_create_child = Some(ent.id.clone());
+                            ui.close();
+                        }
+                        if ent.parent.is_some() && ui.button("Reparent to Root").clicked() {
+                            pending_reparent_root = Some(ent.id.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete (Del)").color(RED))
+                            .clicked()
+                        {
+                            pending_delete = Some(ent.id.clone());
+                            ui.close();
+                        }
+                    });
                 }
             });
+
         if let Some(id) = clicked_id {
             self.selected_entity = Some(id);
             self.sync_inspector_draft();
+        }
+        if let Some((id, new_name)) = pending_rename_commit {
+            let _ = self.rename_entity(&id, &new_name);
+        }
+        if let Some(kind) = pending_create {
+            self.create_entity_preset(kind, None);
+        }
+        if let Some(parent_id) = pending_create_child {
+            self.create_entity_preset(EntityCreateKind::Empty, Some(&parent_id));
+        }
+        if let Some(id) = pending_reparent_root {
+            self.reparent_entity(&id, None);
+        }
+        if let Some(id) = pending_duplicate {
+            self.duplicate_entity(&id);
+        }
+        if let Some(id) = pending_focus {
+            self.selected_entity = Some(id);
+            self.sync_inspector_draft();
+            self.focus_selected_entity();
+        }
+        if let Some(id) = pending_delete {
+            self.delete_entity_by_id(&id);
         }
 
         ui.add_space(4.0);
         ui.separator();
         ui.horizontal(|ui| {
             if ui
-                .button(RichText::new("+ Prop").color(ACCENT).size(11.0))
+                .button(RichText::new("+ Prop").color(ACCENT).size(FONT_SM))
                 .clicked()
             {
                 self.add_prop_entity();
             }
             if ui
-                .button(RichText::new("+ Light").color(YELLOW).size(11.0))
+                .button(RichText::new("+ Light").color(YELLOW).size(FONT_SM))
                 .clicked()
             {
                 self.add_light_entity();
@@ -1344,7 +2514,7 @@ impl EditorApp {
             if ui
                 .add_enabled(
                     can_del,
-                    egui::Button::new(RichText::new("Delete").color(RED).size(11.0)),
+                    egui::Button::new(RichText::new("Delete").color(RED).size(FONT_SM)),
                 )
                 .clicked()
             {
@@ -1367,20 +2537,30 @@ impl EditorApp {
                 Color32::WHITE,
             );
         } else {
-            ui.painter().rect_filled(rect, 0.0, BG_WINDOW);
+            ui.painter().rect_filled(rect, 0.0, BG_BASE);
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "Initializing Viewport...",
-                FontId::proportional(14.0),
+                FontId::proportional(16.0),
                 TEXT_MUTED,
             );
         }
 
-        // Project & render gizmo in Edit mode.
+        // Project & render viewport overlays + gizmo in Edit mode.
         let cam_override = self.active_camera_override();
         let cam_basis = resolve_camera_basis(&self.world, 1.0, cam_override.as_ref());
         let vp_painter = ui.painter().with_clip_rect(rect);
+
+        if self.mode == EditorMode::Edit && self.prefs.show_grid && !self.is_2d && rect.width() > 32.0 {
+            draw_viewport_grid(&vp_painter, &cam_basis, rect);
+        }
+        if self.mode == EditorMode::Edit && self.prefs.show_bounds && rect.width() > 32.0
+            && let Some(ref sel) = self.selected_entity
+            && let Some(ent) = self.world.entities.get(sel)
+        {
+            draw_entity_bounds(&vp_painter, &cam_basis, rect, ent);
+        }
 
         let selected_geom = if self.mode == EditorMode::Edit {
             self.selected_entity.as_deref().and_then(|id| {
@@ -1407,16 +2587,17 @@ impl EditorApp {
 
             // Orbit camera: right-drag or Alt+left-drag.
             let alt_down = ui.input(|i| i.modifiers.alt);
+            let orbit_speed = 0.008 * self.prefs.camera_move_speed.clamp(0.25, 4.0);
             if response.dragged_by(PointerButton::Secondary)
                 || (alt_down && response.dragged_by(PointerButton::Primary))
             {
                 let d = response.drag_delta();
-                self.orbit_yaw -= d.x * 0.008;
-                self.orbit_pitch = (self.orbit_pitch + d.y * 0.008).clamp(-1.35, 1.35);
+                self.orbit_yaw -= d.x * orbit_speed;
+                self.orbit_pitch = (self.orbit_pitch + d.y * orbit_speed).clamp(-1.35, 1.35);
             } else if response.dragged_by(PointerButton::Middle) {
                 let d = response.drag_delta();
                 let right = Vec3::new(self.orbit_yaw.cos(), 0.0, -self.orbit_yaw.sin());
-                let scale = self.orbit_distance * 0.0025;
+                let scale = self.orbit_distance * 0.0025 * self.prefs.camera_move_speed;
                 self.orbit_target -= right * (d.x * scale);
                 self.orbit_target.y += d.y * scale;
             }
@@ -1472,7 +2653,6 @@ impl EditorApp {
                         self.scale_draft = next.scale;
                     }
                 } else {
-                    // Drag released: commit atomic revision.
                     let commit_data = self.selected_entity.clone().zip(
                         self.world
                             .entities
@@ -1500,6 +2680,77 @@ impl EditorApp {
                 let ny = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
                 self.pending_pick = Some([nx, ny]);
             }
+        } else if self.mode == EditorMode::Play {
+            // Play mode R2 look & movement input inside viewport.
+            if response.clicked_by(PointerButton::Primary) {
+                self.play_cursor_captured = true;
+            }
+            if response.dragged_by(PointerButton::Secondary) {
+                let d = response.drag_delta();
+                if d.x.abs() > 0.001 || d.y.abs() > 0.001 {
+                    self.world.apply_player_look_delta(0, d.x, d.y);
+                }
+            }
+            if !ui.ctx().egui_wants_keyboard_input() {
+                let (mx, my, jump, interact) = ui.input(|i| {
+                    let mut x = 0.0f32;
+                    let mut y = 0.0f32;
+                    if i.key_down(Key::D) || i.key_down(Key::ArrowRight) {
+                        x += 1.0;
+                    }
+                    if i.key_down(Key::A) || i.key_down(Key::ArrowLeft) {
+                        x -= 1.0;
+                    }
+                    if i.key_down(Key::W) || i.key_down(Key::ArrowUp) {
+                        y += 1.0;
+                    }
+                    if i.key_down(Key::S) || i.key_down(Key::ArrowDown) {
+                        y -= 1.0;
+                    }
+                    let len = (x * x + y * y).sqrt();
+                    if len > 1.0 {
+                        x /= len;
+                        y /= len;
+                    }
+                    (
+                        x,
+                        y,
+                        i.key_pressed(Key::Space),
+                        i.key_pressed(Key::E),
+                    )
+                });
+                self.world.apply_player_input(
+                    0,
+                    InputCommand {
+                        action: "move".to_string(),
+                        pressed: None,
+                        axis: Some([mx, my]),
+                        frames: None,
+                    },
+                );
+                if jump {
+                    self.world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action: "jump".to_string(),
+                            pressed: Some(true),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                }
+                if interact {
+                    self.world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action: "interact".to_string(),
+                            pressed: Some(true),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                }
+            }
         }
 
         if let Some((ref label, _, ref geom)) = selected_geom {
@@ -1513,8 +2764,14 @@ impl EditorApp {
             );
         }
 
-        // Viewport drag-and-drop ghost crosshair + drop dispatch.
+        // Viewport drag-and-drop highlight + ghost crosshair + drop dispatch.
         if let Some(payload) = self.active_drag.clone() {
+            vp_painter.rect_stroke(
+                rect.shrink(2.0),
+                4.0,
+                Stroke::new(2.0, ACCENT),
+                egui::StrokeKind::Inside,
+            );
             let ptr_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
             let released = ui.input(|i| i.pointer.any_released());
             if let Some(pos) = ptr_pos
@@ -1553,7 +2810,7 @@ impl EditorApp {
                     drop_world[2]
                 );
                 let galley =
-                    vp_painter.layout_no_wrap(drop_txt, FontId::monospace(10.0), Color32::WHITE);
+                    vp_painter.layout_no_wrap(drop_txt, FontId::monospace(11.5), Color32::WHITE);
                 let badge_rect = Rect::from_min_size(
                     Pos2::new(pos.x + 14.0, pos.y - 24.0),
                     galley.size() + Vec2::new(12.0, 6.0),
@@ -1581,7 +2838,153 @@ impl EditorApp {
             }
         }
 
-        // Single sleek bottom-right viewport HUD strip sized dynamically (avoids game HUD corners).
+        // Floating top-left translucent viewport toolbar pill.
+        let mut pill_pos = Pos2::new(rect.min.x + 10.0, rect.min.y + 10.0);
+        egui::Area::new(egui::Id::unique("vp_floating_toolbar"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pill_pos)
+            .constrain_to(rect)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(BG_OVERLAY)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if toolbar_toggle(
+                                ui,
+                                "W Move",
+                                self.gizmo_mode == GizmoMode::Translate,
+                                ACCENT,
+                            ) {
+                                self.gizmo_mode = GizmoMode::Translate;
+                            }
+                            if toolbar_toggle(
+                                ui,
+                                "E Rot",
+                                self.gizmo_mode == GizmoMode::Rotate,
+                                ACCENT,
+                            ) {
+                                self.gizmo_mode = GizmoMode::Rotate;
+                            }
+                            if toolbar_toggle(
+                                ui,
+                                "R Scale",
+                                self.gizmo_mode == GizmoMode::Scale,
+                                ACCENT,
+                            ) {
+                                self.gizmo_mode = GizmoMode::Scale;
+                            }
+                            let space_lbl = if self.gizmo_local_space { "Local" } else { "World" };
+                            if toolbar_toggle(ui, space_lbl, self.gizmo_local_space, TEAL_OR_ACCENT)
+                            {
+                                self.gizmo_local_space = !self.gizmo_local_space;
+                            }
+                            if toolbar_toggle(ui, "Snap", self.snap_enabled, YELLOW) {
+                                self.snap_enabled = !self.snap_enabled;
+                                self.prefs.grid_snap = self.snap_enabled;
+                            }
+                            if ui
+                                .small_button(RichText::new("Focus").color(TEXT_MUTED).size(FONT_XS))
+                                .on_hover_text("Focus selected entity (F)")
+                                .clicked()
+                            {
+                                self.focus_selected_entity();
+                            }
+                            if ui
+                                .small_button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
+                                .on_hover_text("Reset viewport camera")
+                                .clicked()
+                            {
+                                self.frame_scene_camera();
+                            }
+                            if toolbar_toggle(ui, "Grid", self.prefs.show_grid, ACCENT) {
+                                self.prefs.show_grid = !self.prefs.show_grid;
+                            }
+                            if toolbar_toggle(ui, "Bounds", self.prefs.show_bounds, AMBER) {
+                                self.prefs.show_bounds = !self.prefs.show_bounds;
+                            }
+                        });
+                    });
+            });
+        let _ = &mut pill_pos;
+
+        // Floating top-right perf HUD pill.
+        if self.prefs.show_stats_hud {
+            let scale_pct = self
+                .graphics_override
+                .as_ref()
+                .map(|g| (g.effective_render_scale() * 100.0).round() as u32)
+                .unwrap_or(100);
+            let rt_tag = self
+                .cached_caps
+                .as_ref()
+                .map(|c| c.active_ray_tracing.as_str())
+                .unwrap_or(if self.dxr_supported { "DXR" } else { "SW" });
+            let up_tag = self
+                .cached_caps
+                .as_ref()
+                .map(|c| c.active_upscaler.as_str())
+                .unwrap_or("Off");
+            let hud_txt = format!(
+                "{:.0} FPS | {:.1} ms | {}% | {} | {}",
+                self.fps_display, self.last_render_ms, scale_pct, rt_tag, up_tag
+            );
+            let hud_galley =
+                vp_painter.layout_no_wrap(hud_txt, FontId::monospace(11.5), TEXT_PRIMARY);
+            let hud_size = hud_galley.size() + Vec2::new(14.0, 8.0);
+            let hud_rect = Rect::from_min_size(
+                Pos2::new(
+                    (rect.max.x - hud_size.x - 10.0).max(rect.min.x + 10.0),
+                    rect.min.y + 10.0,
+                ),
+                hud_size,
+            );
+            vp_painter.rect_filled(hud_rect, 5.0, BG_OVERLAY);
+            vp_painter.rect_stroke(
+                hud_rect,
+                5.0,
+                Stroke::new(1.0, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            vp_painter.galley(
+                hud_rect.center() - hud_galley.size() * 0.5,
+                hud_galley,
+                TEXT_PRIMARY,
+            );
+        }
+
+        // Play-mode cursor-lock hint pill (bottom-left).
+        if self.mode == EditorMode::Play {
+            let hint_txt = if self.play_cursor_captured {
+                "PLAY · Cursor Locked · WASD Move · Esc Release"
+            } else {
+                "PLAY · Click viewport or hold RMB to look · WASD Move"
+            };
+            let hint_galley =
+                vp_painter.layout_no_wrap(hint_txt.to_string(), FontId::monospace(11.5), GREEN);
+            let hint_size = hint_galley.size() + Vec2::new(14.0, 8.0);
+            let hint_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x + 10.0, rect.max.y - hint_size.y - 10.0),
+                hint_size,
+            );
+            vp_painter.rect_filled(hint_rect, 4.0, BG_OVERLAY);
+            vp_painter.rect_stroke(
+                hint_rect,
+                4.0,
+                Stroke::new(1.0, GREEN),
+                egui::StrokeKind::Inside,
+            );
+            vp_painter.galley(
+                hint_rect.center() - hint_galley.size() * 0.5,
+                hint_galley,
+                GREEN,
+            );
+        }
+
+        // Bottom-right viewport status pill.
         let mode_str = match self.mode {
             EditorMode::Edit => "EDIT",
             EditorMode::Play => "PLAY",
@@ -1612,7 +3015,7 @@ impl EditorApp {
             )
         };
         let bot_galley =
-            vp_painter.layout_no_wrap(status_txt, FontId::monospace(10.0), TEXT_PRIMARY);
+            vp_painter.layout_no_wrap(status_txt, FontId::monospace(11.5), TEXT_PRIMARY);
         let bot_size = bot_galley.size() + Vec2::new(14.0, 8.0);
         let bot_pill = Rect::from_min_size(
             Pos2::new(
@@ -1621,11 +3024,7 @@ impl EditorApp {
             ),
             bot_size,
         );
-        vp_painter.rect_filled(
-            bot_pill,
-            4.0,
-            Color32::from_rgba_unmultiplied(11, 17, 32, 222),
-        );
+        vp_painter.rect_filled(bot_pill, 4.0, BG_OVERLAY);
         vp_painter.rect_stroke(
             bot_pill,
             4.0,
@@ -1638,7 +3037,6 @@ impl EditorApp {
             TEXT_PRIMARY,
         );
 
-        // Border frame around viewport.
         vp_painter.rect_stroke(
             rect,
             0.0,
@@ -1653,7 +3051,7 @@ impl EditorApp {
                 RichText::new("SUPERVISOR")
                     .color(TEXT_MUTED)
                     .strong()
-                    .size(10.5),
+                    .size(FONT_SM),
             );
             ui.separator();
             if toolbar_toggle(
@@ -1717,7 +3115,7 @@ impl EditorApp {
                     "Expand"
                 };
                 if ui
-                    .small_button(RichText::new(sz_lbl).color(TEXT_MUTED).size(9.5))
+                    .small_button(RichText::new(sz_lbl).color(TEXT_MUTED).size(FONT_XS))
                     .clicked()
                 {
                     self.bottom_panel_expanded = !self.bottom_panel_expanded;
@@ -1727,7 +3125,7 @@ impl EditorApp {
                         RichText::new(msg)
                             .color(if is_err { RED } else { GREEN })
                             .monospace()
-                            .size(10.0),
+                            .size(FONT_XS),
                     );
                 }
             });
@@ -1747,7 +3145,6 @@ impl EditorApp {
     fn draw_activity_diff_tab(&mut self, ui: &mut Ui) {
         let h = ui.available_height().max(70.0);
         ui.columns(2, |cols| {
-            // Left: revision timeline.
             ScrollArea::vertical()
                 .id_salt("activity_scroll")
                 .max_height(h)
@@ -1759,14 +3156,14 @@ impl EditorApp {
                                 RichText::new("No committed revisions yet.")
                                     .color(TEXT_PRIMARY)
                                     .strong()
-                                    .size(11.0),
+                                    .size(FONT_SM),
                             );
                             ui.label(
                                 RichText::new(
                                     "Drag a gizmo, commit an Inspector transform, or add/delete a prop to record a revertible rev_ entry.",
                                 )
                                 .color(TEXT_MUTED)
-                                .size(10.5),
+                                .size(FONT_SM),
                             );
                         });
                         return;
@@ -1789,12 +3186,12 @@ impl EditorApp {
                                         RichText::new(&entry.revision_id)
                                             .monospace()
                                             .color(ACCENT)
-                                            .size(10.5),
+                                            .size(FONT_SM),
                                     );
                                     ui.label(
                                         RichText::new(&entry.summary)
                                             .color(TEXT_PRIMARY)
-                                            .size(10.5),
+                                            .size(FONT_SM),
                                     );
                                 });
                             })
@@ -1806,11 +3203,12 @@ impl EditorApp {
                     }
                     if let Some(id) = picked {
                         self.selected_revision = Some(id.clone());
-                        self.revision_cache = read_revision_record(self.workspace.root(), &id);
+                        if let Some(ws) = self.workspace.as_ref() {
+                            self.revision_cache = read_revision_record(ws.root(), &id);
+                        }
                     }
                 });
 
-            // Right: inverse patch diff & one-click revert.
             ScrollArea::vertical()
                 .id_salt("diff_scroll")
                 .max_height(h)
@@ -1822,25 +3220,27 @@ impl EditorApp {
                                 RichText::new("DIFF & REVERT INSPECTOR")
                                     .color(ACCENT)
                                     .strong()
-                                    .size(10.5),
+                                    .size(FONT_SM),
                             );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Workspace: {} | Scene: {} | Entities: {}",
-                                    self.workspace.manifest().name,
-                                    self.workspace.active_scene_path(),
-                                    self.scene_doc.entities.len()
-                                ))
-                                .monospace()
-                                .color(TEXT_MUTED)
-                                .size(10.5),
-                            );
+                            if let Some(ws) = self.workspace.as_ref() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Workspace: {} | Scene: {} | Entities: {}",
+                                        ws.manifest().name,
+                                        ws.active_scene_path(),
+                                        self.scene_doc.entities.len()
+                                    ))
+                                    .monospace()
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                                );
+                            }
                             ui.label(
                                 RichText::new(
                                     "Select any revision on the left to inspect changed files, RFC 6902 inverse patches, and perform one-click Revert.",
                                 )
                                 .color(TEXT_DIM)
-                                .size(10.5),
+                                .size(FONT_SM),
                             );
                         });
                         return;
@@ -1853,10 +3253,10 @@ impl EditorApp {
                                     .monospace()
                                     .color(ACCENT)
                                     .strong()
-                                    .size(11.0),
+                                    .size(FONT_SM),
                             );
                             ui.label(
-                                RichText::new(&rec.action).color(TEXT_MUTED).size(10.5),
+                                RichText::new(&rec.action).color(TEXT_MUTED).size(FONT_SM),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let can_revert = !rec.inverse_patches.is_empty()
@@ -1867,7 +3267,7 @@ impl EditorApp {
                                         egui::Button::new(
                                             RichText::new("Revert Revision")
                                                 .color(AMBER)
-                                                .size(10.5),
+                                                .size(FONT_SM),
                                         ),
                                     )
                                     .clicked()
@@ -1880,7 +3280,7 @@ impl EditorApp {
                             RichText::new(format!("Files: {}", rec.changed_files.join(", ")))
                                 .color(TEXT_MUTED)
                                 .monospace()
-                                .size(10.0),
+                                .size(FONT_XS),
                         );
                         if !rec.inverse_patches.is_empty() {
                             let preview = serde_json::to_string_pretty(&rec.inverse_patches)
@@ -1889,7 +3289,7 @@ impl EditorApp {
                                 RichText::new(preview)
                                     .monospace()
                                     .color(TEXT_PRIMARY)
-                                    .size(10.0),
+                                    .size(FONT_XS),
                             );
                         }
                     });
@@ -1900,7 +3300,6 @@ impl EditorApp {
     fn draw_presence_notes_tab(&mut self, ui: &mut Ui) {
         let h = ui.available_height().max(70.0);
         ui.columns(2, |cols| {
-            // Left: Presence list.
             ScrollArea::vertical()
                 .id_salt("presence_scroll")
                 .max_height(h)
@@ -1911,7 +3310,7 @@ impl EditorApp {
                             RichText::new("CONNECTED PARTICIPANTS")
                                 .color(ACCENT)
                                 .strong()
-                                .size(10.5),
+                                .size(FONT_SM),
                         );
                         if self.presence_entries.is_empty() {
                             ui.horizontal(|ui| {
@@ -1925,14 +3324,14 @@ impl EditorApp {
                                 ui.label(
                                     RichText::new(format!("editor ({})", self.presence_label))
                                         .color(TEXT_PRIMARY)
-                                        .size(10.5),
+                                        .size(FONT_SM),
                                 );
                                 if let Some(ref sel) = self.selected_entity {
                                     ui.label(
                                         RichText::new(format!("sel: {sel}"))
                                             .monospace()
                                             .color(TEXT_MUTED)
-                                            .size(10.0),
+                                            .size(FONT_XS),
                                     );
                                 }
                             });
@@ -1952,14 +3351,14 @@ impl EditorApp {
                                     ui.label(
                                         RichText::new(format!("{} ({})", p.name, p.status))
                                             .color(TEXT_PRIMARY)
-                                            .size(10.5),
+                                            .size(FONT_SM),
                                     );
                                     if let Some(ref sel) = p.selected_entity {
                                         ui.label(
                                             RichText::new(format!("sel: {sel}"))
                                                 .monospace()
                                                 .color(TEXT_MUTED)
-                                                .size(10.0),
+                                                .size(FONT_XS),
                                         );
                                     }
                                 });
@@ -1970,12 +3369,11 @@ impl EditorApp {
                                 "Synced via .zulvox/service.json loopback Workspace Service (30s TTL).",
                             )
                             .color(TEXT_DIM)
-                            .size(10.0),
+                            .size(FONT_XS),
                         );
                     });
                 });
 
-            // Right: Shared notes.
             cols[1].vertical(|ui| {
                 ScrollArea::vertical()
                     .id_salt("notes_scroll")
@@ -1986,14 +3384,14 @@ impl EditorApp {
                             ui.label(
                                 RichText::new("No shared project notes yet.")
                                     .color(TEXT_MUTED)
-                                    .size(10.5),
+                                    .size(FONT_SM),
                             );
                         }
                         for n in &self.notes_cache {
                             let (bg, fg) = actor_style(&n.actor);
                             ui.horizontal_wrapped(|ui| {
                                 pill(ui, &n.actor, bg, fg, fg);
-                                ui.label(RichText::new(&n.note).color(TEXT_PRIMARY).size(10.5));
+                                ui.label(RichText::new(&n.note).color(TEXT_PRIMARY).size(FONT_SM));
                             });
                         }
                     });
@@ -2009,8 +3407,10 @@ impl EditorApp {
                             (self.service_rt.as_ref(), self.service_client.as_ref())
                         {
                             rt.block_on(client.append_note("human", &text)).is_ok()
+                        } else if let Some(ws) = self.workspace.as_mut() {
+                            ws.append_note("human", &text).is_ok()
                         } else {
-                            self.workspace.append_note("human", &text).is_ok()
+                            false
                         };
                         if ok {
                             self.note_draft.clear();
@@ -2045,7 +3445,7 @@ impl EditorApp {
                             ))
                             .color(col)
                             .strong()
-                            .size(11.0),
+                            .size(FONT_SM),
                         );
                         for f in &pt.findings {
                             finding_row(ui, &f.code, f.severity, &f.message);
@@ -2059,7 +3459,7 @@ impl EditorApp {
                         ui.label(
                             RichText::new("All static scene & UI critic checks passed (0 errors, 0 warnings).")
                                 .color(GREEN)
-                                .size(11.0),
+                                .size(FONT_SM),
                         );
                     });
                 } else {
@@ -2068,6 +3468,92 @@ impl EditorApp {
                     }
                 }
             });
+    }
+}
+
+const TEAL_OR_ACCENT: Color32 = crate::theme::TEAL;
+
+fn draw_viewport_grid(
+    painter: &egui::Painter,
+    cam: &zulvox_query::CameraBasisInfo,
+    viewport: Rect,
+) {
+    let w = viewport.width().max(1.0).round() as u32;
+    let h = viewport.height().max(1.0).round() as u32;
+    let extent = 12i32;
+    let step = 2i32;
+    for i in (-extent..=extent).step_by(step as usize) {
+        let f = i as f32;
+        let col = if i == 0 {
+            Color32::from_rgba_unmultiplied(100, 116, 139, 90)
+        } else {
+            Color32::from_rgba_unmultiplied(51, 65, 85, 55)
+        };
+        let (x0, y0, _, ok0, _) = project_world_point(cam, [f, 0.0, -(extent as f32)], w, h);
+        let (x1, y1, _, ok1, _) = project_world_point(cam, [f, 0.0, extent as f32], w, h);
+        if ok0 && ok1 {
+            painter.line_segment(
+                [
+                    Pos2::new(viewport.min.x + x0, viewport.min.y + y0),
+                    Pos2::new(viewport.min.x + x1, viewport.min.y + y1),
+                ],
+                Stroke::new(1.0, col),
+            );
+        }
+        let (zx0, zy0, _, zok0, _) = project_world_point(cam, [-(extent as f32), 0.0, f], w, h);
+        let (zx1, zy1, _, zok1, _) = project_world_point(cam, [extent as f32, 0.0, f], w, h);
+        if zok0 && zok1 {
+            painter.line_segment(
+                [
+                    Pos2::new(viewport.min.x + zx0, viewport.min.y + zy0),
+                    Pos2::new(viewport.min.x + zx1, viewport.min.y + zy1),
+                ],
+                Stroke::new(1.0, col),
+            );
+        }
+    }
+}
+
+fn draw_entity_bounds(
+    painter: &egui::Painter,
+    cam: &zulvox_query::CameraBasisInfo,
+    viewport: Rect,
+    ent: &zulvox_sim::EntityState,
+) {
+    let w = viewport.width().max(1.0).round() as u32;
+    let h = viewport.height().max(1.0).round() as u32;
+    let p = Vec3::from_array(ent.transform.position);
+    let half = Vec3::new(
+        ent.transform.scale[0].abs().max(0.25) * 0.55,
+        ent.transform.scale[1].abs().max(0.25) * 0.55,
+        ent.transform.scale[2].abs().max(0.25) * 0.55,
+    );
+    let corners = [
+        p + Vec3::new(-half.x, -half.y, -half.z),
+        p + Vec3::new(half.x, -half.y, -half.z),
+        p + Vec3::new(half.x, half.y, -half.z),
+        p + Vec3::new(-half.x, half.y, -half.z),
+        p + Vec3::new(-half.x, -half.y, half.z),
+        p + Vec3::new(half.x, -half.y, half.z),
+        p + Vec3::new(half.x, half.y, half.z),
+        p + Vec3::new(-half.x, half.y, half.z),
+    ];
+    let mut pts = [None; 8];
+    for (idx, c) in corners.iter().enumerate() {
+        let (px, py, _, front, _) = project_world_point(cam, c.to_array(), w, h);
+        if front {
+            pts[idx] = Some(Pos2::new(viewport.min.x + px, viewport.min.y + py));
+        }
+    }
+    let edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    for (a, b) in edges {
+        if let (Some(pa), Some(pb)) = (pts[a], pts[b]) {
+            painter.line_segment([pa, pb], Stroke::new(1.2, AMBER));
+        }
     }
 }
 
@@ -2088,7 +3574,9 @@ fn format_dxr_tooltip(caps: &GraphicsCapabilities) -> String {
     } else {
         "Software fallback (no DXR 1.1)"
     };
-    let sl = if caps.streamline_interposer && caps.dlss_sr_available {
+    let sl = if !caps.streamline_bridge_compiled {
+        "Stub Build"
+    } else if caps.streamline_interposer && caps.dlss_sr_available {
         "Ready"
     } else if caps.streamline_interposer {
         "Interposer loaded (no DLSS SR)"
@@ -2101,12 +3589,27 @@ fn format_dxr_tooltip(caps: &GraphicsCapabilities) -> String {
     )
 }
 
-/// Captures a deterministic offscreen PNG of the full Supervisor Editor chrome + viewport + gizmo.
+/// Captures a deterministic offscreen PNG of the full Supervisor Editor chrome + viewport + gizmo
+/// from an `EditorConfig`.
 pub fn capture_editor_screenshot(config: EditorConfig, out_path: &Path) -> Result<Vec<u8>, String> {
     let w = config.width.max(320);
     let h = config.height.max(240);
     let mut app = EditorApp::open(config)?;
-    let mut renderer = WgpuRenderer::new_offscreen(Some(app.workspace.root().to_path_buf()))
+    capture_app_screenshot(&mut app, w, h, out_path)
+}
+
+/// Captures a deterministic offscreen PNG of an arbitrary `EditorApp` state (including Welcome
+/// screen, New Project Wizard, or Settings modals).
+pub fn capture_app_screenshot(
+    app: &mut EditorApp,
+    width: u32,
+    height: u32,
+    out_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let w = width.max(320);
+    let h = height.max(240);
+    let root_opt = app.workspace.as_ref().map(|ws| ws.root().to_path_buf());
+    let mut renderer = WgpuRenderer::new_offscreen(root_opt)
         .map_err(|e| format!("failed to init offscreen WgpuRenderer: {e}"))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut painter = EguiWgpuPainter::new(renderer.device(), renderer.queue(), format);
@@ -2133,15 +3636,15 @@ pub fn capture_editor_screenshot(config: EditorConfig, out_path: &Path) -> Resul
     let mut final_primitives = Vec::new();
     let mut final_ppp = 1.0f32;
 
-    // Run 2 warm-up UI passes so panel widths/viewport rect settle, then final render pass.
     for pass in 0..3 {
+        let ppp = ctx.pixels_per_point().max(0.5);
         if pass > 0 {
-            app.render_viewport(&mut renderer, &mut painter, 1.0);
+            app.render_viewport(&mut renderer, &mut painter, ppp);
         }
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
-                Vec2::new(w as f32, h as f32),
+                Vec2::new(w as f32 / ppp, h as f32 / ppp),
             )),
             ..Default::default()
         };
@@ -2157,7 +3660,6 @@ pub fn capture_editor_screenshot(config: EditorConfig, out_path: &Path) -> Resul
         final_primitives = ctx.tessellate(full_output.shapes, final_ppp);
     }
 
-    // Ensure viewport reflects final settled layout dimensions.
     app.render_viewport(&mut renderer, &mut painter, final_ppp);
 
     let mut encoder = renderer
@@ -2245,18 +3747,13 @@ pub fn capture_editor_screenshot(config: EditorConfig, out_path: &Path) -> Resul
         fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
     }
     fs::write(out_path, &png_bytes).map_err(|e| format!("failed to write PNG: {e}"))?;
+    let _ = BG_ELEVATED;
     Ok(png_bytes)
 }
 
 impl Drop for EditorApp {
     fn drop(&mut self) {
-        if let (Some(rt), Some(client)) = (self.service_rt.as_ref(), self.service_client.as_ref()) {
-            let _ = rt.block_on(client.leave(&self.client_id));
-            if let Some(handle) = self.service_handle.take() {
-                handle.shutdown();
-                rt.block_on(handle.wait());
-            }
-        }
+        self.shutdown_service();
     }
 }
 

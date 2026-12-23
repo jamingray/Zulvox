@@ -80,6 +80,26 @@ var t_brdf_lut: texture_2d<f32>;
 @group(3) @binding(6)
 var s_ibl: sampler;
 
+struct GpuReflectionProbe {
+    center_shape: vec4<f32>,
+    extents_blend: vec4<f32>,
+    tint_intensity: vec4<f32>,
+    rot_boxproj: vec4<f32>,
+    inv_model: mat4x4<f32>,
+}
+
+struct ProbeUniforms {
+    count_pad: vec4<u32>,
+    probes: array<GpuReflectionProbe, 4>,
+}
+
+@group(3) @binding(7)
+var<uniform> probe_u: ProbeUniforms;
+@group(3) @binding(8)
+var t_probe_irradiance: texture_cube_array<f32>;
+@group(3) @binding(9)
+var t_probe_prefilter: texture_cube_array<f32>;
+
 struct VertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -144,6 +164,91 @@ fn rotate_ibl_dir(d: vec3<f32>) -> vec3<f32> {
     let c = shadow_u.ibl_params.z;
     let s = shadow_u.ibl_params.w;
     return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+
+fn rotate_probe_dir(d: vec3<f32>, c: f32, s: f32) -> vec3<f32> {
+    return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+
+fn sample_localized_probes(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    roughness: f32,
+    f_ibl: vec3<f32>,
+    kd_ibl: vec3<f32>,
+    albedo: vec3<f32>,
+    ao: f32,
+    brdf: vec2<f32>,
+    base_ibl: vec3<f32>,
+) -> vec3<f32> {
+    let count = min(probe_u.count_pad.x, 4u);
+    if (count == 0u) {
+        return base_ibl;
+    }
+    let refl = reflect(-v, n);
+    var acc = vec3<f32>(0.0);
+    var total_w = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let p = probe_u.probes[i];
+        let local_p = (p.inv_model * vec4<f32>(world_pos, 1.0)).xyz;
+        let ext = max(p.extents_blend.xyz, vec3<f32>(0.001));
+        let blend_d = max(p.extents_blend.w, 0.001);
+        var w = 0.0;
+        if (p.center_shape.w < 0.5) {
+            let dist_out = max(abs(local_p) - ext, vec3<f32>(0.0));
+            let d = length(dist_out);
+            let inside_d = min(ext.x - abs(local_p.x), min(ext.y - abs(local_p.y), ext.z - abs(local_p.z)));
+            if (d <= 0.0001) {
+                w = clamp(inside_d / blend_d, 0.0, 1.0);
+            }
+        } else {
+            let rad = ext.x;
+            let dist = length(local_p);
+            if (dist < rad) {
+                w = clamp((rad - dist) / blend_d, 0.0, 1.0);
+            }
+        }
+        if (w <= 0.001) {
+            continue;
+        }
+        var sample_refl = refl;
+        if (p.center_shape.w < 0.5 && p.rot_boxproj.z > 0.5) {
+            let local_r = (p.inv_model * vec4<f32>(refl, 0.0)).xyz;
+            let inv_r = vec3<f32>(
+                select(1e6, 1.0 / local_r.x, abs(local_r.x) > 1e-5),
+                select(1e6, 1.0 / local_r.y, abs(local_r.y) > 1e-5),
+                select(1e6, 1.0 / local_r.z, abs(local_r.z) > 1e-5),
+            );
+            let t1 = (ext - local_p) * inv_r;
+            let t2 = (-ext - local_p) * inv_r;
+            let tmax = max(t1, t2);
+            let t = min(tmax.x, min(tmax.y, tmax.z));
+            if (t > 0.0) {
+                sample_refl = normalize(local_p + local_r * t);
+            }
+        }
+        let irr_dir = rotate_probe_dir(n, p.rot_boxproj.x, p.rot_boxproj.y);
+        let ref_dir = rotate_probe_dir(sample_refl, p.rot_boxproj.x, p.rot_boxproj.y);
+        let p_irr = textureSampleLevel(t_probe_irradiance, s_ibl, irr_dir, i32(i), 0.0).rgb * p.tint_intensity.rgb;
+        let p_pref = textureSampleLevel(
+            t_probe_prefilter,
+            s_ibl,
+            ref_dir,
+            i32(i),
+            roughness * shadow_u.ibl_params.y,
+        ).rgb * p.tint_intensity.rgb;
+        let probe_col = (kd_ibl * p_irr * albedo + p_pref * (f_ibl * brdf.x + vec3<f32>(brdf.y)))
+            * p.tint_intensity.w
+            * ao;
+        acc = acc + probe_col * w;
+        total_w = total_w + w;
+    }
+    if (total_w <= 0.001) {
+        return base_ibl;
+    }
+    let blend = clamp(total_w, 0.0, 1.0);
+    return mix(base_ibl, acc / total_w, blend);
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
@@ -362,6 +467,11 @@ fn shade_pbr(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
     let use_ao = d.map_flags.w;
 
     let albedo_rgba = mix(vec4<f32>(1.0), tex_sample, use_tex) * d.base_color * in.vert_color;
+    let alpha_cutoff = f32(d.entity_id_pad.z & 0xffffu) / 65535.0;
+    let mat_flags = d.entity_id_pad.z >> 16u;
+    if ((mat_flags & 3u) == 1u && albedo_rgba.a < alpha_cutoff) {
+        discard;
+    }
 
     if (d.pbr_flags.z >= 0.5) {
         if (albedo_rgba.a < 0.01) {
@@ -392,7 +502,7 @@ fn shade_pbr(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let f0 = mix(vec3<f32>(0.04), albedo_rgba.rgb, metallic);
-    let count = frame.light_count_pad.x;
+    let count = min(frame.light_count_pad.x, 8u);
     let receive_shadow = d.entity_id_pad.y != 0u;
     let dir_shadow_idx = min(
         min(u32(max(frame.shadow_extra.y, 0.0)), select(0u, count - 1u, count > 0u)),
@@ -488,7 +598,36 @@ fn shade_pbr(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
             + prefiltered * (f_ibl * brdf.x + vec3<f32>(brdf.y)))
             * shadow_u.ibl_params.x
             * ao;
-        ambient_term = ambient_term * 0.25 + ibl_ambient;
+        let probed_ibl = sample_localized_probes(
+            in.world_pos,
+            n,
+            v,
+            roughness,
+            f_ibl,
+            kd_ibl,
+            albedo_rgba.rgb,
+            ao,
+            brdf,
+            ibl_ambient,
+        );
+        ambient_term = ambient_term * 0.25 + probed_ibl;
+    } else if (probe_u.count_pad.x > 0u) {
+        let n_dot_v = max(dot(n, v), 0.0);
+        let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+        let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+        let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, roughness), 0.0).rg;
+        ambient_term = sample_localized_probes(
+            in.world_pos,
+            n,
+            v,
+            roughness,
+            f_ibl,
+            kd_ibl,
+            albedo_rgba.rgb,
+            ao,
+            brdf,
+            ambient_term,
+        );
     }
     var color = ambient_term + lo + d.emissive_factor.rgb * em_tex;
 
@@ -517,6 +656,170 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main_hdr(in: VertexOut) -> HdrFragmentOut {
     return shade_pbr(in, false);
+}
+"#;
+
+pub const GLASS_PBR_SHADER_WGSL: &str = r#"
+struct GpuLight {
+    pos_kind: vec4<f32>,
+    dir_range: vec4<f32>,
+    color_intensity: vec4<f32>,
+    spot_pad: vec4<f32>,
+}
+
+struct FrameUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    camera_fwd: vec4<f32>,
+    ambient: vec4<f32>,
+    fog_color_density: vec4<f32>,
+    light_count_pad: vec4<u32>,
+    time_params: vec4<f32>,
+    lights: array<GpuLight, 8>,
+    light_view_proj: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    shadow_extra: vec4<f32>,
+}
+
+struct DrawUniform {
+    model: mat4x4<f32>,
+    normal_mat: mat4x4<f32>,
+    base_color: vec4<f32>,
+    pbr_flags: vec4<f32>,
+    entity_id_pad: vec4<u32>,
+    custom_params: array<vec4<f32>, 4>,
+    emissive_factor: vec4<f32>,
+    map_flags: vec4<f32>,
+}
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+}
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) vert_color: vec4<f32>,
+    @location(4) @interpolate(flat) draw_idx: u32,
+}
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(1) @binding(0) var<storage, read> draws: array<DrawUniform>;
+@group(2) @binding(0) var t_albedo: texture_2d<f32>;
+@group(2) @binding(1) var s_albedo: sampler;
+@group(2) @binding(2) var t_normal: texture_2d<f32>;
+@group(2) @binding(3) var t_mr: texture_2d<f32>;
+@group(2) @binding(4) var t_emissive: texture_2d<f32>;
+@group(2) @binding(5) var t_ao: texture_2d<f32>;
+@group(2) @binding(6) var s_pbr: sampler;
+@group(3) @binding(0) var t_scene_copy: texture_2d<f32>;
+@group(3) @binding(1) var s_scene: sampler;
+@group(3) @binding(2) var t_ibl_prefilter: texture_cube<f32>;
+@group(3) @binding(3) var t_brdf_lut: texture_2d<f32>;
+@group(3) @binding(4) var s_ibl: sampler;
+
+const PI: f32 = 3.14159265359;
+
+fn dist_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 0.0001);
+}
+
+fn geom_schlick(n_dot_v: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return n_dot_v / max(n_dot_v * (1.0 - k) + k, 0.0001);
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+@vertex
+fn vs_main(in: VertexIn, @builtin(instance_index) instance_idx: u32) -> VertexOut {
+    let d = draws[instance_idx];
+    let world = d.model * vec4<f32>(in.pos, 1.0);
+    var out: VertexOut;
+    out.clip_pos = frame.view_proj * world;
+    out.world_pos = world.xyz;
+    out.world_normal = normalize((d.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
+    out.uv = in.uv;
+    out.vert_color = in.color;
+    out.draw_idx = instance_idx;
+    return out;
+}
+
+@fragment
+fn fs_glass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let d = draws[in.draw_idx];
+    let tex_sample = textureSample(t_albedo, s_albedo, in.uv);
+    let mr_sample = textureSample(t_mr, s_pbr, in.uv);
+    let em_sample = textureSample(t_emissive, s_pbr, in.uv);
+
+    let albedo_rgba = mix(vec4<f32>(1.0), tex_sample, d.pbr_flags.w) * d.base_color * in.vert_color;
+    let metallic = clamp(mix(clamp(d.pbr_flags.x, 0.0, 1.0), mr_sample.b, d.map_flags.y), 0.0, 1.0);
+    let roughness = clamp(mix(clamp(d.pbr_flags.y, 0.05, 1.0), mr_sample.g, d.map_flags.y), 0.05, 1.0);
+
+    let transmission = clamp(f32(d.entity_id_pad.w & 0xffffu) / 65535.0, 0.0, 1.0);
+    let ior = 1.0 + 2.0 * (f32(d.entity_id_pad.w >> 16u) / 65535.0);
+    let f0_scalar = pow((ior - 1.0) / max(ior + 1.0, 0.001), 2.0);
+    let f0 = mix(vec3<f32>(f0_scalar), albedo_rgba.rgb, metallic);
+
+    let n_raw = normalize(in.world_normal);
+    let n = select(-n_raw, n_raw, front);
+    let v = normalize(frame.camera_pos.xyz - in.world_pos);
+    let n_dot_v = max(dot(n, v), 0.0);
+    let fresnel = fresnel_schlick(n_dot_v, f0);
+
+    let dims = vec2<f32>(textureDimensions(t_scene_copy));
+    let screen_uv = in.clip_pos.xy / max(dims, vec2<f32>(1.0));
+    let refract_strength = transmission * (1.0 - 1.0 / max(ior, 1.0)) * 0.06;
+    let refract_uv = clamp(screen_uv - n.xy * refract_strength, vec2<f32>(0.001), vec2<f32>(0.999));
+    let bg_scene = textureSampleLevel(t_scene_copy, s_scene, refract_uv, roughness * 2.5).rgb;
+
+    let absorb = exp(-(vec3<f32>(1.0) - clamp(albedo_rgba.rgb, vec3<f32>(0.02), vec3<f32>(1.0))) * 0.75);
+    let refracted = bg_scene * absorb;
+
+    let prefiltered = textureSampleLevel(t_ibl_prefilter, s_ibl, reflect(-v, n), roughness * 4.0).rgb;
+    let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, roughness), 0.0).rg;
+    let env_refl = prefiltered * (fresnel * brdf.x + vec3<f32>(brdf.y));
+
+    var spec_lo = vec3<f32>(0.0);
+    let count = min(frame.light_count_pad.x, 8u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let light = frame.lights[i];
+        let kind = light.pos_kind.w;
+        var l_dir = normalize(-light.dir_range.xyz);
+        var atten = 1.0;
+        if (kind > 0.5) {
+            let to_light = light.pos_kind.xyz - in.world_pos;
+            let dist = max(length(to_light), 0.001);
+            l_dir = to_light / dist;
+            let range = max(light.dir_range.w, 1.0);
+            let falloff = clamp(1.0 - dist / range, 0.0, 1.0);
+            atten = (falloff * falloff) / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+        }
+        let radiance = light.color_intensity.rgb * light.color_intensity.a * atten;
+        let h = normalize(v + l_dir);
+        let n_dot_l = max(dot(n, l_dir), 0.0);
+        let n_dot_h = max(dot(n, h), 0.0);
+        let ndf = dist_ggx(n_dot_h, roughness);
+        let g = geom_schlick(n_dot_v, roughness) * geom_schlick(n_dot_l, roughness);
+        let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+        spec_lo = spec_lo + ((ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001)) * radiance * n_dot_l;
+    }
+
+    let em_tex = mix(vec3<f32>(1.0), em_sample.rgb, d.map_flags.z);
+    let body = mix(albedo_rgba.rgb * frame.ambient.rgb * frame.ambient.a, refracted, transmission);
+    let col = body * (vec3<f32>(1.0) - fresnel) + env_refl + spec_lo + d.emissive_factor.rgb * em_tex;
+    return vec4<f32>(col, 1.0);
 }
 "#;
 
@@ -596,3 +899,71 @@ fn fs_main(in: VertexOut) -> IdDepthOut {
     return out;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_struct_block<'a>(wgsl: &'a str, name: &str) -> &'a str {
+        let needle = format!("struct {name} {{");
+        let start = wgsl
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing struct {name} in WGSL"));
+        let rel_end = wgsl[start..]
+            .find('}')
+            .unwrap_or_else(|| panic!("unterminated struct {name} in WGSL"));
+        &wgsl[start..=start + rel_end]
+    }
+
+    fn normalize_ws(s: &str) -> Vec<&str> {
+        s.split_whitespace().collect()
+    }
+
+    #[test]
+    fn frame_uniforms_wgsl_layouts_match_canonical_768b() {
+        let canonical = extract_struct_block(PBR_SHADER_WGSL, "FrameUniforms");
+        let glass = extract_struct_block(GLASS_PBR_SHADER_WGSL, "FrameUniforms");
+        let id_depth = extract_struct_block(ID_DEPTH_SHADER_WGSL, "FrameUniforms");
+        assert_eq!(normalize_ws(glass), normalize_ws(canonical));
+        assert_eq!(normalize_ws(id_depth), normalize_ws(canonical));
+        assert!(
+            GLASS_PBR_SHADER_WGSL.contains("min(frame.light_count_pad.x, 8u)"),
+            "glass shader must clamp light loop count to 8u"
+        );
+        assert!(
+            PBR_SHADER_WGSL.contains("min(frame.light_count_pad.x, 8u)"),
+            "pbr shader must clamp light loop count to 8u"
+        );
+    }
+
+    #[test]
+    fn glass_and_pbr_shaders_validate_with_naga_wgpu() {
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zulvox-shader-test-dev"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        for (name, src) in [
+            ("PBR_SHADER_WGSL", PBR_SHADER_WGSL),
+            ("GLASS_PBR_SHADER_WGSL", GLASS_PBR_SHADER_WGSL),
+            ("ID_DEPTH_SHADER_WGSL", ID_DEPTH_SHADER_WGSL),
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            if let Some(err) = pollster::block_on(scope.pop()) {
+                panic!("{name} WGSL validation failed: {err}");
+            }
+        }
+    }
+}

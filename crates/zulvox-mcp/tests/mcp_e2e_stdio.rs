@@ -30,7 +30,7 @@ impl McpClient {
         }
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    fn call_capturing_notifications(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({
@@ -43,15 +43,40 @@ impl McpClient {
         writeln!(self.stdin, "{line}").unwrap();
         self.stdin.flush().unwrap();
 
+        let mut notifications = Vec::new();
         loop {
             let mut resp_line = String::new();
             let n = self.stdout.read_line(&mut resp_line).expect("read stdout");
             assert!(n > 0, "zulvox-mcp closed stdout unexpectedly");
             let val: Value = serde_json::from_str(&resp_line).expect("valid json-rpc response");
             if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                return val;
+                return (val, notifications);
+            }
+            if val.get("id").is_none() && val.get("method").is_some() {
+                notifications.push(val);
             }
         }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.call_capturing_notifications(method, params).0
+    }
+
+    fn call_tool_raw_with_notifications(&mut self, name: &str, args: Value) -> (Value, Vec<Value>) {
+        let (resp, notifs) = self.call_capturing_notifications(
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": args,
+            }),
+        );
+        assert!(resp.get("error").is_none(), "MCP error for {name}: {resp}");
+        let result = &resp["result"];
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        (
+            serde_json::from_str(text).expect("tool returned json text"),
+            notifs,
+        )
     }
 
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
@@ -138,11 +163,11 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
 
     // 3D lifecycle
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": p3d, "template": "3d-starter" }),
     );
     let added = mcp.call_tool(
-        "entity.add",
+        "entity_add",
         json!({
             "entity": {
                 "id": "extra_prop",
@@ -153,12 +178,12 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
         }),
     );
     let added_rev = added["revisionId"].as_str().unwrap().to_string();
-    let check3 = mcp.call_tool("critic.check", json!({}));
+    let check3 = mcp.call_tool("critic_check", json!({}));
     assert_eq!(check3["ok"], true);
 
-    mcp.call_tool("play.start", json!({ "seed": 7 }));
+    mcp.call_tool("play_start", json!({ "seed": 7 }));
     let step3 = mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 90,
             "inputs": [{ "action": "move", "axis": [0.0, 1.0], "frames": 90 }]
@@ -172,12 +197,12 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
             .any(|g| g == "finish"),
         "expected 3D goal reached: {step3}"
     );
-    let _player3 = mcp.call_tool("play.query", json!({ "path": "/entity/player" }));
-    mcp.call_tool("play.stop", json!({}));
+    let _player3 = mcp.call_tool("play_query", json!({ "path": "/entity/player" }));
+    mcp.call_tool("play_stop", json!({}));
 
     // Revert the entity.add and confirm extra_prop is gone
     mcp.call_tool("revert", json!({ "revisionId": added_rev }));
-    let scene_after = mcp.call_tool("scene.read", json!({}));
+    let scene_after = mcp.call_tool("scene_read", json!({}));
     assert!(
         !scene_after["entities"]
             .as_array()
@@ -188,14 +213,14 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
 
     // 2D lifecycle
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": p2d, "template": "2d-starter" }),
     );
-    let check2 = mcp.call_tool("critic.check", json!({}));
+    let check2 = mcp.call_tool("critic_check", json!({}));
     assert_eq!(check2["ok"], true);
-    mcp.call_tool("play.start", json!({ "seed": 7 }));
+    mcp.call_tool("play_start", json!({ "seed": 7 }));
     let step2 = mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 90,
             "inputs": [{ "action": "move", "axis": [1.0, 0.0], "frames": 90 }]
@@ -209,26 +234,26 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
             .any(|g| g == "finish"),
         "expected 2D goal reached: {step2}"
     );
-    mcp.call_tool("play.stop", json!({}));
+    mcp.call_tool("play_stop", json!({}));
 
     // Progressive toolset enable test
-    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["replay"] }));
+    let en = mcp.call_tool("tools_enable", json!({ "toolsets": ["replay"] }));
     assert_eq!(en["ok"], true);
     let tools2 = mcp.call("tools/list", json!({}));
     assert_eq!(tools2["result"]["tools"].as_array().unwrap().len(), 33);
 
-    let en2 = mcp.call_tool("tools.enable", json!({ "toolsets": ["scripts"] }));
+    let en2 = mcp.call_tool("tools_enable", json!({ "toolsets": ["scripts"] }));
     assert_eq!(en2["ok"], true);
     let tools3 = mcp.call("tools/list", json!({}));
     assert_eq!(tools3["result"]["tools"].as_array().unwrap().len(), 36);
 
-    let en3 = mcp.call_tool("tools.enable", json!({ "toolsets": ["view"] }));
+    let en3 = mcp.call_tool("tools_enable", json!({ "toolsets": ["view"] }));
     assert_eq!(en3["ok"], true);
     let tools4 = mcp.call("tools/list", json!({}));
     assert_eq!(tools4["result"]["tools"].as_array().unwrap().len(), 40);
 
     let en4 = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({ "toolsets": ["ui", "audio", "procgen", "critic"] }),
     );
     assert_eq!(en4["ok"], true);
@@ -236,14 +261,14 @@ fn mcp_stdio_e2e_3d_and_2d_lifecycle() {
     assert_eq!(tools5["result"]["tools"].as_array().unwrap().len(), 52);
 
     let en5 = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({ "toolsets": ["anim", "nav", "terrain", "vfx"] }),
     );
     assert_eq!(en5["ok"], true);
     let tools6 = mcp.call("tools/list", json!({}));
     assert_eq!(tools6["result"]["tools"].as_array().unwrap().len(), 60);
 
-    let en6 = mcp.call_tool("tools.enable", json!({ "toolsets": ["workspace"] }));
+    let en6 = mcp.call_tool("tools_enable", json!({ "toolsets": ["workspace"] }));
     assert_eq!(en6["ok"], true);
     let tools7 = mcp.call("tools/list", json!({}));
     assert_eq!(tools7["result"]["tools"].as_array().unwrap().len(), 62);
@@ -277,11 +302,11 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
     );
 
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter" }),
     );
     let en = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({ "toolsets": ["anim", "nav", "terrain", "vfx"] }),
     );
     assert_eq!(en["ok"], true);
@@ -292,7 +317,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
     let spec = zulvox_anim::RiggedCharacterSpec::preset("hero", 42);
     zulvox_anim::write_rigged_character_glb(&spec, &hero_path).expect("write hero_rigged.glb");
 
-    let clips = mcp.call_tool("anim.clips", json!({ "path": "assets/hero_rigged.glb" }));
+    let clips = mcp.call_tool("anim_clips", json!({ "path": "assets/hero_rigged.glb" }));
     assert_eq!(clips["ok"], true, "anim.clips failed: {clips}");
     let clip_names: Vec<&str> = clips["clips"]
         .as_array()
@@ -306,7 +331,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
     assert!(clip_names.contains(&"jump"), "missing jump: {clips}");
 
     // 2. critic.feel
-    let feel = mcp.call_tool("critic.feel", json!({ "seed": 7 }));
+    let feel = mcp.call_tool("critic_feel", json!({ "seed": 7 }));
     assert_eq!(feel["ok"], true, "critic.feel failed: {feel}");
     assert!(
         feel["jumpHeightM"].as_f64().unwrap_or(0.0) > 0.0,
@@ -315,7 +340,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
 
     // 3. nav.path + nav.summary
     let nav_path = mcp.call_tool(
-        "nav.path",
+        "nav_path",
         json!({
             "from": [0.0, 0.5, 2.0],
             "to": [0.0, 0.5, -5.0],
@@ -328,21 +353,21 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
         "expected non-empty waypoints: {nav_path}"
     );
 
-    let nav_sum = mcp.call_tool("nav.summary", json!({ "radius": 0.45 }));
+    let nav_sum = mcp.call_tool("nav_summary", json!({ "radius": 0.45 }));
     assert_eq!(nav_sum["ok"], true, "nav.summary failed: {nav_sum}");
     assert!(nav_sum["cols"].as_u64().unwrap_or(0) > 0);
     assert!(nav_sum["rows"].as_u64().unwrap_or(0) > 0);
     assert!(nav_sum["walkableRatio"].as_f64().unwrap_or(0.0) > 0.0);
 
     // 4. vfx.presets + vfx.burst
-    let presets = mcp.call_tool("vfx.presets", json!({}));
+    let presets = mcp.call_tool("vfx_presets", json!({}));
     assert_eq!(
         presets["presets"].as_array().unwrap().len(),
         7,
         "expected 7 VFX presets: {presets}"
     );
     let burst = mcp.call_tool(
-        "vfx.burst",
+        "vfx_burst",
         json!({ "preset": "magic", "position": [0.0, 1.5, -4.0], "count": 20 }),
     );
     assert_eq!(burst["ok"], true, "vfx.burst failed: {burst}");
@@ -350,7 +375,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
 
     // 5. Terrain entity + terrain.add_op + terrain.sample
     mcp.call_tool(
-        "entity.add",
+        "entity_add",
         json!({
             "entity": {
                 "id": "terrain",
@@ -370,7 +395,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
         }),
     );
     let add_op = mcp.call_tool(
-        "terrain.add_op",
+        "terrain_add_op",
         json!({
             "id": "terrain",
             "op": {
@@ -387,7 +412,7 @@ fn mcp_stdio_e2e_m5_anim_nav_terrain_vfx() {
         add_op["revisionId"].as_str().is_some(),
         "expected revisionId from terrain.add_op: {add_op}"
     );
-    let sample = mcp.call_tool("terrain.sample", json!({ "x": 0.0, "z": 0.0 }));
+    let sample = mcp.call_tool("terrain_sample", json!({ "x": 0.0, "z": 0.0 }));
     assert_eq!(sample["found"], true, "terrain.sample failed: {sample}");
     let h = sample["height"].as_f64().unwrap();
     assert!((h - 1.5).abs() < 0.05, "expected height ~1.5, got {h}");
@@ -422,17 +447,17 @@ fn mcp_stdio_e2e_m4_ui_audio_procgen_playtest() {
     );
 
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter" }),
     );
     let en = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({ "toolsets": ["ui", "audio", "procgen", "critic"] }),
     );
     assert_eq!(en["ok"], true);
 
     let mesh = mcp.call_tool(
-        "procgen.mesh",
+        "procgen_mesh",
         json!({
             "kind": "crystal",
             "path": "assets/crystal.glb",
@@ -445,7 +470,7 @@ fn mcp_stdio_e2e_m4_ui_audio_procgen_playtest() {
     assert!(glb_bytes.starts_with(b"glTF"), "expected glTF magic header");
 
     let tex = mcp.call_tool(
-        "procgen.texture",
+        "procgen_texture",
         json!({
             "kind": "dungeon-tileset",
             "path": "assets/tiles.png",
@@ -460,7 +485,7 @@ fn mcp_stdio_e2e_m4_ui_audio_procgen_playtest() {
     );
 
     let sfx = mcp.call_tool(
-        "audio.synth",
+        "audio_synth",
         json!({
             "path": "assets/pickup.wav",
             "preset": "pickup",
@@ -520,15 +545,15 @@ fn mcp_stdio_e2e_m4_ui_audio_procgen_playtest() {
             ]
         }
     });
-    let ui_write = mcp.call_tool("ui.write", json!({ "ui": ui_doc }));
+    let ui_write = mcp.call_tool("ui_write", json!({ "ui": ui_doc }));
     assert!(ui_write["revisionId"].as_str().is_some());
 
-    let ui_check = mcp.call_tool("ui.check", json!({}));
+    let ui_check = mcp.call_tool("ui_check", json!({}));
     assert_eq!(ui_check["ok"], true, "ui.check failed: {ui_check}");
     assert_eq!(ui_check["errors"], 0, "ui.check errors: {ui_check}");
     assert_eq!(ui_check["warnings"], 0, "ui.check warnings: {ui_check}");
 
-    let play = mcp.call_tool("critic.play", json!({ "seed": 7, "maxTicks": 400 }));
+    let play = mcp.call_tool("critic_play", json!({ "seed": 7, "maxTicks": 400 }));
     assert_eq!(play["ok"], true, "critic.play failed: {play}");
 
     mcp.close();
@@ -558,19 +583,34 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
         }),
     );
     assert!(init.get("result").is_some(), "initialize failed: {init}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "zulvox-mcp");
+    assert_eq!(init["result"]["serverInfo"]["version"], "2.3.0");
     mcp.notify("notifications/initialized");
 
-    mcp.call_tool("project.open", json!({ "dir": kd3d }));
-    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["view"] }));
+    mcp.call_tool("project_open", json!({ "dir": kd3d }));
+    let en = mcp.call_tool("tools_enable", json!({ "toolsets": ["view"] }));
     assert_eq!(en["ok"], true);
+    let view_render_schema = en["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "view_render")
+        .expect("view_render in tools_enable response");
+    let props = view_render_schema["inputSchema"]["properties"]
+        .as_object()
+        .expect("view_render properties");
+    assert!(props.contains_key("renderWidth"));
+    assert!(props.contains_key("renderHeight"));
 
-    mcp.call_tool("play.start", json!({ "seed": 7, "offscreen": true }));
+    mcp.call_tool("play_start", json!({ "seed": 7, "offscreen": true }));
 
     let render = mcp.call_tool(
-        "view.render",
+        "view_render",
         json!({
             "width": 320,
             "height": 180,
+            "renderWidth": 640,
+            "renderHeight": 360,
             "savePath": tmp_png,
         }),
     );
@@ -582,8 +622,20 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
         "expected PNG magic header"
     );
 
+    let (unpaired_err, _) = mcp.call_tool_raw_with_notifications(
+        "view_render",
+        json!({ "width": 320, "height": 180, "renderWidth": 640 }),
+    );
+    assert_eq!(unpaired_err["error"]["code"], "invalid_args");
+
+    let (oob_err, _) = mcp.call_tool_raw_with_notifications(
+        "view_render",
+        json!({ "width": 320, "height": 180, "renderWidth": 8000, "renderHeight": 720 }),
+    );
+    assert_eq!(oob_err["error"]["code"], "invalid_args");
+
     let inspect = mcp.call_tool(
-        "view.inspect",
+        "view_inspect",
         json!({
             "width": 320,
             "height": 180,
@@ -596,7 +648,7 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
     );
     assert_eq!(inspect["tone"]["isFlatBlack"], false, "tone: {inspect}");
 
-    let cams = mcp.call_tool("view.cameras", json!({}));
+    let cams = mcp.call_tool("view_cameras", json!({}));
     assert!(
         cams["cameras"]
             .as_array()
@@ -605,13 +657,13 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
         "expected cameras payload: {cams}"
     );
 
-    let proj = mcp.call_tool("view.project", json!({ "entity": "player" }));
+    let proj = mcp.call_tool("view_project", json!({ "entity": "player" }));
     assert!(
         proj.get("px").is_some() || proj.get("screen").is_some() || proj.get("x").is_some(),
         "expected projected point payload: {proj}"
     );
 
-    mcp.call_tool("play.stop", json!({}));
+    mcp.call_tool("play_stop", json!({}));
     mcp.close();
     let _ = std::fs::remove_file(&tmp_png);
 }
@@ -635,13 +687,13 @@ fn mcp_stdio_e2e_scripted_key_door_and_hot_reload() {
     mcp.notify("notifications/initialized");
 
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter" }),
     );
 
     // Write key + door scripts via MCP (commit rev + strict typecheck)
     let key_write = mcp.call_tool(
-        "script.write",
+        "script_write",
         json!({
             "path": "scripts/key.ts",
             "content": r#"import type { EntityHandle, ScriptContext } from "@zulvox/api";
@@ -662,7 +714,7 @@ export function onTrigger(ctx: ScriptContext, other: EntityHandle, phase: "enter
     assert_eq!(key_write["ok"], true, "key.ts failed check: {key_write}");
 
     let door_write = mcp.call_tool(
-        "script.write",
+        "script_write",
         json!({
             "path": "scripts/door.ts",
             "content": r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
@@ -688,7 +740,7 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
 
     // Add key, left/right walls, and door across the path to goal_finish (at [0, 1, -6]).
     mcp.call_tool(
-        "entity.add",
+        "entity_add",
         json!({
             "entity": {
                 "id": "key_item",
@@ -704,7 +756,7 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
         }),
     );
     mcp.call_tool(
-        "entity.add",
+        "entity_add",
         json!({
             "entity": {
                 "id": "door",
@@ -721,40 +773,40 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
         }),
     );
 
-    let sc = mcp.call_tool("script.check", json!({ "requireTsc": true }));
+    let sc = mcp.call_tool("script_check", json!({ "requireTsc": true }));
     assert_eq!(sc["ok"], true, "script.check failed: {sc}");
     assert_eq!(sc["engine"], "tsc+oxc");
 
     // 1. Blocked check without key
-    mcp.call_tool("play.start", json!({ "seed": 11 }));
+    mcp.call_tool("play_start", json!({ "seed": 11 }));
     let blocked = mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 80,
             "inputs": [{ "action": "move", "axis": [0.0, 1.0], "frames": 80 }]
         }),
     );
     assert!(blocked["goalsReached"].as_array().unwrap().is_empty());
-    mcp.call_tool("play.stop", json!({}));
+    mcp.call_tool("play_stop", json!({}));
 
     // 2. Solve + hot reload preserving state
-    mcp.call_tool("play.start", json!({ "seed": 11 }));
+    mcp.call_tool("play_start", json!({ "seed": 11 }));
     mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 35,
             "inputs": [{ "action": "move", "axis": [1.0, 0.0], "frames": 35 }]
         }),
     );
     mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 35,
             "inputs": [{ "action": "move", "axis": [-1.0, 0.0], "frames": 35 }]
         }),
     );
     let step_goal = mcp.call_tool(
-        "play.step",
+        "play_step",
         json!({
             "ticks": 90,
             "inputs": [{ "action": "move", "axis": [0.0, 1.0], "frames": 90 }]
@@ -768,14 +820,14 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
             .any(|g| g == "finish"),
         "expected finish reached after unlocking door: {step_goal}"
     );
-    let door_before = mcp.call_tool("play.query", json!({ "path": "/entity/door" }));
+    let door_before = mcp.call_tool("play_query", json!({ "path": "/entity/door" }));
     let ticks_before = door_before["scriptState"]["ticks"].as_i64().unwrap();
     assert_eq!(door_before["scriptState"]["unlocked"], true);
     assert_eq!(ticks_before, 160);
 
     // Hot-reload door.ts to add +10 per tick while preserving ticks=160 and unlocked=true.
     let reload = mcp.call_tool(
-        "play.reload_module",
+        "play_reload_module",
         json!({
             "module": "scripts/door.ts",
             "source": r#"import type { ScriptContext } from "@zulvox/api";
@@ -787,20 +839,20 @@ export function update(ctx: ScriptContext, _dt: number): void {
     );
     assert_eq!(reload["ok"], true, "reload failed: {reload}");
     assert_eq!(reload["preservedStateCount"], 1);
-    mcp.call_tool("play.step", json!({ "ticks": 1 }));
-    let door_after = mcp.call_tool("play.query", json!({ "path": "/entity/door" }));
+    mcp.call_tool("play_step", json!({ "ticks": 1 }));
+    let door_after = mcp.call_tool("play_query", json!({ "path": "/entity/door" }));
     assert_eq!(door_after["scriptState"]["unlocked"], true);
     assert_eq!(door_after["scriptState"]["ticks"], 170);
 
-    let stats = mcp.call_tool("script.stats", json!({}));
+    let stats = mcp.call_tool("script_stats", json!({}));
     assert!(stats["loadedModules"].as_array().unwrap().len() >= 2);
-    let _logs = mcp.call_tool("script.logs", json!({ "limit": 10 }));
+    let _logs = mcp.call_tool("script_logs", json!({ "limit": 10 }));
 
-    mcp.call_tool("play.stop", json!({}));
+    mcp.call_tool("play_stop", json!({}));
 
     // Revert the door.ts script revision cleanly
     mcp.call_tool("revert", json!({ "revisionId": door_rev }));
-    let listed = mcp.call_tool("script.list", json!({}));
+    let listed = mcp.call_tool("script_list", json!({}));
     assert!(
         !listed["scripts"]
             .as_array()
@@ -844,11 +896,11 @@ fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
     assert!(init.get("result").is_some(), "initialize failed: {init}");
     mcp.notify("notifications/initialized");
 
-    mcp.call_tool("project.open", json!({ "dir": proj }));
-    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["ui", "workspace"] }));
+    mcp.call_tool("project_open", json!({ "dir": proj }));
+    let en = mcp.call_tool("tools_enable", json!({ "toolsets": ["ui", "workspace"] }));
     assert_eq!(en["ok"], true);
 
-    let presence = mcp.call_tool("workspace.presence", json!({}));
+    let presence = mcp.call_tool("workspace_presence", json!({}));
     assert_eq!(presence["ok"], true);
     assert_eq!(presence["serviceConnected"], true, "presence: {presence}");
     assert!(
@@ -920,7 +972,7 @@ fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
     "#;
 
     let compiled = mcp.call_tool(
-        "ui.compile_tsx",
+        "ui_compile_tsx",
         json!({
             "tsxSource": tsx,
             "cssSource": css,
@@ -938,12 +990,12 @@ fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
     );
     let rev_id = compiled["revisionId"].as_str().unwrap().to_string();
 
-    let ui_check = mcp.call_tool("ui.check", json!({}));
+    let ui_check = mcp.call_tool("ui_check", json!({}));
     assert_eq!(ui_check["ok"], true, "ui.check failed: {ui_check}");
     assert_eq!(ui_check["errors"], 0, "ui.check errors: {ui_check}");
     assert_eq!(ui_check["warnings"], 0, "ui.check warnings: {ui_check}");
 
-    let rev_latest = mcp.call_tool("workspace.revision", json!({}));
+    let rev_latest = mcp.call_tool("workspace_revision", json!({}));
     assert_eq!(rev_latest["revisionId"], rev_id);
     assert!(
         rev_latest["inversePatches"]
@@ -952,11 +1004,11 @@ fn mcp_stdio_e2e_m6_tsx_and_workspace_service() {
         "expected inversePatches in revision record: {rev_latest}"
     );
 
-    let rev_explicit = mcp.call_tool("workspace.revision", json!({ "revisionId": rev_id }));
+    let rev_explicit = mcp.call_tool("workspace_revision", json!({ "revisionId": rev_id }));
     assert_eq!(rev_explicit["revisionId"], rev_id);
 
     mcp.call_tool("revert", json!({ "revisionId": rev_id }));
-    let ui_after_revert = mcp.call_tool("ui.read", json!({}));
+    let ui_after_revert = mcp.call_tool("ui_read", json!({}));
     assert!(
         ui_after_revert["ui"].is_null(),
         "expected scene UI reverted to null: {ui_after_revert}"
@@ -1031,7 +1083,7 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
 
     // 2. Enabling all 16 toolsets yields EXACTLY 78 tools.
     let en = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1049,22 +1101,22 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
         "expected 78 total tools across 16 toolsets"
     );
     for expected in [
-        "profile.summary",
-        "profile.why",
-        "profile.diff",
-        "profile.trace",
-        "shader.check",
-        "shader.templates",
-        "prefab.list",
-        "prefab.create",
-        "prefab.instantiate",
-        "save.list",
-        "save.read",
-        "save.write",
-        "settings.read",
-        "settings.write",
-        "strings.audit",
-        "strings.set",
+        "profile_summary",
+        "profile_why",
+        "profile_diff",
+        "profile_trace",
+        "shader_check",
+        "shader_templates",
+        "prefab_list",
+        "prefab_create",
+        "prefab_instantiate",
+        "save_list",
+        "save_read",
+        "save_write",
+        "settings_read",
+        "settings_write",
+        "strings_audit",
+        "strings_set",
     ] {
         assert!(
             all_list.iter().any(|t| t["name"] == expected),
@@ -1094,20 +1146,20 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
 
     // 4. Open a fresh 3d-starter project.
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter", "name": "M7 E2E" }),
     );
 
     // 5. shader.templates + shader.check (valid + sandbox violation)
-    let templates = mcp.call_tool("shader.templates", json!({}));
+    let templates = mcp.call_tool("shader_templates", json!({}));
     let tpl_arr = templates["templates"].as_array().unwrap();
     assert_eq!(tpl_arr.len(), 4, "expected 4 shader templates: {templates}");
     let sample_src = tpl_arr[0]["source"].as_str().unwrap();
-    let check_ok = mcp.call_tool("shader.check", json!({ "source": sample_src }));
+    let check_ok = mcp.call_tool("shader_check", json!({ "source": sample_src }));
     assert_eq!(check_ok["ok"], true, "valid template rejected: {check_ok}");
     assert_eq!(check_ok["hasShadeSurface"], true);
     let check_bad = mcp.call_tool(
-        "shader.check",
+        "shader_check",
         json!({
             "source": "@compute fn bad() -> vec4<f32> { return vec4<f32>(0.0); }"
         }),
@@ -1123,10 +1175,10 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
     );
 
     // 6. prefab.list / prefab.create / prefab.instantiate
-    let prefabs_empty = mcp.call_tool("prefab.list", json!({}));
+    let prefabs_empty = mcp.call_tool("prefab_list", json!({}));
     assert!(prefabs_empty["prefabs"].as_array().unwrap().is_empty());
     mcp.call_tool(
-        "entity.add",
+        "entity_add",
         json!({
             "entity": {
                 "id": "src_pillar",
@@ -1137,7 +1189,7 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
         }),
     );
     let created = mcp.call_tool(
-        "prefab.create",
+        "prefab_create",
         json!({
             "id": "pillar",
             "name": "Stone Pillar",
@@ -1146,7 +1198,7 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
         }),
     );
     assert_eq!(created["path"], "prefabs/pillar.prefab.json");
-    let prefabs_after = mcp.call_tool("prefab.list", json!({}));
+    let prefabs_after = mcp.call_tool("prefab_list", json!({}));
     assert!(
         prefabs_after["prefabs"]
             .as_array()
@@ -1156,7 +1208,7 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
         "expected created prefab in list: {prefabs_after}"
     );
     let inst = mcp.call_tool(
-        "prefab.instantiate",
+        "prefab_instantiate",
         json!({
             "prefab": "prefabs/pillar.prefab.json",
             "id": "pillar_west",
@@ -1168,7 +1220,7 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
 
     // 7. save.write / save.read / save.list
     let wrote_save = mcp.call_tool(
-        "save.write",
+        "save_write",
         json!({
             "slot": "slot1",
             "tick": 120,
@@ -1180,32 +1232,32 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
     );
     assert_eq!(wrote_save["ok"], true);
     assert_eq!(wrote_save["checksumValid"], true);
-    let read_save = mcp.call_tool("save.read", json!({ "slot": "slot1" }));
+    let read_save = mcp.call_tool("save_read", json!({ "slot": "slot1" }));
     assert_eq!(read_save["checksumValid"], true);
     assert_eq!(read_save["save"]["tick"], 120);
     assert_eq!(read_save["save"]["data"]["score"], 42);
-    let saves = mcp.call_tool("save.list", json!({}));
+    let saves = mcp.call_tool("save_list", json!({}));
     assert_eq!(saves["saves"].as_array().unwrap().len(), 1);
 
     // 8. settings.write / settings.read
     let wrote_settings = mcp.call_tool(
-        "settings.write",
+        "settings_write",
         json!({
             "settings": { "audioMaster": 0.65, "locale": "es", "width": 1920, "height": 1080 }
         }),
     );
     assert_eq!(wrote_settings["ok"], true);
-    let read_settings = mcp.call_tool("settings.read", json!({}));
+    let read_settings = mcp.call_tool("settings_read", json!({}));
     assert!((read_settings["audioMaster"].as_f64().unwrap() - 0.65).abs() < 0.001);
     assert_eq!(read_settings["locale"], "es");
     assert_eq!(read_settings["width"], 1920);
 
     // 9. strings.set / strings.audit
     mcp.call_tool(
-        "strings.set",
+        "strings_set",
         json!({ "locale": "en", "key": "hud.greeting", "value": "Welcome" }),
     );
-    let audit_missing = mcp.call_tool("strings.audit", json!({}));
+    let audit_missing = mcp.call_tool("strings_audit", json!({}));
     assert_eq!(
         audit_missing["ok"], false,
         "expected missing goal.finish from 3d-starter: {audit_missing}"
@@ -1219,18 +1271,18 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
         "expected goal.finish missing in en: {audit_missing}"
     );
     mcp.call_tool(
-        "strings.set",
+        "strings_set",
         json!({ "locale": "en", "key": "goal.finish", "value": "Finish" }),
     );
     mcp.call_tool(
-        "strings.set",
+        "strings_set",
         json!({ "locale": "es", "key": "hud.greeting", "value": "Bienvenido" }),
     );
     mcp.call_tool(
-        "strings.set",
+        "strings_set",
         json!({ "locale": "es", "key": "goal.finish", "value": "Meta" }),
     );
-    let audit_es = mcp.call_tool("strings.audit", json!({}));
+    let audit_es = mcp.call_tool("strings_audit", json!({}));
     assert_eq!(
         audit_es["ok"], true,
         "expected complete es catalog: {audit_es}"
@@ -1238,27 +1290,27 @@ fn mcp_stdio_e2e_m7_profile_shader_prefab_persistence() {
     assert!(audit_es["locales"].as_array().unwrap().len() >= 2);
 
     // 10. profile.summary / profile.why / profile.diff / profile.trace via ephemeral worker
-    mcp.call_tool("play.start", json!({ "seed": 7 }));
-    mcp.call_tool("play.step", json!({ "ticks": 30 }));
-    let prof_sum = mcp.call_tool("profile.summary", json!({}));
+    mcp.call_tool("play_start", json!({ "seed": 7 }));
+    mcp.call_tool("play_step", json!({ "ticks": 30 }));
+    let prof_sum = mcp.call_tool("profile_summary", json!({}));
     assert_eq!(prof_sum["sampleCount"], 30, "profile.summary: {prof_sum}");
-    let prof_why = mcp.call_tool("profile.why", json!({ "budgetMs": 16.67 }));
+    let prof_why = mcp.call_tool("profile_why", json!({ "budgetMs": 16.67 }));
     assert_eq!(prof_why["sampleCount"], 30, "profile.why: {prof_why}");
     assert!(prof_why["summary"].as_str().is_some());
     let prof_diff = mcp.call_tool(
-        "profile.diff",
+        "profile_diff",
         json!({ "before": prof_sum, "thresholdPct": 5.0 }),
     );
     assert_eq!(
         prof_diff["verdict"], "unchanged",
         "profile.diff: {prof_diff}"
     );
-    let prof_trace = mcp.call_tool("profile.trace", json!({}));
+    let prof_trace = mcp.call_tool("profile_trace", json!({}));
     assert!(
         !prof_trace["traceEvents"].as_array().unwrap().is_empty(),
         "expected traceEvents in profile.trace: {prof_trace}"
     );
-    mcp.call_tool("play.stop", json!({}));
+    mcp.call_tool("play_stop", json!({}));
 
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -1309,7 +1361,7 @@ fn mcp_stdio_e2e_m8_export() {
 
     // 2. Enabling all 17 toolsets yields EXACTLY 81 tools.
     let en = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1326,7 +1378,7 @@ fn mcp_stdio_e2e_m8_export() {
         81,
         "expected 81 total tools across 17 toolsets"
     );
-    for expected in ["export.targets", "export.build", "export.verify"] {
+    for expected in ["export_targets", "export_build", "export_verify"] {
         assert!(
             all_list.iter().any(|t| t["name"] == expected),
             "missing M8 tool '{expected}' in tools/list"
@@ -1334,7 +1386,7 @@ fn mcp_stdio_e2e_m8_export() {
     }
 
     // 3. export.targets reports all 6 v2.0.0 targets.
-    let targets = mcp.call_tool("export.targets", json!({}));
+    let targets = mcp.call_tool("export_targets", json!({}));
     assert_eq!(targets["ok"], true, "export.targets failed: {targets}");
     assert_eq!(targets["capabilities"]["zpak"], true);
     assert_eq!(targets["capabilities"]["wasm"], true);
@@ -1351,11 +1403,11 @@ fn mcp_stdio_e2e_m8_export() {
 
     // 4. Create a fresh 3d-starter project and export web + verify.
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter", "name": "M8 E2E" }),
     );
     let web_build = mcp.call_tool(
-        "export.build",
+        "export_build",
         json!({
             "target": "web",
             "outDir": web_out,
@@ -1365,7 +1417,7 @@ fn mcp_stdio_e2e_m8_export() {
         web_build["ok"], true,
         "web export.build failed: {web_build}"
     );
-    let web_verify = mcp.call_tool("export.verify", json!({ "path": web_out }));
+    let web_verify = mcp.call_tool("export_verify", json!({ "path": web_out }));
     assert_eq!(
         web_verify["ok"], true,
         "web export.verify failed: {web_verify}"
@@ -1375,7 +1427,7 @@ fn mcp_stdio_e2e_m8_export() {
 
     // 5. Export windows standalone exe with embedded pak and verify.
     let win_build = mcp.call_tool(
-        "export.build",
+        "export_build",
         json!({
             "target": "windows",
             "outDir": win_out,
@@ -1389,7 +1441,7 @@ fn mcp_stdio_e2e_m8_export() {
     );
     assert_eq!(win_build["nativeBinaryEmbedded"], true);
     let win_exe = win_build["primaryArtifact"].as_str().unwrap();
-    let win_verify = mcp.call_tool("export.verify", json!({ "path": win_exe }));
+    let win_verify = mcp.call_tool("export_verify", json!({ "path": win_exe }));
     assert_eq!(
         win_verify["ok"], true,
         "windows export.verify failed: {win_verify}"
@@ -1431,7 +1483,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
 
     // 2. Enabling all 18 toolsets yields EXACTLY 84 tools.
     let en = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1449,9 +1501,9 @@ fn mcp_stdio_e2e_m9_asset_gen() {
         "expected 84 total tools across 18 toolsets"
     );
     for expected in [
-        "assets.hooks_status",
-        "assets.hooks_configure",
-        "assets.generate",
+        "assets_hooks_status",
+        "assets_hooks_configure",
+        "assets_generate",
     ] {
         assert!(
             all_list.iter().any(|t| t["name"] == expected),
@@ -1461,10 +1513,10 @@ fn mcp_stdio_e2e_m9_asset_gen() {
 
     // 3. Create project and inspect default disabled hook status.
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter", "name": "M9 E2E" }),
     );
-    let status = mcp.call_tool("assets.hooks_status", json!({}));
+    let status = mcp.call_tool("assets_hooks_status", json!({}));
     assert_eq!(status["ok"], true, "assets.hooks_status failed: {status}");
     assert_eq!(status["config"]["enabled"], false);
     assert_eq!(status["config"]["allowExternalCommands"], false);
@@ -1472,7 +1524,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
 
     // 4. Built-in procgen-local generation succeeds without external commands enabled.
     let gen_mesh = mcp.call_tool(
-        "assets.generate",
+        "assets_generate",
         json!({
             "kind": "mesh",
             "prompt": "ancient crystal pillar",
@@ -1489,7 +1541,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
     assert!(glb_bytes.starts_with(b"glTF"), "expected glTF header");
 
     let gen_shader = mcp.call_tool(
-        "assets.generate",
+        "assets_generate",
         json!({
             "kind": "shader",
             "prompt": "glowing hologram scan",
@@ -1509,7 +1561,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
     let disabled_resp = mcp.call(
         "tools/call",
         json!({
-            "name": "assets.generate",
+            "name": "assets_generate",
             "arguments": {
                 "kind": "texture",
                 "prompt": "runic stone",
@@ -1530,7 +1582,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
 
     // 6. Configure hooks and verify persistence via assets.hooks_status.
     let configured = mcp.call_tool(
-        "assets.hooks_configure",
+        "assets_hooks_configure",
         json!({
             "enabled": true,
             "allowExternalCommands": false,
@@ -1550,7 +1602,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
     assert_eq!(configured["config"]["enabled"], true);
     assert_eq!(configured["config"]["allowExternalCommands"], false);
 
-    let status2 = mcp.call_tool("assets.hooks_status", json!({}));
+    let status2 = mcp.call_tool("assets_hooks_status", json!({}));
     assert_eq!(status2["configExists"], true);
     assert_eq!(status2["config"]["enabled"], true);
     assert_eq!(status2["config"]["providers"].as_array().unwrap().len(), 1);
@@ -1559,7 +1611,7 @@ fn mcp_stdio_e2e_m9_asset_gen() {
     let still_disabled = mcp.call(
         "tools/call",
         json!({
-            "name": "assets.generate",
+            "name": "assets_generate",
             "arguments": {
                 "kind": "texture",
                 "prompt": "runic stone",
@@ -1601,14 +1653,14 @@ fn mcp_stdio_e2e_v18_import_toolset() {
     );
 
     // Enable import alone -> 34 tools.
-    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["import"] }));
+    let en = mcp.call_tool("tools_enable", json!({ "toolsets": ["import"] }));
     assert_eq!(en["ok"], true, "enable import failed: {en}");
     let list_imp = mcp.call("tools/list", json!({}));
     assert_eq!(list_imp["result"]["tools"].as_array().unwrap().len(), 34);
 
     // Enable all 19 toolsets -> 86 tools.
     let en_all = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1625,7 +1677,7 @@ fn mcp_stdio_e2e_v18_import_toolset() {
         "expected 86 total tools across 19 toolsets"
     );
 
-    let probe = mcp.call_tool("assets.import_probe", json!({}));
+    let probe = mcp.call_tool("assets_import_probe", json!({}));
     assert!(
         probe["nativeMeshFormats"]
             .as_array()
@@ -1645,7 +1697,7 @@ fn mcp_stdio_e2e_v18_import_toolset() {
         std::env::temp_dir().join(format!("zulvox-mcp-v18-{}", uuid::Uuid::new_v4().simple()));
     let proj_dir = tmp_root.join("game");
     let created = mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({
             "dir": proj_dir,
             "template": "3d-starter",
@@ -1664,7 +1716,7 @@ fn mcp_stdio_e2e_v18_import_toolset() {
     .unwrap();
 
     let imported = mcp.call_tool(
-        "assets.import",
+        "assets_import",
         json!({
             "sourcePath": obj_path.display().to_string(),
             "groundY": true,
@@ -1703,14 +1755,14 @@ fn mcp_stdio_e2e_v19_multiplayer_toolset() {
     );
 
     // Enable multiplayer alone -> 35 tools.
-    let en = mcp.call_tool("tools.enable", json!({ "toolsets": ["multiplayer"] }));
+    let en = mcp.call_tool("tools_enable", json!({ "toolsets": ["multiplayer"] }));
     assert_eq!(en["ok"], true, "enable multiplayer failed: {en}");
     let list_mp = mcp.call("tools/list", json!({}));
     assert_eq!(list_mp["result"]["tools"].as_array().unwrap().len(), 35);
 
     // Enable all 20 toolsets -> 89 tools.
     let en_all = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1733,10 +1785,10 @@ fn mcp_stdio_e2e_v19_multiplayer_toolset() {
         .join("..")
         .join("benchmarks")
         .join("key-door-3d");
-    mcp.call_tool("project.open", json!({ "dir": kd3d }));
+    mcp.call_tool("project_open", json!({ "dir": kd3d }));
 
     let sim = mcp.call_tool(
-        "net.simulate",
+        "net_simulate",
         json!({
             "players": 2,
             "ticks": 90,
@@ -1749,7 +1801,7 @@ fn mcp_stdio_e2e_v19_multiplayer_toolset() {
     assert_eq!(sim["ok"], true, "net.simulate failed: {sim}");
     assert_eq!(sim["allPeersMatchReference"], true);
 
-    let lb = mcp.call_tool("net.loopback_verify", json!({ "ticks": 60, "seed": 7 }));
+    let lb = mcp.call_tool("net_loopback_verify", json!({ "ticks": 60, "seed": 7 }));
     assert_eq!(lb["ok"], true, "net.loopback_verify failed: {lb}");
     assert_eq!(lb["allPeersMatchReference"], true);
 
@@ -1758,7 +1810,7 @@ fn mcp_stdio_e2e_v19_multiplayer_toolset() {
         uuid::Uuid::new_v4().simple()
     ));
     let prev = mcp.call_tool(
-        "splitscreen.preview",
+        "splitscreen_preview",
         json!({
             "savePath": tmp_png.display().to_string(),
             "layout": "2h",
@@ -1798,7 +1850,7 @@ fn mcp_stdio_e2e_v20_web_mobile_signing() {
     );
 
     // Enable signing alone -> 35.
-    let en_sign = mcp.call_tool("tools.enable", json!({ "toolsets": ["signing"] }));
+    let en_sign = mcp.call_tool("tools_enable", json!({ "toolsets": ["signing"] }));
     assert_eq!(en_sign["ok"], true, "enable signing failed: {en_sign}");
     assert_eq!(
         mcp.call("tools/list", json!({}))["result"]["tools"]
@@ -1810,7 +1862,7 @@ fn mcp_stdio_e2e_v20_web_mobile_signing() {
 
     // Enable all 21 toolsets -> 92 total.
     let en_all = mcp.call_tool(
-        "tools.enable",
+        "tools_enable",
         json!({
             "toolsets": [
                 "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
@@ -1834,26 +1886,26 @@ fn mcp_stdio_e2e_v20_web_mobile_signing() {
         std::env::temp_dir().join(format!("zulvox-mcp-v20-{}", uuid::Uuid::new_v4().simple()));
     let proj = tmp_root.join("proj");
     mcp.call_tool(
-        "project.create",
+        "project_create",
         json!({ "dir": proj, "template": "3d-starter", "name": "V20 Export Test" }),
     );
 
     for target in ["macos", "android", "ios", "web"] {
         let out_dir = tmp_root.join(target);
         let built = mcp.call_tool(
-            "export.build",
+            "export_build",
             json!({ "target": target, "outDir": out_dir }),
         );
         assert_eq!(built["ok"], true, "export.build({target}) failed: {built}");
-        let verified = mcp.call_tool("export.verify", json!({ "path": out_dir }));
+        let verified = mcp.call_tool("export_verify", json!({ "path": out_dir }));
         assert_eq!(
             verified["ok"], true,
             "export.verify({target}) failed: {verified}"
         );
-        let cs = mcp.call_tool("export.verify_checksums", json!({ "dir": out_dir }));
+        let cs = mcp.call_tool("export_verify_checksums", json!({ "dir": out_dir }));
         assert_eq!(cs["ok"], true, "verify_checksums({target}) failed: {cs}");
         let plan = mcp.call_tool(
-            "export.sign_plan",
+            "export_sign_plan",
             json!({
                 "target": target,
                 "artifactPath": built["primaryArtifact"],
@@ -1864,8 +1916,198 @@ fn mcp_stdio_e2e_v20_web_mobile_signing() {
         assert_eq!(plan["dryRun"], true);
     }
 
-    let probe = mcp.call_tool("export.sign_probe", json!({}));
+    let probe = mcp.call_tool("export_sign_probe", json!({}));
     assert!(probe["tools"].is_object(), "sign_probe failed: {probe}");
+
+    mcp.close();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn mcp_stdio_tool_names_match_provider_regex_and_accept_legacy_dotted_aliases() {
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "regex-test", "version": "0.1" }
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    mcp.notify("notifications/initialized");
+
+    let en_all = mcp.call_tool(
+        "tools_enable",
+        json!({
+            "toolsets": [
+                "replay", "scripts", "view", "ui", "audio", "procgen", "critic",
+                "anim", "nav", "terrain", "vfx", "workspace",
+                "profile", "shader", "prefab", "persistence", "export", "asset_gen", "import",
+                "multiplayer", "signing"
+            ]
+        }),
+    );
+    assert_eq!(en_all["ok"], true, "enable all failed: {en_all}");
+
+    let list = mcp.call("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 92, "expected 92 tools");
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name string");
+        assert!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "tool name '{name}' violates ^[a-zA-Z0-9_-]+$"
+        );
+    }
+
+    // Legacy dotted alias must still dispatch to the canonical underscore tool.
+    let res = mcp.call_tool("explain.search", json!({ "query": "mesh.shader" }));
+    assert!(
+        res.is_object(),
+        "legacy dotted explain.search failed: {res}"
+    );
+    assert_ne!(
+        res["ok"], false,
+        "legacy dotted explain.search returned error: {res}"
+    );
+
+    mcp.close();
+}
+
+#[test]
+fn mcp_tools_enable_schemas_list_changed_strict_args_and_selftest_relpath() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "zulvox-mcp-milestone-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let proj_dir = tmp_root.join("proj");
+
+    let mut mcp = McpClient::spawn();
+    let init = mcp.call(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "milestone-test", "version": "1.0.0" }
+        }),
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"], true,
+        "expected capabilities.tools.listChanged=true in {init}"
+    );
+    mcp.notify("notifications/initialized");
+
+    // Enabling `ui` returns full tool schemas AND emits notifications/tools/list_changed.
+    let (en_ui, notifs) =
+        mcp.call_tool_raw_with_notifications("tools_enable", json!({ "toolsets": ["ui"] }));
+    assert_eq!(en_ui["ok"], true, "tools_enable(ui) failed: {en_ui}");
+    assert!(
+        notifs
+            .iter()
+            .any(|n| n["method"] == "notifications/tools/list_changed"),
+        "expected notifications/tools/list_changed, got: {notifs:?}"
+    );
+    let ui_tools = en_ui["tools"]
+        .as_array()
+        .expect("tools array in tools_enable");
+    for expected in ["ui_read", "ui_write", "ui_check", "ui_compile_tsx"] {
+        let found = ui_tools
+            .iter()
+            .find(|t| t["name"] == expected)
+            .unwrap_or_else(|| panic!("missing {expected} in tools_enable response: {ui_tools:?}"));
+        assert!(
+            found["inputSchema"].is_object(),
+            "missing inputSchema for {expected}: {found}"
+        );
+    }
+
+    // Strict unknown-arg rejection listing valid keys.
+    let (bad_ui, _) =
+        mcp.call_tool_raw_with_notifications("ui_compile_tsx", json!({ "commit": true }));
+    assert_eq!(
+        bad_ui["error"]["code"], "invalid_args",
+        "expected invalid_args: {bad_ui}"
+    );
+    let bad_ui_msg = bad_ui["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        bad_ui_msg.contains("commit") && bad_ui_msg.contains("tsx"),
+        "expected unknown arg and valid keys in message: {bad_ui_msg}"
+    );
+
+    let _ = mcp.call_tool("tools_enable", json!({ "toolsets": ["view", "export"] }));
+    let (bad_view, _) =
+        mcp.call_tool_raw_with_notifications("view_render", json!({ "out": "x.png" }));
+    assert_eq!(
+        bad_view["error"]["code"], "invalid_args",
+        "expected invalid_args: {bad_view}"
+    );
+    let bad_view_msg = bad_view["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        bad_view_msg.contains("out") && bad_view_msg.contains("savePath"),
+        "expected unknown arg and valid keys in message: {bad_view_msg}"
+    );
+
+    // Tokenized explain_search surfaces UI actions & runtime events.
+    let hits = mcp.call_tool(
+        "explain_search",
+        json!({ "query": "button action ui-click graphics overlay" }),
+    );
+    let hit_list = hits["hits"].as_array().expect("hits array");
+    assert!(
+        !hit_list.is_empty(),
+        "expected non-empty explain_search hits"
+    );
+    let blob = serde_json::to_string(hit_list).unwrap();
+    assert!(
+        blob.contains("ui-open-graphics-settings") && blob.contains("ui-click"),
+        "expected ui-open-graphics-settings and ui-click in explain_search hits: {blob}"
+    );
+
+    // export_targets includes featureParity on all targets.
+    let exp = mcp.call_tool("export_targets", json!({}));
+    let targets = exp["targets"].as_array().expect("targets array");
+    let web_t = targets
+        .iter()
+        .find(|t| t["target"] == "web")
+        .expect("web target");
+    assert_eq!(web_t["featureParity"]["quickjsScripts"], false);
+    assert_eq!(web_t["featureParity"]["sceneUiOverlay"], false);
+    let win_t = targets
+        .iter()
+        .find(|t| t["target"] == "windows")
+        .expect("windows target");
+    assert_eq!(win_t["featureParity"]["quickjsScripts"], true);
+    assert_eq!(win_t["featureParity"]["sceneUiOverlay"], true);
+
+    // critic_selftest resolves relative path "selftest/smoke.json".
+    mcp.call_tool(
+        "project_create",
+        json!({ "dir": proj_dir, "template": "3d-starter", "name": "RelSelfTest" }),
+    );
+    std::fs::create_dir_all(proj_dir.join("selftest")).unwrap();
+    std::fs::write(
+        proj_dir.join("selftest/smoke.json"),
+        serde_json::to_string_pretty(&json!({
+            "selfTest": 1,
+            "description": "relative path smoke",
+            "steps": [{ "frames": 2 }],
+            "expect": { "maxScriptErrors": 0, "maxNonfinite": 0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let st_res = mcp.call_tool(
+        "critic_selftest",
+        json!({ "scenario": "selftest/smoke.json" }),
+    );
+    assert_eq!(
+        st_res["ok"], true,
+        "critic_selftest relative path failed: {st_res}"
+    );
 
     mcp.close();
     let _ = std::fs::remove_dir_all(&tmp_root);

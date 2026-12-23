@@ -1,6 +1,7 @@
-//! Prefab & Asset Browser with viewport ray-plane drag-and-drop placement and entity assignment.
+//! Prefab & Asset Browser with folder/category filtering, native OS Import dialog,
+//! viewport ray-plane drag-and-drop placement, and one-click entity assignment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use egui::{
@@ -12,15 +13,16 @@ use zulvox_contract::{
 };
 use zulvox_query::{CameraBasisInfo, world_ray_from_pixel};
 
-use crate::app::EditorApp;
+use crate::app::{EditorApp, PendingDialogKind};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, AMBER, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, GREEN, PURPLE, TEAL, TEXT_DIM,
-    TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill, toolbar_toggle,
+    ACCENT, ACCENT_DIM, AMBER, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER_SUBTLE, FONT_SM, FONT_XS,
+    GREEN, PURPLE, TEAL, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill, toolbar_toggle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetCategory {
     All,
+    Scenes,
     Prefabs,
     Meshes,
     Textures,
@@ -143,7 +145,8 @@ fn file_stem_label(rel_path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or(rel_path);
     fname
-        .strip_suffix(".prefab.json")
+        .strip_suffix(".scene.json")
+        .or_else(|| fname.strip_suffix(".prefab.json"))
         .or_else(|| fname.strip_suffix(".shader.wgsl"))
         .unwrap_or_else(|| {
             Path::new(fname)
@@ -156,6 +159,7 @@ fn file_stem_label(rel_path: &str) -> String {
 
 fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
     match kind {
+        AssetCategory::Scenes => ("SCN", Color32::from_rgb(0x60, 0xa5, 0xfa)),
         AssetCategory::Prefabs => ("PFB", AMBER),
         AssetCategory::Meshes => ("GLB", TEAL),
         AssetCategory::Textures => ("TEX", PURPLE),
@@ -166,14 +170,53 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
     }
 }
 
+fn entry_folder_prefix(rel_path: &str) -> &'static str {
+    if rel_path.starts_with("builtin:") {
+        "builtin"
+    } else if rel_path.starts_with("scenes/") {
+        "scenes"
+    } else if rel_path.starts_with("prefabs/") {
+        "prefabs"
+    } else if rel_path.starts_with("assets/") {
+        "assets"
+    } else if rel_path.starts_with("scripts/") {
+        "scripts"
+    } else if rel_path.starts_with("shaders/") {
+        "shaders"
+    } else {
+        "root"
+    }
+}
+
 impl EditorApp {
     pub fn refresh_asset_browser(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            self.asset_catalog.clear();
+            return;
+        };
         let mut entries = Vec::new();
 
-        if let Ok(prefabs) = self.workspace.list_prefabs() {
+        if let Ok(scenes) = ws.list_scenes() {
+            let active = ws.active_scene_path().to_string();
+            for rel in scenes {
+                let detail = if rel == active {
+                    "active scene".to_string()
+                } else {
+                    "scene".to_string()
+                };
+                entries.push(AssetCatalogEntry {
+                    kind: AssetCategory::Scenes,
+                    label: file_stem_label(&rel),
+                    rel_path: rel,
+                    asset_key: None,
+                    detail,
+                });
+            }
+        }
+
+        if let Ok(prefabs) = ws.list_prefabs() {
             for rel in prefabs {
-                let count = self
-                    .workspace
+                let count = ws
                     .read_prefab(&rel)
                     .map(|p| format!("{} ent", p.entities.len()))
                     .unwrap_or_else(|_| "prefab".to_string());
@@ -200,7 +243,7 @@ impl EditorApp {
             });
         }
 
-        if let Ok(assets) = self.workspace.list_assets() {
+        if let Ok(assets) = ws.list_assets() {
             for rel in assets {
                 let lower = rel.to_ascii_lowercase();
                 if lower.ends_with(".glb") || lower.ends_with(".gltf") {
@@ -264,7 +307,7 @@ impl EditorApp {
             }
         }
 
-        if let Ok(shaders) = self.workspace.list_shaders() {
+        if let Ok(shaders) = ws.list_shaders() {
             for rel in shaders {
                 let key = self
                     .scene_doc
@@ -282,7 +325,7 @@ impl EditorApp {
             }
         }
 
-        if let Ok(scripts) = self.workspace.list_scripts() {
+        if let Ok(scripts) = ws.list_scripts() {
             for rel in scripts {
                 entries.push(AssetCatalogEntry {
                     kind: AssetCategory::Scripts,
@@ -298,6 +341,9 @@ impl EditorApp {
     }
 
     pub fn add_light_entity(&mut self) {
+        if !self.workspace.is_open() {
+            return;
+        }
         let id = loop {
             let candidate = format!("light_{}", self.prop_counter);
             self.prop_counter += 1;
@@ -321,10 +367,12 @@ impl EditorApp {
             cast_shadow: false,
         }));
         let summary = format!("Added light '{id}'");
-        match self
+        let res = self
             .workspace
-            .entity_add("human", None, ent, Some(&summary))
-        {
+            .as_mut()
+            .unwrap()
+            .entity_add("human", None, ent, Some(&summary));
+        match res {
             Ok(outcome) => {
                 self.selected_entity = Some(id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
@@ -348,7 +396,10 @@ impl EditorApp {
             .entity(&sel_id)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| sel_id.clone());
-        match self.workspace.create_prefab_from_entities(
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        match ws.create_prefab_from_entities(
             &stem,
             &name,
             &rel_path,
@@ -397,18 +448,112 @@ impl EditorApp {
         let ops = serde_json::json!([
             { "op": "add", "path": format!("/assets/{pointer_key}"), "value": decl }
         ]);
-        self.workspace
-            .apply_scene_patch(
-                "human",
-                None,
-                &ops,
-                &format!("Registered asset '{key}' ({rel_path})"),
-                false,
-            )
-            .map_err(|e| format!("failed to register asset '{key}': {e}"))?;
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
+        ws.apply_scene_patch(
+            "human",
+            None,
+            &ops,
+            &format!("Registered asset '{key}' ({rel_path})"),
+            false,
+        )
+        .map_err(|e| format!("failed to register asset '{key}': {e}"))?;
         self.scene_doc.assets.insert(key.clone(), decl.clone());
         self.world.scene.assets.insert(key.clone(), decl);
         Ok(key)
+    }
+
+    /// Triggers the native OS file picker and imports the chosen asset into the workspace.
+    pub fn trigger_native_import(&mut self) -> Result<Option<String>, String> {
+        let Some(root) = self.workspace.as_ref().map(|w| w.root().to_path_buf()) else {
+            return Err("Open a project before importing assets".to_string());
+        };
+        let Some(picked) = self
+            .dialog_provider
+            .pick_import_asset(Some(&root), self.owner_hwnd)
+        else {
+            return Ok(None);
+        };
+        let res = self.trigger_native_import_with(&picked, self.import_ground)?;
+        Ok(Some(res))
+    }
+
+    /// Imports an explicit source file path into the workspace (copying/converting `.ts`/`.js`/`.wgsl`
+    /// or invoking `Workspace::import_asset` for meshes/textures/audio) and refreshes catalogs.
+    pub fn trigger_native_import_with(
+        &mut self,
+        source_path: &Path,
+        ground_y: bool,
+    ) -> Result<String, String> {
+        let Some(ws) = self.workspace.as_mut() else {
+            return Err("no active project workspace".to_string());
+        };
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let file_name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Invalid source file path: {}", source_path.display()))?
+            .to_string();
+
+        if ext == "ts" || ext == "js" {
+            let content = std::fs::read_to_string(source_path)
+                .map_err(|e| format!("failed to read script '{}': {e}", source_path.display()))?;
+            let rel = format!("scripts/{file_name}");
+            let out = ws
+                .write_script("human", &rel, &content, Some(&format!("Imported {rel}")))
+                .map_err(|e| format!("Import script failed: {e}"))?;
+            self.selected_revision = Some(out.revision_id);
+            self.reload_script_engine();
+            self.refresh_asset_browser();
+            self.refresh_supervisor_caches();
+            self.set_status(format!("Imported script '{rel}'"), false);
+            return Ok(rel);
+        }
+        if ext == "wgsl" {
+            let content = std::fs::read_to_string(source_path)
+                .map_err(|e| format!("failed to read shader '{}': {e}", source_path.display()))?;
+            let rel = format!("assets/shaders/{file_name}");
+            let out = ws
+                .write_shader("human", &rel, &content, Some(&format!("Imported {rel}")))
+                .map_err(|e| format!("Import shader failed: {e}"))?;
+            self.selected_revision = Some(out.revision_id);
+            self.ensure_asset_decl(AssetKind::Shader, &rel)?;
+            self.dirty_shader_reload = true;
+            self.refresh_asset_browser();
+            self.refresh_supervisor_caches();
+            self.set_status(format!("Imported shader '{rel}'"), false);
+            return Ok(rel);
+        }
+
+        let stem_key = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_key)
+            .filter(|s| !s.is_empty());
+        let opts = zulvox_workspace::ImportAssetOptions {
+            source_path: source_path.to_path_buf(),
+            ground_y,
+            register_asset_key: stem_key,
+            ..zulvox_workspace::ImportAssetOptions::default()
+        };
+        let res = ws
+            .import_asset(&opts, "human")
+            .map_err(|e| format!("Import failed: {e}"))?;
+        let out_path = res.out_path.clone();
+        self.reload_scene_from_disk();
+        self.refresh_asset_browser();
+        self.refresh_supervisor_caches();
+        self.import_source_path.clear();
+        self.set_status(
+            format!("Imported '{}' via {}", out_path, res.backend_used),
+            false,
+        );
+        Ok(out_path)
     }
 
     /// Drops a browser asset/prefab payload at normalized viewport coordinates `[0..=1, 0..=1]`.
@@ -417,6 +562,9 @@ impl EditorApp {
         payload: BrowserDragPayload,
         uv: [f32; 2],
     ) -> Result<String, String> {
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
+        }
         let cam_override = self.active_camera_override();
         let cam_basis = zulvox_query::resolve_camera_basis(&self.world, 1.0, cam_override.as_ref());
         let pos = viewport_uv_to_world_pos(&cam_basis, uv, self.is_2d, 0.0, self.snap_enabled);
@@ -438,6 +586,8 @@ impl EditorApp {
                 };
                 let outcome = self
                     .workspace
+                    .as_mut()
+                    .unwrap()
                     .instantiate_prefab_into_scene(
                         &rel_path,
                         &prefix,
@@ -501,9 +651,17 @@ impl EditorApp {
                     normal_scale: None,
                     emissive: None,
                     emissive_strength: None,
+                    alpha_mode: None,
+                    alpha_cutoff: None,
+                    opacity: None,
+                    transmission: None,
+                    ior: None,
+                    double_sided: None,
                 }));
                 let outcome = self
                     .workspace
+                    .as_mut()
+                    .unwrap()
                     .entity_add(
                         "human",
                         None,
@@ -580,13 +738,22 @@ impl EditorApp {
     pub(crate) fn draw_assets_prefabs_tab(&mut self, ui: &mut Ui) {
         let mut trigger_refresh = false;
         let mut trigger_save_prefab = false;
-        let mut trigger_import = false;
+        let mut trigger_native_import = false;
+        let mut trigger_manual_import = false;
         let mut trigger_open_code: Option<String> = None;
+        let mut trigger_open_scene: Option<String> = None;
         let mut trigger_quick_drop: Option<BrowserDragPayload> = None;
+
+        // Gather distinct folder groups present in the catalog.
+        let mut folders: BTreeSet<&'static str> = BTreeSet::new();
+        for e in &self.asset_catalog {
+            folders.insert(entry_folder_prefix(&e.rel_path));
+        }
 
         ui.horizontal_wrapped(|ui| {
             for (cat, lbl) in [
                 (AssetCategory::All, "All"),
+                (AssetCategory::Scenes, "Scenes"),
                 (AssetCategory::Prefabs, "Prefabs"),
                 (AssetCategory::Meshes, "Meshes"),
                 (AssetCategory::Textures, "Textures"),
@@ -598,24 +765,55 @@ impl EditorApp {
                     self.asset_category = cat;
                 }
             }
+
+            let folder_lbl = if self.asset_folder_filter.is_empty() {
+                "All Folders".to_string()
+            } else {
+                self.asset_folder_filter.clone()
+            };
+            egui::ComboBox::from_id_salt("asset_folder_filter")
+                .selected_text(RichText::new(folder_lbl).size(FONT_XS))
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.asset_folder_filter, String::new(), "All Folders");
+                    for f in &folders {
+                        ui.selectable_value(
+                            &mut self.asset_folder_filter,
+                            (*f).to_string(),
+                            *f,
+                        );
+                    }
+                });
+
             ui.add(
                 TextEdit::singleline(&mut self.asset_search)
                     .hint_text("Search assets...")
-                    .desired_width(135.0),
+                    .desired_width(140.0),
             );
             if ui
-                .button(RichText::new("Refresh").color(TEXT_MUTED).size(10.0))
+                .button(RichText::new("Refresh").color(TEXT_MUTED).size(FONT_SM))
                 .clicked()
             {
                 trigger_refresh = true;
             }
             if ui
-                .button(RichText::new("+ Save Sel. Prefab").color(AMBER).size(10.0))
+                .button(RichText::new("+ Save Prefab").color(AMBER).size(FONT_SM))
                 .clicked()
             {
                 trigger_save_prefab = true;
             }
-            if toolbar_toggle(ui, "+ Import", self.import_panel_open, TEAL) {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Import...").color(Color32::WHITE).size(FONT_SM))
+                        .fill(ACCENT_DIM)
+                        .stroke(Stroke::new(1.0, TEAL)),
+                )
+                .on_hover_text("Open native file picker to import 3D/2D/audio/script/shader asset")
+                .clicked()
+            {
+                trigger_native_import = true;
+            }
+            if toolbar_toggle(ui, "Path", self.import_panel_open, TEAL) {
                 self.import_panel_open = !self.import_panel_open;
             }
         });
@@ -627,14 +825,14 @@ impl EditorApp {
                         .hint_text(
                             "Path to .obj / .fbx / .blend / .glb / .ogg / .mp3 / .wav / .png",
                         )
-                        .desired_width((ui.available_width() - 290.0).max(180.0)),
+                        .desired_width((ui.available_width() - 320.0).max(180.0)),
                 );
                 ui.checkbox(&mut self.import_ground, "Ground");
                 if ui
-                    .button(RichText::new("Import").color(TEAL).size(10.0))
+                    .button(RichText::new("Import").color(TEAL).size(FONT_SM))
                     .clicked()
                 {
-                    trigger_import = true;
+                    trigger_manual_import = true;
                 }
                 let blender_tag = if self.import_tools_status.blender.available {
                     "Blender: ready"
@@ -644,7 +842,7 @@ impl EditorApp {
                 ui.label(
                     RichText::new(format!("OBJ/OGG/MP3 native · {blender_tag}"))
                         .color(TEXT_DIM)
-                        .size(9.5),
+                        .size(FONT_XS),
                 );
             });
         }
@@ -652,10 +850,12 @@ impl EditorApp {
 
         let q = self.asset_search.trim().to_ascii_lowercase();
         let cat = self.asset_category;
+        let folder_q = self.asset_folder_filter.clone();
         let filtered: Vec<AssetCatalogEntry> = self
             .asset_catalog
             .iter()
             .filter(|e| cat == AssetCategory::All || e.kind == cat)
+            .filter(|e| folder_q.is_empty() || entry_folder_prefix(&e.rel_path) == folder_q)
             .filter(|e| {
                 q.is_empty()
                     || e.label.to_ascii_lowercase().contains(&q)
@@ -672,48 +872,122 @@ impl EditorApp {
             .show(ui, |ui| {
                 if filtered.is_empty() {
                     ui.label(
-                        RichText::new("No matching assets or prefabs in this project.")
+                        RichText::new("No matching assets, scenes, or prefabs in this project.")
                             .color(TEXT_MUTED)
-                            .size(10.5),
+                            .size(FONT_SM),
                     );
                     return;
                 }
-                let card_w = 152.0;
-                // Frame::show does not reliably trigger egui horizontal_wrapped row breaks,
-                // so compute explicit columns from available width (152 content + 14 margin + 6 gap).
-                let cols = ((ui.available_width() + 6.0) / (card_w + 20.0))
+                let card_w = 176.0;
+                let cols = ((ui.available_width() + 6.0) / (card_w + 22.0))
                     .floor()
                     .max(1.0) as usize;
                 for row in filtered.chunks(cols) {
                     ui.horizontal(|ui| {
                         for entry in row.iter().cloned() {
                             let (badge, col) = category_style(entry.kind);
-                            let resp = Frame::new()
+                            Frame::new()
                                 .fill(BG_CARD_ALT)
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                                 .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(7, 5))
+                                .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(card_w);
+                                    // Keep drag interaction strictly on the upper header/body area
+                                    // so egui hit-testing never drops clicks on the action buttons below.
+                                    let drag_resp = ui
+                                        .vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                let bg = Color32::from_rgba_unmultiplied(
+                                                    col.r(),
+                                                    col.g(),
+                                                    col.b(),
+                                                    36,
+                                                );
+                                                pill(ui, badge, bg, col, col);
+                                                ui.label(
+                                                    RichText::new(&entry.detail)
+                                                        .color(TEXT_DIM)
+                                                        .size(FONT_XS),
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(&entry.label)
+                                                    .color(TEXT_PRIMARY)
+                                                    .strong()
+                                                    .size(FONT_SM),
+                                            );
+                                            ui.label(
+                                                RichText::new(entry_folder_prefix(&entry.rel_path))
+                                                    .monospace()
+                                                    .color(TEXT_DIM)
+                                                    .size(FONT_XS),
+                                            );
+                                        })
+                                        .response
+                                        .interact(Sense::drag())
+                                        .on_hover_cursor(egui::CursorIcon::Grab)
+                                        .on_hover_text(format!(
+                                            "{}\nDrag into viewport to place/assign",
+                                            entry.rel_path
+                                        ));
+                                    if drag_resp.drag_started() {
+                                        self.active_drag = match entry.kind {
+                                            AssetCategory::Prefabs => {
+                                                Some(BrowserDragPayload::Prefab {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Meshes => {
+                                                let is_builtin =
+                                                    entry.rel_path.starts_with("builtin:");
+                                                Some(BrowserDragPayload::Mesh {
+                                                    asset_spec: entry
+                                                        .asset_key
+                                                        .clone()
+                                                        .unwrap_or_else(|| entry.rel_path.clone()),
+                                                    rel_path: (!is_builtin)
+                                                        .then(|| entry.rel_path.clone()),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Textures => {
+                                                Some(BrowserDragPayload::Texture {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Shaders => {
+                                                Some(BrowserDragPayload::Shader {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Scripts => {
+                                                Some(BrowserDragPayload::Script {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Audio
+                                            | AssetCategory::Scenes
+                                            | AssetCategory::All => None,
+                                        };
+                                    }
+                                    ui.add_space(2.0);
                                     ui.horizontal(|ui| {
-                                        let bg = Color32::from_rgba_unmultiplied(
-                                            col.r(),
-                                            col.g(),
-                                            col.b(),
-                                            36,
-                                        );
-                                        pill(ui, badge, bg, col, col);
-                                        ui.label(
-                                            RichText::new(&entry.detail).color(TEXT_DIM).size(9.5),
-                                        );
-                                    });
-                                    ui.label(
-                                        RichText::new(&entry.label)
-                                            .color(TEXT_PRIMARY)
-                                            .strong()
-                                            .size(10.5),
-                                    );
-                                    ui.horizontal(|ui| {
+                                        if entry.kind == AssetCategory::Scenes
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Open")
+                                                        .color(ACCENT)
+                                                        .size(FONT_XS),
+                                                )
+                                                .clicked()
+                                        {
+                                            trigger_open_scene = Some(entry.rel_path.clone());
+                                        }
                                         let payload = match entry.kind {
                                             AssetCategory::Prefabs => {
                                                 Some(BrowserDragPayload::Prefab {
@@ -752,7 +1026,9 @@ impl EditorApp {
                                                     label: entry.label.clone(),
                                                 })
                                             }
-                                            AssetCategory::Audio | AssetCategory::All => None,
+                                            AssetCategory::Audio
+                                            | AssetCategory::Scenes
+                                            | AssetCategory::All => None,
                                         };
                                         if let Some(p) = payload {
                                             let act = match entry.kind {
@@ -763,7 +1039,9 @@ impl EditorApp {
                                             };
                                             if ui
                                                 .small_button(
-                                                    RichText::new(act).color(ACCENT).size(9.5),
+                                                    RichText::new(act)
+                                                        .color(ACCENT)
+                                                        .size(FONT_XS),
                                                 )
                                                 .clicked()
                                             {
@@ -775,51 +1053,16 @@ impl EditorApp {
                                             AssetCategory::Shaders | AssetCategory::Scripts
                                         ) && ui
                                             .small_button(
-                                                RichText::new("Edit").color(YELLOW).size(9.5),
+                                                RichText::new("Edit")
+                                                    .color(YELLOW)
+                                                    .size(FONT_XS),
                                             )
                                             .clicked()
                                         {
                                             trigger_open_code = Some(entry.rel_path.clone());
                                         }
                                     });
-                                })
-                                .response
-                                .interact(Sense::drag())
-                                .on_hover_text(format!(
-                                    "{}\nDrag into viewport to place/assign",
-                                    entry.rel_path
-                                ));
-                            if resp.drag_started() {
-                                self.active_drag = match entry.kind {
-                                    AssetCategory::Prefabs => Some(BrowserDragPayload::Prefab {
-                                        rel_path: entry.rel_path,
-                                        label: entry.label,
-                                    }),
-                                    AssetCategory::Meshes => {
-                                        let is_builtin = entry.rel_path.starts_with("builtin:");
-                                        Some(BrowserDragPayload::Mesh {
-                                            asset_spec: entry
-                                                .asset_key
-                                                .unwrap_or_else(|| entry.rel_path.clone()),
-                                            rel_path: (!is_builtin).then_some(entry.rel_path),
-                                            label: entry.label,
-                                        })
-                                    }
-                                    AssetCategory::Textures => Some(BrowserDragPayload::Texture {
-                                        rel_path: entry.rel_path,
-                                        label: entry.label,
-                                    }),
-                                    AssetCategory::Shaders => Some(BrowserDragPayload::Shader {
-                                        rel_path: entry.rel_path,
-                                        label: entry.label,
-                                    }),
-                                    AssetCategory::Scripts => Some(BrowserDragPayload::Script {
-                                        rel_path: entry.rel_path,
-                                        label: entry.label,
-                                    }),
-                                    AssetCategory::Audio | AssetCategory::All => None,
-                                };
-                            }
+                                });
                         }
                     });
                 }
@@ -832,39 +1075,27 @@ impl EditorApp {
         if trigger_save_prefab {
             self.save_selected_as_prefab();
         }
-        if trigger_import {
+        if trigger_native_import {
+            self.request_dialog(PendingDialogKind::ImportAsset {
+                entity_id: None,
+                target_comp: None,
+            });
+        }
+        if trigger_manual_import {
             let trimmed = self.import_source_path.trim().to_string();
             if trimmed.is_empty() {
                 self.set_status("Enter a source asset file path to import", true);
-            } else {
-                let src = Path::new(&trimmed).to_path_buf();
-                let stem_key = src
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.replace([' ', '-'], "_"))
-                    .filter(|s| !s.is_empty());
-                let opts = zulvox_workspace::ImportAssetOptions {
-                    source_path: src,
-                    ground_y: self.import_ground,
-                    register_asset_key: stem_key,
-                    ..zulvox_workspace::ImportAssetOptions::default()
-                };
-                match self.workspace.import_asset(&opts, "human") {
-                    Ok(res) => {
-                        self.reload_scene_from_disk();
-                        self.refresh_asset_browser();
-                        self.refresh_supervisor_caches();
-                        self.import_source_path.clear();
-                        self.set_status(
-                            format!("Imported '{}' via {}", res.out_path, res.backend_used),
-                            false,
-                        );
-                    }
-                    Err(err) => {
-                        self.set_status(format!("Import failed: {err}"), true);
-                    }
-                }
+            } else if let Err(e) =
+                self.trigger_native_import_with(Path::new(&trimmed), self.import_ground)
+            {
+                self.set_status(e, true);
             }
+        }
+        if let Some(scene_rel) = trigger_open_scene
+            && let Some(root) = self.workspace.as_ref().map(|w| w.root().to_path_buf())
+            && let Err(e) = self.open_scene_file_path(&root.join(scene_rel))
+        {
+            self.set_status(e, true);
         }
         if let Some(path) = trigger_open_code {
             let _ = self.open_code_file(&path);
@@ -874,6 +1105,6 @@ impl EditorApp {
         {
             self.set_status(e, true);
         }
-        let _ = (ACCENT_DIM, BG_CARD);
+        let _ = (ACCENT_DIM, BG_CARD, BG_INPUT);
     }
 }

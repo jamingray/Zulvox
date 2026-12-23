@@ -262,6 +262,60 @@ pub fn validate_scene(
         validate_distribution_config(dist, &mut findings);
     }
 
+    // 3.45. Manifest window configuration validation (v2.1.0)
+    if let Some(win) = manifest.map(|m| &m.window) {
+        if !(64..=7680).contains(&win.width) {
+            push_finding(
+                &mut findings,
+                "window-config-invalid",
+                format!("window.width {} must be in 64..=7680", win.width),
+                None,
+                Some("/window/width".to_string()),
+            );
+        }
+        if !(64..=4320).contains(&win.height) {
+            push_finding(
+                &mut findings,
+                "window-config-invalid",
+                format!("window.height {} must be in 64..=4320", win.height),
+                None,
+                Some("/window/height".to_string()),
+            );
+        }
+        if win.render_width.is_some() != win.render_height.is_some() {
+            push_finding(
+                &mut findings,
+                "window-config-invalid",
+                "window.renderWidth and window.renderHeight must both be set or both omitted"
+                    .to_string(),
+                None,
+                Some("/window".to_string()),
+            );
+        }
+        if let Some(rw) = win.render_width
+            && !(64..=7680).contains(&rw)
+        {
+            push_finding(
+                &mut findings,
+                "window-config-invalid",
+                format!("window.renderWidth {rw} must be in 64..=7680"),
+                None,
+                Some("/window/renderWidth".to_string()),
+            );
+        }
+        if let Some(rh) = win.render_height
+            && !(64..=4320).contains(&rh)
+        {
+            push_finding(
+                &mut findings,
+                "window-config-invalid",
+                format!("window.renderHeight {rh} must be in 64..=4320"),
+                None,
+                Some("/window/renderHeight".to_string()),
+            );
+        }
+    }
+
     // 3.5. Environment shadow & post-FX config checks (v1.1.0)
     if let Some(ref env) = doc.meta.environment {
         if let Some(ref shadows) = env.shadows {
@@ -1020,6 +1074,47 @@ pub fn validate_scene(
                 );
             }
         }
+        if let Some(m) = manifest
+            && m.render.profile == "standard"
+        {
+            let mut hd_blocks = Vec::new();
+            if env.deferred.as_ref().is_some_and(|c| c.enabled) {
+                hd_blocks.push("deferred");
+            }
+            if env.virtual_geometry.as_ref().is_some_and(|c| c.enabled) {
+                hd_blocks.push("virtualGeometry");
+            }
+            if env.gi.as_ref().is_some_and(|c| c.enabled) {
+                hd_blocks.push("gi");
+            }
+            if env.clouds.as_ref().is_some_and(|c| c.enabled) {
+                hd_blocks.push("clouds");
+            }
+            if env.ocean.as_ref().is_some_and(|c| c.enabled) {
+                hd_blocks.push("ocean");
+            }
+            if env
+                .dxr
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.mode != zulvox_contract::RayTracingMode::Off)
+            {
+                hd_blocks.push("dxr");
+            }
+            if !hd_blocks.is_empty() {
+                let meta = zulvox_contract::find_rule("hd-render-config-invalid");
+                findings.push(Finding {
+                    code: "hd-render-config-invalid".to_string(),
+                    severity: RuleSeverity::Warning,
+                    message: format!(
+                        "hd-render-config-invalid: manifest.render.profile is 'standard', so HD environment passes [{}] will be suppressed (set render.profile to 'hd' to enable them)",
+                        hd_blocks.join(", ")
+                    ),
+                    entity_id: None,
+                    path: Some("/meta/environment".to_string()),
+                    remediation: meta.map(|r| r.remediation.to_string()).unwrap_or_default(),
+                });
+            }
+        }
         if let Some(ref dxr) = env.dxr {
             if !(1..=8).contains(&dxr.gi_rays_per_pixel) {
                 push_finding(
@@ -1520,11 +1615,19 @@ pub fn validate_scene(
                         let field_path = format!("/entities/{idx}/components/mesh/shader");
                         match doc.assets.get(shader_key) {
                             None => {
+                                let hint = if shader_key.ends_with(".wgsl")
+                                    || shader_key.contains('/')
+                                    || shader_key.contains('\\')
+                                {
+                                    " (hint: mesh.shader requires a scene.assets key with kind: 'shader', not a raw file path)"
+                                } else {
+                                    ""
+                                };
                                 push_finding(
                                     &mut findings,
                                     "dangling-asset",
                                     format!(
-                                        "shader key '{shader_key}' is not declared in scene.assets"
+                                        "shader key '{shader_key}' is not declared in scene.assets{hint}"
                                     ),
                                     Some(eid),
                                     Some(field_path),
@@ -1585,6 +1688,15 @@ pub fn validate_scene(
                             &format!("/entities/{idx}/components/sprite/asset"),
                         );
                     }
+                    if let Some(ref nm) = sprite.normal_map {
+                        check_asset_ref(
+                            &mut findings,
+                            doc,
+                            nm,
+                            Some(eid),
+                            &format!("/entities/{idx}/components/sprite/normalMap"),
+                        );
+                    }
                 }
                 Component::Tilemap(tm) => {
                     check_asset_ref(
@@ -1594,6 +1706,15 @@ pub fn validate_scene(
                         Some(eid),
                         &format!("/entities/{idx}/components/tilemap/tileset"),
                     );
+                    if let Some(ref nt) = tm.normal_tileset {
+                        check_asset_ref(
+                            &mut findings,
+                            doc,
+                            nt,
+                            Some(eid),
+                            &format!("/entities/{idx}/components/tilemap/normalTileset"),
+                        );
+                    }
                 }
                 Component::Collider(col) => {
                     collider_ref = Some(col);
@@ -1699,6 +1820,17 @@ pub fn validate_scene(
                             format!("collider restitution {r} must be in 0..=1"),
                             Some(eid),
                             Some(format!("/entities/{idx}/components/collider/restitution")),
+                        );
+                    }
+                    if col.collision_layer == 0 {
+                        push_finding(
+                            &mut findings,
+                            "collision-layer-invalid",
+                            format!(
+                                "entity '{eid}' collider collisionLayer must be non-zero (collisionMask: 0 is allowed)"
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/collider/collisionLayer")),
                         );
                     }
                 }
@@ -1848,6 +1980,48 @@ pub fn validate_scene(
                         Some(eid),
                         &format!("/entities/{idx}/components/audio/asset"),
                     );
+                    if !au.volume.is_finite() || au.volume < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "audio-config-invalid",
+                            format!("audio volume {} must be finite and >= 0", au.volume),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/audio/volume")),
+                        );
+                    }
+                    if let Some(r) = au.range
+                        && (!r.is_finite() || r <= 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-config-invalid",
+                            format!("audio range {r} must be finite and > 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/audio/range")),
+                        );
+                    }
+                    if let Some(rd) = au.ref_distance
+                        && (!rd.is_finite() || rd <= 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-config-invalid",
+                            format!("audio refDistance {rd} must be finite and > 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/audio/refDistance")),
+                        );
+                    }
+                    if let Some(ro) = au.rolloff
+                        && (!ro.is_finite() || ro < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-config-invalid",
+                            format!("audio rolloff {ro} must be finite and >= 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/audio/rolloff")),
+                        );
+                    }
                 }
                 Component::Hud(hud) => {
                     if let Some(ref key) = hud.text_key
@@ -1889,6 +2063,139 @@ pub fn validate_scene(
                             Some(eid),
                             Some(format!("/entities/{idx}/components/animator/blendS")),
                         );
+                    }
+                    if let Some(ref graph_ref) = anim.graph {
+                        let gpath = format!("/entities/{idx}/components/animator/graph");
+                        if graph_ref.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "anim-graph-invalid",
+                                "animator.graph must not be empty".to_string(),
+                                Some(eid),
+                                Some(gpath),
+                            );
+                        } else {
+                            let asset_decl = doc.assets.get(graph_ref);
+                            let rel_path = match asset_decl {
+                                Some(decl) if decl.kind != AssetKind::AnimGraph => {
+                                    push_finding(
+                                        &mut findings,
+                                        "anim-graph-invalid",
+                                        format!(
+                                            "animator.graph asset '{graph_ref}' must have kind 'animgraph', got '{:?}'",
+                                            decl.kind
+                                        ),
+                                        Some(eid),
+                                        Some(gpath.clone()),
+                                    );
+                                    None
+                                }
+                                Some(decl) => Some(decl.path.clone()),
+                                None if graph_ref.ends_with(".anim.json") => {
+                                    Some(graph_ref.clone())
+                                }
+                                None => {
+                                    push_finding(
+                                        &mut findings,
+                                        "anim-graph-invalid",
+                                        format!(
+                                            "animator.graph asset '{graph_ref}' is not declared in scene.assets"
+                                        ),
+                                        Some(eid),
+                                        Some(gpath.clone()),
+                                    );
+                                    None
+                                }
+                            };
+                            if let (Some(rel), Some(root)) = (rel_path, project_root) {
+                                let full = root.join(&rel);
+                                match std::fs::read_to_string(&full) {
+                                    Err(err) => push_finding(
+                                        &mut findings,
+                                        "anim-graph-invalid",
+                                        format!(
+                                            "failed to read anim graph '{rel}': {err}"
+                                        ),
+                                        Some(eid),
+                                        Some(gpath),
+                                    ),
+                                    Ok(text) => match zulvox_contract::parse_anim_graph_json(&text) {
+                                        Err(err) => push_finding(
+                                            &mut findings,
+                                            "anim-graph-invalid",
+                                            format!(
+                                                "failed to parse anim graph '{rel}': {err}"
+                                            ),
+                                            Some(eid),
+                                            Some(gpath),
+                                        ),
+                                        Ok(graph) => validate_anim_graph_doc(
+                                            &mut findings,
+                                            eid,
+                                            &gpath,
+                                            &graph,
+                                        ),
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    let mut seen_ik = BTreeSet::new();
+                    for (ci, chain) in anim.ik_chains.iter().enumerate() {
+                        let cpath = format!("/entities/{idx}/components/animator/ikChains/{ci}");
+                        if chain.name.trim().is_empty() || !seen_ik.insert(chain.name.as_str()) {
+                            push_finding(
+                                &mut findings,
+                                "ik-chain-invalid",
+                                format!("ikChains[{ci}] name '{}' must be unique and non-empty", chain.name),
+                                Some(eid),
+                                Some(format!("{cpath}/name")),
+                            );
+                        }
+                        if chain.root_joint.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "ik-chain-invalid",
+                                format!("ikChains[{ci}] rootJoint must be non-empty"),
+                                Some(eid),
+                                Some(format!("{cpath}/rootJoint")),
+                            );
+                        }
+                        if chain.tip_joint.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "ik-chain-invalid",
+                                format!("ikChains[{ci}] tipJoint must be non-empty"),
+                                Some(eid),
+                                Some(format!("{cpath}/tipJoint")),
+                            );
+                        }
+                        if !chain.weight.is_finite() || !(0.0..=1.0).contains(&chain.weight) {
+                            push_finding(
+                                &mut findings,
+                                "ik-chain-invalid",
+                                format!("ikChains[{ci}] weight {} must be finite in [0, 1]", chain.weight),
+                                Some(eid),
+                                Some(format!("{cpath}/weight")),
+                            );
+                        }
+                        for (fname, vec_opt) in [
+                            ("tipOffset", chain.tip_offset),
+                            ("poleVector", chain.pole_vector),
+                            ("target", chain.target),
+                        ] {
+                            if let Some(v) = vec_opt
+                                && !v.iter().all(|c| c.is_finite())
+                            {
+                                push_finding(
+                                    &mut findings,
+                                    "ik-chain-invalid",
+                                    format!("ikChains[{ci}] {fname} contains non-finite values"),
+                                    Some(eid),
+                                    Some(format!("{cpath}/{fname}")),
+                                );
+                            }
+                        }
                     }
                 }
                 Component::NavAgent(nav) => {
@@ -2285,6 +2592,423 @@ pub fn validate_scene(
                             format!("vfx colorEnd '{}' is not a valid hex color", vfx.color_end),
                             Some(eid),
                             Some(format!("/entities/{idx}/components/vfx/colorEnd")),
+                        );
+                    }
+                }
+                Component::Light2d(l) => {
+                    if doc.meta.space != SceneSpace::TwoD {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!(
+                                "light2d on entity '{eid}' is only supported in 2d scenes (space is '{}')",
+                                doc.meta.space.as_str()
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d")),
+                        );
+                    }
+                    if !is_valid_hex_color(&l.color) {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d color '{}' is not a valid hex color", l.color),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/color")),
+                        );
+                    }
+                    if !l.intensity.is_finite() || l.intensity < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d intensity {} must be finite and >= 0", l.intensity),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/intensity")),
+                        );
+                    }
+                    if matches!(
+                        l.kind,
+                        zulvox_contract::Light2dKind::Point | zulvox_contract::Light2dKind::Spot
+                    ) && (!l.radius.is_finite() || l.radius <= 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d radius {} must be finite and > 0", l.radius),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/radius")),
+                        );
+                    }
+                    if let Some(cone) = l.cone_angle_deg
+                        && (!cone.is_finite() || cone <= 0.0 || cone > 360.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d coneAngleDeg {cone} must be finite in (0, 360]"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/coneAngleDeg")),
+                        );
+                    }
+                    if let Some(dir) = l.direction {
+                        let len_sq = dir[0] * dir[0] + dir[1] * dir[1];
+                        if !dir[0].is_finite() || !dir[1].is_finite() || len_sq <= 1e-12 {
+                            push_finding(
+                                &mut findings,
+                                "light2d-config-invalid",
+                                format!("light2d direction {dir:?} must be finite and non-zero"),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/light2d/direction")),
+                            );
+                        }
+                    }
+                    if let Some(soft) = l.shadow_softness
+                        && (!soft.is_finite() || soft < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d shadowSoftness {soft} must be finite and >= 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/shadowSoftness")),
+                        );
+                    }
+                    if let Some(h) = l.height
+                        && (!h.is_finite() || h < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "light2d-config-invalid",
+                            format!("light2d height {h} must be finite and >= 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/light2d/height")),
+                        );
+                    }
+                }
+                Component::Parallax2d(p) => {
+                    if doc.meta.space != SceneSpace::TwoD {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!(
+                                "parallax2d on entity '{eid}' is only supported in 2d scenes (space is '{}')",
+                                doc.meta.space.as_str()
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/parallax2d")),
+                        );
+                    }
+                    if !p.scroll_scale[0].is_finite() || !p.scroll_scale[1].is_finite() {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d scrollScale {:?} must be finite", p.scroll_scale),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/parallax2d/scrollScale")),
+                        );
+                    }
+                    if let Some(rep) = p.repeat_size
+                        && (!rep[0].is_finite() || !rep[1].is_finite() || rep[0] < 0.0 || rep[1] < 0.0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d repeatSize {rep:?} must be finite and >= 0"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/parallax2d/repeatSize")),
+                        );
+                    }
+                    if let Some(auto) = p.autoscroll
+                        && (!auto[0].is_finite() || !auto[1].is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d autoscroll {auto:?} must be finite"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/parallax2d/autoscroll")),
+                        );
+                    }
+                    if let Some(off) = p.offset
+                        && (!off[0].is_finite() || !off[1].is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d offset {off:?} must be finite"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/parallax2d/offset")),
+                        );
+                    }
+                }
+                Component::Joint(j) => {
+                    let target_trimmed = j.target_entity.trim();
+                    if target_trimmed.is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "joint-config-invalid",
+                            format!("joint on entity '{eid}' requires a non-empty targetEntity"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/joint/targetEntity")),
+                        );
+                    } else if target_trimmed == eid {
+                        push_finding(
+                            &mut findings,
+                            "joint-config-invalid",
+                            format!("joint on entity '{eid}' cannot target itself"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/joint/targetEntity")),
+                        );
+                    } else if let Some(target_ent) = doc.entity(target_trimmed) {
+                        let self_has_body = ent.components.0.contains_key("rigidbody")
+                            || ent.components.0.contains_key("controller");
+                        let target_has_body = target_ent.components.0.contains_key("rigidbody")
+                            || target_ent.components.0.contains_key("controller");
+                        if !self_has_body || !target_has_body {
+                            push_finding(
+                                &mut findings,
+                                "joint-config-invalid",
+                                format!(
+                                    "joint on '{eid}' -> '{target_trimmed}' requires both entities to have a rigidbody or controller"
+                                ),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/joint")),
+                            );
+                        }
+                    } else {
+                        push_finding(
+                            &mut findings,
+                            "joint-config-invalid",
+                            format!(
+                                "joint on entity '{eid}' references missing targetEntity '{target_trimmed}'"
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/joint/targetEntity")),
+                        );
+                    }
+                    if !j.local_anchor_a.iter().all(|v| v.is_finite())
+                        || !j.local_anchor_b.iter().all(|v| v.is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "joint-config-invalid",
+                            "joint localAnchorA/localAnchorB must be finite".to_string(),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/joint")),
+                        );
+                    }
+                    if let Some(axis) = j.axis {
+                        let len_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+                        if !axis.iter().all(|v| v.is_finite()) || len_sq <= 1e-12 {
+                            push_finding(
+                                &mut findings,
+                                "joint-config-invalid",
+                                format!("joint axis {axis:?} must be finite and non-zero"),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/joint/axis")),
+                            );
+                        }
+                    }
+                    if let Some(lim) = j.limits
+                        && (!lim[0].is_finite() || !lim[1].is_finite() || lim[0] > lim[1])
+                    {
+                        push_finding(
+                            &mut findings,
+                            "joint-config-invalid",
+                            format!("joint limits {lim:?} must be finite with limits[0] <= limits[1]"),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/joint/limits")),
+                        );
+                    }
+                    for (name, val, allow_neg) in [
+                        ("motorTargetVelocity", j.motor_target_velocity, true),
+                        ("motorTargetPosition", j.motor_target_position, true),
+                        ("motorStiffness", j.motor_stiffness, false),
+                        ("motorDamping", j.motor_damping, false),
+                        ("motorMaxForce", j.motor_max_force, false),
+                        ("restLength", j.rest_length, false),
+                        ("stiffness", j.stiffness, false),
+                        ("damping", j.damping, false),
+                    ] {
+                        if let Some(v) = val
+                            && (!v.is_finite() || (!allow_neg && v < 0.0))
+                        {
+                            let req = if allow_neg {
+                                "finite"
+                            } else {
+                                "finite and >= 0"
+                            };
+                            push_finding(
+                                &mut findings,
+                                "joint-config-invalid",
+                                format!("joint {name} ({v}) must be {req}"),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/joint/{name}")),
+                            );
+                        }
+                    }
+                }
+                Component::Decal(d) => {
+                    let base = format!("/entities/{idx}/components/decal");
+                    if doc.meta.space != SceneSpace::ThreeD {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            "decal component is only supported in 3d scenes".to_string(),
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if !is_valid_hex_color(&d.color) {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!("decal color '{}' must be a valid hex color", d.color),
+                            Some(eid),
+                            Some(format!("{base}/color")),
+                        );
+                    }
+                    if !d.opacity.is_finite() || !(0.0..=1.0).contains(&d.opacity) {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!("decal opacity {} must be finite in [0, 1]", d.opacity),
+                            Some(eid),
+                            Some(format!("{base}/opacity")),
+                        );
+                    }
+                    if !d.normal_angle_fade_deg.is_finite()
+                        || d.normal_angle_fade_deg <= 0.0
+                        || d.normal_angle_fade_deg > 180.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!(
+                                "decal normalAngleFadeDeg {} must be in (0, 180]",
+                                d.normal_angle_fade_deg
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/normalAngleFadeDeg")),
+                        );
+                    }
+                    if let Some(m) = d.metallic
+                        && (!m.is_finite() || !(0.0..=1.0).contains(&m))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!("decal metallic {m} must be finite in [0, 1]"),
+                            Some(eid),
+                            Some(format!("{base}/metallic")),
+                        );
+                    }
+                    if let Some(r) = d.roughness
+                        && (!r.is_finite() || !(0.0..=1.0).contains(&r))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!("decal roughness {r} must be finite in [0, 1]"),
+                            Some(eid),
+                            Some(format!("{base}/roughness")),
+                        );
+                    }
+                    if let Some(ref tex) = d.texture
+                        && !doc.assets.contains_key(tex)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "decal-config-invalid",
+                            format!("decal texture asset '{tex}' is not declared in scene.assets"),
+                            Some(eid),
+                            Some(format!("{base}/texture")),
+                        );
+                    }
+                }
+                Component::ReflectionProbe(p) => {
+                    let base = format!("/entities/{idx}/components/reflectionProbe");
+                    if doc.meta.space != SceneSpace::ThreeD {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            "reflectionProbe component is only supported in 3d scenes".to_string(),
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if !p.extents.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!("reflectionProbe extents {:?} must be finite and > 0", p.extents),
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !p.radius.is_finite() || p.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!("reflectionProbe radius {} must be finite and > 0", p.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if !p.blend_distance.is_finite() || p.blend_distance < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!(
+                                "reflectionProbe blendDistance {} must be finite and >= 0",
+                                p.blend_distance
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/blendDistance")),
+                        );
+                    }
+                    if !p.intensity.is_finite() || p.intensity < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!(
+                                "reflectionProbe intensity {} must be finite and >= 0",
+                                p.intensity
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/intensity")),
+                        );
+                    }
+                    if let Some(ref tint) = p.tint
+                        && !is_valid_hex_color(tint)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!("reflectionProbe tint '{tint}' must be a valid hex color"),
+                            Some(eid),
+                            Some(format!("{base}/tint")),
+                        );
+                    }
+                    if !p.rotation_deg.is_finite() {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            "reflectionProbe rotationDeg must be finite".to_string(),
+                            Some(eid),
+                            Some(format!("{base}/rotationDeg")),
+                        );
+                    }
+                    if !(16..=256).contains(&p.resolution) {
+                        push_finding(
+                            &mut findings,
+                            "reflection-probe-invalid",
+                            format!(
+                                "reflectionProbe resolution {} must be in 16..=256",
+                                p.resolution
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/resolution")),
                         );
                     }
                 }
@@ -2692,7 +3416,7 @@ fn validate_distribution_config(
     }
 }
 
-/// Validates live/persistent [`GraphicsSettings`] against v1.5.0 bounds.
+/// Validates live/persistent [`GraphicsSettings`] against v1.5.0+ bounds.
 pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationReport {
     let mut findings = Vec::new();
     if !settings.render_scale.is_finite() || !(0.5..=1.0).contains(&settings.render_scale) {
@@ -2707,7 +3431,192 @@ pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationRepo
             Some("/renderScale".to_string()),
         );
     }
+    if settings.render_width.is_some() != settings.render_height.is_some() {
+        push_finding(
+            &mut findings,
+            "graphics-settings-invalid",
+            "renderWidth and renderHeight must both be set or both omitted".to_string(),
+            None,
+            Some("/renderWidth".to_string()),
+        );
+    }
+    if let Some(rw) = settings.render_width
+        && !(64..=7680).contains(&rw)
+    {
+        push_finding(
+            &mut findings,
+            "graphics-settings-invalid",
+            format!("renderWidth {rw} must be in 64..=7680"),
+            None,
+            Some("/renderWidth".to_string()),
+        );
+    }
+    if let Some(rh) = settings.render_height
+        && !(64..=4320).contains(&rh)
+    {
+        push_finding(
+            &mut findings,
+            "graphics-settings-invalid",
+            format!("renderHeight {rh} must be in 64..=4320"),
+            None,
+            Some("/renderHeight".to_string()),
+        );
+    }
     ValidationReport::from_findings(findings)
+}
+
+fn validate_anim_graph_doc(
+    findings: &mut Vec<Finding>,
+    eid: &str,
+    path: &str,
+    graph: &zulvox_contract::AnimGraphDocument,
+) {
+    use zulvox_contract::{AnimBlendTree, AnimParamDef};
+
+    if graph.states.is_empty() || !graph.states.contains_key(&graph.default_state) {
+        push_finding(
+            findings,
+            "anim-graph-invalid",
+            format!(
+                "anim graph '{}' defaultState '{}' does not exist in states",
+                graph.id, graph.default_state
+            ),
+            Some(eid),
+            Some(path.to_string()),
+        );
+    }
+    for (sname, st) in &graph.states {
+        match (&st.clip, &st.blend_tree) {
+            (Some(_), Some(_)) | (None, None) => push_finding(
+                findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' state '{sname}' must specify exactly one of clip or blendTree",
+                    graph.id
+                ),
+                Some(eid),
+                Some(path.to_string()),
+            ),
+            (None, Some(AnimBlendTree::OneD { param, children })) => {
+                if children.is_empty()
+                    || !matches!(graph.parameters.get(param), Some(AnimParamDef::Float { .. }))
+                {
+                    push_finding(
+                        findings,
+                        "anim-graph-invalid",
+                        format!(
+                            "anim graph '{}' 1D blendTree in '{sname}' requires non-empty children and float param '{param}'",
+                            graph.id
+                        ),
+                        Some(eid),
+                        Some(path.to_string()),
+                    );
+                }
+            }
+            (
+                None,
+                Some(AnimBlendTree::TwoD {
+                    param_x,
+                    param_y,
+                    children,
+                }),
+            ) => {
+                let px_ok = matches!(
+                    graph.parameters.get(param_x),
+                    Some(AnimParamDef::Float { .. })
+                );
+                let py_ok = matches!(
+                    graph.parameters.get(param_y),
+                    Some(AnimParamDef::Float { .. })
+                );
+                if children.is_empty() || !px_ok || !py_ok {
+                    push_finding(
+                        findings,
+                        "anim-graph-invalid",
+                        format!(
+                            "anim graph '{}' 2D blendTree in '{sname}' requires non-empty children and float params '{param_x}', '{param_y}'",
+                            graph.id
+                        ),
+                        Some(eid),
+                        Some(path.to_string()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        for ev in &st.events {
+            if !ev.time_norm.is_finite() || !(0.0..=1.0).contains(&ev.time_norm) {
+                push_finding(
+                    findings,
+                    "anim-graph-invalid",
+                    format!(
+                        "anim graph '{}' event '{}' in '{sname}' timeNorm {} must be in [0, 1]",
+                        graph.id, ev.name, ev.time_norm
+                    ),
+                    Some(eid),
+                    Some(path.to_string()),
+                );
+            }
+        }
+    }
+    for (ti, tr) in graph.transitions.iter().enumerate() {
+        let from_ok = tr.from == "*" || graph.states.contains_key(&tr.from);
+        let to_ok = graph.states.contains_key(&tr.to);
+        if !from_ok || !to_ok {
+            push_finding(
+                findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] references unknown state from='{}' to='{}'",
+                    graph.id, tr.from, tr.to
+                ),
+                Some(eid),
+                Some(path.to_string()),
+            );
+        }
+        if !tr.crossfade_s.is_finite() || tr.crossfade_s < 0.0 {
+            push_finding(
+                findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] crossfadeS {} must be finite and >= 0",
+                    graph.id, tr.crossfade_s
+                ),
+                Some(eid),
+                Some(path.to_string()),
+            );
+        }
+        if let Some(et) = tr.exit_time
+            && (!et.is_finite() || et <= 0.0 || et > 1.0)
+        {
+            push_finding(
+                findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] exitTime {et} must be in (0, 1]",
+                    graph.id
+                ),
+                Some(eid),
+                Some(path.to_string()),
+            );
+        }
+        for cond in &tr.conditions {
+            match graph.parameters.get(&cond.param) {
+                Some(AnimParamDef::Float { .. }) if cond.float_value.is_some_and(f32::is_finite) => {}
+                Some(AnimParamDef::Bool { .. }) if cond.bool_value.is_some() => {}
+                _ => push_finding(
+                    findings,
+                    "anim-graph-invalid",
+                    format!(
+                        "anim graph '{}' transition[{ti}] condition on '{}' has unknown param or mismatched value",
+                        graph.id, cond.param
+                    ),
+                    Some(eid),
+                    Some(path.to_string()),
+                ),
+            }
+        }
+    }
 }
 
 fn check_localized_strings(out: &mut Vec<Finding>, doc: &SceneDocument, project_root: &Path) {
@@ -2776,5 +3685,70 @@ fn check_localized_strings(out: &mut Vec<Finding>, doc: &SceneDocument, project_
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_shader_raw_path_emits_hint_and_standard_profile_warns_hd_blocks() {
+        let raw_scene = r#"{
+            "schemaVersion": 1,
+            "meta": {
+                "name": "T",
+                "space": "3d",
+                "environment": {
+                    "ocean": { "enabled": true }
+                }
+            },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "e1",
+                    "name": "E1",
+                    "components": {
+                        "mesh": {
+                            "asset": "builtin:box",
+                            "shader": "shaders/water.wgsl"
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let doc = zulvox_contract::parse_scene_json(raw_scene).unwrap();
+        let manifest: ProjectManifest = serde_json::from_str(
+            r#"{
+                "schemaVersion": 1,
+                "engineVersion": "2.0.0",
+                "name": "T",
+                "kind": "3d",
+                "startupScene": "scenes/main.scene.json",
+                "render": { "profile": "standard" }
+            }"#,
+        )
+        .unwrap();
+        let report = validate_scene(&doc, None, Some(&manifest));
+        let shader_finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "dangling-asset" && f.message.contains("shaders/water.wgsl"))
+            .expect("expected dangling-asset finding for mesh.shader");
+        assert!(
+            shader_finding.message.contains("scene.assets"),
+            "missing hint in: {}",
+            shader_finding.message
+        );
+        let profile_warn = report
+            .findings
+            .iter()
+            .find(|f| f.code == "hd-render-config-invalid" && f.severity == RuleSeverity::Warning)
+            .expect("expected standard-profile HD warning");
+        assert!(
+            profile_warn.message.contains("ocean"),
+            "expected ocean in warning: {}",
+            profile_warn.message
+        );
     }
 }

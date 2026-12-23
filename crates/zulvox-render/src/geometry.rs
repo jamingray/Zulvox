@@ -24,6 +24,11 @@ pub struct CpuMesh {
     pub normal_scale: f32,
     pub emissive_factor: [f32; 3],
     pub emissive_strength: f32,
+    pub alpha_mode: u8,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub transmission: f32,
+    pub ior: f32,
     pub texture_rgba: Option<(u32, u32, Vec<u8>)>,
     pub normal_rgba: Option<(u32, u32, Vec<u8>)>,
     pub metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
@@ -48,6 +53,11 @@ impl CpuMesh {
             normal_scale: 1.0,
             emissive_factor: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
+            alpha_mode: 0,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            transmission: 0.0,
+            ior: 1.5,
             texture_rgba: None,
             normal_rgba: None,
             metallic_roughness_rgba: None,
@@ -308,7 +318,7 @@ fn build_uv_sphere(sectors: u32, stacks: u32) -> CpuMesh {
         for se in 0..sectors {
             let a = st * stride + se;
             let b = a + stride;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
     }
     CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.25, 0.35)
@@ -424,7 +434,7 @@ fn build_capsule(sectors: u32, rings: u32) -> CpuMesh {
         for se in 0..sectors {
             let a = row * stride + se;
             let b = a + stride;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
     }
     CpuMesh::simple(verts, indices, [1.0, 1.0, 1.0, 1.0], 0.1, 0.45)
@@ -600,6 +610,11 @@ struct GltfMaterialExtract {
     normal_scale: f32,
     emissive_factor: [f32; 3],
     emissive_strength: f32,
+    alpha_mode: u8,
+    alpha_cutoff: f32,
+    double_sided: bool,
+    transmission: f32,
+    ior: f32,
     texture_rgba: Option<(u32, u32, Vec<u8>)>,
     normal_rgba: Option<(u32, u32, Vec<u8>)>,
     metallic_roughness_rgba: Option<(u32, u32, Vec<u8>)>,
@@ -616,6 +631,11 @@ impl Default for GltfMaterialExtract {
             normal_scale: 1.0,
             emissive_factor: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
+            alpha_mode: 0,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            transmission: 0.0,
+            ior: 1.5,
             texture_rgba: None,
             normal_rgba: None,
             metallic_roughness_rgba: None,
@@ -625,14 +645,74 @@ impl Default for GltfMaterialExtract {
     }
 }
 
-fn collect_gltf_node(
+fn extract_gltf_material(
+    mat: &gltf::Material<'_>,
+    images: &[gltf::image::Data],
+) -> GltfMaterialExtract {
+    let pbr = mat.pbr_metallic_roughness();
+    let alpha_mode = match mat.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => 0u8,
+        gltf::material::AlphaMode::Mask => 1u8,
+        gltf::material::AlphaMode::Blend => 2u8,
+    };
+    let mut out = GltfMaterialExtract {
+        base_color: pbr.base_color_factor(),
+        metallic: pbr.metallic_factor(),
+        roughness: pbr.roughness_factor(),
+        normal_scale: 1.0,
+        emissive_factor: mat.emissive_factor(),
+        emissive_strength: mat
+            .emissive_strength()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or(1.0),
+        alpha_mode,
+        alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5).clamp(0.0, 1.0),
+        double_sided: mat.double_sided(),
+        transmission: mat
+            .transmission()
+            .map(|t| t.transmission_factor().clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        ior: mat.ior().unwrap_or(1.5).clamp(1.0, 3.0),
+        ..Default::default()
+    };
+    if let Some(info) = pbr.base_color_texture()
+        && let Some(img) = images.get(info.texture().source().index())
+    {
+        out.texture_rgba = Some(gltf_image_to_rgba(img));
+    }
+    if let Some(info) = mat.normal_texture() {
+        out.normal_scale = info.scale();
+        if let Some(img) = images.get(info.texture().source().index()) {
+            out.normal_rgba = Some(gltf_image_to_rgba(img));
+        }
+    }
+    if let Some(info) = pbr.metallic_roughness_texture()
+        && let Some(img) = images.get(info.texture().source().index())
+    {
+        out.metallic_roughness_rgba = Some(gltf_image_to_rgba(img));
+    }
+    if let Some(info) = mat.emissive_texture()
+        && let Some(img) = images.get(info.texture().source().index())
+    {
+        out.emissive_rgba = Some(gltf_image_to_rgba(img));
+    }
+    if let Some(info) = mat.occlusion_texture()
+        && let Some(img) = images.get(info.texture().source().index())
+    {
+        out.ao_rgba = Some(gltf_image_to_rgba(img));
+    }
+    out
+}
+
+type GltfMatKey = (Option<usize>, u8, bool);
+
+fn collect_gltf_node_grouped(
     node: &gltf::Node<'_>,
     parent_xform: Mat4,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
-    out_verts: &mut Vec<Vertex3D>,
-    out_indices: &mut Vec<u32>,
-    mat_out: &mut GltfMaterialExtract,
+    group_map: &mut std::collections::HashMap<GltfMatKey, usize>,
+    groups: &mut Vec<CpuMesh>,
 ) {
     let local = Mat4::from_cols_array_2d(&node.transform().matrix());
     let world = parent_xform * local;
@@ -640,48 +720,43 @@ fn collect_gltf_node(
 
     if let Some(mesh) = node.mesh() {
         for prim in mesh.primitives() {
-            let mat = prim.material();
-            let pbr = mat.pbr_metallic_roughness();
-            if out_verts.is_empty() {
-                mat_out.base_color = pbr.base_color_factor();
-                mat_out.metallic = pbr.metallic_factor();
-                mat_out.roughness = pbr.roughness_factor();
-                mat_out.emissive_factor = mat.emissive_factor();
-                mat_out.emissive_strength = mat
-                    .emissive_strength()
-                    .filter(|s| s.is_finite() && *s >= 0.0)
-                    .unwrap_or(1.0);
-                if let Some(info) = pbr.base_color_texture()
-                    && let Some(img) = images.get(info.texture().source().index())
-                {
-                    mat_out.texture_rgba = Some(gltf_image_to_rgba(img));
-                }
-                if let Some(info) = mat.normal_texture() {
-                    mat_out.normal_scale = info.scale();
-                    if let Some(img) = images.get(info.texture().source().index()) {
-                        mat_out.normal_rgba = Some(gltf_image_to_rgba(img));
-                    }
-                }
-                if let Some(info) = pbr.metallic_roughness_texture()
-                    && let Some(img) = images.get(info.texture().source().index())
-                {
-                    mat_out.metallic_roughness_rgba = Some(gltf_image_to_rgba(img));
-                }
-                if let Some(info) = mat.emissive_texture()
-                    && let Some(img) = images.get(info.texture().source().index())
-                {
-                    mat_out.emissive_rgba = Some(gltf_image_to_rgba(img));
-                }
-                if let Some(info) = mat.occlusion_texture()
-                    && let Some(img) = images.get(info.texture().source().index())
-                {
-                    mat_out.ao_rgba = Some(gltf_image_to_rgba(img));
-                }
-            }
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
             let Some(pos_iter) = reader.read_positions() else {
                 continue;
             };
+            let mat = prim.material();
+            let alpha_mode = match mat.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 0u8,
+                gltf::material::AlphaMode::Mask => 1u8,
+                gltf::material::AlphaMode::Blend => 2u8,
+            };
+            let key: GltfMatKey = (mat.index(), alpha_mode, mat.double_sided());
+            let gi = *group_map.entry(key).or_insert_with(|| {
+                let m = extract_gltf_material(&mat, images);
+                let idx = groups.len();
+                groups.push(CpuMesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                    base_color: m.base_color,
+                    metallic: m.metallic,
+                    roughness: m.roughness,
+                    normal_scale: m.normal_scale,
+                    emissive_factor: m.emissive_factor,
+                    emissive_strength: m.emissive_strength,
+                    alpha_mode: m.alpha_mode,
+                    alpha_cutoff: m.alpha_cutoff,
+                    double_sided: m.double_sided,
+                    transmission: m.transmission,
+                    ior: m.ior,
+                    texture_rgba: m.texture_rgba,
+                    normal_rgba: m.normal_rgba,
+                    metallic_roughness_rgba: m.metallic_roughness_rgba,
+                    emissive_rgba: m.emissive_rgba,
+                    ao_rgba: m.ao_rgba,
+                });
+                idx
+            });
+            let dst = &mut groups[gi];
             let positions: Vec<[f32; 3]> = pos_iter.collect();
             let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|i| i.collect());
             let uvs: Option<Vec<[f32; 2]>> =
@@ -693,7 +768,7 @@ fn collect_gltf_node(
                 .map(|idx| idx.into_u32().collect())
                 .unwrap_or_else(|| (0..positions.len() as u32).collect());
 
-            let base_v = out_verts.len() as u32;
+            let base_v = dst.vertices.len() as u32;
             for (vi, p) in positions.iter().enumerate() {
                 let wp = world.transform_point3(Vec3::from_array(*p));
                 let wn = normals
@@ -715,7 +790,7 @@ fn collect_gltf_node(
                     .and_then(|c| c.get(vi))
                     .copied()
                     .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                out_verts.push(Vertex3D {
+                dst.vertices.push(Vertex3D {
                     pos: wp.to_array(),
                     normal: wn.to_array(),
                     uv,
@@ -723,83 +798,74 @@ fn collect_gltf_node(
                 });
             }
 
-            // Compute flat face normals if source lacked normals
             if normals.is_none() {
                 for tri in prim_indices.as_chunks::<3>().0 {
                     let i0 = (base_v + tri[0]) as usize;
                     let i1 = (base_v + tri[1]) as usize;
                     let i2 = (base_v + tri[2]) as usize;
-                    let p0 = Vec3::from_array(out_verts[i0].pos);
-                    let p1 = Vec3::from_array(out_verts[i1].pos);
-                    let p2 = Vec3::from_array(out_verts[i2].pos);
+                    let p0 = Vec3::from_array(dst.vertices[i0].pos);
+                    let p1 = Vec3::from_array(dst.vertices[i1].pos);
+                    let p2 = Vec3::from_array(dst.vertices[i2].pos);
                     let fnm = (p1 - p0).cross(p2 - p0).normalize_or(Vec3::Y).to_array();
-                    out_verts[i0].normal = fnm;
-                    out_verts[i1].normal = fnm;
-                    out_verts[i2].normal = fnm;
+                    dst.vertices[i0].normal = fnm;
+                    dst.vertices[i1].normal = fnm;
+                    dst.vertices[i2].normal = fnm;
                 }
             }
 
             for idx in prim_indices {
-                out_indices.push(base_v + idx);
+                dst.indices.push(base_v + idx);
             }
         }
     }
 
     for child in node.children() {
-        collect_gltf_node(
-            &child,
-            world,
-            buffers,
-            images,
-            out_verts,
-            out_indices,
-            mat_out,
-        );
+        collect_gltf_node_grouped(&child, world, buffers, images, group_map, groups);
     }
 }
 
-/// Imports a `.glb` or `.gltf` file into a single batched `CpuMesh`.
-pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
+/// Imports a `.glb` or `.gltf` file grouped into per-material `CpuMesh` submeshes.
+pub fn load_gltf_meshes(path: &Path) -> Result<Vec<CpuMesh>, String> {
     let (doc, buffers, images) =
         gltf::import(path).map_err(|e| format!("failed to load glTF {}: {e}", path.display()))?;
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut mat_out = GltfMaterialExtract::default();
+    let mut group_map = std::collections::HashMap::new();
+    let mut groups = Vec::new();
 
     let scene = doc
         .default_scene()
         .or_else(|| doc.scenes().next())
         .ok_or_else(|| format!("glTF {} contains no scene", path.display()))?;
     for node in scene.nodes() {
-        collect_gltf_node(
+        collect_gltf_node_grouped(
             &node,
             Mat4::IDENTITY,
             &buffers,
             &images,
-            &mut vertices,
-            &mut indices,
-            &mut mat_out,
+            &mut group_map,
+            &mut groups,
         );
     }
-    if vertices.is_empty() {
+    groups.retain(|g| !g.vertices.is_empty() && !g.indices.is_empty());
+    if groups.is_empty() {
         return Err(format!(
             "glTF {} contains no renderable vertices",
             path.display()
         ));
     }
-    Ok(CpuMesh {
-        vertices,
-        indices,
-        base_color: mat_out.base_color,
-        metallic: mat_out.metallic,
-        roughness: mat_out.roughness,
-        normal_scale: mat_out.normal_scale,
-        emissive_factor: mat_out.emissive_factor,
-        emissive_strength: mat_out.emissive_strength,
-        texture_rgba: mat_out.texture_rgba,
-        normal_rgba: mat_out.normal_rgba,
-        metallic_roughness_rgba: mat_out.metallic_roughness_rgba,
-        emissive_rgba: mat_out.emissive_rgba,
-        ao_rgba: mat_out.ao_rgba,
-    })
+    Ok(groups)
+}
+
+/// Imports a `.glb` or `.gltf` file into a single batched `CpuMesh` (backwards-compatible helper).
+pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
+    let mut meshes = load_gltf_meshes(path)?;
+    if meshes.len() == 1 {
+        return Ok(meshes.pop().expect("len 1"));
+    }
+    let mut merged = meshes.remove(0);
+    for other in meshes {
+        let base_v = merged.vertices.len() as u32;
+        merged.vertices.extend(other.vertices);
+        merged.indices.extend(other.indices.into_iter().map(|i| base_v + i));
+    }
+    Ok(merged)
 }

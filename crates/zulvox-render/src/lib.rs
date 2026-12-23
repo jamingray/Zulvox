@@ -5,15 +5,19 @@
 
 pub mod camera;
 pub mod clouds;
+pub mod decal;
 pub mod deferred;
 pub mod dxr;
 pub mod geometry;
+pub mod gpu_cull;
 pub mod graphics_ui;
 pub mod ibl;
+pub mod light2d;
 pub mod nvidia;
 pub mod ocean;
 pub mod pathtracer;
 pub mod postfx;
+pub mod probes;
 pub mod renderer;
 pub mod rtgi;
 pub mod shaders;
@@ -26,21 +30,30 @@ pub mod virtual_geo;
 pub mod window;
 
 pub use camera::{
-    ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera,
-    resolve_camera_for_player,
+    ResolvedCamera, camera_from_basis, interpolate_transform, pixel_ray, project_point,
+    resolve_camera, resolve_camera_for_player,
 };
 pub use geometry::{CpuMesh, Vertex3D, parse_hex_color_linear};
+pub use gpu_cull::RenderBatchStats;
 pub use graphics_ui::{
-    GraphicsOverlayState, OverlayKey, OverlayOutcome, apply_graphics_overlay_action,
-    apply_graphics_overlay_key, build_settings_overlay_doc, graphics_settings_from_scene,
-    load_project_settings, save_project_settings,
+    DISPLAY_RESOLUTION_PRESETS, GraphicsOverlayState, OverlayKey, OverlayOutcome,
+    RENDER_RESOLUTION_PRESETS, SETTINGS_ROW_COUNT, UI_SCALE_PRESETS,
+    apply_graphics_overlay_action, apply_graphics_overlay_key, build_settings_overlay_doc,
+    compute_effective_ui_scale, graphics_settings_from_scene,
+    graphics_settings_from_scene_with_profile, load_project_settings,
+    load_project_settings_with_presence, save_project_settings,
 };
 pub use nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
 pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer, create_wgpu_instance};
 pub use splitscreen::{ViewportRect, build_player_badges_doc, compute_split_viewports};
 pub use upscaler::halton_jitter_ndc;
 pub use virtual_geo::{
-    ClusterLod, ClusterRange, MeshletCluster, VirtualGeoStats, VirtualMesh, build_virtual_mesh,
-    extract_frustum_planes, select_visible_clusters,
+    ClusterLod, ClusterRange, MeshletCluster, VirtualGeoStats, VirtualMesh, aabb_in_frustum,
+    build_virtual_mesh, coalesce_cluster_ranges, extract_frustum_planes, select_visible_clusters,
+    transform_aabb,
 };
-pub use window::{NetWindowConfig, NetWindowMode, WindowRunOptions, run_play_window};
+pub use window::{
+    NetWindowConfig, NetWindowMode, WindowRunOptions, apply_custom_ui_graphics_action,
+    resolve_initial_overlay_state, run_play_window, select_best_video_mode_index,
+    select_exclusive_video_mode,
+};

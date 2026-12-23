@@ -648,7 +648,7 @@ fn graphics_settings_overlay_renders_over_scene_cleanly() {
     let modal_doc = build_settings_overlay_doc(&state, &caps);
     let m_layout = layout_ui(&modal_doc, 1280.0, 720.0, &empty, &empty).expect("modal layout");
     let mut row_rects = Vec::new();
-    for row in 0..14 {
+    for row in 0..16 {
         let id = format!("gfx_row_{row}");
         let node = m_layout
             .nodes
@@ -668,6 +668,16 @@ fn graphics_settings_overlay_renders_over_scene_cleanly() {
             pair[1]
         );
     }
+    // Also fits inside 800x600 logical baseline.
+    let m_layout_800 = layout_ui(&modal_doc, 800.0, 600.0, &empty, &empty).expect("800x600 modal layout");
+    let modal_box = m_layout_800
+        .nodes
+        .iter()
+        .find(|n| n.id == "gfx_modal")
+        .expect("gfx_modal node");
+    assert!(modal_box.x >= 0.0 && modal_box.y >= 0.0);
+    assert!(modal_box.x + modal_box.width <= 800.0 + 0.5);
+    assert!(modal_box.y + modal_box.height <= 600.0 + 0.5);
 
     // Persistence roundtrip preserving audio/locale/custom fields.
     let tmp_dir =
@@ -725,4 +735,417 @@ fn graphics_settings_overlay_renders_over_scene_cleanly() {
         diff > 15.0,
         "expected visible modal overlay over 3D scene, diff={diff:.2}"
     );
+}
+
+#[test]
+fn phase4_dxr_emissive_trim_sheet_and_pt_far_geometry_custom_shader_ocean() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zulvox-phase4-dxr-{}", uuid::Uuid::new_v4()));
+    let assets_dir = tmp_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).expect("create assets dir");
+
+    // Emissive trim texture: 90% black, 10% bright cyan strip.
+    let mut trim_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+    for y in 0..6u32 {
+        for x in 0..64u32 {
+            trim_img.put_pixel(x, y, image::Rgba([0, 255, 255, 255]));
+        }
+    }
+    let trim_path = assets_dir.join("trim_em.png");
+    trim_img.save(&trim_path).expect("save trim png");
+
+    // Custom magenta WGSL shader.
+    let shader_path = assets_dir.join("magenta.wgsl");
+    std::fs::write(
+        &shader_path,
+        r#"fn shade_surface(in: SurfaceInput) -> vec4<f32> {
+    return vec4<f32>(0.95, 0.05, 0.95, 1.0);
+}
+"#,
+    )
+    .expect("save shader");
+
+    let mut renderer =
+        WgpuRenderer::new_offscreen(Some(tmp_dir.clone())).expect("init offscreen renderer");
+    if !renderer.graphics_capabilities().dxr_inline_rt {
+        eprintln!("SKIP phase4 DXR GPU assertions: adapter lacks hardware DXR 1.1 inline RT");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    }
+
+    // 1. Emissive trim sheet with <25% active area must not whiteout Mode D or Mode A.
+    let trim_scene = parse_scene_json(
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "name": "TrimEmissive",
+                "space": "3d",
+                "environment": {
+                    "skyColor": "#101828",
+                    "ambientColor": "#1e293b",
+                    "ambientIntensity": 0.25,
+                    "ibl": { "enabled": true, "preset": "night", "intensity": 0.5 },
+                    "dxr": { "enabled": true, "mode": "rtx_lighting", "maxDistance": 48.0, "gi": true, "reflections": true, "shadows": true },
+                    "postFx": { "enabled": true, "exposure": 1.0 }
+                }
+            },
+            "assets": { "trim": { "kind": "texture", "path": "assets/trim_em.png" } },
+            "entities": [
+                { "id": "cam", "name": "Cam", "transform": { "position": [0.0, 1.2, 4.0] }, "components": { "camera": { "kind": "fixed", "primary": true, "fov": 50.0, "near": 0.1, "far": 200.0 } } },
+                { "id": "floor", "name": "Floor", "transform": { "position": [0.0, -0.1, 0.0], "scale": [12.0, 0.2, 12.0] }, "components": { "mesh": { "asset": "builtin:box", "color": "#334155", "roughness": 0.65 } } },
+                { "id": "wall", "name": "Wall", "transform": { "position": [0.0, 2.0, -2.5], "scale": [8.0, 4.0, 0.4] }, "components": { "mesh": { "asset": "builtin:box", "color": "#475569", "emissive": "#ffffff", "emissiveStrength": 8.0, "emissiveMap": "trim", "roughness": 0.5 } } }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("parse trim scene");
+    let trim_world = World::from_scene(trim_scene, None, 1);
+    let trim_cam = CameraOverride {
+        eye: [0.0, 1.2, 4.0],
+        target: [0.0, 1.5, -2.5],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    let trim_img_out = render_checked(&mut renderer, &trim_world, 128, 128, trim_cam);
+    let mean_luma = trim_img_out
+        .pixels()
+        .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0)
+        .sum::<f32>()
+        / (trim_img_out.width() * trim_img_out.height()) as f32;
+    println!("PHASE4_TRIM_MEAN_LUMA={mean_luma:.3}");
+    assert!(
+        mean_luma < 0.6,
+        "expected trim-sheet emissive wall not to whiteout (mean_luma={mean_luma:.3})"
+    );
+
+    // 2. Mode D path tracing sees 60 m geometry despite maxDistance: 48, preserves custom WGSL shader & ocean.
+    let pt_scene = parse_scene_json(
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "name": "PtFarCustomOcean",
+                "space": "3d",
+                "environment": {
+                    "skyColor": "#38bdf8",
+                    "ambientColor": "#94a3b8",
+                    "ambientIntensity": 0.6,
+                    "ibl": { "enabled": true, "preset": "procedural_sky", "intensity": 1.0 },
+                    "ocean": { "enabled": true, "waterLevel": -1.5, "extent": 200.0 },
+                    "dxr": { "enabled": true, "mode": "path_tracing", "maxDistance": 48.0, "pathTraceBounces": 2, "pathTraceSpp": 2, "svgfEnabled": true },
+                    "postFx": { "enabled": true, "exposure": 1.0 }
+                }
+            },
+            "assets": { "mag": { "kind": "shader", "path": "assets/magenta.wgsl" } },
+            "entities": [
+                { "id": "cam", "name": "Cam", "transform": { "position": [0.0, 2.0, 0.0] }, "components": { "camera": { "kind": "fixed", "primary": true, "fov": 50.0, "near": 0.1, "far": 200.0 } } },
+                { "id": "far_red", "name": "FarRed", "transform": { "position": [-6.0, 2.0, -60.0], "scale": [12.0, 12.0, 2.0] }, "components": { "mesh": { "asset": "builtin:box", "color": "#ff1111", "emissive": "#ff2222", "emissiveStrength": 2.0, "roughness": 0.7 } } },
+                { "id": "custom_mag", "name": "CustomMag", "transform": { "position": [3.0, 2.0, -10.0], "scale": [4.0, 4.0, 1.0] }, "components": { "mesh": { "asset": "builtin:box", "shader": "mag", "roughness": 0.5 } } }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("parse pt far scene");
+    let pt_world = World::from_scene(pt_scene, None, 1);
+    let pt_cam = CameraOverride {
+        eye: [0.0, 2.0, 0.0],
+        target: [0.0, 2.0, -20.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    let pt_img = render_checked(&mut renderer, &pt_world, 128, 128, pt_cam);
+    // Check far red block (left of center) and custom magenta block (right of center).
+    let sample_mag = pt_img.get_pixel(96, 64).0;
+    let sample_red = pt_img.get_pixel(48, 64).0;
+    let mut red_hits = 0usize;
+    let mut mag_hits = 0usize;
+    for p in pt_img.pixels() {
+        if p[0] > p[1].saturating_add(45) && p[0] > p[2].saturating_add(45) && p[0] > 100 {
+            red_hits += 1;
+        }
+        if p[0] > p[1].saturating_add(30) && p[2] > p[1].saturating_add(30) && p[0] > 80 {
+            mag_hits += 1;
+        }
+    }
+    println!(
+        "PHASE4_PT_FAR_RED_HITS={red_hits} sample_red={sample_red:?} CUSTOM_MAG_HITS={mag_hits} sample_mag={sample_mag:?}"
+    );
+    assert!(
+        red_hits >= 10,
+        "expected 60 m red block visible in Mode D despite maxDistance=48 (red_hits={red_hits}, sample_red={sample_red:?})"
+    );
+    assert!(
+        mag_hits >= 10,
+        "expected custom WGSL magenta block preserved in Mode D (mag_hits={mag_hits}, sample_mag={sample_mag:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn phase5_ibl_continuity_ocean_horizon_fxaa_and_modal_hud_suppression() {
+    use glam::Vec3;
+    use zulvox_contract::{AntiAliasingMode, IblPreset};
+    use zulvox_render::graphics_ui::{graphics_settings_from_scene, build_settings_overlay_doc, GraphicsOverlayState};
+    use zulvox_render::ibl::eval_procedural_env;
+
+    // 1. Sunset, ProceduralSky & Night IBL are continuous across d.y = 0.0.
+    for preset in [IblPreset::Sunset, IblPreset::ProceduralSky, IblPreset::Night] {
+        let up = eval_procedural_env(preset, Vec3::new(0.6, 0.0001, -0.8), [0.4, 0.55, 0.85], Vec3::new(0.6, 0.2, -0.8));
+        let dn = eval_procedural_env(preset, Vec3::new(0.6, -0.0001, -0.8), [0.4, 0.55, 0.85], Vec3::new(0.6, 0.2, -0.8));
+        let diff = (up[0] - dn[0]).abs().max((up[1] - dn[1]).abs()).max((up[2] - dn[2]).abs());
+        assert!(
+            diff < 0.03,
+            "IBL horizon discontinuity for {preset:?}: up={up:?} dn={dn:?} diff={diff:.4}"
+        );
+    }
+
+    // 2. FXAA smooths a high-contrast diagonal edge compared to AntiAliasingMode::Off.
+    let diag_scene = parse_scene_json(
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "name": "FxaaTest",
+                "space": "3d",
+                "environment": { "skyColor": "#0b1120", "ambientColor": "#ffffff", "ambientIntensity": 1.0, "postFx": { "enabled": true, "exposure": 1.0 } }
+            },
+            "entities": [
+                { "id": "cam", "name": "Cam", "transform": { "position": [0.0, 0.0, 4.0] }, "components": { "camera": { "kind": "fixed", "primary": true, "fov": 50.0, "near": 0.1, "far": 50.0 } } },
+                { "id": "bar", "name": "Bar", "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.3007, 0.9537], "scale": [3.5, 0.7, 0.3] }, "components": { "mesh": { "asset": "builtin:box", "color": "#f8fafc", "roughness": 0.9 } } }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("parse fxaa scene");
+    let diag_world = World::from_scene(diag_scene, None, 1);
+    let cam = CameraOverride {
+        eye: [0.0, 0.0, 4.0],
+        target: [0.0, 0.0, 0.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("init offscreen renderer");
+    let mut off_cfg = GraphicsSettings::from_preset(GraphicsQualityPreset::Medium);
+    off_cfg.upscaler = UpscalerMode::Off;
+    off_cfg.anti_aliasing = AntiAliasingMode::Off;
+    off_cfg.ssao = false;
+    off_cfg.bloom = false;
+    off_cfg.ocean = false;
+    let mut fxaa_cfg = off_cfg.clone();
+    fxaa_cfg.anti_aliasing = AntiAliasingMode::Fxaa;
+
+    renderer.graphics_override = Some(off_cfg);
+    let img_off = render_checked(&mut renderer, &diag_world, 160, 120, cam.clone());
+    renderer.graphics_override = Some(fxaa_cfg);
+    let img_fxaa = render_checked(&mut renderer, &diag_world, 160, 120, cam);
+    let aa_diff = mean_abs_rgb_diff(&img_off, &img_fxaa);
+    println!("PHASE5_FXAA_MEAN_DIFF={aa_diff:.3}");
+    assert!(aa_diff > 0.25, "expected FXAA to visibly smooth diagonal edge (diff={aa_diff:.3})");
+
+    // 3. F10 modal suppresses underlying world.scene.ui HUD and syncs quality_preset accurately.
+    let hud_scene = parse_scene_json(
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "name": "ModalHudTest",
+                "space": "3d",
+                "environment": {
+                    "skyColor": "#0f172a",
+                    "ambientColor": "#ffffff",
+                    "ambientIntensity": 0.5,
+                    "shadows": { "enabled": true, "resolution": 2048 },
+                    "postFx": { "enabled": true, "bloom": { "enabled": true }, "ssao": { "enabled": true }, "ssr": { "enabled": true }, "dof": { "enabled": true } },
+                    "clouds": { "enabled": true },
+                    "ocean": { "enabled": true }
+                }
+            },
+            "entities": [
+                { "id": "cam", "name": "Cam", "transform": { "position": [0.0, 1.0, 5.0] }, "components": { "camera": { "kind": "fixed", "primary": true, "fov": 50.0, "near": 0.1, "far": 100.0 } } },
+                { "id": "floor", "name": "Floor", "transform": { "position": [0.0, -0.5, 0.0], "scale": [10.0, 0.2, 10.0] }, "components": { "mesh": { "asset": "builtin:box", "color": "#475569" } } }
+            ],
+            "ui": {
+                "schemaVersion": 1,
+                "id": "hud",
+                "name": "HUD",
+                "root": {
+                    "id": "hud_root",
+                    "kind": "container",
+                    "style": { "display": "flex", "widthPct": 100.0, "heightPct": 100.0 },
+                    "children": [
+                        { "id": "bright_badge", "kind": "panel", "style": { "position": "absolute", "top": 0.0, "left": 0.0, "width": 120.0, "height": 80.0, "background": "#ff0000" } }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("parse hud scene");
+    let mut synced = graphics_settings_from_scene(&hud_scene);
+    assert_eq!(synced.quality_preset, GraphicsQualityPreset::High);
+    synced.dof = false;
+    synced.sync_quality_preset();
+    assert_eq!(synced.quality_preset, GraphicsQualityPreset::Custom);
+    let hud_world = World::from_scene(hud_scene, None, 1);
+    let caps = renderer.graphics_capabilities();
+    let hud_cam = CameraOverride {
+        eye: [0.0, 1.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+    renderer.graphics_override = None;
+    renderer.overlay_doc = None;
+    renderer.overlay_is_modal = false;
+    let img_hud = render_checked(&mut renderer, &hud_world, 1280, 720, hud_cam.clone());
+    assert!(img_hud.get_pixel(20, 20).0[0] > 200, "expected red scene HUD corner");
+
+    let modal_doc = build_settings_overlay_doc(
+        &GraphicsOverlayState {
+            open: true,
+            settings: GraphicsSettings::from_preset(GraphicsQualityPreset::High),
+            ..GraphicsOverlayState::default()
+        },
+        &caps,
+    );
+    renderer.overlay_doc = Some(modal_doc);
+    renderer.overlay_is_modal = true;
+    let img_modal = render_checked(&mut renderer, &hud_world, 1280, 720, hud_cam);
+    let corner = img_modal.get_pixel(20, 20).0;
+    assert!(
+        corner[0] < 80,
+        "expected F10 modal to suppress underlying red scene HUD, got {corner:?}"
+    );
+}
+
+#[test]
+fn hidpi_ui_scale_modes_overlay_scale_action_and_scaled_render() {
+    use zulvox_contract::{ProjectUiConfig, UiScaleMode};
+    use zulvox_render::compute_effective_ui_scale;
+
+    // 1. compute_effective_ui_scale across Dpi, ReferenceHeight, Physical, and explicit override.
+    let dpi_cfg = ProjectUiConfig {
+        scale_mode: UiScaleMode::Dpi,
+        ..ProjectUiConfig::default()
+    };
+    assert!((compute_effective_ui_scale(2160, 2.0, &dpi_cfg, None) - 2.0).abs() < 1e-4);
+    assert!((compute_effective_ui_scale(2160, 2.0, &dpi_cfg, Some(1.5)) - 1.5).abs() < 1e-4);
+
+    let ref_cfg = ProjectUiConfig {
+        scale_mode: UiScaleMode::ReferenceHeight,
+        reference_height: Some(720),
+        ..ProjectUiConfig::default()
+    };
+    assert!((compute_effective_ui_scale(1440, 1.0, &ref_cfg, None) - 2.0).abs() < 1e-4);
+    assert!((compute_effective_ui_scale(2160, 1.0, &ref_cfg, None) - 3.0).abs() < 1e-4);
+
+    let phys_cfg = ProjectUiConfig {
+        scale_mode: UiScaleMode::Physical,
+        ..ProjectUiConfig::default()
+    };
+    assert!((compute_effective_ui_scale(2160, 2.0, &phys_cfg, None) - 1.0).abs() < 1e-4);
+    assert!((compute_effective_ui_scale(2160, 2.0, &phys_cfg, Some(2.5)) - 2.5).abs() < 1e-4);
+
+    // 2. SettingsDocument.ui_scale save/load roundtrip.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("zulvox-uiscale-settings-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let doc = SettingsDocument {
+        ui_scale: Some(1.75),
+        ..SettingsDocument::default()
+    };
+    save_project_settings(Some(&tmp_dir), &doc).expect("save settings");
+    let loaded = load_project_settings(Some(&tmp_dir));
+    assert_eq!(loaded.ui_scale, Some(1.75));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. Overlay row 15 ("UI Scale") cycles and resets to None on gfx-reset.
+    let mut renderer = WgpuRenderer::new_offscreen(None).expect("create renderer");
+    let caps = renderer.graphics_capabilities();
+    let mut state = GraphicsOverlayState {
+        open: true,
+        selected_row: 15,
+        ..GraphicsOverlayState::default()
+    };
+    assert_eq!(
+        apply_graphics_overlay_key(&mut state, &caps, OverlayKey::Right),
+        OverlayOutcome::Changed
+    );
+    assert_eq!(state.ui_scale, Some(0.75));
+    assert_eq!(
+        apply_graphics_overlay_action(&mut state, &caps, "gfx-row-15-next"),
+        OverlayOutcome::Changed
+    );
+    assert_eq!(state.ui_scale, Some(1.0));
+    assert_eq!(
+        apply_graphics_overlay_action(&mut state, &caps, "gfx-reset"),
+        OverlayOutcome::Changed
+    );
+    assert_eq!(state.ui_scale, None);
+
+    // 4. Rendering scene.ui with ui_scale = 2.0 draws a larger HUD than ui_scale = 1.0.
+    let hud_scene = parse_scene_json(
+        &serde_json::json!({
+            "schemaVersion": 1,
+            "meta": {
+                "name": "UiScaleRenderTest",
+                "space": "3d",
+                "environment": { "skyColor": "#0f172a" }
+            },
+            "entities": [
+                { "id": "cam", "name": "Cam", "transform": { "position": [0.0, 1.0, 5.0] }, "components": { "camera": { "kind": "fixed", "primary": true, "fov": 50.0, "near": 0.1, "far": 100.0 } } }
+            ],
+            "ui": {
+                "schemaVersion": 1,
+                "id": "hud",
+                "name": "HUD",
+                "root": {
+                    "id": "hud_root",
+                    "kind": "container",
+                    "style": { "display": "flex", "widthPct": 100.0, "heightPct": 100.0 },
+                    "children": [
+                        { "id": "swatch", "kind": "panel", "style": { "position": "absolute", "top": 0.0, "left": 0.0, "width": 100.0, "height": 60.0, "background": "#ff0000" } }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("parse hud scene");
+    let world = World::from_scene(hud_scene, None, 1);
+    let cam = CameraOverride {
+        eye: [0.0, 1.0, 5.0],
+        target: [0.0, 0.0, 0.0],
+        fov_deg: Some(50.0),
+        ortho_size: None,
+    };
+
+    let render_scaled = |renderer: &mut WgpuRenderer, scale: f32| {
+        let scope = renderer
+            .device()
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let frame = renderer
+            .render_png(
+                &world,
+                &RenderFrameRequest {
+                    width: Some(640),
+                    height: Some(360),
+                    camera: Some(cam.clone()),
+                    ui_scale: Some(scale),
+                    ..Default::default()
+                },
+            )
+            .expect("render scaled png");
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "unexpected wgpu validation error at scale {scale}: {err:?}");
+        image::load_from_memory(&frame.png_bytes)
+            .expect("decode png")
+            .to_rgba8()
+    };
+
+    let img_1x = render_scaled(&mut renderer, 1.0);
+    let img_2x = render_scaled(&mut renderer, 2.0);
+    // At (150, 90): outside 100x60 panel at 1x, inside 200x120 panel at 2x.
+    let px_1x = img_1x.get_pixel(150, 90).0;
+    let px_2x = img_2x.get_pixel(150, 90).0;
+    assert!(px_1x[0] < 100, "expected background at (150,90) for 1x UI, got {px_1x:?}");
+    assert!(px_2x[0] > 200, "expected scaled red panel at (150,90) for 2x UI, got {px_2x:?}");
 }

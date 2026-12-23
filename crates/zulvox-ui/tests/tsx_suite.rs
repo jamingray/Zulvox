@@ -370,6 +370,15 @@ fn inline_negative_numbers_auto_ids_and_dts_contents() {
         "ProgressBar",
         "Image",
         "Spacer",
+        "BuiltinUiAction",
+        "ui-open-graphics-settings",
+        "ui-toggle-pause",
+        "ui-reset",
+        "ui-graphics-ui-scale:",
+        "ui-graphics-window-mode:",
+        "ui-graphics-resolution:",
+        "ui-graphics-render-res:",
+        "\"auto\"",
     ] {
         assert!(dts.contains(symbol), "missing '{symbol}' in ZULVOX_UI_DTS");
     }

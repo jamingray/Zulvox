@@ -1,4 +1,4 @@
-//! WebGPU / WebGL2 / Canvas2D Web & WASM exporter (`--target web`) for Zulvox `v2.0.0`.
+//! WebGPU / WebGL2 / Canvas2D Web & WASM exporter (`--target web`) for Zulvox `v2.3.0`.
 //!
 //! Emits a self-contained browser bundle containing:
 //! - `game.zpak` (deterministic archive)
@@ -103,7 +103,7 @@ fn push_func_body(code_vec: &mut Vec<u8>, local_groups: &[(u32, u8)], body: &[u8
 /// - `step_accumulator(accum_ms: f32, dt_ms: f32, fixed_ms: f32) -> i32`
 /// - `fnv1a_step(hash: i32, byte: i32) -> i32`
 /// - `clamp_unit(v: f32) -> f32`
-/// - `api_version() -> i32` (`2000` for `v2.0.0`)
+/// - `api_version() -> i32` (`2300` for `v2.3.0`)
 /// - `pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32`
 /// - `aces_tonemap_channel(x: f32) -> f32`
 /// - `physics_integrate_y(y: f32, vy: f32, gravity: f32, dt: f32) -> f32`
@@ -236,10 +236,10 @@ pub fn build_zulvox_core_wasm() -> Vec<u8> {
     body_clamp.push(0x96);
     push_func_body(&mut code_sec, &[], &body_clamp);
 
-    // func 4: api_version() -> 2000
+    // func 4: api_version() -> 2300
     let mut body_api = Vec::new();
     body_api.push(0x41);
-    encode_sleb128(2000, &mut body_api);
+    encode_sleb128(2300, &mut body_api);
     push_func_body(&mut code_sec, &[], &body_api);
 
     // func 5: pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32
@@ -519,7 +519,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     </main>
     <footer class="footer">
       <span id="status-line">Initializing Zulvox Web runtime...</span>
-      <span>Zulvox v2.0.0 WebGPU / WebGL2</span>
+      <span>Zulvox v2.3.0 WebGPU / WebGL2</span>
     </footer>
   </div>
   <script type="module" src="./zulvox-web.js"{js_sri}></script>
@@ -619,7 +619,7 @@ pub fn export_web_bundle(
         &mut artifacts,
     )?;
 
-    // 4. game.bundle.json (includes additive v2.0.0 webParityVersion, distribution, and sri).
+    // 4. game.bundle.json (includes additive v2.3.0 webParityVersion, distribution, and sri).
     let project_json_path = project_root.join("zulvox.project.json");
     let project_json: Value = if project_json_path.is_file() {
         serde_json::from_str(&fs::read_to_string(&project_json_path)?)?
@@ -660,7 +660,7 @@ pub fn export_web_bundle(
 
     let bundle = json!({
         "formatVersion": 1,
-        "webParityVersion": "2.0.0",
+        "webParityVersion": "2.3.0",
         "manifest": pak_manifest,
         "project": project_json,
         "distribution": distribution_val,

@@ -59,6 +59,8 @@ fn disabled_collider_unblocks_raycast_and_character_in_3d_and_2d() {
                 is_trigger: false,
                 friction: Some(0.5),
                 restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             })),
     );
     let mut p3 = PhysicsWorld::build_from_scene(&s3, [0.0, -9.81, 0.0]);
@@ -128,6 +130,8 @@ fn disabled_collider_unblocks_raycast_and_character_in_3d_and_2d() {
                 is_trigger: false,
                 friction: Some(0.5),
                 restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             })),
     );
     let mut p2 = PhysicsWorld::build_from_scene(&s2, [0.0, -18.0, 0.0]);

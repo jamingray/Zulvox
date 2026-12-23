@@ -9,8 +9,8 @@ mod dim3;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    ColliderComponent, ControllerComponent, RigidBodyComponent, SceneDocument, SceneSpace,
-    TerrainComponent, TransformDoc,
+    ColliderComponent, ControllerComponent, JointComponent, RigidBodyComponent, SceneDocument,
+    SceneSpace, TerrainComponent, TransformDoc,
 };
 
 #[derive(Debug, Error)]
@@ -105,7 +105,7 @@ impl PhysicsWorld {
         let mut world = Self::new(scene.meta.space, gravity);
         let mut ids: Vec<&str> = scene.entities.iter().map(|e| e.id.as_str()).collect();
         ids.sort_unstable();
-        for id in ids {
+        for &id in &ids {
             if let Some(ent) = scene.entity(id) {
                 let rb = ent.components.get("rigidbody").and_then(|c| match c {
                     zulvox_contract::Component::RigidBody(r) => Some(r),
@@ -132,7 +132,24 @@ impl PhysicsWorld {
                 }
             }
         }
+        // Second pass: insert deterministic impulse joints after all bodies exist.
+        for id in ids {
+            if let Some(ent) = scene.entity(id)
+                && let Some(zulvox_contract::Component::Joint(j)) = ent.components.get("joint")
+            {
+                world.upsert_joint(id, j);
+            }
+        }
+        world.sync_query_pipeline();
         world
+    }
+
+    /// Synchronizes the broad-phase BVH so newly placed or moved colliders participate in raycasts immediately.
+    pub fn sync_query_pipeline(&mut self) {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.sync_query_pipeline(),
+            PhysicsInner::Dim2(p) => p.sync_query_pipeline(),
+        }
     }
 
     pub fn upsert_entity(
@@ -175,6 +192,13 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_body_rotation(&mut self, id: &str, rot: [f32; 4]) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_body_rotation(id, rot),
+            PhysicsInner::Dim2(p) => p.set_body_rotation(id, rot),
+        }
+    }
+
     pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
         match &mut self.inner {
             PhysicsInner::Dim3(p) => p.set_collider_enabled(id, enabled),
@@ -203,14 +227,98 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn upsert_joint(&mut self, id: &str, joint: &JointComponent) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.upsert_joint(id, joint),
+            PhysicsInner::Dim2(p) => p.upsert_joint(id, joint),
+        }
+    }
+
+    pub fn remove_joint(&mut self, id: &str) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.remove_joint(id),
+            PhysicsInner::Dim2(p) => p.remove_joint(id),
+        }
+    }
+
+    pub fn set_joint_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_joint_enabled(id, enabled),
+            PhysicsInner::Dim2(p) => p.set_joint_enabled(id, enabled),
+        }
+    }
+
+    pub fn set_joint_motor(
+        &mut self,
+        id: &str,
+        target_vel: f32,
+        max_force: Option<f32>,
+        damping: Option<f32>,
+    ) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_joint_motor(id, target_vel, max_force, damping),
+            PhysicsInner::Dim2(p) => p.set_joint_motor(id, target_vel, max_force, damping),
+        }
+    }
+
+    pub fn set_joint_motor_position(
+        &mut self,
+        id: &str,
+        target_pos: f32,
+        stiffness: Option<f32>,
+        damping: Option<f32>,
+        max_force: Option<f32>,
+    ) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => {
+                p.set_joint_motor_position(id, target_pos, stiffness, damping, max_force)
+            }
+            PhysicsInner::Dim2(p) => {
+                p.set_joint_motor_position(id, target_pos, stiffness, damping, max_force)
+            }
+        }
+    }
+
+    pub fn set_collision_groups(&mut self, id: &str, layer: u32, mask: u32) -> bool {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_collision_groups(id, layer, mask),
+            PhysicsInner::Dim2(p) => p.set_collision_groups(id, layer, mask),
+        }
+    }
+
+    pub fn collider_layer(&self, id: &str) -> Option<u32> {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => p.collider_layer(id),
+            PhysicsInner::Dim2(p) => p.collider_layer(id),
+        }
+    }
+
     /// Returns sorted unique entity IDs currently overlapping or contacting `id`.
     pub fn overlaps(&self, id: &str) -> Vec<String> {
+        self.overlaps_with_mask(id, None)
+    }
+
+    /// Returns sorted unique entity IDs currently overlapping or contacting `id`, optionally filtered by `layer_mask`.
+    pub fn overlaps_with_mask(&self, id: &str, layer_mask: Option<u32>) -> Vec<String> {
         let mut out = Vec::new();
         for ev in self.active_contacts() {
-            if ev.entity_a == id {
-                out.push(ev.entity_b);
+            let other = if ev.entity_a == id {
+                Some(ev.entity_b)
             } else if ev.entity_b == id {
-                out.push(ev.entity_a);
+                Some(ev.entity_a)
+            } else {
+                None
+            };
+            if let Some(other_id) = other {
+                if let Some(mask) = layer_mask {
+                    let hit = self
+                        .collider_layer(&other_id)
+                        .is_some_and(|layer| (layer & mask) != 0);
+                    if !hit {
+                        continue;
+                    }
+                }
+                out.push(other_id);
             }
         }
         out.sort();
@@ -272,13 +380,59 @@ impl PhysicsWorld {
         max_dist: f32,
         exclude_entity: Option<&str>,
     ) -> Option<RaycastHit> {
+        self.raycast_with_mask(from, dir, max_dist, exclude_entity, None)
+    }
+
+    pub fn raycast_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
         match &self.inner {
-            PhysicsInner::Dim3(p) => p.raycast(from, dir, max_dist, exclude_entity),
-            PhysicsInner::Dim2(p) => p.raycast(
+            PhysicsInner::Dim3(p) => {
+                p.raycast_with_mask(from, dir, max_dist, exclude_entity, layer_mask)
+            }
+            PhysicsInner::Dim2(p) => p.raycast_with_mask(
                 [from[0], from[1]],
                 [dir[0], dir[1]],
                 max_dist,
                 exclude_entity,
+                layer_mask,
+            ),
+        }
+    }
+
+    pub fn raycast_solid(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+    ) -> Option<RaycastHit> {
+        self.raycast_solid_with_mask(from, dir, max_dist, exclude_entity, None)
+    }
+
+    pub fn raycast_solid_with_mask(
+        &self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: Option<&str>,
+        layer_mask: Option<u32>,
+    ) -> Option<RaycastHit> {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => {
+                p.raycast_solid_with_mask(from, dir, max_dist, exclude_entity, layer_mask)
+            }
+            PhysicsInner::Dim2(p) => p.raycast_solid_with_mask(
+                [from[0], from[1]],
+                [dir[0], dir[1]],
+                max_dist,
+                exclude_entity,
+                layer_mask,
             ),
         }
     }

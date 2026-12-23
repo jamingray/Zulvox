@@ -71,6 +71,9 @@ fn terrain_test_scene(offset: [f32; 3]) -> SceneDocument {
                 step_height: Some(0.4),
                 slope_limit_deg: Some(50.0),
                 player_index: None,
+                turn_speed_deg: None,
+                face_movement: None,
+                movement_space: None,
             }));
     }
     s
@@ -146,6 +149,8 @@ fn nav_agent_patrol_and_chase_and_lazy_nav_path() {
                 is_trigger: false,
                 friction: None,
                 restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
             })),
     );
     // Patrol NPC with Animator
@@ -169,6 +174,9 @@ fn nav_agent_patrol_and_chase_and_lazy_nav_path() {
                 speed: 1.0,
                 blend_s: 0.1,
                 auto_locomotion: true,
+                run_speed_threshold: None,
+                graph: None,
+                ik_chains: Vec::new(),
             })),
     );
     // Chase NPC targeting player
@@ -246,6 +254,9 @@ fn animator_auto_locomotion_idle_walk_jump() {
             speed: 1.0,
             blend_s: 0.15,
             auto_locomotion: true,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
         }));
         p.components
             .insert(Component::Controller(ControllerComponent {
@@ -259,6 +270,9 @@ fn animator_auto_locomotion_idle_walk_jump() {
                 step_height: Some(0.3),
                 slope_limit_deg: Some(45.0),
                 player_index: None,
+                turn_speed_deg: None,
+                face_movement: None,
+                movement_space: None,
             }));
     }
 
@@ -270,7 +284,19 @@ fn animator_auto_locomotion_idle_walk_jump() {
     assert!(playing);
     assert!(time_idle > 0.1);
 
-    // Walk forward.
+    // Walk forward at half speed.
+    world.apply_input(InputCommand {
+        action: "move".to_string(),
+        pressed: None,
+        axis: Some([0.5, 0.0]),
+        frames: Some(20),
+    });
+    world.step_n(10);
+    let (clip_walk, time_walk, _) = world.anim_info("player").expect("anim_info");
+    assert_eq!(clip_walk, "walk");
+    assert!(time_walk > 0.0);
+
+    // Run forward at full speed (> 65% of controller speed).
     world.apply_input(InputCommand {
         action: "move".to_string(),
         pressed: None,
@@ -278,9 +304,9 @@ fn animator_auto_locomotion_idle_walk_jump() {
         frames: Some(20),
     });
     world.step_n(10);
-    let (clip_walk, time_walk, _) = world.anim_info("player").expect("anim_info");
-    assert_eq!(clip_walk, "walk");
-    assert!(time_walk > 0.0);
+    let (clip_run, time_run, _) = world.anim_info("player").expect("anim_info");
+    assert_eq!(clip_run, "run");
+    assert!(time_run > 0.0);
 
     // Jump into air.
     world.apply_input(InputCommand {

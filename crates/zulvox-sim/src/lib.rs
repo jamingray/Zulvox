@@ -21,8 +21,9 @@ pub use script_api::{
 };
 pub use world::{
     AudioCue, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus, SimClock,
-    SimError, SimEvent, World, WorldSnapshot, WorldSummary,
+    SimError, SimEvent, UiClickOutcome, World, WorldSnapshot, WorldSummary,
 };
+pub use zulvox_anim::{AnimGraphState, AnimParamValue, FiredAnimEvent, IkTargetOverride};
 pub use zulvox_profiler::{
     DEFAULT_BUDGET_MS, DEFAULT_REGRESSION_THRESHOLD_PCT, DEFAULT_RING_CAPACITY, FlightRecorder,
     MetricDiff, ProfileDiffReport, ProfileSummary, ProfileWhyReport, SubsystemDiff, SubsystemStat,

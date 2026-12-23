@@ -64,13 +64,31 @@ declare module "@zulvox/ui" {
     opacity?: number;
   }
 
+  export type BuiltinUiAction =
+    | "ui-toggle-pause"
+    | "ui-reset"
+    | "ui-open-graphics-settings"
+    | "ui-close-graphics-settings"
+    | "ui-graphics-save"
+    | "ui-graphics-reset"
+    | `ui-graphics-preset:${"low" | "medium" | "high" | "ultra"}`
+    | `ui-graphics-upscaler:${"off" | "tsr" | "dlss"}`
+    | `ui-graphics-rt:${"off" | "shadows" | "reflections" | "rtx_lighting" | "path_tracing"}`
+    | `ui-graphics-ui-scale:${"auto" | "0.75" | "1.0" | "1.25" | "1.5" | "1.75" | "2.0" | "2.5" | "3.0"}`
+    | `ui-graphics-window-mode:${"windowed" | "windowed_fullscreen" | "fullscreen"}`
+    | `ui-graphics-resolution:${string}`
+    | `ui-graphics-render-res:${string}`;
+
+  /** Built-in engine UI action or custom action name delivered to script `onEvent(ctx, event)`. */
+  export type UiAction = BuiltinUiAction | (string & {});
+
   export interface UiProps {
     id?: string;
     className?: string;
     style?: UiStyle;
     text?: string;
     textKey?: string;
-    action?: string;
+    action?: UiAction;
     value?: number;
     max?: number;
     visible?: boolean;

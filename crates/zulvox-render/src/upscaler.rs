@@ -121,15 +121,55 @@ fn reconstruct_world_pos(uv: vec2<f32>, depth: f32, inv_vp: mat4x4<f32>) -> vec3
     return wp.xyz * inv_w;
 }
 
+fn sample_history_catmull_rom(uv: vec2<f32>, out_dim: vec2<f32>) -> vec3<f32> {
+    let sample_pos = uv * out_dim;
+    let tex_pos1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = sample_pos - tex_pos1;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+
+    let inv_dim = 1.0 / out_dim;
+    let tex_pos0 = (tex_pos1 - vec2<f32>(1.0)) * inv_dim;
+    let tex_pos3 = (tex_pos1 + vec2<f32>(2.0)) * inv_dim;
+    let tex_pos12 = (tex_pos1 + offset12) * inv_dim;
+
+    let uv0 = clamp(vec2<f32>(tex_pos12.x, tex_pos0.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv1 = clamp(vec2<f32>(tex_pos0.x, tex_pos12.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv2 = clamp(vec2<f32>(tex_pos12.x, tex_pos12.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv3 = clamp(vec2<f32>(tex_pos3.x, tex_pos12.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv4 = clamp(vec2<f32>(tex_pos12.x, tex_pos3.y), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    let s0 = sanitize(textureSampleLevel(t_history, s_linear, uv0, 0.0).rgb);
+    let s1 = sanitize(textureSampleLevel(t_history, s_linear, uv1, 0.0).rgb);
+    let s2 = sanitize(textureSampleLevel(t_history, s_linear, uv2, 0.0).rgb);
+    let s3 = sanitize(textureSampleLevel(t_history, s_linear, uv3, 0.0).rgb);
+    let s4 = sanitize(textureSampleLevel(t_history, s_linear, uv4, 0.0).rgb);
+
+    let wt0 = w12.x * w0.y;
+    let wt1 = w0.x * w12.y;
+    let wt2 = w12.x * w12.y;
+    let wt3 = w3.x * w12.y;
+    let wt4 = w12.x * w3.y;
+    let wsum = wt0 + wt1 + wt2 + wt3 + wt4;
+    let result = (s0 * wt0 + s1 * wt1 + s2 * wt2 + s3 * wt3 + s4 * wt4) / max(wsum, 1e-5);
+    return sanitize(result);
+}
+
 @fragment
 fn fs_tsr_resolve(in: FullscreenOut) -> @location(0) vec4<f32> {
     let render_dim = max(u.dims.xy, vec2<f32>(1.0));
+    let out_dim = max(u.dims.zw, vec2<f32>(1.0));
     let render_texel = 1.0 / render_dim;
     let jitter_uv = vec2<f32>(u.jitter_ndc.x * 0.5, -u.jitter_ndc.y * 0.5);
-    let curr_uv = clamp(in.uv - jitter_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let curr_uv = clamp(in.uv + jitter_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let curr = sanitize(textureSampleLevel(t_curr, s_linear, curr_uv, 0.0).rgb);
 
-    // 3x3 YCoCg variance AABB around the unjittered current sample.
+    // 3x3 YCoCg variance AABB around the jitter-aligned current sample.
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     for (var oy = -1; oy <= 1; oy = oy + 1) {
@@ -151,21 +191,36 @@ fn fs_tsr_resolve(in: FullscreenOut) -> @location(0) vec4<f32> {
         return vec4<f32>(curr, 1.0);
     }
 
+    // 3x3 closest-depth dilation at jitter-aligned current UV for silhouette motion vectors.
     let dim_i = vec2<i32>(render_dim);
-    let d_coord = clamp(vec2<i32>(in.uv * render_dim), vec2<i32>(0), dim_i - vec2<i32>(1));
-    let depth = textureLoad(t_depth, d_coord, 0);
-    let wp = reconstruct_world_pos(in.uv, min(depth, 0.9999), u.inv_view_proj);
+    let base_coord = clamp(vec2<i32>(curr_uv * render_dim), vec2<i32>(0), dim_i - vec2<i32>(1));
+    var min_depth = 1.0;
+    var best_coord = base_coord;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let c = clamp(base_coord + vec2<i32>(dx, dy), vec2<i32>(0), dim_i - vec2<i32>(1));
+            let d = textureLoad(t_depth, c, 0);
+            if (d < min_depth) {
+                min_depth = d;
+                best_coord = c;
+            }
+        }
+    }
+    let best_jit_uv = (vec2<f32>(best_coord) + vec2<f32>(0.5)) / render_dim;
+    let best_unjit_uv = best_jit_uv - jitter_uv;
+    let wp = reconstruct_world_pos(best_unjit_uv, min(min_depth, 0.9999), u.inv_view_proj);
     let prev_clip = u.prev_view_proj * vec4<f32>(wp, 1.0);
     if (prev_clip.w <= 1e-4) {
         return vec4<f32>(curr, 1.0);
     }
     let prev_ndc = prev_clip.xyz / prev_clip.w;
-    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    let prev_best_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    let prev_uv = in.uv + (prev_best_uv - best_unjit_uv);
     if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
         return vec4<f32>(curr, 1.0);
     }
 
-    let hist_raw = sanitize(textureSampleLevel(t_history, s_linear, prev_uv, 0.0).rgb);
+    let hist_raw = sample_history_catmull_rom(prev_uv, out_dim);
     let hist_clamped = ycocg_to_rgb(clamp(rgb_to_ycocg(hist_raw), box_min, box_max));
     let alpha = clamp(u.params.x, 0.0, 1.0);
     let out_rgb = sanitize(mix(hist_clamped, curr, alpha));
@@ -219,6 +274,11 @@ fn sample_clamped(uv: vec2<f32>) -> vec3<f32> {
 fn fs_rcas_present(in: FullscreenOut) -> @location(0) vec4<f32> {
     let texel = 1.0 / max(u.dims.zw, vec2<f32>(1.0));
     let c = sample_clamped(in.uv);
+    // Disable RCAS sharpening when temporal history is invalid (frame 1 / reset) to avoid
+    // amplifying single-frame bilinear upscaling stairsteps.
+    if (u.params.w < 0.5) {
+        return vec4<f32>(c, 1.0);
+    }
     let n = sample_clamped(in.uv + vec2<f32>(0.0, -texel.y));
     let s = sample_clamped(in.uv + vec2<f32>(0.0, texel.y));
     let w = sample_clamped(in.uv + vec2<f32>(-texel.x, 0.0));
@@ -1029,5 +1089,177 @@ impl TemporalUpscaler {
         self.ping = !self.ping;
         self.history_valid = temporal_enabled;
         self.prev_view_proj = Some(unjittered_view_proj);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_uv_sign_cancels_projection_shift() {
+        let j = halton_jitter_ndc(1, 1280, 720);
+        assert!(j[0].abs() <= 1.0 / 1280.0 + 1e-6);
+        assert!(j[1].abs() <= 1.0 / 720.0 + 1e-6);
+        // Positive NDC translation (+j[0], +j[1]) moves feature in UV to (+j[0]*0.5, -j[1]*0.5).
+        assert!(TSR_SHADER_WGSL.contains("in.uv + jitter_uv"));
+        assert!(TSR_SHADER_WGSL.contains("sample_history_catmull_rom"));
+        assert!(RCAS_SHADER_WGSL.contains("u.params.w < 0.5"));
+    }
+
+    #[test]
+    fn upscaler_shaders_validate_with_naga_wgpu() {
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zulvox-upscaler-test-dev"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        for (name, src) in [
+            ("TSR_SHADER_WGSL", TSR_SHADER_WGSL),
+            ("RCAS_SHADER_WGSL", RCAS_SHADER_WGSL),
+            ("MVEC_SHADER_WGSL", MVEC_SHADER_WGSL),
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            if let Some(err) = pollster::block_on(scope.pop()) {
+                panic!("{name} WGSL validation failed: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn upscaler_handles_supersampling_and_subnative_without_validation_errors() {
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("zulvox-upscaler-supersample-dev"),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let mut upscaler = TemporalUpscaler::new(&device);
+        let out_w = 320u32;
+        let out_h = 180u32;
+        let out_fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("upscaler-test-out"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: out_fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        for (gen_id, (rw, rh)) in [(1u64, (640u32, 360u32)), (2u64, (160u32, 90u32))] {
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("upscaler-test-depth"),
+                size: wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            upscaler.ensure_targets(&device, rw, rh, out_w, out_h, &depth_view, gen_id);
+            for frame in 0..3u64 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("upscaler-test-enc"),
+                });
+                {
+                    let _clear_color = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("clear-in"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: upscaler.input_view(),
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.25,
+                                    g: 0.5,
+                                    b: 0.75,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                {
+                    let _clear_depth = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("clear-depth"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.5),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                let jitter = halton_jitter_ndc(frame, rw, rh);
+                upscaler.encode_resolve_and_present(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &out_view,
+                    out_fmt,
+                    Mat4::IDENTITY,
+                    jitter,
+                    true,
+                );
+                queue.submit(std::iter::once(encoder.finish()));
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let err = pollster::block_on(scope.pop());
+            assert!(
+                err.is_none(),
+                "unexpected wgpu validation error for {rw}x{rh} -> {out_w}x{out_h}: {err:?}"
+            );
+        }
     }
 }

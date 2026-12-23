@@ -122,6 +122,108 @@ fn is_ancestor(metas: &[NodeMeta<'_>], ancestor: usize, mut node: usize) -> bool
     false
 }
 
+/// Replaces `{binding}` template placeholders with realistic sample text for layout audits.
+pub fn normalize_template_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            out.push_str(after_open);
+            return out;
+        };
+        let key = &after_open[..close];
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower.contains("timer") || key_lower.contains("time") || key_lower.contains("clock")
+        {
+            out.push_str("00:00.0");
+        } else if key_lower.contains("pct") || key_lower.contains("percent") {
+            out.push_str("100%");
+        } else if key_lower.contains("speed")
+            || key_lower.contains("vel")
+            || key_lower.contains("fps")
+        {
+            out.push_str("99.9");
+        } else if key_lower.contains("score")
+            || key_lower.contains("count")
+            || key_lower.contains("hp")
+            || key_lower.contains("cp")
+            || key_lower.contains("lap")
+            || key_lower.contains("stage")
+        {
+            out.push_str("99/99");
+        } else if key_lower.contains("place") || key_lower.contains("rank") {
+            out.push_str("1st");
+        } else if key_lower.contains("banner")
+            || key_lower.contains("status")
+            || key_lower.contains("zone")
+            || key_lower.contains("label")
+            || key_lower.contains("title")
+            || key_lower.contains("msg")
+            || key_lower.contains("message")
+        {
+            out.push_str("Status Text");
+        } else {
+            out.push_str("000000");
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collect_template_keys_from_str(text: &str, out: &mut BTreeSet<String>) {
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        let key = &after_open[..close];
+        if !key.is_empty() && !key.contains('{') {
+            out.insert(key.to_string());
+        }
+        rest = &after_open[close + 1..];
+    }
+}
+
+fn collect_template_keys(
+    node: &UiNode,
+    strings: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
+    let raw = node
+        .text_key
+        .as_ref()
+        .and_then(|k| strings.get(k))
+        .map(String::as_str)
+        .or(node.text.as_deref());
+    if let Some(txt) = raw {
+        collect_template_keys_from_str(txt, out);
+    }
+    for child in &node.children {
+        collect_template_keys(child, strings, out);
+    }
+}
+
+fn build_audit_bindings(
+    doc: &UiDocument,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = bindings.clone();
+    let mut keys = BTreeSet::new();
+    collect_template_keys(&doc.root, strings, &mut keys);
+    for key in keys {
+        merged
+            .entry(key.clone())
+            .or_insert_with(|| normalize_template_text(&format!("{{{key}}}")));
+    }
+    merged
+}
+
 fn is_overlap_leaf_kind(kind: UiNodeKind) -> bool {
     matches!(
         kind,
@@ -141,6 +243,7 @@ pub fn audit_ui_layout(
     viewports: &[(f32, f32)],
 ) -> Vec<UiAuditFinding> {
     let mut findings = Vec::new();
+    let audit_bindings = build_audit_bindings(doc, strings, bindings);
     let mut metas = Vec::new();
     collect_meta(
         &doc.root,
@@ -148,7 +251,7 @@ pub fn audit_ui_layout(
         true,
         DEFAULT_BACKGROUND_RGBA,
         strings,
-        bindings,
+        &audit_bindings,
         &mut metas,
     );
 
@@ -204,7 +307,7 @@ pub fn audit_ui_layout(
     // Viewport-dependent layout rules.
     for &(vw, vh) in viewports {
         let vp_label = format!("{vw:.0}x{vh:.0}");
-        let Ok(layout) = layout_ui(doc, vw, vh, strings, bindings) else {
+        let Ok(layout) = layout_ui(doc, vw, vh, strings, &audit_bindings) else {
             continue;
         };
         debug_assert_eq!(layout.nodes.len(), metas.len());
@@ -287,7 +390,8 @@ pub fn audit_ui_layout(
                 let border_2 = cnode.border_width * 2.0;
                 let inner_w = (cnode.width - pad_x - border_2).max(0.0);
                 let inner_h = (cnode.height - pad_y - border_2).max(0.0);
-                let (tw, th) = measure_text_lines(text, cnode.font_size);
+                let sample_text = text.clone();
+                let (tw, th) = measure_text_lines(&sample_text, cnode.font_size);
                 if tw > inner_w + 2.0 || th > inner_h + 2.0 {
                     push_finding(
                         &mut findings,
@@ -335,4 +439,74 @@ pub fn audit_ui_layout(
     }
 
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_overflow_normalization_replaces_template_tokens() {
+        assert_eq!(normalize_template_text("{hud.timer}"), "00:00.0");
+        assert_eq!(normalize_template_text("{pct_done}"), "100%");
+        assert_eq!(normalize_template_text("{speed_mps}"), "99.9");
+        assert_eq!(normalize_template_text("{cp_count}"), "99/99");
+        assert_eq!(normalize_template_text("{state.race.place}"), "1st");
+        assert_eq!(normalize_template_text("{state.race.statusBanner}"), "Status Text");
+        assert_eq!(normalize_template_text("{unknown}"), "000000");
+        assert_eq!(normalize_template_text("plain text"), "plain text");
+    }
+
+    #[test]
+    fn critic_overflow_uses_proportional_glyph_width() {
+        use zulvox_contract::{SCHEMA_VERSION, UiStyle};
+
+        let make_doc = |txt: &str| UiDocument {
+            schema_version: SCHEMA_VERSION,
+            id: "prop-check".to_string(),
+            name: "Prop Check".to_string(),
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Container,
+                visible: true,
+                text: None,
+                text_key: None,
+                action: None,
+                value: None,
+                max: None,
+                style: UiStyle {
+                    display: Some("flex".to_string()),
+                    ..UiStyle::default()
+                },
+                children: vec![UiNode {
+                    id: "lbl".to_string(),
+                    kind: UiNodeKind::Text,
+                    visible: true,
+                    text: Some(txt.to_string()),
+                    text_key: None,
+                    action: None,
+                    value: None,
+                    max: None,
+                    style: UiStyle {
+                        width: Some(36.0),
+                        height: Some(24.0),
+                        font_size: Some(16.0),
+                        ..UiStyle::default()
+                    },
+                    children: Vec::new(),
+                }],
+            },
+        };
+        let empty = BTreeMap::new();
+        let narrow_findings = audit_ui_layout(&make_doc("iiii"), &empty, &empty, &[(1280.0, 720.0)]);
+        assert!(
+            !narrow_findings.iter().any(|f| f.code == "ui-text-overflow"),
+            "narrow 'iiii' should fit in 36px box: {narrow_findings:?}"
+        );
+        let wide_findings = audit_ui_layout(&make_doc("WWWW"), &empty, &empty, &[(1280.0, 720.0)]);
+        assert!(
+            wide_findings.iter().any(|f| f.code == "ui-text-overflow"),
+            "wide 'WWWW' should overflow 36px box: {wide_findings:?}"
+        );
+    }
 }

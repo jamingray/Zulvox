@@ -1,4 +1,4 @@
-// WebGPU + WebGL2 + Canvas2D PBR renderer backends for Zulvox Web exports (v2.0.0).
+// WebGPU + WebGL2 + Canvas2D PBR renderer backends for Zulvox Web exports (v2.1.0).
 // Pure ESM: safe to import from Node.js selftest harnesses (no DOM access at module load).
 
 import {

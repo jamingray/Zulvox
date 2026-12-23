@@ -239,6 +239,27 @@ impl RigMeshBuilder {
         }
     }
 
+    fn rotate_y_180(&mut self) {
+        let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+        for p in &mut self.positions {
+            p[0] = clean(-p[0]);
+            p[2] = clean(-p[2]);
+        }
+        for n in &mut self.normals {
+            n[0] = clean(-n[0]);
+            n[2] = clean(-n[2]);
+        }
+        for j in &mut self.joints {
+            j[0] = match j[0] as usize {
+                JOINT_ARM_L => JOINT_ARM_R as u16,
+                JOINT_ARM_R => JOINT_ARM_L as u16,
+                JOINT_LEG_L => JOINT_LEG_R as u16,
+                JOINT_LEG_R => JOINT_LEG_L as u16,
+                other => other as u16,
+            };
+        }
+    }
+
     fn bounds(&self) -> ([f32; 3], [f32; 3]) {
         let mut mn = [f32::INFINITY; 3];
         let mut mx = [f32::NEG_INFINITY; 3];
@@ -315,7 +336,8 @@ fn build_character_geometry(
         };
         let boot_col = if is_guardian { dark_iron } else { leather };
 
-        // Boot sole sits flush on y = 0.0 and extends slightly forward (+Z).
+        // Built in local +Z front space, then rotated 180° around Y into canonical -Z forward at the end.
+        // Boot sole sits flush on y = 0.0 and extends slightly forward (becomes -Z after rotate_y_180).
         b.add_box(
             [cx - boot_hw, 0.0, -0.095 * s],
             [cx + boot_hw, 0.14 * s, 0.165 * s],
@@ -446,7 +468,7 @@ fn build_character_geometry(
             accent,
             JOINT_TORSO,
         );
-        // Short hero cape on -Z back so 3rd-person camera reads sharply.
+        // Short hero cape on back (becomes +Z after rotate_y_180 so 3rd-person camera reads sharply).
         b.add_box(
             [-0.195 * s, 0.56 * s, -torso_hd - 0.045 * s],
             [0.195 * s, 1.31 * s, -torso_hd],
@@ -600,6 +622,8 @@ fn build_character_geometry(
         );
     }
 
+    // Orient mesh and L/R joint bindings to Zulvox's canonical -Z forward convention.
+    b.rotate_y_180();
     b
 }
 
@@ -624,7 +648,7 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 joint_idx: JOINT_TORSO,
                 is_translation: false,
                 times: vec![0.0, 0.8, 1.6],
-                values: vec![rot_x(0.0), rot_x(2.0), rot_x(0.0)],
+                values: vec![rot_x(0.0), rot_x(-2.0), rot_x(0.0)],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_HEAD,
@@ -632,9 +656,9 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 times: vec![0.0, 0.4, 0.8, 1.2, 1.6],
                 values: vec![
                     rot_xy(0.0, 0.0),
-                    rot_xy(-1.5, 3.0),
-                    rot_xy(-2.5, 0.0),
-                    rot_xy(-1.5, -3.0),
+                    rot_xy(1.5, -3.0),
+                    rot_xy(2.5, 0.0),
+                    rot_xy(1.5, 3.0),
                     rot_xy(0.0, 0.0),
                 ],
             },
@@ -642,13 +666,13 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 joint_idx: JOINT_ARM_L,
                 is_translation: false,
                 times: vec![0.0, 0.8, 1.6],
-                values: vec![rot_xz(2.0, -4.0), rot_xz(-3.0, -8.5), rot_xz(2.0, -4.0)],
+                values: vec![rot_xz(-2.0, -4.0), rot_xz(3.0, -8.5), rot_xz(-2.0, -4.0)],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_ARM_R,
                 is_translation: false,
                 times: vec![0.0, 0.8, 1.6],
-                values: vec![rot_xz(-2.0, 4.0), rot_xz(3.0, 8.5), rot_xz(-2.0, 4.0)],
+                values: vec![rot_xz(2.0, 4.0), rot_xz(-3.0, 8.5), rot_xz(2.0, 4.0)],
             },
         ],
     };
@@ -674,11 +698,11 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 is_translation: false,
                 times: vec![0.0, 0.2, 0.4, 0.6, 0.8],
                 values: vec![
-                    rot_xy(5.0, 0.0),
-                    rot_xy(7.0, -7.0),
-                    rot_xy(5.0, 0.0),
-                    rot_xy(7.0, 7.0),
-                    rot_xy(5.0, 0.0),
+                    rot_xy(-5.0, 0.0),
+                    rot_xy(-7.0, 7.0),
+                    rot_xy(-5.0, 0.0),
+                    rot_xy(-7.0, -7.0),
+                    rot_xy(-5.0, 0.0),
                 ],
             },
             ClipTrackSpec {
@@ -686,11 +710,11 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 is_translation: false,
                 times: vec![0.0, 0.2, 0.4, 0.6, 0.8],
                 values: vec![
-                    rot_xy(-3.0, 0.0),
-                    rot_xy(-4.5, 5.0),
-                    rot_xy(-3.0, 0.0),
-                    rot_xy(-4.5, -5.0),
-                    rot_xy(-3.0, 0.0),
+                    rot_xy(3.0, 0.0),
+                    rot_xy(4.5, -5.0),
+                    rot_xy(3.0, 0.0),
+                    rot_xy(4.5, 5.0),
+                    rot_xy(3.0, 0.0),
                 ],
             },
             ClipTrackSpec {
@@ -762,22 +786,22 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 joint_idx: JOINT_TORSO,
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
-                values: vec![rot_x(6.0), rot_x(10.0), rot_x(6.0)],
+                values: vec![rot_x(-6.0), rot_x(-10.0), rot_x(-6.0)],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_HEAD,
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
-                values: vec![rot_x(-8.0), rot_x(-12.0), rot_x(-6.0)],
+                values: vec![rot_x(8.0), rot_x(12.0), rot_x(6.0)],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_ARM_L,
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
                 values: vec![
-                    rot_xz(-105.0, -14.0),
-                    rot_xz(-145.0, -20.0),
-                    rot_xz(-125.0, -16.0),
+                    rot_xz(105.0, -14.0),
+                    rot_xz(145.0, -20.0),
+                    rot_xz(125.0, -16.0),
                 ],
             },
             ClipTrackSpec {
@@ -785,22 +809,22 @@ fn build_clips(s: f32, pelvis_y: f32) -> Vec<ClipSpec> {
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
                 values: vec![
-                    rot_xz(-105.0, 14.0),
-                    rot_xz(-145.0, 20.0),
-                    rot_xz(-125.0, 16.0),
+                    rot_xz(105.0, 14.0),
+                    rot_xz(145.0, 20.0),
+                    rot_xz(125.0, 16.0),
                 ],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_LEG_L,
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
-                values: vec![rot_x(-34.0), rot_x(-52.0), rot_x(-40.0)],
+                values: vec![rot_x(34.0), rot_x(52.0), rot_x(40.0)],
             },
             ClipTrackSpec {
                 joint_idx: JOINT_LEG_R,
                 is_translation: false,
                 times: vec![0.0, 0.25, 0.6],
-                values: vec![rot_x(-16.0), rot_x(-28.0), rot_x(-22.0)],
+                values: vec![rot_x(16.0), rot_x(28.0), rot_x(22.0)],
             },
         ],
     };

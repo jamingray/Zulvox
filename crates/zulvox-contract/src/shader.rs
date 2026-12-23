@@ -620,8 +620,8 @@ pub fn render_shader_wgsl_docs() -> String {
     let mut out = String::new();
     out.push_str("# Zulvox Custom WGSL Surface Shaders\n\n");
     out.push_str(
-        "Attach a custom surface shader to any 3D mesh via `mesh.shader` (project-relative `.wgsl` path) \
-and optional `mesh.shaderParams` (`Record<string, [number, number, number, number]>`). \
+        "Attach a custom surface shader to any 3D mesh by declaring a `scene.assets` entry with `\"kind\": \"shader\"` and referencing that **asset key** in `mesh.shader` (do NOT put a raw `.wgsl` file path directly in `mesh.shader`). Optionally pass `mesh.shaderParams` (`Record<string, [number, number, number, number]>`).\n\n\
+Example:\n\n```json\n{\n  \"assets\": {\n    \"shader_pulse\": { \"kind\": \"shader\", \"path\": \"shaders/pulse.shader.wgsl\" }\n  },\n  \"entities\": [{\n    \"components\": {\n      \"mesh\": { \"asset\": \"builtin:box\", \"shader\": \"shader_pulse\" }\n    }\n  }]\n}\n```\n\n\
 Zulvox wraps your snippet with the canonical PBR vertex stage, `FrameUniforms` (768 bytes, including directional shadow parameters), \
 `DrawUniform` (272 bytes, with `entity_id_pad.y` = `receive_shadow`, `emissive_factor`, and `map_flags`), \
 `@group(2)` PBR material bindings (7 slots: `t_albedo`, `s_albedo`, `t_normal`, `t_mr`, `t_emissive`, `t_ao`, `s_pbr`), \
@@ -657,4 +657,22 @@ Any additional keys fill remaining unset slots in deterministic sorted key order
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_docs_explain_asset_key_contract() {
+        let docs = render_shader_wgsl_docs();
+        assert!(
+            docs.contains("scene.assets"),
+            "docs should mention scene.assets"
+        );
+        assert!(
+            docs.contains("\"kind\": \"shader\""),
+            "docs should show kind: shader example"
+        );
+    }
 }

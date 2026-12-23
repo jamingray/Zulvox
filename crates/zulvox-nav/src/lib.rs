@@ -6,4 +6,4 @@ pub mod grid;
 
 pub use agent::{NavAgentState, NavSteerOutput, compute_agent_steering};
 pub use astar::{NavPathResult, find_path, smooth_path};
-pub use grid::{NavGrid, NavObstacle};
+pub use grid::{NavGrid, NavObstacle, NavSpan, NavSurface};

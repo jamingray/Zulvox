@@ -74,6 +74,15 @@ pub fn compute_digest_with_vfx(
             hash_f32(&mut h_ph, v);
         }
         h_ph.update([u8::from(ent.grounded), u8::from(ent.collider_enabled)]);
+        if let Some(j_en) = ent.joint_enabled {
+            h_ph.update([0xB2, u8::from(j_en)]);
+            if let Some(mt) = ent.joint_motor_target {
+                h_ph.update([1]);
+                hash_f32(&mut h_ph, mt);
+            } else {
+                h_ph.update([0]);
+            }
+        }
 
         h_sc.update((id.len() as u64).to_le_bytes());
         h_sc.update(id.as_bytes());
@@ -87,6 +96,55 @@ pub fn compute_digest_with_vfx(
             h_sc.update(clip.as_bytes());
             hash_f32(&mut h_sc, ent.anim_time);
             h_sc.update([u8::from(ent.anim_playing)]);
+        }
+        if ent.anim_graph_state.is_some() || !ent.ik_overrides.is_empty() {
+            h_sc.update([0xA2]);
+            if let Some(ref gs) = ent.anim_graph_state {
+                h_sc.update([1]);
+                h_sc.update((gs.current_state.len() as u64).to_le_bytes());
+                h_sc.update(gs.current_state.as_bytes());
+                hash_f32(&mut h_sc, gs.state_time_s);
+                hash_f32(&mut h_sc, gs.last_norm_time);
+                for (pk, pv) in &gs.params {
+                    h_sc.update((pk.len() as u64).to_le_bytes());
+                    h_sc.update(pk.as_bytes());
+                    match *pv {
+                        zulvox_anim::AnimParamValue::Float(v) => {
+                            h_sc.update([0]);
+                            hash_f32(&mut h_sc, v);
+                        }
+                        zulvox_anim::AnimParamValue::Bool(b) => {
+                            h_sc.update([1, u8::from(b)]);
+                        }
+                    }
+                }
+            } else {
+                h_sc.update([0]);
+            }
+            h_sc.update((ent.ik_overrides.len() as u64).to_le_bytes());
+            for (ck, ov) in &ent.ik_overrides {
+                h_sc.update((ck.len() as u64).to_le_bytes());
+                h_sc.update(ck.as_bytes());
+                if let Some(t) = ov.target {
+                    h_sc.update([1]);
+                    for c in t {
+                        hash_f32(&mut h_sc, c);
+                    }
+                } else {
+                    h_sc.update([0]);
+                }
+                if let Some(w) = ov.weight {
+                    h_sc.update([1]);
+                    hash_f32(&mut h_sc, w);
+                } else {
+                    h_sc.update([0]);
+                }
+                h_sc.update([match ov.enabled {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                }]);
+            }
         }
     }
 

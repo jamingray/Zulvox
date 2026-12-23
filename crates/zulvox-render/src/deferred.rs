@@ -173,6 +173,11 @@ fn fs_gbuffer(in: VertexOut) -> GBufferOut {
     let use_ao = d.map_flags.w;
 
     let albedo_rgba = mix(vec4<f32>(1.0), tex_sample, use_tex) * d.base_color * in.vert_color;
+    let alpha_cutoff = f32(d.entity_id_pad.z & 0xffffu) / 65535.0;
+    let mat_flags = d.entity_id_pad.z >> 16u;
+    if ((mat_flags & 3u) == 1u && albedo_rgba.a < alpha_cutoff) {
+        discard;
+    }
     let geom_normal = normalize(in.world_normal);
     let mapped_normal = perturb_normal(
         in.world_pos,
@@ -262,6 +267,26 @@ var t_brdf_lut: texture_2d<f32>;
 @group(3) @binding(6)
 var s_ibl: sampler;
 
+struct GpuReflectionProbe {
+    center_shape: vec4<f32>,
+    extents_blend: vec4<f32>,
+    tint_intensity: vec4<f32>,
+    rot_boxproj: vec4<f32>,
+    inv_model: mat4x4<f32>,
+}
+
+struct ProbeUniforms {
+    count_pad: vec4<u32>,
+    probes: array<GpuReflectionProbe, 4>,
+}
+
+@group(3) @binding(7)
+var<uniform> probe_u: ProbeUniforms;
+@group(3) @binding(8)
+var t_probe_irradiance: texture_cube_array<f32>;
+@group(3) @binding(9)
+var t_probe_prefilter: texture_cube_array<f32>;
+
 struct FullscreenOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -309,6 +334,91 @@ fn rotate_ibl_dir(d: vec3<f32>) -> vec3<f32> {
     let c = shadow_u.ibl_params.z;
     let s = shadow_u.ibl_params.w;
     return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+
+fn rotate_probe_dir(d: vec3<f32>, c: f32, s: f32) -> vec3<f32> {
+    return vec3<f32>(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
+
+fn sample_localized_probes(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    roughness: f32,
+    f_ibl: vec3<f32>,
+    kd_ibl: vec3<f32>,
+    albedo: vec3<f32>,
+    ao: f32,
+    brdf: vec2<f32>,
+    base_ibl: vec3<f32>,
+) -> vec3<f32> {
+    let count = min(probe_u.count_pad.x, 4u);
+    if (count == 0u) {
+        return base_ibl;
+    }
+    let refl = reflect(-v, n);
+    var acc = vec3<f32>(0.0);
+    var total_w = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let p = probe_u.probes[i];
+        let local_p = (p.inv_model * vec4<f32>(world_pos, 1.0)).xyz;
+        let ext = max(p.extents_blend.xyz, vec3<f32>(0.001));
+        let blend_d = max(p.extents_blend.w, 0.001);
+        var w = 0.0;
+        if (p.center_shape.w < 0.5) {
+            let dist_out = max(abs(local_p) - ext, vec3<f32>(0.0));
+            let d = length(dist_out);
+            let inside_d = min(ext.x - abs(local_p.x), min(ext.y - abs(local_p.y), ext.z - abs(local_p.z)));
+            if (d <= 0.0001) {
+                w = clamp(inside_d / blend_d, 0.0, 1.0);
+            }
+        } else {
+            let rad = ext.x;
+            let dist = length(local_p);
+            if (dist < rad) {
+                w = clamp((rad - dist) / blend_d, 0.0, 1.0);
+            }
+        }
+        if (w <= 0.001) {
+            continue;
+        }
+        var sample_refl = refl;
+        if (p.center_shape.w < 0.5 && p.rot_boxproj.z > 0.5) {
+            let local_r = (p.inv_model * vec4<f32>(refl, 0.0)).xyz;
+            let inv_r = vec3<f32>(
+                select(1e6, 1.0 / local_r.x, abs(local_r.x) > 1e-5),
+                select(1e6, 1.0 / local_r.y, abs(local_r.y) > 1e-5),
+                select(1e6, 1.0 / local_r.z, abs(local_r.z) > 1e-5),
+            );
+            let t1 = (ext - local_p) * inv_r;
+            let t2 = (-ext - local_p) * inv_r;
+            let tmax = max(t1, t2);
+            let t = min(tmax.x, min(tmax.y, tmax.z));
+            if (t > 0.0) {
+                sample_refl = normalize(local_p + local_r * t);
+            }
+        }
+        let irr_dir = rotate_probe_dir(n, p.rot_boxproj.x, p.rot_boxproj.y);
+        let ref_dir = rotate_probe_dir(sample_refl, p.rot_boxproj.x, p.rot_boxproj.y);
+        let p_irr = textureSampleLevel(t_probe_irradiance, s_ibl, irr_dir, i32(i), 0.0).rgb * p.tint_intensity.rgb;
+        let p_pref = textureSampleLevel(
+            t_probe_prefilter,
+            s_ibl,
+            ref_dir,
+            i32(i),
+            roughness * shadow_u.ibl_params.y,
+        ).rgb * p.tint_intensity.rgb;
+        let probe_col = (kd_ibl * p_irr * albedo + p_pref * (f_ibl * brdf.x + vec3<f32>(brdf.y)))
+            * p.tint_intensity.w
+            * ao;
+        acc = acc + probe_col * w;
+        total_w = total_w + w;
+    }
+    if (total_w <= 0.001) {
+        return base_ibl;
+    }
+    let blend = clamp(total_w, 0.0, 1.0);
+    return mix(base_ibl, acc / total_w, blend);
 }
 
 fn oct_decode(e: vec2<f32>) -> vec3<f32> {
@@ -575,7 +685,36 @@ fn fs_deferred_light(in: FullscreenOut) -> @location(0) vec4<f32> {
             + prefiltered * (f_ibl * brdf.x + vec3<f32>(brdf.y)))
             * shadow_u.ibl_params.x
             * ao;
-        ambient_term = ambient_term * 0.25 + ibl_ambient;
+        let probed_ibl = sample_localized_probes(
+            world_pos,
+            n,
+            v,
+            roughness,
+            f_ibl,
+            kd_ibl,
+            albedo,
+            ao,
+            brdf,
+            ibl_ambient,
+        );
+        ambient_term = ambient_term * 0.25 + probed_ibl;
+    } else if (probe_u.count_pad.x > 0u) {
+        let n_dot_v = max(dot(n, v), 0.0);
+        let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+        let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+        let brdf = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, roughness), 0.0).rg;
+        ambient_term = sample_localized_probes(
+            world_pos,
+            n,
+            v,
+            roughness,
+            f_ibl,
+            kd_ibl,
+            albedo,
+            ao,
+            brdf,
+            ambient_term,
+        );
     }
 
     var color = ambient_term + lo + max(em_ao.rgb, vec3<f32>(0.0));

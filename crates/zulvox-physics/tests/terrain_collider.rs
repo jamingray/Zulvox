@@ -120,6 +120,8 @@ fn heightfield_raycast_matches_asymmetric_terrain_and_dynamic_sphere_settles() {
             is_trigger: false,
             friction: Some(0.9),
             restitution: Some(0.05),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }),
         None,
     );
@@ -180,6 +182,9 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
                         step_height: Some(0.4),
                         slope_limit_deg: Some(50.0),
                         player_index: None,
+                        turn_speed_deg: None,
+                        face_movement: None,
+                        movement_space: None,
                     },
                 ))
                 .with_component(Component::Collider(ColliderComponent {
@@ -191,6 +196,8 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
                     is_trigger: false,
                     friction: None,
                     restitution: None,
+                    collision_layer: 1,
+                    collision_mask: u32::MAX,
                 })),
         ],
     };

@@ -3,97 +3,464 @@
   "meta": {
     "name": "Physics Drop 3D Main",
     "space": "3d",
-    "bounds": { "min": [-50.0, -20.0, -50.0], "max": [50.0, 50.0, 50.0] },
-    "strings": { "goal.drop": "Box hits landing zone" }
+    "bounds": {
+      "min": [
+        -50.0,
+        -20.0,
+        -50.0
+      ],
+      "max": [
+        50.0,
+        50.0,
+        50.0
+      ]
+    },
+    "strings": {
+      "goal.drop": "Box hits landing zone"
+    }
   },
   "assets": {},
   "entities": [
     {
       "id": "sun",
       "name": "Sun",
-      "transform": { "position": [0.0, 12.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
-      "components": { "light": { "kind": "directional", "color": "#fff6e5", "intensity": 2.5, "castShadow": true } }
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          12.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "castShadow": true,
+          "color": "#fff6e5",
+          "intensity": 2.5,
+          "kind": "directional"
+        }
+      }
     },
     {
       "id": "main_camera",
       "name": "Main Camera",
-      "transform": { "position": [0.0, 5.0, 12.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
-      "components": { "camera": { "kind": "fixed", "projection": "perspective", "fov": 60.0, "primary": true, "near": 0.1, "far": 500.0 } }
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          5.0,
+          12.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "far": 500.0,
+          "fov": 60.0,
+          "kind": "fixed",
+          "near": 0.10000000149011612,
+          "primary": true,
+          "projection": "perspective"
+        }
+      }
     },
     {
       "id": "player_spawn",
       "name": "Player Spawn",
-      "transform": { "position": [-5.0, 1.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
-      "components": { "spawn": { "for": "player" } }
+      "tags": [],
+      "transform": {
+        "position": [
+          -5.0,
+          1.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "spawn": {
+          "for": "player"
+        }
+      }
     },
     {
       "id": "floor",
       "name": "Floor",
-      "tags": ["ground"],
-      "transform": { "position": [0.0, -0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [
+        "ground"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          -0.33148503,
+          0.94346046
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:box", "color": "#2b3a4a" },
-        "rigidbody": { "kind": "static", "friction": 0.8 },
-        "collider": { "shape": "box", "size": [40.0, 1.0, 40.0], "isTrigger": false }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            40.0,
+            1.0,
+            40.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#2b3a4a",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "friction": 0.800000011920929,
+          "gravityScale": 1.0,
+          "kind": "static"
+        }
       }
     },
     {
       "id": "landing_pad",
       "name": "Landing Trigger",
-      "transform": { "position": [0.0, 0.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "collider": { "shape": "box", "size": [6.0, 1.0, 6.0], "isTrigger": true },
-        "trigger": { "event": "crate-landed", "once": true }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": true,
+          "shape": "box",
+          "size": [
+            6.0,
+            1.0,
+            6.0
+          ]
+        },
+        "trigger": {
+          "event": "crate-landed",
+          "once": true
+        }
       }
     },
     {
       "id": "box_1",
       "name": "Box 1",
-      "transform": { "position": [0.0, 3.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          0.0,
+          3.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:box", "color": "#f4a261" },
-        "rigidbody": { "kind": "dynamic", "mass": 1.0, "restitution": 0.1 },
-        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#f4a261",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 1.0,
+          "restitution": 0.10000000149011612
+        }
       }
     },
     {
       "id": "box_2",
       "name": "Box 2",
-      "transform": { "position": [0.25, 5.2, 0.1], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          0.25,
+          5.2,
+          0.1
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:box", "color": "#e76f51" },
-        "rigidbody": { "kind": "dynamic", "mass": 1.0, "restitution": 0.15 },
-        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#e76f51",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 1.0,
+          "restitution": 0.15000000596046448
+        }
       }
     },
     {
       "id": "sphere_1",
       "name": "Sphere 1",
-      "transform": { "position": [-0.3, 7.5, -0.2], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          -0.3,
+          7.5,
+          -0.2
+        ],
+        "rotation": [
+          -0.31732327,
+          0.3414885,
+          -0.36835036,
+          0.80436915
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:sphere", "color": "#4cc9f0" },
-        "rigidbody": { "kind": "dynamic", "mass": 1.5, "restitution": 0.35 },
-        "collider": { "shape": "sphere", "radius": 0.5 }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "radius": 0.5,
+          "shape": "sphere"
+        },
+        "mesh": {
+          "asset": "builtin:sphere",
+          "castShadow": true,
+          "color": "#4cc9f0",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 1.5,
+          "restitution": 0.3499999940395355
+        }
       }
     },
     {
       "id": "box_3",
       "name": "Box 3",
-      "transform": { "position": [1.8, 4.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          1.8,
+          4.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:box", "color": "#a8dadc" },
-        "rigidbody": { "kind": "dynamic", "mass": 1.2 },
-        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#a8dadc",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 1.2000000476837158
+        }
       }
     },
     {
       "id": "box_4",
       "name": "Box 4",
-      "transform": { "position": [-1.8, 6.0, 0.5], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+      "tags": [],
+      "transform": {
+        "position": [
+          -1.8,
+          6.0,
+          0.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
       "components": {
-        "mesh": { "asset": "builtin:box", "color": "#52b788" },
-        "rigidbody": { "kind": "dynamic", "mass": 0.8 },
-        "collider": { "shape": "box", "size": [1.0, 1.0, 1.0] }
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
+          "shape": "box",
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "mesh": {
+          "asset": "builtin:box",
+          "castShadow": true,
+          "color": "#52b788",
+          "receiveShadow": true
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 0.800000011920929
+        }
       }
     }
   ]

@@ -94,7 +94,9 @@ pub(crate) struct ShadowDraw<'a> {
     pub draw_idx: u32,
     pub vb: &'a wgpu::Buffer,
     pub ib: &'a wgpu::Buffer,
+    pub first_index: u32,
     pub index_count: u32,
+    pub world_aabb: Option<([f32; 3], [f32; 3])>,
 }
 
 pub struct ShadowResources {
@@ -226,6 +228,38 @@ impl ShadowResources {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<crate::probes::ProbeUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::CubeArray,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::CubeArray,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -297,8 +331,13 @@ impl ShadowResources {
         }
     }
 
-    /// Builds the 7-binding `@group(3)` bind group pairing shadow maps with IBL resources.
-    pub fn create_bind_group(&self, device: &wgpu::Device, ibl: &IblResources) -> wgpu::BindGroup {
+    /// Builds the 10-binding `@group(3)` bind group pairing shadow maps, global IBL, and reflection probes.
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        ibl: &IblResources,
+        probes: &crate::probes::ReflectionProbeManager,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("zulvox-shadow-ibl-bg"),
             layout: &self.shadow_bgl,
@@ -330,6 +369,18 @@ impl ShadowResources {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: probes.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&probes.irradiance_array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&probes.prefilter_array_view),
                 },
             ],
         })
@@ -433,14 +484,22 @@ impl ShadowResources {
                 multiview_mask: None,
             });
             let dyn_offset = (layer_idx * std::mem::size_of::<ShadowPassSlice>()) as u32;
+            let layer_planes = crate::virtual_geo::extract_frustum_planes(
+                Mat4::from_cols_array_2d(&slices[layer_idx].view_proj),
+            );
             pass.set_pipeline(&self.shadow_pipeline);
             pass.set_bind_group(0, &self.shadow_pass_bg, &[dyn_offset]);
             pass.set_bind_group(1, draws_bg, &[]);
             for caster in casters {
+                if let Some((bmin, bmax)) = caster.world_aabb
+                    && !crate::virtual_geo::aabb_in_frustum(bmin, bmax, &layer_planes)
+                {
+                    continue;
+                }
                 pass.set_vertex_buffer(0, caster.vb.slice(..));
                 pass.set_index_buffer(caster.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(
-                    0..caster.index_count,
+                    caster.first_index..(caster.first_index + caster.index_count),
                     0,
                     caster.draw_idx..(caster.draw_idx + 1),
                 );
@@ -681,4 +740,61 @@ pub fn compute_point_face_view_projs(pos: Vec3, range: f32) -> [Mat4; 6] {
         let view = glam::camera::rh::view::look_at_mat4(pos, pos + dir, up);
         proj * view
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::camera_from_basis;
+    use crate::virtual_geo::{aabb_in_frustum, extract_frustum_planes};
+    use zulvox_query::CameraBasisInfo;
+
+    #[test]
+    fn shadow_cascade_culling_excludes_distant_casters_from_near_cascade() {
+        let cam = camera_from_basis(
+            CameraBasisInfo {
+                entity_id: None,
+                projection: "perspective".to_string(),
+                eye: [0.0, 2.0, 10.0],
+                target: [0.0, 2.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                fov_deg: 60.0,
+                ortho_size: 12.0,
+                near: 0.1,
+                far: 200.0,
+                pixels_per_unit: 16.0,
+                pixel_snap: false,
+            },
+            1280,
+            720,
+        );
+        let cfg = ShadowConfig {
+            cascades: 3,
+            max_distance: 120.0,
+            ..ShadowConfig::default()
+        };
+        let (mats, _splits, count) = compute_csm_cascades(
+            &cam,
+            Vec3::new(-0.35, -0.85, -0.45).normalize(),
+            &cfg,
+            1024,
+        );
+        assert_eq!(count, 3);
+        let planes_c0 = extract_frustum_planes(mats[0]);
+        let planes_c2 = extract_frustum_planes(mats[2]);
+
+        // Caster right in front of the camera (z = 2) should appear in cascade 0.
+        assert!(aabb_in_frustum([-1.0, 0.0, 1.0], [1.0, 2.0, 3.0], &planes_c0));
+        // Caster far off at z = -90 (within 120m far cascade, well outside cascade 0) should be culled from cascade 0.
+        assert!(!aabb_in_frustum(
+            [-1.0, 0.0, -91.0],
+            [1.0, 2.0, -89.0],
+            &planes_c0
+        ));
+        assert!(aabb_in_frustum(
+            [-1.0, 0.0, -91.0],
+            [1.0, 2.0, -89.0],
+            &planes_c2
+        ));
+    }
 }

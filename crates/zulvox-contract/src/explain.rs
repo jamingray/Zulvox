@@ -1,7 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Serialize;
 
 use crate::components::BUILTIN_ASSETS;
 use crate::rules::{RuleSeverity, all_rules};
+use crate::ui::{BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ComponentFieldMeta {
@@ -323,6 +326,27 @@ static COMPONENTS: &[ComponentMeta] = &[
                 default: "true",
                 description: "Visibility toggle.",
             },
+            ComponentFieldMeta {
+                name: "normalMap",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional linear tangent-space normal map texture asset key for 2D lighting.",
+            },
+            ComponentFieldMeta {
+                name: "lit",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Enable dynamic 2D lighting from `light2d` sources.",
+            },
+            ComponentFieldMeta {
+                name: "occluder",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Cast 2D shadows from shadow-casting `light2d` sources.",
+            },
         ],
         example_json: r##"{"color":"#52b788","size":[1,1],"sortLayer":1,"order":0}"##,
     },
@@ -358,6 +382,27 @@ static COMPONENTS: &[ComponentMeta] = &[
                 required: false,
                 default: "[]",
                 description: "Row strings and solid flag.",
+            },
+            ComponentFieldMeta {
+                name: "normalTileset",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional linear tangent-space normal atlas asset key for 2D lighting.",
+            },
+            ComponentFieldMeta {
+                name: "lit",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Enable dynamic 2D lighting from `light2d` sources.",
+            },
+            ComponentFieldMeta {
+                name: "occluders",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Generate merged 2D shadow occluders from `solid: true` tilemap layers.",
             },
         ],
         example_json: "{\"tileset\":\"tiles\",\"cellSize\":[1,1],\"legend\":{\"#\":1},\"layers\":[{\"name\":\"ground\",\"sortLayer\":0,\"rows\":[\"####\"],\"solid\":true}]}",
@@ -422,6 +467,20 @@ static COMPONENTS: &[ComponentMeta] = &[
                 required: false,
                 default: "null",
                 description: "Bounciness 0..1 override.",
+            },
+            ComponentFieldMeta {
+                name: "collisionLayer",
+                field_type: "integer (u32 bitmask)",
+                required: false,
+                default: "1",
+                description: "Collision membership bitmask (must be non-zero).",
+            },
+            ComponentFieldMeta {
+                name: "collisionMask",
+                field_type: "integer (u32 bitmask)",
+                required: false,
+                default: "4294967295",
+                description: "Collision filter bitmask (`0` permitted for raycast-only targets).",
             },
         ],
         example_json: r#"{"shape":"box","size":[1,1,1],"isTrigger":false}"#,
@@ -739,8 +798,36 @@ static COMPONENTS: &[ComponentMeta] = &[
                 default: "null",
                 description: "Max audible distance in metres.",
             },
+            ComponentFieldMeta {
+                name: "bus",
+                field_type: "master|music|sfx|ambient|ui",
+                required: false,
+                default: "sfx",
+                description: "Audio mixer bus routing target.",
+            },
+            ComponentFieldMeta {
+                name: "attenuation",
+                field_type: "linear|inverse|exponential",
+                required: false,
+                default: "linear",
+                description: "Spatial distance attenuation curve model.",
+            },
+            ComponentFieldMeta {
+                name: "refDistance",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Reference distance inside which spatial gain stays 1.0 (default 1.0 m).",
+            },
+            ComponentFieldMeta {
+                name: "rolloff",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Rolloff factor for inverse/exponential spatial attenuation (>= 0.0, default 1.0).",
+            },
         ],
-        example_json: r#"{"asset":"sfx_jump","spatial":false,"loop":false,"volume":0.8}"#,
+        example_json: r#"{"asset":"sfx_jump","spatial":false,"loop":false,"volume":0.8,"bus":"sfx","attenuation":"linear"}"#,
     },
     ComponentMeta {
         name: "hud",
@@ -810,6 +897,20 @@ static COMPONENTS: &[ComponentMeta] = &[
                 required: false,
                 default: "true",
                 description: "Auto-switch idle/walk/run/jump clips from velocity.",
+            },
+            ComponentFieldMeta {
+                name: "graph",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional `*.anim.json` animation state machine & blend tree asset key (`v2.3.0`).",
+            },
+            ComponentFieldMeta {
+                name: "ikChains",
+                field_type: "IkChainSpec[]",
+                required: false,
+                default: "[]",
+                description: "Optional 2-bone analytical IK chains (with 1-bone tipOffset fallback) (`v2.3.0`).",
             },
         ],
         example_json: r#"{"clip":"idle","playing":true,"loop":true,"speed":1.0,"blendS":0.15,"autoLocomotion":true}"#,
@@ -1055,6 +1156,382 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r##"{"preset":"sparks","rate":12,"burst":0,"lifetimeS":[0.5,1.2],"speed":[0.8,2.2],"size":[0.18,0.04],"gravity":-2.0,"spreadDeg":35.0,"colorStart":"#fde047","colorEnd":"#f9731600","maxParticles":128,"loop":true,"playing":true,"seed":0}"##,
     },
+    ComponentMeta {
+        name: "light2d",
+        space: "2d",
+        summary: "Dynamic 2D light source (`point`, `spot`, or `directional`) illuminating lit sprites/tilemaps with normal-map shading and 2D shadow occluders.",
+        fields: &[
+            ComponentFieldMeta {
+                name: "kind",
+                field_type: "point|spot|directional",
+                required: true,
+                default: "—",
+                description: "Light emission shape.",
+            },
+            ComponentFieldMeta {
+                name: "color",
+                field_type: "string",
+                required: true,
+                default: "—",
+                description: "Hex light color (e.g. #ffb347).",
+            },
+            ComponentFieldMeta {
+                name: "intensity",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Non-negative brightness multiplier.",
+            },
+            ComponentFieldMeta {
+                name: "radius",
+                field_type: "number",
+                required: false,
+                default: "6.0",
+                description: "Falloff radius in metres (`point`/`spot`).",
+            },
+            ComponentFieldMeta {
+                name: "coneAngleDeg",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Full cone angle in degrees for `spot` lights (`(0, 360]`).",
+            },
+            ComponentFieldMeta {
+                name: "direction",
+                field_type: "[number, number]",
+                required: false,
+                default: "null",
+                description: "2D emission direction vector for `spot`/`directional` lights.",
+            },
+            ComponentFieldMeta {
+                name: "castShadows",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Cast analytical 2D shadows against solid tilemap and sprite occluders.",
+            },
+            ComponentFieldMeta {
+                name: "shadowSoftness",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Non-negative 3-tap soft shadow penumbra offset.",
+            },
+            ComponentFieldMeta {
+                name: "height",
+                field_type: "number",
+                required: false,
+                default: "1.2",
+                description: "Virtual Z height above the 2D plane for normal-map shading.",
+            },
+        ],
+        example_json: r##"{"kind":"point","color":"#ffb347","intensity":2.2,"radius":9.0,"castShadows":true,"shadowSoftness":0.15,"height":1.4}"##,
+    },
+    ComponentMeta {
+        name: "parallax2d",
+        space: "2d",
+        summary: "Camera-relative parallax scrolling and optional repeating/autoscroll for a 2D sprite layer.",
+        fields: &[
+            ComponentFieldMeta {
+                name: "scrollScale",
+                field_type: "[number, number]",
+                required: false,
+                default: "[1.0, 1.0]",
+                description: "Fraction of camera motion tracked (`[0,0]` pins to camera, `[1,1]` is world-fixed).",
+            },
+            ComponentFieldMeta {
+                name: "repeatSize",
+                field_type: "[number, number]",
+                required: false,
+                default: "null",
+                description: "Optional tiling period along X/Y (`0` disables axis repeat).",
+            },
+            ComponentFieldMeta {
+                name: "autoscroll",
+                field_type: "[number, number]",
+                required: false,
+                default: "null",
+                description: "Constant drift speed in metres/second.",
+            },
+            ComponentFieldMeta {
+                name: "offset",
+                field_type: "[number, number]",
+                required: false,
+                default: "null",
+                description: "Extra world XY offset applied before camera parallax.",
+            },
+        ],
+        example_json: r#"{"scrollScale":[0.25,0.1],"repeatSize":[20.0,0.0],"autoscroll":[0.15,0.0]}"#,
+    },
+    ComponentMeta {
+        name: "joint",
+        space: "3d|2d",
+        summary: "Deterministic physics impulse joint (`fixed`, `hinge`/`revolute`, `slider`/`prismatic`, or `spring`/`distance`) linking two bodies.",
+        fields: &[
+            ComponentFieldMeta {
+                name: "kind",
+                field_type: "fixed|hinge|slider|spring",
+                required: true,
+                default: "—",
+                description: "Constraint type (aliases: `revolute`, `prismatic`, `distance`).",
+            },
+            ComponentFieldMeta {
+                name: "targetEntity",
+                field_type: "string",
+                required: true,
+                default: "—",
+                description: "Distinct entity ID with a `rigidbody` or `controller`.",
+            },
+            ComponentFieldMeta {
+                name: "localAnchorA",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "[0, 0, 0]",
+                description: "Local anchor on the owning entity.",
+            },
+            ComponentFieldMeta {
+                name: "localAnchorB",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "[0, 0, 0]",
+                description: "Local anchor on `targetEntity`.",
+            },
+            ComponentFieldMeta {
+                name: "axis",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "null",
+                description: "Hinge/slider local axis vector (defaults: `+Y` 3D hinge, `+X` slider).",
+            },
+            ComponentFieldMeta {
+                name: "limits",
+                field_type: "[number, number]",
+                required: false,
+                default: "null",
+                description: "Optional `[min, max]` angle (rad) or travel (m) limits.",
+            },
+            ComponentFieldMeta {
+                name: "motorTargetVelocity",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional target velocity for motorized hinge/slider joints.",
+            },
+            ComponentFieldMeta {
+                name: "motorTargetPosition",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional target angle/position for servo hinge/slider joints.",
+            },
+            ComponentFieldMeta {
+                name: "motorStiffness",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional position-motor stiffness (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "motorDamping",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional motor damping (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "motorMaxForce",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional maximum motor impulse/force (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "restLength",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Spring rest distance in metres (auto-computed from anchors when omitted).",
+            },
+            ComponentFieldMeta {
+                name: "stiffness",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Spring stiffness (`>= 0`, default `20.0`).",
+            },
+            ComponentFieldMeta {
+                name: "damping",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Spring damping (`>= 0`, default `2.0`).",
+            },
+            ComponentFieldMeta {
+                name: "contactsEnabled",
+                field_type: "boolean",
+                required: false,
+                default: "false",
+                description: "Allow collision contacts between the joined bodies.",
+            },
+            ComponentFieldMeta {
+                name: "enabled",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Enable or disable the constraint dynamically.",
+            },
+        ],
+        example_json: r#"{"kind":"hinge","targetEntity":"post","axis":[0,1,0],"limits":[0.0,1.55],"enabled":true}"#,
+    },
+    ComponentMeta {
+        name: "decal",
+        space: "3d",
+        summary: "Oriented projected decal stamped onto 3D surfaces via depth reconstruction (`v2.3.0`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "texture",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional RGBA texture asset key projected across local XZ.",
+            },
+            ComponentFieldMeta {
+                name: "color",
+                field_type: "string",
+                required: false,
+                default: "\"#ffffff\"",
+                description: "Hex albedo tint color.",
+            },
+            ComponentFieldMeta {
+                name: "opacity",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Blend opacity in `[0, 1]`.",
+            },
+            ComponentFieldMeta {
+                name: "metallic",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional metallic override in `[0, 1]`.",
+            },
+            ComponentFieldMeta {
+                name: "roughness",
+                field_type: "number",
+                required: false,
+                default: "null",
+                description: "Optional roughness override in `[0, 1]`.",
+            },
+            ComponentFieldMeta {
+                name: "normalAngleFadeDeg",
+                field_type: "number",
+                required: false,
+                default: "75.0",
+                description: "Grazing-angle fade cutoff in degrees `(0, 180]`.",
+            },
+            ComponentFieldMeta {
+                name: "sortOrder",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Draw order tie-breaker (ascending).",
+            },
+        ],
+        example_json: r##"{"texture":"medallion_decal","color":"#ffffff","opacity":0.95,"normalAngleFadeDeg":70}"##,
+    },
+    ComponentMeta {
+        name: "reflectionProbe",
+        space: "3d",
+        summary: "Localized cubemap reflection probe volume blending over global IBL (`v2.3.0`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "shape",
+                field_type: "box|sphere",
+                required: false,
+                default: "\"box\"",
+                description: "Volume shape used for falloff and optional box projection.",
+            },
+            ComponentFieldMeta {
+                name: "extents",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "[6, 6, 6]",
+                description: "Half-extents in metres for `box` probes.",
+            },
+            ComponentFieldMeta {
+                name: "radius",
+                field_type: "number",
+                required: false,
+                default: "6.0",
+                description: "Influence radius in metres for `sphere` probes.",
+            },
+            ComponentFieldMeta {
+                name: "blendDistance",
+                field_type: "number",
+                required: false,
+                default: "1.5",
+                description: "Edge fade distance in metres (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "intensity",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Probe radiance multiplier (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "priority",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Selection priority (higher wins when >4 probes exist).",
+            },
+            ComponentFieldMeta {
+                name: "preset",
+                field_type: "procedural_sky|studio|sunset|night|equirect",
+                required: false,
+                default: "\"procedural_sky\"",
+                description: "Procedural HDR environment preset baked into the probe cubemap.",
+            },
+            ComponentFieldMeta {
+                name: "tint",
+                field_type: "string",
+                required: false,
+                default: "null",
+                description: "Optional hex tint multiplier applied to probe irradiance & prefilter.",
+            },
+            ComponentFieldMeta {
+                name: "boxProjection",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Apply parallax-corrected box projection inside `box` probes.",
+            },
+            ComponentFieldMeta {
+                name: "rotationDeg",
+                field_type: "number",
+                required: false,
+                default: "0.0",
+                description: "Cubemap yaw rotation in degrees.",
+            },
+            ComponentFieldMeta {
+                name: "resolution",
+                field_type: "integer",
+                required: false,
+                default: "64",
+                description: "Probe cubemap face resolution (`16..=256`).",
+            },
+            ComponentFieldMeta {
+                name: "enabled",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Enable or disable this probe.",
+            },
+        ],
+        example_json: r##"{"shape":"box","extents":[8,4,8],"preset":"studio","tint":"#ffe4b5","boxProjection":true}"##,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -1072,48 +1549,482 @@ pub struct ExplainHit {
     pub summary: &'static str,
 }
 
-/// Case-insensitive search across components, validation rules, and built-in assets.
-pub fn search_explain(query: &str) -> Vec<ExplainHit> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut hits = Vec::new();
-    for c in COMPONENTS {
-        if q.is_empty()
-            || c.name.to_ascii_lowercase().contains(&q)
-            || c.summary.to_ascii_lowercase().contains(&q)
-            || c.fields
-                .iter()
-                .any(|f| f.name.to_ascii_lowercase().contains(&q))
-        {
-            hits.push(ExplainHit {
-                kind: "component",
-                id: c.name,
-                summary: c.summary,
-            });
+struct SearchDoc {
+    kind: &'static str,
+    id: &'static str,
+    summary: &'static str,
+    keywords: String,
+}
+
+fn is_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the" | "a" | "an" | "of" | "to" | "in" | "for" | "and" | "or" | "is" | "on" | "with"
+    )
+}
+
+fn tokenize_search_text(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = input.to_ascii_lowercase();
+    // Preserve hyphen/dot/underscore compound identifiers as well as their individual sub-terms.
+    for raw in lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')))
+    {
+        let compound = raw.trim_matches(['-', '_', '.', ':', '/']);
+        if compound.is_empty() {
+            continue;
         }
+        if !is_stopword(compound) {
+            out.push(compound.to_string());
+        }
+        if compound
+            .chars()
+            .any(|c| matches!(c, '-' | '_' | '.' | ':' | '/'))
+        {
+            for part in compound.split(['-', '_', '.', ':', '/']) {
+                if !part.is_empty() && part != compound && !is_stopword(part) {
+                    out.push(part.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_search_corpus() -> Vec<SearchDoc> {
+    let mut docs = Vec::new();
+    for c in COMPONENTS {
+        let mut kw = String::with_capacity(256);
+        kw.push_str(c.space);
+        for f in c.fields {
+            kw.push(' ');
+            kw.push_str(f.name);
+            kw.push(' ');
+            kw.push_str(f.field_type);
+            kw.push(' ');
+            kw.push_str(f.description);
+        }
+        docs.push(SearchDoc {
+            kind: "component",
+            id: c.name,
+            summary: c.summary,
+            keywords: kw,
+        });
     }
     for r in all_rules() {
-        if q.is_empty()
-            || r.code.to_ascii_lowercase().contains(&q)
-            || r.summary.to_ascii_lowercase().contains(&q)
-            || r.remediation.to_ascii_lowercase().contains(&q)
-        {
-            hits.push(ExplainHit {
-                kind: "rule",
-                id: r.code,
-                summary: r.summary,
-            });
-        }
+        docs.push(SearchDoc {
+            kind: "rule",
+            id: r.code,
+            summary: r.summary,
+            keywords: r.remediation.to_string(),
+        });
     }
     for asset in BUILTIN_ASSETS {
-        if q.is_empty() || asset.to_ascii_lowercase().contains(&q) {
-            hits.push(ExplainHit {
-                kind: "builtin-asset",
-                id: asset,
-                summary: "Built-in procedural primitive mesh/quad.",
-            });
+        docs.push(SearchDoc {
+            kind: "builtin-asset",
+            id: asset,
+            summary: "Built-in procedural primitive mesh/quad.",
+            keywords: "primitive mesh asset geometry".to_string(),
+        });
+    }
+    for act in BUILTIN_UI_ACTIONS {
+        docs.push(SearchDoc {
+            kind: "ui-action",
+            id: act.action,
+            summary: act.summary,
+            keywords: format!(
+                "{} button action ui click graphics overlay settings pause reset scale",
+                act.pattern
+            ),
+        });
+    }
+    for ev in BUILTIN_RUNTIME_EVENTS {
+        docs.push(SearchDoc {
+            kind: "event",
+            id: ev.name,
+            summary: ev.summary,
+            keywords: format!("event {} {} onEvent", ev.source, ev.payload_schema),
+        });
+    }
+    for (id, summary, kw) in [
+        (
+            "container",
+            "Flexbox layout wrapper widget in `SceneDocument.ui`.",
+            "ui widget layout flex direction alignItems justifyContent gap padding width height",
+        ),
+        (
+            "panel",
+            "Styled rounded surface card widget in `SceneDocument.ui`.",
+            "ui widget background border borderColor borderWidth borderRadius padding opacity",
+        ),
+        (
+            "text",
+            "Localized/bound text label widget supporting `textKey` and `{binding}` templates.",
+            "ui widget text textKey color fontSize binding template",
+        ),
+        (
+            "button",
+            "Interactive clickable button widget that emits `ui-click` and optional `<action>` events.",
+            "ui widget button action ui-click hover pressed graphics overlay reset pause",
+        ),
+        (
+            "badge",
+            "Compact pill/label status indicator widget in `SceneDocument.ui`.",
+            "ui widget badge text textKey color background borderRadius status",
+        ),
+        (
+            "progress-bar",
+            "Determinate progress meter widget driven by `value` and `max`.",
+            "ui widget progress-bar value max color background borderRadius",
+        ),
+        (
+            "image",
+            "Layout image placeholder widget inside `SceneDocument.ui`.",
+            "ui widget image width height widthPct heightPct opacity",
+        ),
+        (
+            "spacer",
+            "Flexible empty spacing widget inside `SceneDocument.ui`.",
+            "ui widget spacer flexGrow gap width height",
+        ),
+        (
+            "ui-style",
+            "Flexbox and visual styling properties for `UiNode.style`.",
+            "display direction alignItems justifyContent position top right bottom left width height minWidth minHeight widthPct heightPct flexGrow padding gap background borderColor color borderWidth borderRadius fontSize opacity",
+        ),
+    ] {
+        docs.push(SearchDoc {
+            kind: "ui-widget",
+            id,
+            summary,
+            keywords: kw.to_string(),
+        });
+    }
+    for (id, summary, kw) in [
+        (
+            "window",
+            "Window dimensions, title, windowMode, resizable, renderWidth/renderHeight, presentMode, fpsCap, and builtinGraphicsOverlay config in `zulvox.project.json`.",
+            "manifest window width height title windowMode resizable renderWidth renderHeight presentMode fpsCap builtinGraphicsOverlay",
+        ),
+        (
+            "window.windowMode",
+            "Native Play window presentation mode (`WindowMode`): `\"windowed\"` (default), `\"windowed_fullscreen\"` (alias `borderless_fullscreen` / `borderless`), or `\"fullscreen\"`.",
+            "manifest window windowMode windowed windowed_fullscreen borderless_fullscreen fullscreen display",
+        ),
+        (
+            "window.resizable",
+            "Whether the windowed frame is resizable (`true` by default).",
+            "manifest window resizable windowed",
+        ),
+        (
+            "window.renderWidth",
+            "Optional decoupled internal render resolution width (`64..=7680`, paired with `renderHeight`; `None` follows display/renderScale).",
+            "manifest window renderWidth renderHeight decoupled render resolution supersampling upscaler",
+        ),
+        (
+            "settings.windowMode",
+            "User-selected window mode (`windowed`, `windowed_fullscreen`, `fullscreen`) and per-bus audio volumes (`audioMusic`, `audioSfx`, `audioAmbient`, `audioUi`) persisted in `settings.json`.",
+            "settings windowMode audioMusic audioSfx audioAmbient audioUi renderWidth renderHeight",
+        ),
+        (
+            "window.builtinGraphicsOverlay",
+            "Controls the built-in Graphics Settings overlay: `\"button\"` (default), `\"hotkey_only\"`, or `\"disabled\"` (emits `ui-escape` on Escape).",
+            "manifest window builtinGraphicsOverlay graphics overlay modal button hotkey_only disabled F10 Escape ui-escape",
+        ),
+        (
+            "ui.scaleMode",
+            "Project UI scaling mode in `zulvox.project.json`: `\"dpi\"` (default), `\"reference_height\"`, or `\"physical\"`.",
+            "manifest ui scaleMode hidpi 4k scale_factor dpi reference_height physical",
+        ),
+        (
+            "ui.referenceHeight",
+            "Reference logical height (default 720) used when `ui.scaleMode` is `\"reference_height\"`.",
+            "manifest ui referenceHeight hidpi scaling 720 1080 4k",
+        ),
+        (
+            "ui.validationViewports",
+            "Optional list of `[width, height]` viewports audited by `ui_check`, `critic_check_ui`, and `ui_write`.",
+            "manifest ui validationViewports ui_check ui_write critic_check_ui 800x600 1280x720 1920x1080",
+        ),
+        (
+            "ui.sampleBindings",
+            "Optional sample `{binding}` values used during `ui_check`, `critic_check_ui`, and `ui_write` layout audits.",
+            "manifest ui sampleBindings binding template overflow ui_check ui_write",
+        ),
+        (
+            "settings.uiScale",
+            "User-adjustable UI scale factor override persisted in `settings.json` (`None` = Auto, clamped `0.5..=4.0`).",
+            "settings uiScale graphics overlay modal row 15 auto hidpi 4k",
+        ),
+        (
+            "render.profile",
+            "Project render tier in `zulvox.project.json`: `\"standard\"` (forward) or `\"hd\"` (deferred, GI, clouds, ocean).",
+            "manifest render profile standard hd deferred shadows postfx dxr",
+        ),
+        (
+            "physics.tickRate",
+            "Fixed deterministic simulation tick rate in Hz (`1..=240`, default `60`).",
+            "manifest physics tickRate gravity fixed timestep determinism",
+        ),
+        (
+            "multiplayer",
+            "Optional rollback networking and local split-screen config on `ProjectManifest` or `SceneMeta`.",
+            "manifest multiplayer maxPlayers maxRollbackFrames inputDelayFrames splitScreen playerIndex",
+        ),
+        (
+            "distribution",
+            "Optional cross-platform packaging, web backend, mobile, and code-signing metadata.",
+            "manifest distribution version bundleId androidPackage webBackend webSri signingIdentity",
+        ),
+    ] {
+        docs.push(SearchDoc {
+            kind: "manifest",
+            id,
+            summary,
+            keywords: kw.to_string(),
+        });
+    }
+    for (id, summary, kw) in [
+        (
+            "init",
+            "Optional script lifecycle hook called once when an entity is initialized.",
+            "script lifecycle BehaviourModule init ctx",
+        ),
+        (
+            "update",
+            "Optional per-entity script hook called once per simulation tick.",
+            "script lifecycle BehaviourModule update dt ctx",
+        ),
+        (
+            "updateAll",
+            "Optional batched script hook called once per module per tick with TypedArray helpers.",
+            "script lifecycle BehaviourModule updateAll batch Float32Array Int32Array",
+        ),
+        (
+            "onTrigger",
+            "Optional script hook called on sensor/trigger overlap `\"enter\"` or `\"exit\"`.",
+            "script lifecycle BehaviourModule onTrigger sensor collider",
+        ),
+        (
+            "onCollision",
+            "Optional script hook called on solid physics contact `\"start\"` or `\"end\"`.",
+            "script lifecycle BehaviourModule onCollision physics contact",
+        ),
+        (
+            "onEvent",
+            "Optional script hook receiving broadcast/targeted events, including pre-tick `ui-click`, `<action>`, `ui-escape`, and `mouse-look-state`.",
+            "script lifecycle BehaviourModule onEvent ui-click action ui-escape mouse-look-state button",
+        ),
+        (
+            "onReset",
+            "Optional script lifecycle hook called after `ui-reset` or `POST /reset` restores the tick-0 snapshot (not called on raw rollback `restore`).",
+            "script lifecycle BehaviourModule onReset ui-reset reset save sync",
+        ),
+        (
+            "ctx.graphics.openBuiltinOverlay",
+            "Opens the built-in Graphics Settings overlay modal (`gfx-overlay-modal`) from a gameplay script.",
+            "script api graphics openBuiltinOverlay closeBuiltinOverlay overlay modal button settings",
+        ),
+        (
+            "ctx.save",
+            "Persistent SHA-256 checksummed save slot API (`list`, `read`, `write`, `delete`).",
+            "script api save slot persistence checksum onReset",
+        ),
+        (
+            "ctx.events",
+            "Simulation event bus (`emit`, `emitTo`) delivering events to `onEvent` hooks.",
+            "script api events emit emitTo onEvent",
+        ),
+        (
+            "ctx.world",
+            "World queries, spawning, raycasting, and bulk TypedArray helpers.",
+            "script api world find query positions nearestMany raycastMany raycast overlaps spawn despawn",
+        ),
+        (
+            "ctx.input",
+            "Per-player input state view (`axis`, `pressed`, `held`, `released`, `player`).",
+            "script api input axis pressed held released player look_delta",
+        ),
+    ] {
+        docs.push(SearchDoc {
+            kind: "script-api",
+            id,
+            summary,
+            keywords: kw.to_string(),
+        });
+    }
+    for (id, summary, kw) in [
+        (
+            "hidpi-ui-scaling",
+            "Logical pixel UI layout using `ui.scaleMode`, window `scale_factor`, `SettingsDocument.uiScale`, and 1024x1024 mipmapped TTF atlas.",
+            "guide hidpi 4k scale_factor uiScale logical viewport font atlas taffy",
+        ),
+        (
+            "graphics-overlay",
+            "Built-in `[F10]` / `Escape` Graphics Settings modal (`gfx-overlay-modal`) with 16 rows including UI Scale.",
+            "guide graphics overlay modal gfx-overlay-modal F10 Escape ui-open-graphics-settings uiScale button",
+        ),
+        (
+            "query-api-ui-and-reset",
+            "Query API routes `GET /ui`, `GET /ui/layout`, `POST /ui/click` (`{ nodeId }` or `{ x, y }`), and `POST /reset`.",
+            "guide query api GET /ui POST /ui/click POST /reset ui-click nodeId reset",
+        ),
+        (
+            "selftest-ui-click",
+            "Self-test scenario steps `{ \"uiClick\": \"<nodeId>\" }`, `{ \"reset\": true }`, and assertions `overlayOpen`, `paused`, `uiTextContains`.",
+            "guide selftest uiClick reset overlayOpen paused uiTextContains critic_selftest",
+        ),
+        (
+            "export-target-parity",
+            "Feature parity across native desktop (`windows`, `linux`, `macos`), mobile scaffolds (`android`, `ios`), and `web` (WebGPU/WebGL2/Canvas2D preview without QuickJS or `SceneDocument.ui`).",
+            "guide export target parity web native windows linux macos android ios quickjs scene ui",
+        ),
+    ] {
+        docs.push(SearchDoc {
+            kind: "guide",
+            id,
+            summary,
+            keywords: kw.to_string(),
+        });
+    }
+    docs
+}
+
+/// Tokenized, IDF-weighted multi-term search across components, rules, built-in assets,
+/// UI widgets, built-in UI actions, runtime events, manifest fields, `@zulvox/api`, and guides.
+pub fn search_explain(query: &str) -> Vec<ExplainHit> {
+    let corpus = build_search_corpus();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return corpus
+            .into_iter()
+            .map(|d| ExplainHit {
+                kind: d.kind,
+                id: d.id,
+                summary: d.summary,
+            })
+            .collect();
+    }
+
+    let q_lower = trimmed.to_ascii_lowercase();
+    let q_tokens = tokenize_search_text(&q_lower);
+    let unique_q: BTreeSet<String> = q_tokens.into_iter().collect();
+    if unique_q.is_empty() {
+        return Vec::new();
+    }
+
+    struct PreparedDoc {
+        kind: &'static str,
+        id: &'static str,
+        summary: &'static str,
+        id_lower: String,
+        summary_lower: String,
+        kw_lower: String,
+        id_tokens: BTreeSet<String>,
+        summary_tokens: BTreeSet<String>,
+        kw_tokens: BTreeSet<String>,
+    }
+
+    let prepared: Vec<PreparedDoc> = corpus
+        .into_iter()
+        .map(|d| {
+            let id_lower = d.id.to_ascii_lowercase();
+            let summary_lower = d.summary.to_ascii_lowercase();
+            let kw_lower = d.keywords.to_ascii_lowercase();
+            let id_tokens = tokenize_search_text(&id_lower).into_iter().collect();
+            let summary_tokens = tokenize_search_text(&summary_lower).into_iter().collect();
+            let kw_tokens = tokenize_search_text(&kw_lower).into_iter().collect();
+            PreparedDoc {
+                kind: d.kind,
+                id: d.id,
+                summary: d.summary,
+                id_lower,
+                summary_lower,
+                kw_lower,
+                id_tokens,
+                summary_tokens,
+                kw_tokens,
+            }
+        })
+        .collect();
+
+    let n_docs = prepared.len() as f64;
+    let mut df: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in &unique_q {
+        let count = prepared
+            .iter()
+            .filter(|d| {
+                d.id_tokens.contains(tok)
+                    || d.kw_tokens.contains(tok)
+                    || d.summary_tokens.contains(tok)
+                    || d.id_lower.contains(tok.as_str())
+                    || d.kw_lower.contains(tok.as_str())
+                    || d.summary_lower.contains(tok.as_str())
+            })
+            .count();
+        df.insert(tok.as_str(), count);
+    }
+
+    let mut scored: Vec<(f64, ExplainHit)> = Vec::new();
+    let total_q = unique_q.len() as f64;
+    for d in &prepared {
+        let mut score = 0.0_f64;
+        let mut matched_tokens = 0usize;
+        if d.id_lower == q_lower {
+            score += 20.0;
+        } else if d.id_lower.contains(&q_lower)
+            || d.summary_lower.contains(&q_lower)
+            || d.kw_lower.contains(&q_lower)
+        {
+            score += 6.0;
+        }
+
+        for tok in &unique_q {
+            let idf = (1.0 + n_docs / (1.0 + *df.get(tok.as_str()).unwrap_or(&0) as f64)).ln();
+            let mut tok_score = 0.0_f64;
+            if d.id_lower == *tok {
+                tok_score += 8.0;
+            } else if d.id_tokens.contains(tok) {
+                tok_score += 4.0;
+            } else if d.id_lower.contains(tok.as_str()) {
+                tok_score += 2.5;
+            }
+            if d.kw_tokens.contains(tok) {
+                tok_score += 2.0;
+            } else if d.kw_lower.contains(tok.as_str()) {
+                tok_score += 1.0;
+            }
+            if d.summary_tokens.contains(tok) {
+                tok_score += 1.0;
+            } else if d.summary_lower.contains(tok.as_str()) {
+                tok_score += 0.5;
+            }
+            if tok_score > 0.0 {
+                matched_tokens += 1;
+                score += tok_score * idf;
+            }
+        }
+
+        if matched_tokens > 0 {
+            score += (matched_tokens as f64 / total_q) * 3.0;
+            scored.push((
+                score,
+                ExplainHit {
+                    kind: d.kind,
+                    id: d.id,
+                    summary: d.summary,
+                },
+            ));
         }
     }
-    hits
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.kind.cmp(b.1.kind))
+            .then_with(|| a.1.id.cmp(b.1.id))
+    });
+    scored.truncate(25);
+    scored.into_iter().map(|(_, hit)| hit).collect()
 }
 
 /// Generates the deterministic single-file AI reference (`docs/for-ai/zulvox-for-ai.md`).
@@ -1147,11 +2058,12 @@ A project contains `zulvox.project.json` and scene files (`*.scene.json`) valida
     out.push_str(
         "Gameplay behaviours are written in strict **TypeScript** (ES2020 lib only — zero DOM/Node globals), \
 typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Oxc, and executed in an isolated embedded **QuickJS** (`rquickjs`) VM.\n\n\
-- **Lifecycle exports:** `init(ctx)`, `update(ctx, dt)`, `updateAll(ctx, dt, batch)`, `onTrigger(ctx, other, phase)`, `onCollision(ctx, other, phase)`, `onEvent(ctx, event)`.\n\
+- **Lifecycle exports:** `init(ctx)`, `update(ctx, dt)`, `updateAll(ctx, dt, batch)`, `onTrigger(ctx, other, phase)`, `onCollision(ctx, other, phase)`, `onEvent(ctx, event)`, `onReset(ctx)` (called after `ui-reset` / `POST /reset` restores the tick-0 snapshot; not invoked on raw rollback `World::restore`).\n\
+- **Pre-tick external events:** Events queued outside `World::step_tick` (`ui-click`, `<action>`, `ui-escape`, `mouse-look-state`) are tracked via `last_script_event_seq` on `World` / `WorldSnapshot` and delivered to `onEvent(ctx, event)` on the next simulation tick.\n\
 - **Deterministic sandbox:** `Math.random()` uses per-tick ChaCha8 streams (`(seed, streamId, tick, drawIndex)`); `Date.now()` and `performance.now()` return simulation time in milliseconds; `eval` and DOM/Node globals are blocked statically and at runtime.\n\
 - **Budgets & isolation:** Per-call interrupt budgets and heap limits stop runaway scripts and disable only the offending module.\n\
 - **Batch & typed-array performance:** Prefer `updateAll(ctx, dt, batch)` + `ctx.world.positions(entities)` (`Float32Array`), `ctx.world.nearestMany(from, to, radius)` (`Int32Array`), `ctx.world.raycastMany(from, dir, maxDist?)` (`Float32Array`), and targeted `ctx.events.emitTo(target, name, data)`.\n\
-- **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play.reload_module`).\n\n",
+- **Build gate & hot reload:** Run `zulvox build <project> --require-tsc --json` (or MCP `script_check({ requireTsc: true })`) before running; swap updated modules without losing `ctx.state` via `POST /live/reload/module` (or MCP `play_reload_module`).\n\n",
     );
 
     out.push_str("## Rendering & Visual Perception (`wgpu` / `/inspect`)\n\n");
@@ -1159,15 +2071,47 @@ typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Ox
         "Rendering lives strictly inside `zulvox-render` (`wgpu` 3D PBR + 2D sprites/tilemaps + glTF 2.0/GLB + native `winit` Play window).\n\n\
 - **Unlocked FPS + interpolation:** `zulvox run <proj> --window [--present-mode vsync|mailbox|immediate] [--fps-cap N]` renders freely while stepping fixed ticks at `meta.tickRate` (`1..=240` Hz) and interpolating `prev_transform` → `transform`.\n\
 - **Offscreen GPU capture:** `zulvox run <proj> --offscreen [--screenshot out.png] [--serve]` renders PNG frames without opening a window.\n\
-- **Query API visual endpoints:** `GET /frame.png`, `POST /render`, `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`.\n\
-- **MCP `view` toolset:** Enable via `tools.enable([\"view\"])` for `view.render`, `view.inspect`, `view.cameras`, and `view.project` (after `play.start({ offscreen: true })`).\n\n",
+- **Query API visual & UI endpoints:** `GET /frame.png`, `POST /render` (supports optional `uiScale`), `POST /inspect` (`R32Uint` entity ID + linearized `R32Float` depth buffer: `topVisible`, `focus` occlusion/ground-gap audit, `tone` stats, `pixelPick`), `GET /cameras`, `GET /camera/project`, `GET /camera/ray`, `GET /ui`, `GET /ui/layout`, `POST /ui/click` (`{ nodeId }` or `{ id }` or `{ x, y }`, sharing the exact dispatch path with `window.rs`), and `POST /reset` (restores tick-0 snapshot, unpauses, invokes `onReset`).\n\
+- **MCP `view` toolset:** Enable via `tools_enable([\"view\"])` for `view_render`, `view_inspect`, `view_cameras`, and `view_project` (after `play_start({ offscreen: true })`).\n\n",
     );
 
     out.push_str("## UI Tree IR (`SceneDocument.ui`)\n\n");
     out.push_str(
         "Scenes may declare an optional `ui` tree (`UiDocument`: `schemaVersion`, `id`, `name`, `root`) using `UiNode` widgets (`container`, `panel`, `text`, `button`, `badge`, `progress-bar`, `image`, `spacer`) styled via `UiStyle` flexbox properties (`display`, `direction`, `alignItems`, `justifyContent`, `position`, offsets, dimensions/percentages, `flexGrow`, `padding`, `gap`, colors, border, `fontSize`, `opacity`).\n\n\
-- **Layout & Critic:** `zulvox-ui` computes deterministic layout rectangles with `taffy`, resolves `textKey` and `{binding}` templates against `World::ui_bindings()`, and flags `ui-*` rules (`ui-duplicate-id`, `ui-missing-text-key`, `ui-offscreen`, `ui-overlap`, `ui-tiny-hit-target`, `ui-text-overflow`, `ui-low-contrast`, `ui-zero-size`).\n\n",
+- **Layout & Critic:** `zulvox-ui` computes deterministic logical-pixel layout rectangles with `taffy`, resolves `textKey` and `{binding}` templates against `World::ui_bindings()` (using `ui.sampleBindings` or realistic token samples during audits), and flags `ui-*` rules (`ui-duplicate-id`, `ui-missing-text-key`, `ui-offscreen`, `ui-overlap`, `ui-tiny-hit-target`, `ui-text-overflow`, `ui-low-contrast`, `ui-zero-size`, `ui-unhandled-action`).\n\
+- **HiDPI / 4K Scaling:** Layout, `UiUniforms.viewport`, hit-testing (`cursor / uiScale`), and `gfx-overlay-modal` all run in logical pixels with a `1024x1024` mipmapped `ab_glyph` atlas. Effective `uiScale` comes from `SettingsDocument.uiScale` (Row 15 in the Graphics Settings overlay) or `manifest.ui.scaleMode` (`\"dpi\"` default, `\"reference_height\"`, `\"physical\"`).\n\n",
     );
+
+    out.push_str("## Project Manifest (`zulvox.project.json`) — Window & UI Config\n\n");
+    out.push_str(
+        "- **`window.width` / `window.height` / `window.title`:** Initial logical window size (`1280x720` default) and title.\n\
+- **`window.presentMode` / `window.fpsCap`:** Swapchain presentation (`vsync`, `mailbox`, `immediate`) and optional render FPS cap.\n\
+- **`window.builtinGraphicsOverlay`:** Controls the built-in `[F10]` / `Escape` Graphics Settings modal: `\"button\"` (default floating button + hotkey), `\"hotkey_only\"` (hotkey only), or `\"disabled\"` (`Escape` emits `ui-escape` instead of opening the modal).\n\
+- **`ui.scaleMode` / `ui.referenceHeight`:** Optional HiDPI scaling policy (`\"dpi\"` follows OS `scale_factor`, `\"reference_height\"` scales by `physicalHeight / referenceHeight` default `720`, `\"physical\"` disables auto scaling).\n\
+- **`ui.validationViewports`:** Optional list of `[width, height]` viewports audited by `ui_check`, `critic_check_ui`, and `ui_write` (when omitted, defaults to `1280x720`, `1920x1080`, `800x600`, plus `window.width x window.height`).\n\
+- **`ui.sampleBindings`:** Optional `{key}` -> sample string map used during static UI audits so `{binding}` templates measure realistic runtime widths.\n\
+- **`SettingsDocument.uiScale`:** Optional user override persisted in `settings.json` (`null` = Auto, clamped `0.5..=4.0`).\n\n",
+    );
+
+    out.push_str("## Built-in UI Actions & Runtime Events\n\n");
+    out.push_str("Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`, and `selftest` `{ \"uiClick\": \"<nodeId>\" }` steps:\n\n");
+    out.push_str("| Action Pattern | Behavior |\n| :--- | :--- |\n");
+    for act in BUILTIN_UI_ACTIONS {
+        out.push_str(&format!("| `{}` | {} |\n", act.pattern, act.summary));
+    }
+    out.push_str(
+        "\nRuntime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:\n\n",
+    );
+    out.push_str(
+        "| Event | Source | Payload Schema | Description |\n| :--- | :--- | :--- | :--- |\n",
+    );
+    for ev in BUILTIN_RUNTIME_EVENTS {
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` | {} |\n",
+            ev.name, ev.source, ev.payload_schema, ev.summary
+        ));
+    }
+    out.push('\n');
 
     out.push_str("## Spatial Audio (`AudioCue` / `zulvox-audio`)\n\n");
     out.push_str(
@@ -1247,7 +2191,15 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
         "Projects export to deterministic standalone bundles targeting `windows`, `linux`, or `web` using the checksummed **`ZPAK`** archive format (magic header + SHA-256-verified footer).\n\n\
 - **CLI commands:** `zulvox export` (preflight + bundle), `zulvox export-verify` (verify `.zpak` integrity and optional smoke/self-test), and `zulvox export-matrix` (multi-target build matrix).\n\
 - **Standalone player:** `zulvox-player` boots an exported `.zpak` directly with zero editor/MCP/workspace dependencies (`--no-default-features` omits window/GPU crates for headless verification).\n\
-- **MCP `export` toolset:** Enable via `tools.enable([\"export\"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.\n\n",
+- **MCP `export` toolset:** Enable via `tools_enable([\"export\"])` to run export, verification, and matrix builds from agents. Failures emit `export-preflight-failed` or `export-pak-corrupted`.\n\n\
+### Export Target Feature Parity\n\n\
+Every generated `export-manifest.json` includes a `featureParity` block describing exact runtime support:\n\n\
+| Target | Renderer | Rapier Physics | QuickJS Scripts | `SceneDocument.ui` & `ui-click` | Built-in Graphics Overlay | Audio |\n\
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |\n\
+| `windows`, `linux`, `macos` | Native `wgpu` (DX12/Vulkan/Metal) | Yes | Yes | Yes | Yes | `cpal` + `symphonia` |\n\
+| `android`, `ios` | Native scaffold (`wgpu` / project template) | Yes | Yes | Yes | Yes | `cpal` + `symphonia` |\n\
+| `web` | WebGPU / WebGL2 / Canvas2D | No | No | No | No | Web Audio API |\n\n\
+> Note: `web` exports currently render scenes, `.glb` assets, and a localized strings sidebar; they do not execute QuickJS gameplay scripts or `SceneDocument.ui` HUD/button overlays yet.\n\n",
     );
 
     out.push_str("## v1.0.0 Release & Ecosystem\n\n");
@@ -1313,6 +2265,31 @@ Static compilation rejects dynamic runtime DOM/browser APIs so authored HUDs and
 - **`distribution` (`DistributionConfig`) on `ProjectManifest`:** Optional metadata block: `version` (default `\"1.0.0\"`), `bundleId` (reverse-DNS Apple ID), `androidPackage` (reverse-DNS Java/Kotlin `applicationId`), `appleTeamId`, `macosMinVersion` (`\"13.0\"`), `iosMinVersion` (`\"16.0\"`), `androidMinSdk` (`21..=36`, default `26`), `orientation` (`landscape|portrait|auto`), `signingIdentity` (public CN/Developer ID only — never private keys), `timestampUrl` (`https://...`), `webBackend` (`auto|webgpu|webgl2|canvas2d`), `webSri` (default `true`). Invalid fields emit `distribution-config-invalid`.\n\
 - **Export targets (6):** `windows`, `linux`, `macos` (`.app` bundle with `Contents/Resources/<slug>.zpak` + universal arm64/x64 Mach-O embedding + Hardened Runtime notarization scripts), `android` (Gradle Kotlin DSL + `AndroidManifest.xml` + signing script), `ios` (XcodeGen `project.yml` + Metal `Info.plist` + `ExportOptions.plist`), and `web` (WebGPU + WebGL2 + Canvas2D PBR player, `.glb` loader with `KHR_materials_emissive_strength`, Web Audio asset decoding, touch controls, W3C SHA-384 `sri-manifest.json`, upgraded `zulvox_core.wasm`).\n\
 - **Signing & integrity CLI/MCP:** Every export writes `SHA256SUMS.txt`. Use `zulvox export-sign` (or MCP toolset `signing`: `export.sign_probe`, `export.sign_plan`, `export.verify_checksums`) to inspect host toolchains, generate dry-run signing/notarization plans, or verify checksums and Web SRI integrity.\n\n",
+    );
+
+    out.push_str("## v2.1.0 Window Modes, Decoupled Render Resolution & Audio Buses\n\n");
+    out.push_str(
+        "Zulvox `v2.1.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding display window modes, explicit decoupled render resolution, audio bus mixing, and selectable spatial attenuation curves:\n\n\
+- **`WindowMode` (`window.windowMode` & `SettingsDocument.windowMode`):** `windowed` (default), `windowed_fullscreen` (accepts `borderless_fullscreen` / `borderless` aliases), or `fullscreen`. `ProjectWindowConfig` also adds `resizable` (default `true`) and optional paired `renderWidth`/`renderHeight` (`64..=7680` × `64..=4320`). Invalid window dimensions or unpaired render dimensions emit rule #66 `window-config-invalid`.\n\
+- **Decoupled Render Resolution (`GraphicsSettings.renderWidth` / `renderHeight`):** Overrides internal scene rendering resolution independently from the display window resolution (supporting both sub-native scaling and supersampling), while UI stays crisp at native display resolution. Built-in UI actions `ui-graphics-window-mode:*`, `ui-graphics-resolution:<W>x<H>`, and `ui-graphics-render-res:<auto|W>x<H>` switch modes/resolutions live.\n\
+- **Audio Buses & Attenuation (`AudioBus`, `AudioAttenuation`):** `AudioComponent` adds `bus` (`master`, `music`, `sfx` [default], `ambient`, `ui`), `attenuation` (`linear` [default], `inverse`, `exponential`), `refDistance` (`> 0`), and `rolloff` (`>= 0`). `SettingsDocument` adds optional per-bus volumes `audioMusic`, `audioSfx`, `audioAmbient`, and `audioUi`. Invalid audio component parameters emit rule #67 `audio-config-invalid`.\n\n",
+    );
+
+    out.push_str("## v2.2.0 2D Dynamic Lighting, Parallax2D & Physics Joints / Collision Layers\n\n");
+    out.push_str(
+        "Zulvox `v2.2.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding dynamic 2D lighting/normal maps/parallax layers and deterministic physics joints/collision layer bitmasks:\n\n\
+- **2D Dynamic Lighting & `Parallax2D` (`light2d`, `parallax2d`, `sprite`/`tilemap` extensions):** `Light2dComponent` adds `point`, `spot`, and `directional` 2D lights with virtual Z `height` for tangent-space normal maps (`sprite.normalMap`, `tilemap.normalTileset`) and analytical 2D AABB shadow casting against `tilemap.occluders` (`solid: true` layers) and `sprite.occluder`. `Parallax2dComponent` provides `scrollScale`, `repeatSize`, `autoscroll`, and `offset`. Invalid configs emit rule #68 `light2d-config-invalid` or rule #69 `parallax2d-config-invalid`.\n\
+- **Physics Joints & Collision Layers (`joint`, `collider.collisionLayer`/`collisionMask`):** `ColliderComponent` adds `collisionLayer` (default `1`, non-zero enforced by rule #71 `collision-layer-invalid`) and `collisionMask` (default `0xFFFFFFFF`; `0` allowed for raycast-only sensors). `JointComponent` adds deterministic Rapier `fixed`, `hinge` (`revolute`), `slider` (`prismatic`), and `spring` (`distance`) constraints with limits, motors, and `enabled` toggling (validated by rule #70 `joint-config-invalid`).\n\
+- **`@zulvox/api` additions:** `RaycastOptions.mask` / `OverlapOptions.mask`, plus `setCollisionGroups(layer, mask)`, `setJointEnabled(enabled)`, `setJointMotor(targetVelocity, maxForce?, damping?)`, and `setJointMotorPosition(targetPosition, stiffness?, damping?, maxForce?)` on `EntityHandle` and `WorldQuery`.\n\n",
+    );
+
+    out.push_str("## v2.3.0 Animation Graphs, 2-Bone IK, GPU Indirect Culling, Decals & Reflection Probes\n\n");
+    out.push_str(
+        "Zulvox `v2.3.0` keeps `schemaVersion: 1` strictly backwards-compatible while adding declarative animation state machines/blend trees, analytical 2-bone IK, GPU-driven indirect culling & instancing, projected decals, and localized reflection probes:\n\n\
+- **Animation Graphs & IK (`*.anim.json`, `animator.graph`, `animator.ikChains`):** `AnimGraphDocument` (`kind: \"animgraph\"`) declares typed `float`/`bool` parameters, single-clip or 1D/2D `blendTree` states, guarded `transitions` (`crossfadeS`, `exitTime`, `priority`), and tick-deterministic `events` markers emitted onto `EventBus`. `IkChainSpec` solves analytical 2-bone IK (or 1-bone `tipOffset` fallback). Validated by rules #72 `anim-graph-invalid` and #73 `ik-chain-invalid`.\n\
+- **GPU-Driven Indirect Culling & Instancing (`environment.virtualGeometry.{gpuCull, hiZOcclusion}`):** Compute frustum + Hi-Z occlusion culling compacts surviving static instances into `culled_draws` + `DrawIndexedIndirectArgs` batches and culls `VirtualMesh` clusters into indirect draw buffers.\n\
+- **Projected Decals & Localized Reflection Probes (`decal`, `reflectionProbe`):** Depth-reconstructed oriented box decals stamp onto 3D surfaces in both deferred G-buffer and forward passes (rule #74 `decal-config-invalid`). Box/sphere localized cubemap reflection probes (`texture_cube_array`) blend parallax-corrected reflections over global IBL (rule #75 `reflection-probe-invalid`).\n\
+- **`@zulvox/api` additions:** `ctx.anim.{setParam, getParam, state, setIkTarget, clearIkTarget, setIkWeight}` and matching `EntityHandle` helpers (`animState`, `setAnimParam`, `getAnimParam`, `setIkTarget`, `clearIkTarget`, `setIkWeight`).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

@@ -1,106 +1,264 @@
-# Zulvox
+# Zulvox (`v2.3.0`)
 
-**Zulvox** is an AI-first, general-purpose **3D mesh + 2D game engine** written in Rust and engineered from the ground up so autonomous AI coding agents can **author, validate, build, playtest, visually inspect, profile, and fix** games over a native **Model Context Protocol (MCP)** server — while keeping humans in full supervisory control.
+**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v2.3.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
 
-## Core Design Principles
+---
 
-- **Interleaved 3D + 2D from Milestone 1:** One canonical scene and component contract supports 3D glTF meshes, lights, perspective cameras, and 3D physics alongside 2D sprites, tilemaps, orthographic pixel-snapped cameras, and 2D physics.
-- **Strict Determinism, Unlocked Rendering:** Simulation runs on a configurable fixed tick rate (`meta.tickRate`, `1..=240` Hz, default `60` Hz) with deterministic ordering, seeded ChaCha8 RNG, Rapier `enhanced-determinism`, full snapshot/restore, and per-subsystem SHA-256 `StateDigest` hashing. Rendering (M3+) is completely decoupled and unlocked (60/120/144/240+ FPS) via `prev_transform` → `transform` interpolation.
-- **Single Source of Truth (`zulvox-contract`):** Project manifests, scene schemas, components, validation rule codes, and AI reference docs are derived from Rust types in `zulvox-contract`.
-- **Decoupled Multi-Process MCP Topology:** `zulvox-mcp` (`stdio`) coordinates revisioned edits and isolated ephemeral headless engine workers over a frame/state-stamped loopback HTTP/WS Query API (`zulvox-query`) with session/nonce guards and progressive toolset disclosure.
+## Core Pillars
 
-## Quick Start (`v1.7.0` CLI, Editor, Exporter & MCP)
+- **Deterministic Simulation + Unlocked Rendering:** Fixed-tick simulation is configurable per game (`1..=240` Hz, default `60` Hz) with Rapier 3D/2D `enhanced-determinism`, `WorldSnapshot`, and SHA-256 `StateDigest` verification. GPU rendering runs independently with interpolated transforms and unlocked frame pacing (`vsync`, `mailbox`, `immediate`, or optional FPS cap).
+- **Agent-Native MCP + Human Supervision:** Coding agents work through the native `zulvox-mcp` server (MCP `2025-03-26`) over `stdio` or Streamable HTTP. Humans work in the native `zulvox-editor` GUI. Both share the loopback Workspace Service (`.zulvox/service.json`) so every edit is atomic, validated, visible live, and revertible.
+- **Canonical Contract & Cross-Platform Export:** A single project validates against 75 static rules, 23 components, and 8 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
+
+---
+
+## Features (`v2.3.0`)
+
+### 3D & 2D Rendering, Display Modes, HD Tier & NVIDIA RTX / Streamline
+- Unified `wgpu` renderer (DX12 on Windows, Metal on macOS, Vulkan on Linux) covering **3D PBR meshes** and **2D sprites/tilemaps**.
+- **GPU-Driven Culling, Projected Decals & Reflection Probes (`v2.3.0`):** Compute frustum + Hi-Z occlusion culling into `draw_indexed_indirect` buffers with hardware instancing for static `(mesh, material)` batches and `VirtualMesh` clusters; depth-reconstructed `decal` projection boxes across forward and deferred-hybrid paths; localized `reflectionProbe` (`box`/`sphere`, parallax box projection) `texture_cube_array` blending over global IBL.
+- **Animation State Machines, Blend Trees & 2-Bone IK (`v2.3.0`):** Deterministic `*.anim.json` state machines (`1d`/`2d` blend trees, guarded transitions, `exitTime`, `crossfadeS`, timeline `events` emitted to `EventBus`), analytical 2-bone IK chains (with 1-bone `tipOffset` fallback), and `@zulvox/api` `ctx.anim` controls.
+- **2D Dynamic Lighting, Normal Maps & Parallax (`v2.2.0`):** `light2d` (`point`, `spot`, `directional`) sources with virtual Z height for linear tangent-space normal maps (`sprite.normalMap`, `tilemap.normalTileset`), merged analytical 2D AABB shadow casting (`tilemap.occluders`, `sprite.occluder`), and `parallax2d` camera-relative scrolling/tiling/autoscroll layers.
+- **Physics Joints & Collision Layers (`v2.2.0`):** Deterministic Rapier 3D/2D `joint` constraints (`fixed`, `hinge`/`revolute`, `slider`/`prismatic`, `spring`/`distance`) with limits, motors, and `enabled` toggling, plus 32-bit `collider.collisionLayer`/`collisionMask` filtering honored by contacts, triggers, character sweeps, raycasts, and overlaps (`@zulvox/api` mask options and joint setters).
+- **Display & Decoupled Render Resolution (`v2.1.0`):** `windowed`, `windowed_fullscreen` (borderless), and `fullscreen` (exclusive) window modes with live mode/resolution switching, `resizable` toggle, and decoupled internal render resolution (`renderWidth` × `renderHeight`) supporting both sub-native scaling and supersampling (`render > display`) with a clean SDR bilinear `BlitPass` for 2D/Low-preset scenes while keeping `UiPass` crisp at native display resolution.
+- **Shadows & Lighting:** 3-cascade CSM directional shadows plus point and spot shadows; IBL cubemaps (`procedural_sky`, `studio`, `sunset`, `night`, `equirect`).
+- **HDR Post-FX:** Bloom, ACES tonemapping, vignette, SSAO, SSR, depth of field, and motion blur.
+- **HD Renderer Tier:** Deferred G-buffer, virtual geometry clusters, RT/voxel GI, volumetric clouds, and Gerstner ocean simulation.
+- **Ray Tracing & Path Tracing:** Hardware DXR 1.1 inline ray tracing and SVGF-denoised Path Tracing (with automatic software fallback when unsupported).
+- **Opt-In NVIDIA Streamline 2.x (`--features nvidia-streamline`):** DLSS Super Resolution, DLSS Ray Reconstruction, DLSS-G 2x frame generation, Reflex low latency, and PCL markers. See [docs/NVIDIA_STREAMLINE.md](docs/NVIDIA_STREAMLINE.md) for SDK setup and runtime details.
+- **In-Game Graphics Settings API:** Runtime `GraphicsSettings` with presets (`Low`, `Medium`, `High`, `Ultra`, `Custom`), exposed through either the built-in `F10` overlay or custom game UI via `ui-graphics-*` actions.
+- **Custom Surface Shaders:** Sandboxed WGSL surface shaders (`fn shade_surface(in: SurfaceInput) -> vec4<f32>`) validated offline with `naga` (`wgsl-in`).
+
+### Simulation, Scripting & UI
+- Configurable fixed tick rate (`1..=240` Hz) and deterministic replay verification (`.zreplay.json`).
+- Strict ES2020 TypeScript gameplay scripting inside a sandboxed QuickJS runtime (`@zulvox/api`, zero DOM/Node globals).
+- Declarative `@zulvox/ui` TSX/CSS HUDs compiled to canonical JSON with multi-viewport layout auditing.
+- Reusable prefabs (`prefabs/**/*.prefab.json`), localization string catalogs (`strings/<locale>.strings.json`), and SHA-256 tamper-checked save slots and settings.
+
+### External Assets, Audio & Procedural Generation
+- **3D Meshes:** Native `.glb`/`.gltf` loading (including `KHR_materials_emissive_strength` and rigged/skinned skeletal animation), native `.obj`+`.mtl` → `.glb` conversion, and `.fbx`/`.blend` → `.glb` conversion via local Blender, Assimp, or FBX2glTF.
+- **Textures & Audio:** External `.png`/`.jpeg`/`.hdr` textures and `.wav`/`.ogg`/`.oga`/`.mp3` audio decoded with pure-Rust `symphonia` (kept outside `StateDigest`). Audio mixing supports 5 hierarchical buses (`master`, `music`, `sfx`, `ambient`, `ui`) with persisted per-bus volumes and selectable spatial distance attenuation curves (`linear`, `inverse`, `exponential` with `refDistance` and `rolloff`).
+- **Deterministic Procgen:** Built-in procedural generators for meshes (`.glb`), rigged characters (`.glb`), PBR textures (`.png`), room layouts (`.json`), and synthesized WAV sound effects.
+- **World Systems:** Skeletal animation playback/blending, A* navmesh/grid pathfinding, heightfield terrain, and VFX particle systems.
+
+### Rollback Multiplayer & Local Split-Screen
+- Zero-GPU deterministic rollback networking (`crates/zulvox-net`) over UDP with `StateDigest` desync checks and a built-in fault-injection simulator (latency, jitter, packet loss, packet reorder).
+- 2–4 player local split-screen (`2h`, `2v`, `3`, `4g`) with independent per-player cameras, `playerIndex` routing (`0..=3`), and keyboard/gamepad input isolation.
+
+### Cross-Platform Export & Signing
+- **6 export targets:** `windows`, `linux`, `macos`, `android`, `ios`, and `web`, all producing checksummed `.zpak` bundles and `SHA256SUMS.txt`.
+- **WebGPU / WebGL2 / Canvas2D Player:** Browser PBR player featuring `.glb` loading (`KHR_materials_emissive_strength`), shadows, split-screen layouts, mobile touch controls, Web Audio decoding, W3C SHA-384 SRI, and an 8-export `zulvox_core.wasm` core.
+- **Apple & Mobile Pipelines:** Native macOS Metal `.app` bundles with notarization scripts, Android Gradle Kotlin DSL projects with APK signing scripts, and iOS XcodeGen Metal projects with `ExportOptions.plist`.
+- **Signing Helpers:** `zulvox export-sign` probes host signing toolchains, generates dry-run signing/notarization plans by default (opt in with `--execute`), and verifies release checksums.
+
+### Automated QA, Critics & Profiling
+- 75-rule static contract validator and UI layout auditor.
+- Headless deterministic playtesting (`zulvox playtest`), character-feel probes (`zulvox feel`), and `StateDigest` self-tests.
+- Offscreen GPU rendering with `R32Uint` entity ID + linearized `R32Float` depth inspection buffers for automated visual QA.
+- Deterministic tick profiler with spike diagnostics, baseline diffing, and Chrome Trace export.
+
+---
+
+## Building from Source
+
+**Prerequisites:**
+- Rust toolchain (edition `2024`)
+- *Optional:* TypeScript compiler (`tsc`) for strict `--require-tsc` script checks
+- *Optional:* Blender, Assimp, or FBX2glTF for importing `.fbx` and `.blend` files
+
+Build the 4 release binaries (`zulvox`, `zulvox-mcp`, `zulvox-editor`, and `zulvox-player`):
 
 ```powershell
-cargo test --workspace
-cargo run -p zulvox-runtime -- project init .\my-game-3d --template 3d-starter
-cargo run -p zulvox-runtime -- validate .\my-game-3d --json
-cargo run -p zulvox-runtime -- build .\benchmarks\key-door-3d --require-tsc --json
-cargo run -p zulvox-runtime -- run .\benchmarks\key-door-3d --headless --self-test solve --save-replay .\run.zreplay.json
-cargo run -p zulvox-runtime -- replay verify .\benchmarks\key-door-3d .\run.zreplay.json
-cargo run -p zulvox-runtime -- run .\benchmarks\key-door-2d --offscreen --self-test solve --screenshot .\kd2d.png
-cargo run -p zulvox-runtime -- run .\benchmarks\tilemap-2d --offscreen --self-test smoke --screenshot .\tilemap.png
-cargo run -p zulvox-runtime -- run .\benchmarks\key-door-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- ui-check .\benchmarks\dungeon-hud-3d --json
-cargo run -p zulvox-runtime -- playtest .\benchmarks\dungeon-hud-3d --seed 7 --json
-cargo run -p zulvox-runtime -- synth .\pickup.wav --preset pickup --seed 1
-cargo run -p zulvox-runtime -- procgen mesh arch .\arch.glb --seed 1 --scale 1.65,1.5,1.2 --color "#64748b"
-cargo run -p zulvox-runtime -- procgen texture dungeon-tileset .\tiles.png --seed 1
-cargo run -p zulvox-runtime -- procgen room 3d .\room.json --width 16 --depth 16 --seed 1 --obstacles 4
-cargo run -p zulvox-runtime -- run .\benchmarks\dungeon-hud-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- run .\benchmarks\platformer-hud-2d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- feel .\benchmarks\highland-quest-3d --json
-cargo run -p zulvox-runtime -- nav-path .\benchmarks\highland-quest-3d --from 0,0.5,6 --to 0,1.5,-9 --json
-cargo run -p zulvox-runtime -- nav-path .\benchmarks\patrol-maze-2d --from -6,0,0 --to 6,0,0 --json
-cargo run -p zulvox-runtime -- procgen rigged-character .\hero_rigged.glb --style hero --seed 0
-cargo run -p zulvox-runtime -- run .\benchmarks\highland-quest-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- run .\benchmarks\patrol-maze-2d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- ui compile .\benchmarks\dungeon-hud-3d\ui\hud.tsx --css .\benchmarks\dungeon-hud-3d\ui\hud.css --check
-cargo run -p zulvox-runtime -- workspace serve .\benchmarks\highland-quest-3d --port 0
-cargo run -p zulvox-runtime -- edit .\benchmarks\highland-quest-3d --width 1280 --height 720
-.\target\debug\zulvox-editor.exe .\benchmarks\patrol-maze-2d --width 1280 --height 720
-.\target\debug\zulvox-editor.exe .\benchmarks\pbr-shadows-gallery-3d --select far_fill --inspector-tab entity --bottom-tab assets
-.\target\debug\zulvox-editor.exe .\benchmarks\hd-coastal-sanctuary-3d --inspector-tab environment
-.\target\debug\zulvox-editor.exe .\benchmarks\shader-sanctum-3d --bottom-tab code --open-file assets/shaders/crystal_pulse.shader.wgsl
-.\target\debug\zulvox-editor.exe .\benchmarks\dxr-rtx-showcase-3d --inspector-tab graphics
-cargo run -p zulvox-runtime -- profile .\benchmarks\shader-sanctum-3d --frames 120 --why --trace .\trace.json
-cargo run -p zulvox-runtime -- profile-diff .\before.json .\after.json --json
-cargo run -p zulvox-runtime -- shader check .\benchmarks\shader-sanctum-3d\assets\shaders\crystal_pulse.shader.wgsl
-cargo run -p zulvox-runtime -- prefab list .\benchmarks\shader-sanctum-3d
-cargo run -p zulvox-runtime -- strings check .\benchmarks\shader-sanctum-3d
-cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target windows --out .\dist\sanctum-win --profile release
-cargo run -p zulvox-runtime -- export .\benchmarks\shader-sanctum-3d --target web --out .\dist\sanctum-web
-cargo run -p zulvox-runtime -- export-verify .\dist\sanctum-web --json
-cargo run -p zulvox-runtime -- export-matrix --out .\dist\matrix --targets windows,linux,web --profile release
-cargo run -p zulvox-runtime -- contract-freeze --check .\docs\contract\v1.6.0-freeze.json
-cargo run -p zulvox-runtime -- graphics-info --json
-cargo run -p zulvox-runtime -- validate .\benchmarks\dxr-rtx-showcase-3d --json
-cargo run -p zulvox-runtime -- run .\benchmarks\dxr-rtx-showcase-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- run .\benchmarks\dxr-rtx-showcase-3d --window --ray-tracing path_tracing
-cargo run -p zulvox-runtime -- run .\benchmarks\dxr-rtx-showcase-3d --offscreen --ray-tracing path_tracing --pt-frames 16 --screenshot .\pt-svgf.png
-cargo run -p zulvox-runtime -- run .\benchmarks\dxr-rtx-showcase-3d --window --graphics-preset low
-cargo run -p zulvox-runtime -- run .\benchmarks\dxr-rtx-showcase-3d --window --settings-overlay
-cargo run -p zulvox-runtime -- validate .\benchmarks\custom-graphics-ui-3d --json
-cargo run -p zulvox-runtime -- run .\benchmarks\custom-graphics-ui-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- validate .\benchmarks\pbr-shadows-gallery-3d --json
-cargo run -p zulvox-runtime -- run .\benchmarks\pbr-shadows-gallery-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- validate .\benchmarks\ibl-chrome-atelier-3d --json
-cargo run -p zulvox-runtime -- run .\benchmarks\ibl-chrome-atelier-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- validate .\benchmarks\hd-coastal-sanctuary-3d --json
-cargo run -p zulvox-runtime -- run .\benchmarks\hd-coastal-sanctuary-3d --window --present-mode mailbox
-cargo run -p zulvox-runtime -- assets hooks .\games\citadel-of-sparks-3d --json
-cargo run -p zulvox-runtime -- playtest .\games\citadel-of-sparks-3d --seed 7 --json
-cargo run -p zulvox-runtime -- playtest .\games\neon-courier-2d --seed 11 --json
-cargo run -p zulvox-runtime -- docgen --out .\docs\for-ai\zulvox-for-ai.md
+cargo build --release -p zulvox-runtime -p zulvox-mcp -p zulvox-editor -p zulvox-player
 ```
 
-### Registering `zulvox-mcp` (Antigravity, Claude, Cursor, Codex)
+Binaries are written to `target/release/` (append `.exe` on Windows). To enable optional NVIDIA Streamline 2.x (DLSS SR/RR/DLSS-G, Reflex, PCL), pass `--features nvidia-streamline` and see [docs/NVIDIA_STREAMLINE.md](docs/NVIDIA_STREAMLINE.md).
 
-Build release binaries (`cargo build --release -p zulvox-player -p zulvox-mcp -p zulvox-runtime`) and install non-destructively (adds `mcpServers.zulvox` and, for Antigravity, the canonical `SKILL.md` skill):
+---
+
+## Using Zulvox with Agentic Coding Frameworks (MCP)
+
+Zulvox ships a native MCP `2025-03-26` server (`zulvox-mcp`) that registers cleanly into **Antigravity**, **Claude**, **Cursor**, and **Codex**.
+
+### 1. Register `zulvox-mcp` with Your Client
 
 ```powershell
-.\target\release\zulvox-mcp.exe install --client antigravity --dry-run
+# Antigravity (writes MCP config AND the embedded zulvox SKILL.md by default)
 .\target\release\zulvox-mcp.exe install --client antigravity
-# Or run Streamable HTTP MCP (MCP 2025-03-26, loopback default):
+
+# Claude, Cursor, Codex, or all supported clients at once
+.\target\release\zulvox-mcp.exe install --client claude
+.\target\release\zulvox-mcp.exe install --client cursor
+.\target\release\zulvox-mcp.exe install --client codex
+.\target\release\zulvox-mcp.exe install --client all
+```
+
+Useful installer flags:
+- `--dry-run` — Preview planned files and JSON payloads without writing to disk.
+- `--transport stdio|http` — Select `stdio` (default) or Streamable HTTP (`--http-url http://127.0.0.1:7777/mcp`).
+- `--bin <path>` — Set an explicit path to `zulvox-mcp`.
+- `--with-skill` / `--no-skill` — Explicitly include or skip installing the embedded `SKILL.md`.
+
+### 2. Run `zulvox-mcp` Directly (Optional)
+
+```powershell
+# stdio (default — normally launched automatically by your MCP client)
+.\target\release\zulvox-mcp.exe serve
+
+# Streamable HTTP (loopback-bound by default)
 .\target\release\zulvox-mcp.exe serve --http --port 7777
 ```
 
-Keep `zulvox.exe` and `zulvox-player.exe` alongside `zulvox-mcp.exe` so ephemeral headless/offscreen workers and standalone Windows exports resolve automatically. When `zulvox-editor.exe` or `zulvox workspace serve` is running, `zulvox-mcp` auto-discovers `.zulvox/service.json` and reports live `mcp-agent` presence. Zulvox exposes **32 default core tools** and **84 total tools** across 18 on-demand toolsets via `tools.enable(...)`: `replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, and `asset_gen` (`assets.hooks_status`, `assets.hooks_configure`, `assets.generate`), plus `zulvox://docs/for-ai`, `zulvox://docs/api.d.ts`, `zulvox://docs/ui.d.ts`, and `zulvox://docs/shader-wgsl`. All logs go to `stderr`.
+### 3. Progressive Toolsets & MCP Resources
 
-### Flagship Showcase Games (`v1.0.0`)
+To keep agent context lean, `zulvox-mcp` exposes **32 core tools** by default out of **92 total tools**. Agents enable only the domain toolsets they need via `tools.enable`:
 
-- [games/citadel-of-sparks-3d](games/citadel-of-sparks-3d) — 3D action-adventure/puzzle platformer (terrain, rigged `hero`/`guardian`, custom WGSL shaders, 4× prefabs, TS script, `@zulvox/ui` HUD, `en`/`es` strings, VFX, audio).
-- [games/neon-courier-2d](games/neon-courier-2d) — 2D pixel-art top-down stealth heist (tilemap, patrolling drones, 4× prefabs, TS script, `@zulvox/ui` HUD, `en`/`es` strings, VFX, audio).
+- **Core & QA:** `view`, `critic`, `ui`, `scripts`, `replay`, `profile`, `workspace`
+- **World & Content:** `shader`, `prefab`, `persistence`, `audio`, `procgen`, `anim`, `nav`, `terrain`, `vfx`, `asset_gen`, `import`
+- **Networking & Delivery:** `multiplayer`, `export`, `signing`
 
-## Documentation
+Read-only MCP resources provide authoritative schemas and docs on demand:
 
-- [docs/CONTRACT_V1.md](docs/CONTRACT_V1.md) — `schemaVersion: 1` contract stability policy (`v1.0.0`–`v1.6.0` additive freeze snapshots in [docs/contract/](docs/contract/)).
-- [docs/NVIDIA_STREAMLINE.md](docs/NVIDIA_STREAMLINE.md) — Opt-in `--features nvidia-streamline` Streamline 2.x SDK bridge & honest fallback guide.
-- [docs/skills/zulvox/SKILL.md](docs/skills/zulvox/SKILL.md) — Canonical Antigravity `zulvox` skill guide.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System architecture, crate DAG, coordinate conventions, and invariants.
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Milestone exit-gate ledger (M0–M9) and **Known Limitations & Post-1.0 Backlog**.
-- [docs/adr/](docs/adr/) — Architecture Decision Records (`0001`–`0005`).
-- [docs/for-ai/zulvox-for-ai.md](docs/for-ai/zulvox-for-ai.md) — Auto-generated single-file AI reference.
+- `zulvox://docs/for-ai` — Complete canonical engine reference (coordinates, components, rule codes, scripting, rendering, export).
+- `zulvox://docs/api.d.ts` — TypeScript definitions for `@zulvox/api` gameplay scripts.
+- `zulvox://docs/ui.d.ts` — TypeScript definitions for `@zulvox/ui` TSX/CSS HUDs.
+- `zulvox://docs/shader-wgsl` — `SurfaceInput` contract, sandbox rules, and WGSL shader templates.
+- `zulvox://project/manifest` — Active project's `zulvox.project.json`.
+- `zulvox://scene/active` — Active scene's canonical JSON document.
+
+### 4. Recommended Agent Workflow
+
+1. Create or open a project (`project.create` or `project.open`).
+2. Read `zulvox://docs/for-ai` before authoring scenes or scripts.
+3. Enable only the optional toolsets needed for the task with `tools.enable`.
+4. Edit scenes atomically (`scene.patch`, `entity.add`, `entity.set_component`, `entity.reparent`, `entity.delete`), write TypeScript scripts (`script.write`), UI (`ui.write` / `ui.compile_tsx`), shaders (`shader.check`), and import or generate assets (`assets.import` / `procgen`). Every edit produces a revertible revision.
+5. Run static validation (`critic.check`), UI audits (`ui.check`), and `zulvox build <project> --require-tsc --json`.
+6. Playtest headlessly (`critic.play`, `critic.selftest`) and visually inspect rendered frames with ID/depth buffers (`play.start({ offscreen: true })` → `view.render`, `view.inspect`).
+7. Export and verify (`export.build`, `export.verify`, and optional `signing` helpers).
+
+### 5. Example Prompts for a New Chat Session
+
+- **New 3D Game:** *"Use the Zulvox MCP server to create a new `3d-starter` project at `./games/sky-beacon`. Build a sunlit floating island with a collectible beacon, a patrolling obstacle, a TSX HUD showing score and timer, synthesized SFX, and verify it with `critic.play` and `view.render`."*
+- **New 2D Platformer:** *"Use the Zulvox MCP server to scaffold a `2d-starter` project at `./games/cave-hop`. Tune jump feel with `feel`, add a key-and-door objective with a pause/restart HUD, and export a Web build to `./dist/cave-hop-web`."*
+- **Import External Assets:** *"Open `./games/sky-beacon` in Zulvox MCP, enable the `import` toolset, import `D:/Art/ruins.glb` and `D:/Audio/wind.ogg` into the project, register them in the active scene with grounded placement, and capture an offscreen inspection render."*
+
+### 6. Live Co-Editing with Humans
+
+When `zulvox-editor` is open on a project, its Shared Workspace Service publishes a session descriptor at `.zulvox/service.json`. Any MCP client working on the same project automatically routes edits through that service—with transaction locks, live viewport updates, shared undo/revert history, and live presence (`workspace` toolset).
+
+---
+
+## Using the Visual Supervisor Editor (`zulvox-editor`)
+
+### Launching the Editor
+
+```powershell
+# Launch via the main CLI or directly
+.\target\release\zulvox.exe edit .\games\aether-observatory-3d
+.\target\release\zulvox-editor.exe .\games\aether-observatory-3d
+```
+
+Optional startup flags on `zulvox-editor`:
+- `--width <px>` / `--height <px>` — Initial window size (default `1280×720`).
+- `--select <entity_id>` — Pre-select an entity in the hierarchy and inspector.
+- `--inspector-tab entity|environment|graphics` — Initial right-hand inspector tab.
+- `--bottom-tab activity|presence|diagnostics|assets|code` — Initial bottom supervisor tab.
+- `--open-file <path>` — Open a script or WGSL shader in the Code & Shaders tab.
+
+### Workspace Layout
+
+The editor arranges 5 docked panels:
+1. **Top Toolbar** — Simulation controls (`Edit`, `Play`, `Pause`, `Step`), gizmo mode toggles (`Move`, `Rotate`, `Scale`, `Snap`), graphics quality preset selector (`Scene`, `Low`, `Medium`, `High`, `Ultra`), live `DXR 1.1` / `SW` capability badge, `Validate` badge (clicks straight to Diagnostics), `Playtest` button, current revision pill, and live `FPS | Hz` readout.
+2. **Left Scene Hierarchy** — Entity tree and count for the active scene.
+3. **Center Live Viewport** — Real-time `wgpu` 3D/2D scene view with entity picking and transform gizmos.
+4. **Right Inspector** — Tabbed property panels for the selected entity, environment, and live graphics settings.
+5. **Bottom Supervisor Deck** — Collaboration, validation, asset management, and embedded code/shader editing.
+
+### Viewport Navigation & Gizmos
+
+| Action | Control |
+|---|---|
+| Orbit camera | `Right-Click + Drag` or `Alt + Left-Click + Drag` |
+| Pan camera | `Middle-Click + Drag` |
+| Zoom camera | `Scroll Wheel` |
+| Pick entity | `Left-Click` |
+| Transform selected entity | `Left-Click + Drag` on a hovered gizmo axis (`Move` / `Rotate` / `Scale`, optional `Snap`) |
+
+### Inspector Tabs (Right Panel)
+- **Entity:** Edit transforms, renderables, PBR/emissive materials, custom WGSL shaders, lights (directional/point/spot), physics/colliders/character controllers, cameras, `Player Slot` (multiplayer/split-screen), and tags.
+- **Environment:** Configure sky/background, fog, directional & CSM shadows, IBL cubemaps, HDR post-FX (bloom, SSAO, SSR, DoF, motion blur), HD Renderer tier, and DXR / Path Tracing settings.
+- **Graphics:** Adjust quality presets, ray tracing mode, upscaler & low-latency settings, and inspect detected GPU/DXR/Streamline capabilities.
+
+### Supervisor Deck Tabs (Bottom Panel)
+- **Activity:** Chronological timeline of human and `mcp-agent` revisions with **1-click Revert**.
+- **Presence:** Live view of connected human editors and MCP agents collaborating on the project.
+- **Diagnostics:** Live 67-rule contract validation errors/warnings and playtest findings.
+- **Assets & Prefabs:** Browse project assets, **drag-and-drop external files** straight into the editor window, use the **`+ Import`** quick-import bar (`.glb`, `.gltf`, `.obj`, `.fbx`, `.blend`, `.png`, `.jpg`, `.hdr`, `.wav`, `.ogg`, `.mp3`), and instantiate prefabs.
+- **Code & Shaders:** Embedded TypeScript and WGSL editor with live validation (`oxc`/`tsc`/`naga`) and hot reload.
+
+### In-Game Graphics Settings Overlay
+When running a game natively (`zulvox run <project> --window` or an exported player), press **`F10`** to open the built-in Graphics Settings overlay (`ArrowUp`/`ArrowDown` navigate, `ArrowLeft`/`ArrowRight` adjust, `Enter` activate/save, `Esc` close). Games can also disable the built-in overlay and build custom settings menus wired to `ui-graphics-*` actions.
+
+---
+
+## Essential CLI Reference
+
+All examples below use the built `target/release/zulvox` binary (add `.exe` on Windows):
+
+| Task | Command |
+|---|---|
+| Create a new project (`3d-starter`, `2d-starter`, `3d-empty`, `2d-empty`) | `zulvox project init ./my-game --template 3d-starter` |
+| Validate scene contract (67 rules) | `zulvox validate ./my-game` |
+| Build & strictly typecheck scripts | `zulvox build ./my-game --require-tsc` |
+| Run in an unlocked-FPS native window | `zulvox run ./my-game --window --present-mode mailbox` |
+| Open the Visual Supervisor Editor | `zulvox edit ./my-game` |
+| Run headless playtest / character-feel probe | `zulvox playtest ./my-game` / `zulvox feel ./my-game` |
+| Probe local asset converters (Blender/Assimp/FBX2glTF) | `zulvox assets import-probe` |
+| Import an external model, texture, or audio file | `zulvox assets import ./my-game path/to/model.obj --ground --center --register-key hero` |
+| Verify rollback netcode (fault injection / UDP loopback) | `zulvox net sim ./benchmarks/splitscreen-arena-3d --players 2 --ticks 180` |
+|  | `zulvox net loopback ./benchmarks/splitscreen-arena-3d` |
+| Inspect GPU, DXR 1.1 & Streamline capabilities | `zulvox graphics-info` |
+| Export (`windows`, `linux`, `macos`, `android`, `ios`, `web`) | `zulvox export ./my-game --target web --out ./dist/my-game-web` |
+| Verify exported bundle & checksums | `zulvox export-verify ./dist/my-game-web` |
+| Generate dry-run signing/notarization plan (`--probe` to check tools) | `zulvox export-sign ./dist/my-game-web --target web` |
+
+---
+
+## Showcase Games & Benchmarks
+
+Run any game or benchmark with `zulvox run <path> --window --present-mode mailbox`, or open it in the editor with `zulvox edit <path>`:
+
+| Path | Highlights |
+|---|---|
+| [games/aether-observatory-3d](games/aether-observatory-3d) | Flagship 3D showcase game: sunlit floating stone-and-brass observatory island with HD shadows/IBL/post-FX, custom WGSL shaders, rigged hero/automaton, display/render-res controls & audio buses |
+| [games/verdant-spire-2d](games/verdant-spire-2d) | Flagship 2D showcase game: side-scrolling botanical ancient ruin platformer with tilemap terrain, patrol AI, TSX/CSS HUD, display/render-res controls & spatial audio buses |
+| [benchmarks/web-mobile-showcase-3d](benchmarks/web-mobile-showcase-3d) | Cross-platform WebGPU/WebGL2, mobile touch controls & `.glb` showcase |
+| [benchmarks/splitscreen-arena-3d](benchmarks/splitscreen-arena-3d) | 2–4P local split-screen & rollback multiplayer arena |
+| [benchmarks/external-assets-showcase-3d](benchmarks/external-assets-showcase-3d) | Imported `.glb` (`KHR_materials_emissive_strength`), `.obj`, PBR maps & external audio |
+| [benchmarks/dxr-rtx-showcase-3d](benchmarks/dxr-rtx-showcase-3d) | Hardware DXR 1.1 inline RT, SVGF path tracing & NVIDIA Streamline |
+| [benchmarks/hd-coastal-sanctuary-3d](benchmarks/hd-coastal-sanctuary-3d) | HD Renderer tier: deferred G-buffer, volumetric clouds & Gerstner ocean |
+| [benchmarks/shader-sanctum-3d](benchmarks/shader-sanctum-3d) | Custom `naga`-validated WGSL surface shaders |
+| [benchmarks/platformer-hud-2d](benchmarks/platformer-hud-2d) | 2D platformer with declarative `@zulvox/ui` TSX/CSS HUD |
+| [benchmarks/tilemap-2d](benchmarks/tilemap-2d) | 2D tilemap rendering and physics |
+
+---
+
+## Repository Structure & Documentation
+
+The Cargo workspace contains **23 Rust crates** under `crates/` producing 4 binaries (`zulvox`, `zulvox-mcp`, `zulvox-editor`, `zulvox-player`), alongside `games/`, `benchmarks/` (20 test and showcase projects), and `docs/`:
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Crate boundaries, execution model, and subsystem architecture
+- [docs/CONTRACT_V1.md](docs/CONTRACT_V1.md) — Canonical scene contract specification
+- [docs/contract/v2.1.0-freeze.json](docs/contract/v2.1.0-freeze.json) — Frozen `v2.1.0` contract snapshot (67 rules, 18 components, 8 schemas)
+- [docs/MODERN_ENGINE_PARITY_ROADMAP.md](docs/MODERN_ENGINE_PARITY_ROADMAP.md) — Cross-engine parity analysis (`UE 5.5` / `Godot 4.3–4.4` / `Unity 6`) and prioritized `v2.1.0`–`v2.5.0` roadmap
+- [docs/skills/zulvox/SKILL.md](docs/skills/zulvox/SKILL.md) — Embedded agent skill workflow for MCP coding sessions
+- [docs/for-ai/zulvox-for-ai.md](docs/for-ai/zulvox-for-ai.md) — Generated AI reference mirrored at `zulvox://docs/for-ai`
+- [docs/NVIDIA_STREAMLINE.md](docs/NVIDIA_STREAMLINE.md) — Optional NVIDIA Streamline 2.x build and runtime guide
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Milestone plan and release history
+- [docs/adr/](docs/adr/) — Architecture Decision Records
+- [docs/milestones/](docs/milestones/) — Milestone notes (`M00` through `M20`, including [M20](docs/milestones/M20-v2.1-display-resolution-window-modes-and-audio-buses.md))
+
+---
 
 ## License
 

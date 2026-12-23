@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "locale": "en",
+  "entries": {
+    "goal.shrine": "Awaken the Canopy Shrine",
+    "hud.title": "Verdant Spire 2D",
+    "hud.objective": "Gather the Sunseed Key on the spire ledge",
+    "hud.progress": "Goals: {goalsReached}/{goalsTotal}",
+    "hud.displayTitle": "Display & Render Target",
+    "hud.windowMode": "Window: {graphics.windowMode}",
+    "hud.renderRes": "Render: {graphics.renderResolution}",
+    "hud.modeWindowed": "Windowed",
+    "hud.modeBorderless": "Borderless",
+    "hud.res720": "720p",
+    "hud.res900": "900p",
+    "hud.resAuto": "Auto",
+    "hud.controls": "Arrows Move | Space Jump",
+    "hud.pause": "Pause",
+    "hud.reset": "Reset"
+  }
+}

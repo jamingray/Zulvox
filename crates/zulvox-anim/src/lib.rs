@@ -1,14 +1,20 @@
 //! Skeletal animation loading, evaluation, and procedural rigged humanoid generation (M5).
 
+pub mod graph;
+pub mod ik;
 pub mod loader;
 pub mod rigged_gen;
 pub mod skin;
 
 use thiserror::Error;
 
+pub use graph::{
+    AnimGraphState, AnimParamValue, FiredAnimEvent, evaluate_anim_graph_pose, step_anim_graph,
+};
+pub use ik::{IkTargetOverride, solve_two_bone_ik};
 pub use loader::{
-    AnimChannel, AnimationClip, ChannelPath, JointDef, SkinnedAsset, SkinnedVertex,
-    is_skinned_gltf, load_skinned_glb_bytes, load_skinned_gltf,
+    AnimChannel, AnimationClip, ChannelPath, EmbeddedTexture, JointDef, SkinnedAsset,
+    SkinnedSubMesh, SkinnedVertex, is_skinned_gltf, load_skinned_glb_bytes, load_skinned_gltf,
 };
 pub use rigged_gen::{
     RiggedCharacterSpec, generate_rigged_character_glb, write_rigged_character_glb,

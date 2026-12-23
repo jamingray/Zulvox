@@ -7,6 +7,7 @@ use rmcp::transport::stdio;
 use zulvox_mcp::http::{HttpServerConfig, start_http_server};
 use zulvox_mcp::install::{InstallClient, InstallOptions, InstallTransport, run_install};
 use zulvox_mcp::server::ZulvoxMcpServer;
+use zulvox_mcp::tools::ToolSeparator;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -15,6 +16,9 @@ use zulvox_mcp::server::ZulvoxMcpServer;
     about = "Native Zulvox MCP server over stdio and Streamable HTTP"
 )]
 struct Cli {
+    /// Separator used in advertised MCP tool names (`underscore` for host compatibility, `dot` for legacy).
+    #[arg(long, value_enum, global = true, default_value_t = ToolSeparator::Underscore)]
+    tool_separator: ToolSeparator,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -68,8 +72,8 @@ enum Commands {
     },
 }
 
-async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
-    let handler = ZulvoxMcpServer::new();
+async fn run_stdio(tool_separator: ToolSeparator) -> Result<(), Box<dyn std::error::Error>> {
+    let handler = ZulvoxMcpServer::with_separator(tool_separator);
     let server = handler.clone().serve(stdio()).await?;
     server.waiting().await?;
     handler.leave_service().await;
@@ -88,8 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let sep = cli.tool_separator;
     match cli.command {
-        None => run_stdio().await?,
+        None => run_stdio(sep).await?,
         Some(Commands::Serve {
             http,
             bind,
@@ -102,13 +107,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     port,
                     allow_non_loopback,
                     print_ready_line: true,
+                    tool_separator: sep,
                 })
                 .await?;
                 let _ = tokio::signal::ctrl_c().await;
                 running.shutdown();
                 running.wait().await;
             } else {
-                run_stdio().await?;
+                run_stdio(sep).await?;
             }
         }
         Some(Commands::Install {

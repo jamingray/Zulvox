@@ -93,20 +93,65 @@ fn noise3d(p: vec3<f32>) -> f32 {
     return mix(nxy0, nxy1, u.z);
 }
 
-fn fbm_clouds(p: vec3<f32>) -> f32 {
+fn hash33(p: vec3<f32>) -> vec3<f32> {
+    let q = vec3<f32>(
+        dot(p, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(p, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(p, vec3<f32>(113.5, 271.9, 124.6)),
+    );
+    return fract(sin(q) * 43758.5453);
+}
+
+fn worley3d(p: vec3<f32>) -> f32 {
+    let cell = floor(p);
+    let frac_p = fract(p);
+    var min_d = 1.0;
+    for (var dz = -1; dz <= 1; dz = dz + 1) {
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let off = vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let pt = off + hash33(cell + off) - frac_p;
+                min_d = min(min_d, dot(pt, pt));
+            }
+        }
+    }
+    return clamp(1.0 - sqrt(min_d), 0.0, 1.0);
+}
+
+fn fbm_base_noise(p: vec3<f32>) -> f32 {
     var acc = 0.0;
-    var amp = 0.52;
+    var amp = 0.55;
     var q = p;
-    for (var i = 0; i < 4; i = i + 1) {
+    for (var i = 0; i < 3; i = i + 1) {
         acc = acc + amp * noise3d(q);
-        q = q * 2.07 + vec3<f32>(17.1, 31.7, 11.3);
+        q = q * 2.09 + vec3<f32>(17.1, 31.7, 11.3);
         amp = amp * 0.48;
     }
-    return acc;
+    return clamp(acc, 0.0, 1.0);
 }
 
 fn fbm_detail(p: vec3<f32>) -> f32 {
     return 0.65 * noise3d(p) + 0.35 * noise3d(p * 2.31 + vec3<f32>(5.2, 9.4, 2.7));
+}
+
+fn sample_density_light(p_rel: vec3<f32>, shell_alt: f32) -> f32 {
+    let base_alt = max(cu.cloud_params.z, 10.0);
+    let thick = max(cu.cloud_params.w, 8.0);
+    let h_t = clamp((shell_alt - base_alt) / thick, 0.0, 1.0);
+    let height_profile = smoothstep(0.0, 0.22, h_t) * (1.0 - smoothstep(0.58, 1.0, h_t));
+    if (height_profile <= 0.001) {
+        return 0.0;
+    }
+
+    let t = cu.sun_dir_time.w;
+    let wind_dir = vec3<f32>(cu.wind_params.x, 0.0, cu.wind_params.y);
+    let wind_offset = wind_dir * (cu.wind_params.z * t * 0.35);
+    let q = (p_rel + wind_offset) * 0.0085;
+    let base = fbm_base_noise(q) * 0.88 + 0.06;
+    let cov = clamp(cu.cloud_params.x, 0.0, 1.0);
+    let threshold = mix(0.68, 0.20, cov);
+    let shape = clamp((base - threshold) / max(1.0 - threshold, 0.08), 0.0, 1.0) * height_profile;
+    return shape * max(cu.cloud_params.y, 0.0);
 }
 
 fn sample_density(p_rel: vec3<f32>, shell_alt: f32) -> f32 {
@@ -124,9 +169,16 @@ fn sample_density(p_rel: vec3<f32>, shell_alt: f32) -> f32 {
 
     let scale = 0.0085;
     let q = (p_rel + wind_offset) * scale;
-    let base = fbm_clouds(q);
+    let base_n = fbm_base_noise(q);
     let cov = clamp(cu.cloud_params.x, 0.0, 1.0);
     let threshold = mix(0.68, 0.20, cov);
+    // Early-reject empty sky regions before evaluating expensive 3D Worley cells.
+    if (base_n * 0.68 + 0.40 <= threshold) {
+        return 0.0;
+    }
+
+    let w_fbm = 0.72 * worley3d(q * 1.55) + 0.28 * worley3d(q * 3.1 + vec3<f32>(3.1, 7.2, 5.4));
+    let base = clamp(base_n * 0.68 + w_fbm * 0.50 - 0.12, 0.0, 1.0);
     var shape = clamp((base - threshold) / max(1.0 - threshold, 0.08), 0.0, 1.0);
     shape = shape * height_profile;
     if (shape <= 0.001) {
@@ -162,7 +214,7 @@ fn light_march(p_rel: vec3<f32>, shell_alt: f32, sun_dir: vec3<f32>) -> f32 {
         let d_off = (f32(s) + 0.5) * step_len;
         let sp = p_rel + sun_dir * d_off;
         let s_alt = shell_alt + sun_dir.y * d_off;
-        optical = optical + sample_density(sp, s_alt) * step_len;
+        optical = optical + sample_density_light(sp, s_alt) * step_len;
     }
     return optical * 0.085;
 }
@@ -173,6 +225,10 @@ fn fs_clouds(in: CloudOut) -> CloudFragOut {
     out.color = vec4<f32>(0.0);
     // Target 1 write_mask is empty; preserve cleared g_normal_rough.b == -1.0.
     out.normal_rough = vec4<f32>(0.0, 0.0, -1.0, 0.0);
+
+    if (cu.cloud_params.x <= 0.001 || cu.cloud_params.y <= 0.001) {
+        return out;
+    }
 
     let p_near = cu.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
     let p_far = cu.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
@@ -206,9 +262,15 @@ fn fs_clouds(in: CloudOut) -> CloudFragOut {
         return out;
     }
 
-    let steps = clamp(i32(round(cu.misc_params.x)), 8, 64);
+    let steps = clamp(i32(round(cu.misc_params.x)), 8, 24);
     let dt = span / f32(steps);
-    let ign = fract(52.9829189 * fract(dot(floor(in.clip_pos.xy), vec2<f32>(0.06711056, 0.00583715))));
+    let ign = fract(
+        52.9829189
+            * fract(dot(
+                floor(in.clip_pos.xy) + vec2<f32>(cu.sun_dir_time.w * 17.0, cu.sun_dir_time.w * 31.0),
+                vec2<f32>(0.06711056, 0.00583715),
+            )),
+    );
 
     let sun_dir = normalize(cu.sun_dir_time.xyz);
     let cos_theta = dot(rd, sun_dir);
@@ -222,7 +284,7 @@ fn fs_clouds(in: CloudOut) -> CloudFragOut {
 
     var transmittance = 1.0;
     var accum = vec3<f32>(0.0);
-    for (var i = 0; i < 64; i = i + 1) {
+    for (var i = 0; i < 24; i = i + 1) {
         if (i >= steps) {
             break;
         }
@@ -242,7 +304,7 @@ fn fs_clouds(in: CloudOut) -> CloudFragOut {
             let alpha_step = 1.0 - exp(-d * dt * 0.052);
             accum = accum + lit * ibl_scale * transmittance * alpha_step;
             transmittance = transmittance * (1.0 - alpha_step);
-            if (transmittance < 0.015) {
+            if (transmittance < 0.02) {
                 break;
             }
         }
@@ -253,7 +315,7 @@ fn fs_clouds(in: CloudOut) -> CloudFragOut {
         return out;
     }
 
-    let horizon_fade = smoothstep(0.015, 0.16, rd.y);
+    let horizon_fade = smoothstep(0.01, 0.22, rd.y);
     let dist_fade = 1.0 - smoothstep(1300.0, max_march, t_start);
     let final_fade = horizon_fade * dist_fade;
 
@@ -409,7 +471,7 @@ impl VolumetricCloudsPass {
                 cfg.sun_scattering.clamp(0.0, 2.0),
             ],
             misc_params: [
-                cfg.steps.clamp(8, 64) as f32,
+                ((cfg.steps as f32 * 0.625).round() as u32).clamp(8, 24) as f32,
                 fog_color_density[3].max(0.0),
                 if ibl_intensity > 0.01 {
                     ibl_intensity
@@ -432,5 +494,37 @@ impl VolumetricCloudsPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clouds_shader_uses_optimized_march_budget_and_validates() {
+        assert!(CLOUDS_SHADER_WGSL.contains("transmittance < 0.02"));
+        assert!(CLOUDS_SHADER_WGSL.contains("clamp(i32(round(cu.misc_params.x)), 8, 24)"));
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zulvox-clouds-test-dev"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("CLOUDS_SHADER_WGSL"),
+            source: wgpu::ShaderSource::Wgsl(CLOUDS_SHADER_WGSL.into()),
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            panic!("CLOUDS_SHADER_WGSL validation failed: {err}");
+        }
     }
 }

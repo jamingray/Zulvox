@@ -2,19 +2,62 @@
 //! and an embedded crisp 8x12 ASCII bitmap font atlas (`32..=126`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 use zulvox_contract::{UiDocument, UiNode, UiNodeKind};
 use zulvox_sim::World;
-use zulvox_ui::{CHAR_WIDTH_FACTOR, ComputedUiNode, LINE_HEIGHT_FACTOR, layout_ui, parse_hex_rgba};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use zulvox_ui::layout::glyph_advance_em;
+use zulvox_ui::{ComputedUiNode, LINE_HEIGHT_FACTOR, layout_ui, parse_hex_rgba};
 
 const ATLAS_COLS: u32 = 16;
-const ATLAS_ROWS: u32 = 6;
-const CELL_W: u32 = 8;
-const CELL_H: u32 = 12;
-const ATLAS_W: u32 = ATLAS_COLS * CELL_W; // 128
-const ATLAS_H: u32 = ATLAS_ROWS * CELL_H; // 72
+const CELL_W: u32 = 64;
+const CELL_H: u32 = 128;
+const ATLAS_W: u32 = 1024; // 16 * 64
+const ATLAS_H: u32 = 1024; // 6 * 128 = 768 <= 1024
+const ATLAS_MIPS: u32 = 3; // 1024x1024, 512x512, 256x256
+const TTF_BAKE_PX: f32 = 72.0;
+const TTF_BASELINE_IN_CELL: f32 = 92.0;
+const GLYPH_COUNT: usize = 95; // 0x20..=0x7E
+
+#[derive(Debug, Clone, Copy)]
+struct GlyphMetric {
+    advance_em: f32,
+    offset_x_px: f32,
+    offset_y_px: f32,
+    tight_w_px: f32,
+    tight_h_px: f32,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    drawable: bool,
+}
+
+impl Default for GlyphMetric {
+    fn default() -> Self {
+        Self {
+            advance_em: 0.5,
+            offset_x_px: 0.0,
+            offset_y_px: 0.0,
+            tight_w_px: 0.0,
+            tight_h_px: 0.0,
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            drawable: false,
+        }
+    }
+}
+
+struct FontAtlasData {
+    pixels: Vec<u8>,
+    metrics: [GlyphMetric; GLYPH_COUNT],
+}
+
+fn font_atlas_data() -> &'static FontAtlasData {
+    static DATA: OnceLock<FontAtlasData> = OnceLock::new();
+    DATA.get_or_init(build_font_atlas_data)
+}
 
 const UI_SHADER_WGSL: &str = r#"
 struct UiUniforms {
@@ -79,14 +122,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let q = abs(p) - half_size + vec2<f32>(r);
     let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 
-    let outer_cov = 1.0 - smoothstep(-0.75, 0.75, dist);
+    let aa = max(in.params.w, 0.15);
+    let outer_cov = 1.0 - smoothstep(-aa, aa, dist);
     if (outer_cov <= 0.002) {
         discard;
     }
 
     let bw = max(in.params.x, 0.0);
     if (bw > 0.0 && in.border_color.a > 0.002) {
-        let inner_cov = 1.0 - smoothstep(-0.75, 0.75, dist + bw);
+        let inner_cov = 1.0 - smoothstep(-aa, aa, dist + bw);
         let fill_rgb = in.color.rgb;
         let fill_a = in.color.a;
         let border_rgb = in.border_color.rgb;
@@ -142,224 +186,68 @@ fn ui_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-/// Crisp 8x8 ASCII bitmap glyphs (`32..=126`), MSB = leftmost pixel (`0x80`),
-/// packed into 8x12 atlas cells with vertical baseline/descender placement.
-const FONT_8X8: [[u8; 8]; 95] = [
-    // 0x20 ' '
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    // 0x21 '!'
-    [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00],
-    // 0x22 '"'
-    [0x66, 0x66, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00],
-    // 0x23 '#'
-    [0x6C, 0x6C, 0xFE, 0x6C, 0xFE, 0x6C, 0x6C, 0x00],
-    // 0x24 '$'
-    [0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00],
-    // 0x25 '%'
-    [0x00, 0xC6, 0xCC, 0x18, 0x30, 0x66, 0xC6, 0x00],
-    // 0x26 '&'
-    [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00],
-    // 0x27 '\''
-    [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00],
-    // 0x28 '('
-    [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00],
-    // 0x29 ')'
-    [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00],
-    // 0x2A '*'
-    [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00],
-    // 0x2B '+'
-    [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00],
-    // 0x2C ','
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30],
-    // 0x2D '-'
-    [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00],
-    // 0x2E '.'
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
-    // 0x2F '/'
-    [0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00],
-    // 0x30 '0'
-    [0x7C, 0xC6, 0xCE, 0xDE, 0xF6, 0xE6, 0x7C, 0x00],
-    // 0x31 '1'
-    [0x18, 0x38, 0x78, 0x18, 0x18, 0x18, 0x7E, 0x00],
-    // 0x32 '2'
-    [0x7C, 0xC6, 0x06, 0x1C, 0x30, 0x66, 0xFE, 0x00],
-    // 0x33 '3'
-    [0x7C, 0xC6, 0x06, 0x3C, 0x06, 0xC6, 0x7C, 0x00],
-    // 0x34 '4'
-    [0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x1E, 0x00],
-    // 0x35 '5'
-    [0xFE, 0xC0, 0xFC, 0x06, 0x06, 0xC6, 0x7C, 0x00],
-    // 0x36 '6'
-    [0x38, 0x60, 0xC0, 0xFC, 0xC6, 0xC6, 0x7C, 0x00],
-    // 0x37 '7'
-    [0xFE, 0xC6, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00],
-    // 0x38 '8'
-    [0x7C, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0x7C, 0x00],
-    // 0x39 '9'
-    [0x7C, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0x78, 0x00],
-    // 0x3A ':'
-    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00],
-    // 0x3B ';'
-    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30],
-    // 0x3C '<'
-    [0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00],
-    // 0x3D '='
-    [0x00, 0x00, 0x7E, 0x00, 0x00, 0x7E, 0x00, 0x00],
-    // 0x3E '>'
-    [0x30, 0x18, 0x0C, 0x06, 0x0C, 0x18, 0x30, 0x00],
-    // 0x3F '?'
-    [0x7C, 0xC6, 0x0C, 0x18, 0x18, 0x00, 0x18, 0x00],
-    // 0x40 '@'
-    [0x7C, 0xC6, 0xDE, 0xDE, 0xDE, 0xC0, 0x78, 0x00],
-    // 0x41 'A'
-    [0x38, 0x6C, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00],
-    // 0x42 'B'
-    [0xFC, 0x66, 0x66, 0x7C, 0x66, 0x66, 0xFC, 0x00],
-    // 0x43 'C'
-    [0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0x66, 0x3C, 0x00],
-    // 0x44 'D'
-    [0xF8, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0xF8, 0x00],
-    // 0x45 'E'
-    [0xFE, 0x62, 0x68, 0x78, 0x68, 0x62, 0xFE, 0x00],
-    // 0x46 'F'
-    [0xFE, 0x62, 0x68, 0x78, 0x68, 0x60, 0xF0, 0x00],
-    // 0x47 'G'
-    [0x3C, 0x66, 0xC0, 0xC0, 0xCE, 0x66, 0x3A, 0x00],
-    // 0x48 'H'
-    [0xC6, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00],
-    // 0x49 'I'
-    [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-    // 0x4A 'J'
-    [0x1E, 0x0C, 0x0C, 0x0C, 0xCC, 0xCC, 0x78, 0x00],
-    // 0x4B 'K'
-    [0xE6, 0x66, 0x6C, 0x78, 0x6C, 0x66, 0xE6, 0x00],
-    // 0x4C 'L'
-    [0xF0, 0x60, 0x60, 0x60, 0x62, 0x66, 0xFE, 0x00],
-    // 0x4D 'M'
-    [0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6, 0xC6, 0x00],
-    // 0x4E 'N'
-    [0xC6, 0xE6, 0xF6, 0xDE, 0xCE, 0xC6, 0xC6, 0x00],
-    // 0x4F 'O'
-    [0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00],
-    // 0x50 'P'
-    [0xFC, 0x66, 0x66, 0x7C, 0x60, 0x60, 0xF0, 0x00],
-    // 0x51 'Q'
-    [0x7C, 0xC6, 0xC6, 0xC6, 0xD6, 0xDC, 0x76, 0x00],
-    // 0x52 'R'
-    [0xFC, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0xE6, 0x00],
-    // 0x53 'S'
-    [0x7C, 0xC6, 0x60, 0x38, 0x0C, 0xC6, 0x7C, 0x00],
-    // 0x54 'T'
-    [0x7E, 0x5A, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-    // 0x55 'U'
-    [0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00],
-    // 0x56 'V'
-    [0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x10, 0x00],
-    // 0x57 'W'
-    [0xC6, 0xC6, 0xD6, 0xFE, 0xFE, 0xEE, 0xC6, 0x00],
-    // 0x58 'X'
-    [0xC6, 0x6C, 0x38, 0x38, 0x38, 0x6C, 0xC6, 0x00],
-    // 0x59 'Y'
-    [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x3C, 0x00],
-    // 0x5A 'Z'
-    [0xFE, 0xC6, 0x8C, 0x18, 0x32, 0x66, 0xFE, 0x00],
-    // 0x5B '['
-    [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
-    // 0x5C '\\'
-    [0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x02, 0x00],
-    // 0x5D ']'
-    [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
-    // 0x5E '^'
-    [0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00],
-    // 0x5F '_'
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF],
-    // 0x60 '`'
-    [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00],
-    // 0x61 'a'
-    [0x00, 0x00, 0x78, 0x0C, 0x7C, 0xCC, 0x76, 0x00],
-    // 0x62 'b'
-    [0xE0, 0x60, 0x7C, 0x66, 0x66, 0x66, 0xDC, 0x00],
-    // 0x63 'c'
-    [0x00, 0x00, 0x7C, 0xC6, 0xC0, 0xC6, 0x7C, 0x00],
-    // 0x64 'd'
-    [0x1C, 0x0C, 0x7C, 0xCC, 0xCC, 0xCC, 0x76, 0x00],
-    // 0x65 'e'
-    [0x00, 0x00, 0x7C, 0xC6, 0xFE, 0xC0, 0x7C, 0x00],
-    // 0x66 'f'
-    [0x3C, 0x66, 0x60, 0xF8, 0x60, 0x60, 0xF0, 0x00],
-    // 0x67 'g'
-    [0x00, 0x00, 0x76, 0xCC, 0xCC, 0x7C, 0x0C, 0x78],
-    // 0x68 'h'
-    [0xE0, 0x60, 0x6C, 0x76, 0x66, 0x66, 0xE6, 0x00],
-    // 0x69 'i'
-    [0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C, 0x00],
-    // 0x6A 'j'
-    [0x06, 0x00, 0x06, 0x06, 0x06, 0x66, 0x66, 0x3C],
-    // 0x6B 'k'
-    [0xE0, 0x60, 0x66, 0x6C, 0x78, 0x6C, 0xE6, 0x00],
-    // 0x6C 'l'
-    [0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00],
-    // 0x6D 'm'
-    [0x00, 0x00, 0xEC, 0xFE, 0xD6, 0xC6, 0xC6, 0x00],
-    // 0x6E 'n'
-    [0x00, 0x00, 0xDC, 0x66, 0x66, 0x66, 0x66, 0x00],
-    // 0x6F 'o'
-    [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0x00],
-    // 0x70 'p'
-    [0x00, 0x00, 0xDC, 0x66, 0x66, 0x7C, 0x60, 0xF0],
-    // 0x71 'q'
-    [0x00, 0x00, 0x76, 0xCC, 0xCC, 0x7C, 0x0C, 0x1E],
-    // 0x72 'r'
-    [0x00, 0x00, 0xDC, 0x76, 0x60, 0x60, 0xF0, 0x00],
-    // 0x73 's'
-    [0x00, 0x00, 0x7C, 0xC0, 0x7C, 0x06, 0xFC, 0x00],
-    // 0x74 't'
-    [0x30, 0x30, 0xFC, 0x30, 0x30, 0x36, 0x1C, 0x00],
-    // 0x75 'u'
-    [0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x76, 0x00],
-    // 0x76 'v'
-    [0x00, 0x00, 0xC6, 0xC6, 0x6C, 0x38, 0x10, 0x00],
-    // 0x77 'w'
-    [0x00, 0x00, 0xC6, 0xD6, 0xFE, 0xFE, 0x6C, 0x00],
-    // 0x78 'x'
-    [0x00, 0x00, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0x00],
-    // 0x79 'y'
-    [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0x7E, 0x06, 0x7C],
-    // 0x7A 'z'
-    [0x00, 0x00, 0xFE, 0x8C, 0x18, 0x32, 0xFE, 0x00],
-    // 0x7B '{'
-    [0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E, 0x00],
-    // 0x7C '|'
-    [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
-    // 0x7D '}'
-    [0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70, 0x00],
-    // 0x7E '~'
-    [0x76, 0xDC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-];
-
-fn build_font_atlas_rgba() -> Vec<u8> {
+fn build_font_atlas_data() -> FontAtlasData {
     let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
-    for (idx, glyph) in FONT_8X8.iter().enumerate() {
+    let mut metrics = [GlyphMetric::default(); GLYPH_COUNT];
+    let font = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
+        .expect("embedded UBUNTU_LIGHT TTF font must parse");
+    let scale = PxScale::from(TTF_BAKE_PX);
+    let scaled = font.as_scaled(scale);
+    for code in 0x20u32..=0x7Eu32 {
+        let Some(ch) = char::from_u32(code) else {
+            continue;
+        };
+        let idx = (code - 0x20) as usize;
+        let gid = font.glyph_id(ch);
+        let advance_em = scaled.h_advance(gid) / TTF_BAKE_PX;
         let cell_col = (idx as u32) % ATLAS_COLS;
         let cell_row = (idx as u32) / ATLAS_COLS;
         let ox = cell_col * CELL_W;
         let oy = cell_row * CELL_H;
-        let y_off = 2u32; // Center 8-row glyph inside 12-row cell with 2px top/bottom margin
-        for (gy, &row_bits) in glyph.iter().enumerate() {
-            let py = oy + y_off + gy as u32;
-            for gx in 0..8u32 {
-                if (row_bits & (0x80 >> gx)) != 0 {
-                    let px = ox + gx;
-                    let off = ((py * ATLAS_W + px) * 4) as usize;
-                    pixels[off] = 255;
-                    pixels[off + 1] = 255;
-                    pixels[off + 2] = 255;
-                    pixels[off + 3] = 255;
-                }
-            }
-        }
+        let mut glyph = gid.with_scale(scale);
+        glyph.position = ab_glyph::point(0.0, 0.0);
+        let Some(outlined) = font.outline_glyph(glyph) else {
+            metrics[idx].advance_em = advance_em;
+            continue;
+        };
+        let bounds = outlined.px_bounds();
+        let gw = bounds.width().max(1.0);
+        let gh = bounds.height().max(1.0);
+        // Fit extra-wide glyphs comfortably within cell padding so mip levels never bleed.
+        let fit_scale = (54.0 / gw).min(112.0 / gh).min(1.0);
+        let x_pad = 4.0f32;
+        let target_base_y = TTF_BASELINE_IN_CELL;
+        outlined.draw(|gx, gy, cov| {
+            let px_f = x_pad + gx as f32 * fit_scale;
+            let py_f = target_base_y + (bounds.min.y + gy as f32) * fit_scale;
+            let px = ox + (px_f.round().clamp(2.0, (CELL_W - 3) as f32) as u32);
+            let py = oy + (py_f.round().clamp(2.0, (CELL_H - 3) as f32) as u32);
+            let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let off = ((py * ATLAS_W + px) * 4) as usize;
+            pixels[off] = 255;
+            pixels[off + 1] = 255;
+            pixels[off + 2] = 255;
+            pixels[off + 3] = pixels[off + 3].max(a);
+        });
+        let y_top = (target_base_y + bounds.min.y * fit_scale).clamp(2.0, (CELL_H - 3) as f32);
+        let tight_w = gw * fit_scale + 1.0;
+        let tight_h = gh * fit_scale + 1.0;
+        let u0 = (ox as f32 + x_pad - 0.5) / ATLAS_W as f32;
+        let u1 = (ox as f32 + x_pad + gw * fit_scale + 0.5) / ATLAS_W as f32;
+        let v0 = (oy as f32 + y_top - 0.5) / ATLAS_H as f32;
+        let v1 = (oy as f32 + y_top + gh * fit_scale + 0.5) / ATLAS_H as f32;
+        metrics[idx] = GlyphMetric {
+            advance_em,
+            offset_x_px: bounds.min.x * fit_scale - 0.5,
+            offset_y_px: bounds.min.y * fit_scale - 0.5,
+            tight_w_px: tight_w,
+            tight_h_px: tight_h,
+            uv0: [u0, v0],
+            uv1: [u1, v1],
+            drawable: true,
+        };
     }
-    pixels
+    FontAtlasData { pixels, metrics }
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -402,6 +290,7 @@ struct QuadSpec {
     border_width: f32,
     border_radius: f32,
     is_glyph: bool,
+    aa_width: f32,
 }
 
 fn push_quad(verts: &mut Vec<UiVertex>, indices: &mut Vec<u32>, q: QuadSpec) {
@@ -413,7 +302,7 @@ fn push_quad(verts: &mut Vec<UiVertex>, indices: &mut Vec<u32>, q: QuadSpec) {
         q.border_width,
         q.border_radius,
         if q.is_glyph { 1.0 } else { 0.0 },
-        0.0,
+        q.aa_width,
     ];
     let rect_size = [q.w, q.h];
     verts.push(UiVertex {
@@ -468,7 +357,7 @@ fn push_text(
     } else {
         16.0
     };
-    let char_w = fs * CHAR_WIDTH_FACTOR;
+    let atlas = font_atlas_data();
     let line_h = fs * LINE_HEIGHT_FACTOR;
     let glyph_h = fs;
     let bw = node.border_width.max(0.0);
@@ -487,56 +376,54 @@ fn push_text(
         inner_y + padding[0].max(0.0)
     };
 
-    let eps_u = 0.001 / ATLAS_W as f32;
-    let eps_v = 0.001 / ATLAS_H as f32;
+    let bake_s = fs / TTF_BAKE_PX;
 
     for (li, line) in lines.iter().enumerate() {
-        let line_w = line.chars().count() as f32 * char_w;
+        let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
         let start_x = if centered {
             inner_x + (inner_w - line_w) * 0.5
         } else {
             inner_x + padding[3].max(0.0)
         };
         let cy = start_y + li as f32 * line_h + (line_h - glyph_h) * 0.5;
+        let baseline_y = cy + fs * 0.80;
         let mut cx = start_x;
         for ch in line.chars() {
             let code = ch as u32;
-            if code == 0x20 {
-                cx += char_w;
-                continue;
-            }
             if code < 0x20 {
                 continue;
             }
             let glyph_idx = if (0x20..=0x7E).contains(&code) {
-                code - 0x20
+                (code - 0x20) as usize
             } else {
-                (b'?' - 0x20) as u32
+                (b'?' - 0x20) as usize
             };
-            let col = glyph_idx % ATLAS_COLS;
-            let row = glyph_idx / ATLAS_COLS;
-            let u0 = (col * CELL_W) as f32 / ATLAS_W as f32 + eps_u;
-            let u1 = ((col + 1) * CELL_W) as f32 / ATLAS_W as f32 - eps_u;
-            let v0 = (row * CELL_H) as f32 / ATLAS_H as f32 + eps_v;
-            let v1 = ((row + 1) * CELL_H) as f32 / ATLAS_H as f32 - eps_v;
-            push_quad(
-                verts,
-                indices,
-                QuadSpec {
-                    x: cx,
-                    y: cy,
-                    w: char_w,
-                    h: glyph_h,
-                    uv0: [u0, v0],
-                    uv1: [u1, v1],
-                    color,
-                    border_color: [0.0; 4],
-                    border_width: 0.0,
-                    border_radius: 0.0,
-                    is_glyph: true,
-                },
-            );
-            cx += char_w;
+            let metric = atlas.metrics[glyph_idx];
+            if metric.drawable && code != 0x20 {
+                let qw = metric.tight_w_px * bake_s;
+                let qh = metric.tight_h_px * bake_s;
+                let qx = cx + metric.offset_x_px * bake_s;
+                let qy = baseline_y + metric.offset_y_px * bake_s;
+                push_quad(
+                    verts,
+                    indices,
+                    QuadSpec {
+                        x: qx,
+                        y: qy,
+                        w: qw,
+                        h: qh,
+                        uv0: metric.uv0,
+                        uv1: metric.uv1,
+                        color,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        border_radius: 0.0,
+                        is_glyph: true,
+                        aa_width: 0.75,
+                    },
+                );
+            }
+            cx += metric.advance_em * fs;
         }
     }
 }
@@ -548,18 +435,21 @@ fn collect_paddings(node: &UiNode, out: &mut Vec<[f32; 4]>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ui_geometry(
     doc: &UiDocument,
-    width: u32,
-    height: u32,
+    logical_width: f32,
+    logical_height: f32,
+    ui_scale: f32,
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
     hovered_id: Option<&str>,
     pressed_id: Option<&str>,
 ) -> (Vec<UiVertex>, Vec<u32>) {
-    let Ok(layout) = layout_ui(doc, width as f32, height as f32, strings, bindings) else {
+    let Ok(layout) = layout_ui(doc, logical_width, logical_height, strings, bindings) else {
         return (Vec::new(), Vec::new());
     };
+    let aa_width = 0.75 / ui_scale.max(0.5);
 
     let mut paddings = Vec::with_capacity(layout.nodes.len());
     collect_paddings(&doc.root, &mut paddings);
@@ -641,6 +531,7 @@ fn build_ui_geometry(
                         border_width: eff_bw,
                         border_radius: br,
                         is_glyph: false,
+                        aa_width,
                     },
                 );
 
@@ -684,6 +575,7 @@ fn build_ui_geometry(
                         border_width: bw,
                         border_radius: br,
                         is_glyph: false,
+                        aa_width,
                     },
                 );
 
@@ -721,6 +613,7 @@ fn build_ui_geometry(
                             border_width: 0.0,
                             border_radius: fill_r,
                             is_glyph: false,
+                            aa_width,
                         },
                     );
                 }
@@ -752,6 +645,7 @@ fn build_ui_geometry(
                             border_width: bw,
                             border_radius: br,
                             is_glyph: false,
+                            aa_width,
                         },
                     );
                 }
@@ -797,6 +691,7 @@ fn build_ui_geometry(
                             border_width: if draw_border { bw } else { 0.0 },
                             border_radius: br,
                             is_glyph: false,
+                            aa_width,
                         },
                     );
                 }
@@ -938,7 +833,7 @@ impl UiPass {
             immediate_size: 0,
         });
 
-        let atlas_rgba = build_font_atlas_rgba();
+        let atlas_rgba = &font_atlas_data().pixels;
         let font_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("zulvox-ui-font-atlas"),
             size: wgpu::Extent3d {
@@ -946,7 +841,7 @@ impl UiPass {
                 height: ATLAS_H,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: ATLAS_MIPS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -954,31 +849,62 @@ impl UiPass {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &font_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &atlas_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(ATLAS_W * 4),
-                rows_per_image: Some(ATLAS_H),
-            },
-            wgpu::Extent3d {
-                width: ATLAS_W,
-                height: ATLAS_H,
-                depth_or_array_layers: 1,
-            },
-        );
+        let mut cur_w = ATLAS_W;
+        let mut cur_h = ATLAS_H;
+        let mut cur_pixels = atlas_rgba.clone();
+        for mip in 0..ATLAS_MIPS {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &font_tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 < ATLAS_MIPS {
+                let next_w = (cur_w / 2).max(1);
+                let next_h = (cur_h / 2).max(1);
+                let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
+                for y in 0..next_h {
+                    for x in 0..next_w {
+                        let sx = (x * 2).min(cur_w - 1);
+                        let sy = (y * 2).min(cur_h - 1);
+                        let sx1 = (sx + 1).min(cur_w - 1);
+                        let sy1 = (sy + 1).min(cur_h - 1);
+                        let a00 = cur_pixels[((sy * cur_w + sx) * 4 + 3) as usize] as u32;
+                        let a10 = cur_pixels[((sy * cur_w + sx1) * 4 + 3) as usize] as u32;
+                        let a01 = cur_pixels[((sy1 * cur_w + sx) * 4 + 3) as usize] as u32;
+                        let a11 = cur_pixels[((sy1 * cur_w + sx1) * 4 + 3) as usize] as u32;
+                        let out_a = ((a00 + a10 + a01 + a11 + 2) / 4) as u8;
+                        let dst = ((y * next_w + x) * 4) as usize;
+                        next_pixels[dst] = 255;
+                        next_pixels[dst + 1] = 255;
+                        next_pixels[dst + 2] = 255;
+                        next_pixels[dst + 3] = out_a;
+                    }
+                }
+                cur_w = next_w;
+                cur_h = next_h;
+                cur_pixels = next_pixels;
+            }
+        }
         let font_view = font_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("zulvox-ui-font-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..wgpu::SamplerDescriptor::default()
@@ -1085,8 +1011,39 @@ impl UiPass {
         pressed_id: Option<&str>,
         slot: usize,
     ) -> bool {
+        self.encode_document_slot_scaled(
+            device, queue, encoder, color_view, format, width, height, 1.0, doc, strings, bindings,
+            hovered_id, pressed_id, slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_document_slot_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        ui_scale: f32,
+        doc: &UiDocument,
+        strings: &BTreeMap<String, String>,
+        bindings: &BTreeMap<String, String>,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+        slot: usize,
+    ) -> bool {
+        let eff_scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+            ui_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let logical_w = (width as f32 / eff_scale).max(1.0);
+        let logical_h = (height as f32 / eff_scale).max(1.0);
         let (verts, indices) = build_ui_geometry(
-            doc, width, height, strings, bindings, hovered_id, pressed_id,
+            doc, logical_w, logical_h, eff_scale, strings, bindings, hovered_id, pressed_id,
         );
         if indices.is_empty() {
             return false;
@@ -1103,7 +1060,7 @@ impl UiPass {
             &layer.uniform_buf,
             0,
             bytemuck::bytes_of(&UiUniforms {
-                viewport: [width as f32, height as f32, 0.0, 0.0],
+                viewport: [logical_w, logical_h, eff_scale, 0.0],
             }),
         );
         queue.write_buffer(&layer.vb, 0, bytemuck::cast_slice(&verts));
@@ -1153,11 +1110,32 @@ impl UiPass {
         hovered_id: Option<&str>,
         pressed_id: Option<&str>,
     ) -> bool {
+        self.encode_scaled(
+            device, queue, encoder, color_view, format, width, height, 1.0, world, hovered_id,
+            pressed_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        ui_scale: f32,
+        world: &World,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+    ) -> bool {
         let Some(ref doc) = world.scene.ui else {
             return false;
         };
         let bindings = world.ui_bindings();
-        self.encode_document_slot(
+        self.encode_document_slot_scaled(
             device,
             queue,
             encoder,
@@ -1165,6 +1143,7 @@ impl UiPass {
             format,
             width,
             height,
+            ui_scale,
             doc,
             &world.scene.meta.strings,
             &bindings,
@@ -1172,5 +1151,67 @@ impl UiPass {
             pressed_id,
             0,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proportional_glyph_metrics_match_zulvox_ui_and_span() {
+        let atlas = font_atlas_data();
+        for code in 0x20u32..=0x7Eu32 {
+            let ch = char::from_u32(code).unwrap();
+            let idx = (code - 0x20) as usize;
+            let ui_adv = glyph_advance_em(ch);
+            assert!(
+                (atlas.metrics[idx].advance_em - ui_adv).abs() < 1e-5,
+                "advance mismatch for {ch:?}: ui={ui_adv} atlas={}",
+                atlas.metrics[idx].advance_em
+            );
+        }
+
+        let dummy_node = ComputedUiNode {
+            id: "lbl".to_string(),
+            kind: UiNodeKind::Text,
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 40.0,
+            visible: true,
+            text: None,
+            text_key: None,
+            action: None,
+            value: None,
+            max: None,
+            font_size: 20.0,
+            background: None,
+            border_color: None,
+            color: None,
+            border_width: 0.0,
+            border_radius: 0.0,
+            opacity: 1.0,
+            depth: 0,
+        };
+        let mut v_i = Vec::new();
+        let mut i_i = Vec::new();
+        push_text(&mut v_i, &mut i_i, "iiii", &dummy_node, [0.0; 4], [1.0; 4], false);
+
+        let mut v_w = Vec::new();
+        let mut i_w = Vec::new();
+        push_text(&mut v_w, &mut i_w, "WWWW", &dummy_node, [0.0; 4], [1.0; 4], false);
+
+        let span_x = |verts: &[UiVertex]| -> f32 {
+            let min_x = verts.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+            let max_x = verts.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+            max_x - min_x
+        };
+        assert!(
+            span_x(&v_i) < span_x(&v_w),
+            "expected 'iiii' span ({}) < 'WWWW' span ({})",
+            span_x(&v_i),
+            span_x(&v_w)
+        );
     }
 }

@@ -173,9 +173,16 @@ fn text_key_and_binding_resolution_plus_deterministic_measure() {
     let layout = layout_ui(&doc(root), 1280.0, 720.0, &strings, &bindings).unwrap();
     let score = find(&layout, "score");
     assert_eq!(score.text.as_deref(), Some("HP 100"));
-    // 6 chars * (20 * 0.6 = 12) = 72; 1 line * (20 * 1.25 = 25) = 25
-    assert!((score.width - 72.0).abs() < 0.5);
-    assert!((score.height - 25.0).abs() < 0.5);
+    // Proportional UBUNTU_LIGHT glyph metrics via measure_text_lines / glyph_advance_em
+    // ("HP 100" at 20px ~= 57.16px wide; 1 line * 20 * 1.25 = 25px tall)
+    let expected_w: f32 = "HP 100"
+        .chars()
+        .map(|ch| zulvox_ui::layout::glyph_advance_em(ch) * 20.0)
+        .sum();
+    let (measured_w, measured_h) = zulvox_ui::layout::measure_text_lines("HP 100", 20.0);
+    assert!((expected_w - measured_w).abs() < 0.01);
+    assert!((score.width - measured_w).abs() < 0.5);
+    assert!((score.height - measured_h).abs() < 0.5);
 
     let fb = find(&layout, "fb");
     assert_eq!(fb.text.as_deref(), Some("Tick 42 / {missing}"));
@@ -638,7 +645,7 @@ fn all_eight_ui_rules_positive_and_negative() {
             "ovt",
             "Hello World",
             UiStyle {
-                width: Some(110.0),
+                width: Some(90.0),
                 height: Some(30.0),
                 padding: Some([4.0, 10.0, 4.0, 10.0]),
                 border_width: Some(2.0),
@@ -647,7 +654,9 @@ fn all_eight_ui_rules_positive_and_negative() {
             },
         )],
     ));
-    // 11 chars * 9.6 = 105.6px > inner_w (110 - 20 - 4 = 86px)
+    // Proportional UBUNTU_LIGHT width (~75.29px) > inner_w (90 - 20 - 4 = 66px)
+    let (ov_tw, _) = zulvox_ui::layout::measure_text_lines("Hello World", 16.0);
+    assert!(ov_tw > 90.0 - 20.0 - 4.0 + 2.0);
     assert!(has_code(
         &audit_ui_layout(&overflow, &BTreeMap::new(), &BTreeMap::new(), vp),
         "ui-text-overflow"
@@ -779,4 +788,45 @@ fn all_eight_ui_rules_positive_and_negative() {
         &audit_ui_layout(&zs_ok, &BTreeMap::new(), &BTreeMap::new(), vp),
         "ui-zero-size"
     ));
+}
+
+#[test]
+fn auto_sized_status_banner_binding_avoids_false_overflow_and_offscreen() {
+    let mut badge = node(
+        "status_badge",
+        UiNodeKind::Badge,
+        UiStyle {
+            position: Some("absolute".to_string()),
+            top: Some(16.0),
+            right: Some(16.0),
+            padding: Some([6.0, 12.0, 6.0, 12.0]),
+            background: Some("#0f172a".to_string()),
+            color: Some("#f8fafc".to_string()),
+            font_size: Some(16.0),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    badge.text = Some("{state.race_manager.statusBanner}".to_string());
+
+    let hud = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle {
+            width_pct: Some(100.0),
+            height_pct: Some(100.0),
+            ..UiStyle::default()
+        },
+        vec![badge],
+    ));
+
+    let findings = audit_ui_layout(&hud, &BTreeMap::new(), &BTreeMap::new(), DEFAULT_VIEWPORTS);
+    assert!(
+        !has_code(&findings, "ui-offscreen"),
+        "unexpected ui-offscreen for auto-sized template binding: {findings:?}"
+    );
+    assert!(
+        !has_code(&findings, "ui-text-overflow"),
+        "unexpected ui-text-overflow for auto-sized template binding: {findings:?}"
+    );
 }

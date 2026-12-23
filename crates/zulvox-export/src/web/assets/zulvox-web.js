@@ -1,4 +1,4 @@
-// Zulvox Web Player v2.0.0 — WebGPU/WebGL2/Canvas2D PBR runtime, glTF 2.0 (.glb) loader,
+// Zulvox Web Player v2.1.0 — WebGPU/WebGL2/Canvas2D PBR runtime, glTF 2.0 (.glb) loader,
 // multi-player split-screen, Web Audio decoding, Gamepad + Touch controls, and ZPAK/WASM/SRI verification.
 
 import {

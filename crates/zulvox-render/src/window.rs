@@ -8,30 +8,32 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::monitor::{MonitorHandle, VideoModeHandle};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 use zulvox_audio::{
-    AudioBackend, AudioClip, CpalAudioBackend, Listener, PlayRequest, load_audio_file, preset_spec,
-    synthesize,
+    AudioAttenuation, AudioBackend, AudioBus, AudioClip, AudioPlayOptions, CpalAudioBackend,
+    Listener, PlayRequest, load_audio_file, preset_spec, synthesize,
 };
 use zulvox_contract::{
-    BuiltinGraphicsOverlayMode, Component, GraphicsCapabilities, GraphicsQualityPreset,
-    GraphicsSettings, InputMapConfig, LowLatencyMode, PresentMode, RayTracingMode,
-    SettingsDocument, SplitScreenConfig, UpscalerMode,
+    BuiltinGraphicsOverlayMode, CameraComponent, CameraKind, Component, GraphicsCapabilities,
+    GraphicsQualityPreset, GraphicsSettings, InputMapConfig, LowLatencyMode, PresentMode,
+    ProjectUiConfig, RayTracingMode, SettingsDocument, SplitScreenConfig, UpscalerMode, WindowMode,
 };
 use zulvox_net::{
     BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
 };
-use zulvox_sim::{GraphicsCommand, InputCommand, World, WorldSnapshot};
+use zulvox_sim::{GraphicsCommand, InputCommand, World};
 use zulvox_ui::{hit_test_ui, layout_ui};
 
 use crate::camera::resolve_camera;
 use crate::graphics_ui::{
     GraphicsOverlayState, OverlayKey, OverlayOutcome, apply_graphics_overlay_action,
-    apply_graphics_overlay_key, build_settings_overlay_doc, graphics_settings_from_scene,
-    load_project_settings, save_project_settings,
+    apply_graphics_overlay_key, build_settings_overlay_doc, compute_effective_ui_scale,
+    graphics_settings_from_scene_with_profile, load_project_settings_with_presence,
+    save_project_settings,
 };
 use crate::renderer::{RenderError, WgpuRenderer};
 use crate::streamline::{
@@ -67,8 +69,12 @@ pub struct NetWindowConfig {
 pub struct WindowRunOptions {
     pub present_mode: PresentMode,
     pub fps_cap: Option<u32>,
-    pub width: u32,
-    pub height: u32,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub window_mode: Option<WindowMode>,
+    pub resizable: Option<bool>,
+    pub render_width: Option<u32>,
+    pub render_height: Option<u32>,
     pub title: String,
     pub max_frames: Option<u64>,
     pub graphics_preset: Option<GraphicsQualityPreset>,
@@ -79,9 +85,51 @@ pub struct WindowRunOptions {
     pub net: Option<NetWindowConfig>,
 }
 
+impl Default for WindowRunOptions {
+    fn default() -> Self {
+        Self {
+            present_mode: PresentMode::Vsync,
+            fps_cap: None,
+            width: None,
+            height: None,
+            window_mode: None,
+            resizable: None,
+            render_width: None,
+            render_height: None,
+            title: "Zulvox".to_string(),
+            max_frames: None,
+            graphics_preset: None,
+            initial_graphics: None,
+            open_settings_overlay: false,
+            builtin_graphics_overlay: BuiltinGraphicsOverlayMode::default(),
+            split_screen: None,
+            net: None,
+        }
+    }
+}
+
+fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw.split_once('x')?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w_str.parse::<u32>().ok()?;
+    let h = h_str.parse::<u32>().ok()?;
+    if (64..=7680).contains(&w) && (64..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 /// Applies a declarative custom-UI graphics action (`ui-open-graphics-settings`,
 /// `ui-close-graphics-settings`, `ui-graphics-preset:*`, `ui-graphics-rt:*`,
-/// `ui-graphics-upscaler:*`, `ui-graphics-save`, `ui-graphics-reset`).
+/// `ui-graphics-upscaler:*`, `ui-graphics-ui-scale:*`, `ui-graphics-window-mode:*`,
+/// `ui-graphics-resolution:*`, `ui-graphics-render-res:*`, `ui-graphics-save`, `ui-graphics-reset`).
 ///
 /// Returns `Some(outcome)` when `action` matched a graphics action, or `None` otherwise.
 pub fn apply_custom_ui_graphics_action(
@@ -106,6 +154,7 @@ pub fn apply_custom_ui_graphics_action(
             let keep_pm = state.settings.present_mode;
             state.settings = GraphicsSettings::default();
             state.settings.present_mode = keep_pm;
+            state.ui_scale = None;
             state.dirty = true;
             state.status_message = Some("Reset to High preset defaults".to_string());
             return Some(OverlayOutcome::Changed);
@@ -156,6 +205,61 @@ pub fn apply_custom_ui_graphics_action(
         return Some(OverlayOutcome::Changed);
     }
 
+    if let Some(scale_s) = action.strip_prefix("ui-graphics-ui-scale:") {
+        if scale_s == "auto" {
+            state.ui_scale = None;
+            state.dirty = true;
+            return Some(OverlayOutcome::Changed);
+        }
+        if let Ok(val) = scale_s.parse::<f32>()
+            && val.is_finite()
+            && (0.5..=4.0).contains(&val)
+        {
+            state.ui_scale = Some(val);
+            state.dirty = true;
+            return Some(OverlayOutcome::Changed);
+        }
+        return None;
+    }
+
+    if let Some(mode_s) = action.strip_prefix("ui-graphics-window-mode:") {
+        let mode = match mode_s {
+            "windowed" => WindowMode::Windowed,
+            "windowed_fullscreen" | "borderless_fullscreen" | "borderless" => {
+                WindowMode::WindowedFullscreen
+            }
+            "fullscreen" => WindowMode::Fullscreen,
+            _ => return None,
+        };
+        state.window_mode = mode;
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(res_s) = action.strip_prefix("ui-graphics-resolution:") {
+        let (w, h) = parse_strict_resolution_pair(res_s)?;
+        state.window_width = w;
+        state.window_height = h;
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(rres_s) = action.strip_prefix("ui-graphics-render-res:") {
+        if rres_s == "auto" {
+            state.settings.render_width = None;
+            state.settings.render_height = None;
+            state.settings.sync_quality_preset();
+            state.dirty = true;
+            return Some(OverlayOutcome::Changed);
+        }
+        let (rw, rh) = parse_strict_resolution_pair(rres_s)?;
+        state.settings.render_width = Some(rw);
+        state.settings.render_height = Some(rh);
+        state.settings.sync_quality_preset();
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
     None
 }
 
@@ -166,13 +270,27 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::KeyS => Some("KeyS"),
         KeyCode::KeyD => Some("KeyD"),
         KeyCode::KeyE => Some("KeyE"),
+        KeyCode::KeyC => Some("KeyC"),
+        KeyCode::KeyR => Some("KeyR"),
+        KeyCode::KeyF => Some("KeyF"),
+        KeyCode::KeyQ => Some("KeyQ"),
+        KeyCode::KeyG => Some("KeyG"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Digit1 => Some("Digit1"),
+        KeyCode::Digit2 => Some("Digit2"),
+        KeyCode::Digit3 => Some("Digit3"),
+        KeyCode::Digit4 => Some("Digit4"),
+        KeyCode::Digit5 => Some("Digit5"),
+        KeyCode::Digit6 => Some("Digit6"),
         KeyCode::ArrowUp => Some("ArrowUp"),
         KeyCode::ArrowDown => Some("ArrowDown"),
         KeyCode::ArrowLeft => Some("ArrowLeft"),
         KeyCode::ArrowRight => Some("ArrowRight"),
         KeyCode::Space => Some("Space"),
         KeyCode::Enter => Some("Enter"),
+        KeyCode::ShiftLeft => Some("ShiftLeft"),
         KeyCode::ShiftRight => Some("ShiftRight"),
+        KeyCode::ControlLeft => Some("ControlLeft"),
         KeyCode::ControlRight => Some("ControlRight"),
         KeyCode::Slash => Some("Slash"),
         KeyCode::KeyI => Some("KeyI"),
@@ -189,6 +307,52 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::NumpadEnter => Some("NumpadEnter"),
         _ => None,
     }
+}
+
+/// Picks the best matching `(width, height, refresh_mhz, bit_depth)` video mode index:
+/// exact `(target_w, target_h)` wins, otherwise closest Euclidean squared distance, breaking ties
+/// by highest refresh rate and bit depth.
+pub fn select_best_video_mode_index(
+    modes: &[(u32, u32, u32, u16)],
+    target_w: u32,
+    target_h: u32,
+) -> Option<usize> {
+    modes
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, &(w, h, refresh_mhz, bit_depth))| {
+            let dw = w as i64 - target_w as i64;
+            let dh = h as i64 - target_h as i64;
+            let dist_sq = dw * dw + dh * dh;
+            (
+                dist_sq,
+                std::cmp::Reverse(refresh_mhz),
+                std::cmp::Reverse(bit_depth),
+                idx,
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Selects the best matching exclusive fullscreen video mode on `monitor` for `(target_w, target_h)`.
+pub fn select_exclusive_video_mode(
+    monitor: &MonitorHandle,
+    target_w: u32,
+    target_h: u32,
+) -> Option<VideoModeHandle> {
+    let handles: Vec<VideoModeHandle> = monitor.video_modes().collect();
+    if handles.is_empty() {
+        return None;
+    }
+    let summary: Vec<(u32, u32, u32, u16)> = handles
+        .iter()
+        .map(|m| {
+            let s = m.size();
+            (s.width, s.height, m.refresh_rate_millihertz(), m.bit_depth())
+        })
+        .collect();
+    let best_idx = select_best_video_mode_index(&summary, target_w, target_h)?;
+    handles.into_iter().nth(best_idx)
 }
 
 fn pick_present_mode(
@@ -317,7 +481,8 @@ impl WindowGpu {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -342,7 +507,6 @@ struct PlayApp {
     caps_cache: Option<GraphicsCapabilities>,
     was_paused_before_overlay: bool,
     surface_caps: Option<wgpu::SurfaceCapabilities>,
-    initial_snapshot: Option<WorldSnapshot>,
     audio: Arc<dyn AudioBackend>,
     audio_clips: BTreeMap<String, Arc<AudioClip>>,
     event_clips: BTreeMap<String, Arc<AudioClip>>,
@@ -355,6 +519,77 @@ struct PlayApp {
     init_error: Option<RenderError>,
     net_session: Option<RollbackSession<UdpTransport>>,
     local_split_players: u8,
+    mouse_policy: CameraMousePolicy,
+    mouse_look_captured: bool,
+    rmb_held: bool,
+    pending_look_delta: [f64; 2],
+    window_scale_factor: f64,
+    ui_config: ProjectUiConfig,
+    effective_resizable: bool,
+    applied_window_mode: WindowMode,
+    applied_window_size: (u32, u32),
+    pending_windowed_size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CameraMousePolicy {
+    mouse_look_enabled: bool,
+    auto_capture_on_start: bool,
+    capture_on_click: bool,
+}
+
+fn resolve_camera_mouse_policy(
+    primary_cam: Option<&CameraComponent>,
+    has_look_action: bool,
+) -> CameraMousePolicy {
+    match primary_cam.map(|c| (c.kind, c.lock_cursor)) {
+        Some((CameraKind::FirstPerson, lock)) => CameraMousePolicy {
+            mouse_look_enabled: true,
+            auto_capture_on_start: lock.unwrap_or(true),
+            capture_on_click: lock.unwrap_or(true),
+        },
+        Some((CameraKind::ThirdPerson | CameraKind::Orbit | CameraKind::Follow, lock)) => {
+            CameraMousePolicy {
+                mouse_look_enabled: true,
+                auto_capture_on_start: false,
+                capture_on_click: lock.unwrap_or(true),
+            }
+        }
+        Some((_, lock)) => CameraMousePolicy {
+            mouse_look_enabled: has_look_action || lock == Some(true),
+            auto_capture_on_start: lock == Some(true),
+            capture_on_click: lock == Some(true),
+        },
+        None => CameraMousePolicy {
+            mouse_look_enabled: has_look_action,
+            auto_capture_on_start: false,
+            capture_on_click: false,
+        },
+    }
+}
+
+fn submit_look_delta_to_world(w: &mut World, pending_look_delta: &mut [f64; 2]) -> bool {
+    const MOUSE_PX_PER_UNIT: f64 = 120.0;
+    let [dx, dy] = *pending_look_delta;
+    *pending_look_delta = [0.0, 0.0];
+    if dx.abs() <= 1e-6 && dy.abs() <= 1e-6 {
+        return false;
+    }
+    w.apply_input(InputCommand {
+        action: "look_delta".to_string(),
+        pressed: None,
+        axis: Some([dx as f32, dy as f32]),
+        frames: None,
+    });
+    let lx = (dx / MOUSE_PX_PER_UNIT).clamp(-1.0, 1.0) as f32;
+    let ly = (dy / MOUSE_PX_PER_UNIT).clamp(-1.0, 1.0) as f32;
+    w.apply_input(InputCommand {
+        action: "look".to_string(),
+        pressed: None,
+        axis: Some([lx, ly]),
+        frames: None,
+    });
+    true
 }
 
 fn load_audio_clip(
@@ -406,10 +641,101 @@ struct AutoplayAudio {
     spatial: bool,
     looped: bool,
     max_distance: f32,
+    bus: AudioBus,
+    attenuation: AudioAttenuation,
+    ref_distance: Option<f32>,
+    rolloff: Option<f32>,
 }
 
 impl PlayApp {
+    fn effective_ui_scale(&self) -> f32 {
+        let phys_h = self
+            .gpu
+            .as_ref()
+            .map(|g| g.dims().1)
+            .unwrap_or(self.overlay_state.window_height.max(1));
+        compute_effective_ui_scale(
+            phys_h,
+            self.window_scale_factor,
+            &self.ui_config,
+            self.overlay_state.ui_scale,
+        )
+    }
+
+    fn sync_ui_scale(&mut self) {
+        let scale = self.effective_ui_scale();
+        let changed = (self.overlay_state.effective_ui_scale - scale).abs() > 1e-4;
+        self.overlay_state.effective_ui_scale = scale;
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.renderer.ui_scale = scale;
+        }
+        {
+            let mut w = self.world.blocking_lock();
+            w.ui_scale_override = self.overlay_state.ui_scale;
+        }
+        if changed && self.overlay_state.open {
+            self.refresh_overlay_doc();
+        }
+    }
+
+    fn logical_viewport_and_cursor(&self) -> Option<(f32, f32, f32, f32)> {
+        let gpu = self.gpu.as_ref()?;
+        let (w, h) = gpu.dims();
+        let scale = self.effective_ui_scale().max(0.5);
+        let vw = (w as f32 / scale).max(1.0);
+        let vh = (h as f32 / scale).max(1.0);
+        let (cx, cy) = (self.cursor_pos.0 / scale, self.cursor_pos.1 / scale);
+        Some((vw, vh, cx, cy))
+    }
+
+    fn set_mouse_look_captured(&mut self, captured: bool) {
+        let can_capture =
+            self.mouse_policy.capture_on_click || self.mouse_policy.auto_capture_on_start;
+        let want = captured && can_capture && !self.overlay_state.open;
+        if want == self.mouse_look_captured {
+            self.pending_look_delta = [0.0, 0.0];
+            return;
+        }
+        self.mouse_look_captured = want;
+        self.pending_look_delta = [0.0, 0.0];
+        if let Some(ref gpu) = self.gpu {
+            if want {
+                let _ = gpu
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
+                gpu.window.set_cursor_visible(false);
+                self.hovered_ui = None;
+                self.active_ui = None;
+            } else {
+                let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+                gpu.window.set_cursor_visible(true);
+            }
+        }
+        let mut w = self.world.blocking_lock();
+        w.emit_event(
+            "mouse-look-state",
+            Some("window".to_string()),
+            None,
+            json!({ "captured": want }),
+        );
+    }
+
     fn sync_audio_on_startup(&mut self) {
+        self.audio.set_master_volume(self.settings_doc.audio_master);
+        self.audio.set_muted(self.settings_doc.audio_muted);
+        if let Some(v) = self.settings_doc.audio_music {
+            self.audio.set_bus_volume(AudioBus::Music, v);
+        }
+        if let Some(v) = self.settings_doc.audio_sfx {
+            self.audio.set_bus_volume(AudioBus::Sfx, v);
+        }
+        if let Some(v) = self.settings_doc.audio_ambient {
+            self.audio.set_bus_volume(AudioBus::Ambient, v);
+        }
+        if let Some(v) = self.settings_doc.audio_ui {
+            self.audio.set_bus_volume(AudioBus::Ui, v);
+        }
         let autoplay_items: Vec<AutoplayAudio> = {
             let w = self.world.blocking_lock();
             w.entities
@@ -423,6 +749,10 @@ impl PlayApp {
                         spatial: a.spatial,
                         looped: a.looped,
                         max_distance: a.range.unwrap_or(20.0),
+                        bus: a.bus,
+                        attenuation: a.attenuation,
+                        ref_distance: a.ref_distance,
+                        rolloff: a.rolloff,
                     }),
                     _ => None,
                 })
@@ -435,17 +765,87 @@ impl PlayApp {
                 &item.asset,
                 item.resolved_path.as_deref(),
             ) {
-                self.audio.play(PlayRequest {
-                    clip,
-                    label: item.asset,
-                    position: item.position,
-                    volume: item.volume,
-                    spatial: item.spatial,
-                    looped: item.looped,
-                    max_distance: item.max_distance,
-                });
+                self.audio.play_with_options(
+                    PlayRequest {
+                        clip,
+                        label: item.asset,
+                        position: item.position,
+                        volume: item.volume,
+                        spatial: item.spatial,
+                        looped: item.looped,
+                        max_distance: item.max_distance,
+                    },
+                    AudioPlayOptions {
+                        bus: item.bus,
+                        attenuation: item.attenuation,
+                        ref_distance: item.ref_distance.unwrap_or(1.0),
+                        rolloff: item.rolloff.unwrap_or(1.0),
+                    },
+                );
             }
         }
+    }
+
+    fn apply_window_mode_and_size(&mut self, mode: WindowMode, width: u32, height: u32) {
+        let w = width.clamp(64, 7680);
+        let h = height.clamp(64, 4320);
+        self.overlay_state.window_mode = mode;
+        self.overlay_state.window_width = w;
+        self.overlay_state.window_height = h;
+        {
+            let mut world = self.world.blocking_lock();
+            world.sync_display_presentation(mode, w, h);
+        }
+        let Some(ref gpu) = self.gpu else {
+            self.applied_window_mode = mode;
+            self.applied_window_size = (w, h);
+            return;
+        };
+        let mode_changed = self.applied_window_mode != mode;
+        let size_changed = self.applied_window_size != (w, h);
+        match mode {
+            WindowMode::Windowed => {
+                if mode_changed {
+                    gpu.window.set_fullscreen(None);
+                    gpu.window.set_resizable(self.effective_resizable);
+                }
+                if mode_changed || size_changed {
+                    let _ = gpu.window.request_inner_size(LogicalSize::new(w, h));
+                    self.pending_windowed_size = Some((w, h));
+                }
+            }
+            WindowMode::WindowedFullscreen => {
+                self.pending_windowed_size = None;
+                if mode_changed {
+                    let monitor = gpu
+                        .window
+                        .current_monitor()
+                        .or_else(|| gpu.window.primary_monitor())
+                        .or_else(|| gpu.window.available_monitors().next());
+                    gpu.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+                }
+            }
+            WindowMode::Fullscreen => {
+                self.pending_windowed_size = None;
+                if mode_changed || size_changed {
+                    let monitor = gpu
+                        .window
+                        .current_monitor()
+                        .or_else(|| gpu.window.primary_monitor())
+                        .or_else(|| gpu.window.available_monitors().next());
+                    let fs = monitor
+                        .as_ref()
+                        .and_then(|m| {
+                            select_exclusive_video_mode(m, w, h).map(Fullscreen::Exclusive)
+                        })
+                        .unwrap_or(Fullscreen::Borderless(monitor));
+                    gpu.window.set_fullscreen(Some(fs));
+                }
+            }
+        }
+        self.applied_window_mode = mode;
+        self.applied_window_size = (w, h);
     }
 
     fn build_overlay_doc_for_mode(
@@ -467,16 +867,18 @@ impl PlayApp {
     }
 
     fn apply_graphics_to_gpu(&mut self, reconfigure_surface: bool) {
+        self.sync_ui_scale();
         let Some(ref mut gpu) = self.gpu else {
             return;
         };
         let gfx = self.overlay_state.settings.clone();
         let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
+        let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
         gpu.renderer
-            .set_frame_gen_mvec_enabled(is_sl_proxy && gfx.frame_gen);
+            .set_frame_gen_mvec_enabled(is_sl_proxy && fg_cap && gfx.frame_gen);
         if is_sl_proxy {
             gpu.renderer.set_dlss_fg_proxy_state(
-                gfx.frame_gen && !self.overlay_state.open,
+                fg_cap && gfx.frame_gen && !self.overlay_state.open,
                 match &gpu.backend {
                     WindowSurfaceBackend::Streamline { swapchain, .. } => swapchain.last_fg_status,
                     WindowSurfaceBackend::Wgpu { .. } => 0,
@@ -488,6 +890,7 @@ impl PlayApp {
         let doc = self.build_overlay_doc_for_mode(&caps);
         if let Some(ref mut gpu) = self.gpu {
             gpu.renderer.overlay_doc = doc;
+            gpu.renderer.overlay_is_modal = self.overlay_state.open;
         }
 
         if reconfigure_surface
@@ -505,6 +908,11 @@ impl PlayApp {
             {
                 config.present_mode = new_pm;
                 config.desired_maximum_frame_latency = new_latency;
+                let _ = gpu.renderer.notify_streamline_resize_pre(
+                    Some(surface),
+                    config.width,
+                    config.height,
+                );
                 surface.configure(&gpu.renderer.device, config);
                 gpu.recreate_depth();
             }
@@ -525,6 +933,7 @@ impl PlayApp {
         let doc = self.build_overlay_doc_for_mode(&caps);
         if let Some(ref mut gpu) = self.gpu {
             gpu.renderer.overlay_doc = doc;
+            gpu.renderer.overlay_is_modal = self.overlay_state.open;
         }
         self.sync_world_graphics(Some(caps));
     }
@@ -532,6 +941,10 @@ impl PlayApp {
     fn persist_graphics_settings(&mut self) {
         self.settings_doc.graphics = Some(self.overlay_state.settings.clone());
         self.settings_doc.present_mode = self.overlay_state.settings.present_mode;
+        self.settings_doc.ui_scale = self.overlay_state.ui_scale;
+        self.settings_doc.window_mode = self.overlay_state.window_mode;
+        self.settings_doc.width = self.overlay_state.window_width;
+        self.settings_doc.height = self.overlay_state.window_height;
         match save_project_settings(self.project_root.as_deref(), &self.settings_doc) {
             Ok(path) => {
                 self.overlay_state.dirty = false;
@@ -559,6 +972,41 @@ impl PlayApp {
                     self.overlay_state.dirty = true;
                     self.apply_graphics_to_gpu(true);
                 }
+                GraphicsCommand::SetUiScale(scale) => {
+                    self.overlay_state.ui_scale = scale;
+                    self.overlay_state.dirty = true;
+                    self.apply_graphics_to_gpu(false);
+                }
+                GraphicsCommand::SetWindowMode(mode) => {
+                    let (w, h) = (
+                        self.overlay_state.window_width,
+                        self.overlay_state.window_height,
+                    );
+                    self.apply_window_mode_and_size(mode, w, h);
+                    self.overlay_state.dirty = true;
+                    self.refresh_overlay_doc();
+                }
+                GraphicsCommand::SetWindowResolution { width, height } => {
+                    let mode = self.overlay_state.window_mode;
+                    self.apply_window_mode_and_size(mode, width, height);
+                    self.overlay_state.dirty = true;
+                    self.refresh_overlay_doc();
+                }
+                GraphicsCommand::SetRenderResolution { width, height } => {
+                    match (width, height) {
+                        (Some(rw), Some(rh)) => {
+                            self.overlay_state.settings.render_width = Some(rw.clamp(64, 7680));
+                            self.overlay_state.settings.render_height = Some(rh.clamp(64, 4320));
+                        }
+                        _ => {
+                            self.overlay_state.settings.render_width = None;
+                            self.overlay_state.settings.render_height = None;
+                        }
+                    }
+                    self.overlay_state.settings.sync_quality_preset();
+                    self.overlay_state.dirty = true;
+                    self.apply_graphics_to_gpu(false);
+                }
                 GraphicsCommand::Save => {
                     self.persist_graphics_settings();
                 }
@@ -566,6 +1014,7 @@ impl PlayApp {
                     let keep_pm = self.overlay_state.settings.present_mode;
                     self.overlay_state.settings = GraphicsSettings::default();
                     self.overlay_state.settings.present_mode = keep_pm;
+                    self.overlay_state.ui_scale = None;
                     self.overlay_state.dirty = true;
                     self.overlay_state.status_message =
                         Some("Reset to High preset defaults".to_string());
@@ -573,9 +1022,13 @@ impl PlayApp {
                 }
                 GraphicsCommand::OpenOverlay => {
                     if self.opts.builtin_graphics_overlay != BuiltinGraphicsOverlayMode::Disabled {
+                        self.set_mouse_look_captured(false);
+                        self.rmb_held = false;
                         if !self.overlay_state.open {
                             let mut w = self.world.blocking_lock();
                             self.was_paused_before_overlay = w.clock.paused;
+                            w.was_paused_before_overlay = w.clock.paused;
+                            w.builtin_overlay_open = true;
                             w.clock.paused = true;
                         }
                         self.overlay_state.open = true;
@@ -587,10 +1040,12 @@ impl PlayApp {
                     if self.overlay_state.open {
                         self.overlay_state.open = false;
                         self.overlay_state.status_message = None;
+                        let mut w = self.world.blocking_lock();
+                        w.builtin_overlay_open = false;
                         if !self.was_paused_before_overlay {
-                            let mut w = self.world.blocking_lock();
                             w.clock.paused = false;
                         }
+                        drop(w);
                         self.overlay_hovered = None;
                         self.overlay_active = None;
                         self.refresh_overlay_doc();
@@ -605,23 +1060,40 @@ impl PlayApp {
             OverlayOutcome::None => {
                 if self.overlay_state.open {
                     let mut w = self.world.blocking_lock();
+                    w.builtin_overlay_open = true;
                     if !w.clock.paused {
                         self.was_paused_before_overlay = false;
+                        w.was_paused_before_overlay = false;
                         w.clock.paused = true;
                     }
                 }
                 self.refresh_overlay_doc();
             }
             OverlayOutcome::Close => {
-                if !self.was_paused_before_overlay {
+                {
                     let mut w = self.world.blocking_lock();
-                    w.clock.paused = false;
+                    w.builtin_overlay_open = false;
+                    if !self.was_paused_before_overlay {
+                        w.clock.paused = false;
+                    }
                 }
                 self.overlay_hovered = None;
                 self.overlay_active = None;
                 self.refresh_overlay_doc();
             }
             OverlayOutcome::Changed => {
+                if self.overlay_state.window_mode != self.applied_window_mode
+                    || (
+                        self.overlay_state.window_width,
+                        self.overlay_state.window_height,
+                    ) != self.applied_window_size
+                {
+                    self.apply_window_mode_and_size(
+                        self.overlay_state.window_mode,
+                        self.overlay_state.window_width,
+                        self.overlay_state.window_height,
+                    );
+                }
                 self.apply_graphics_to_gpu(true);
             }
             OverlayOutcome::Save => {
@@ -636,10 +1108,7 @@ impl PlayApp {
     fn hit_test_overlay(&self) -> Option<(String, Option<String>)> {
         let gpu = self.gpu.as_ref()?;
         let doc = gpu.renderer.overlay_doc.as_ref()?;
-        let (w, h) = gpu.dims();
-        let vw = w as f32;
-        let vh = h as f32;
-        let (cx, cy) = self.cursor_pos;
+        let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let empty = BTreeMap::new();
         let layout = layout_ui(doc, vw, vh, &empty, &empty).ok()?;
         let hit = hit_test_ui(&layout, cx, cy)?;
@@ -647,15 +1116,16 @@ impl PlayApp {
     }
 
     fn update_hover_ui(&mut self) {
+        let Some((vw, vh, cx, cy)) = self.logical_viewport_and_cursor() else {
+            self.hovered_ui = None;
+            self.overlay_hovered = None;
+            return;
+        };
         let Some(ref gpu) = self.gpu else {
             self.hovered_ui = None;
             self.overlay_hovered = None;
             return;
         };
-        let (w, h) = gpu.dims();
-        let vw = w as f32;
-        let vh = h as f32;
-        let (cx, cy) = self.cursor_pos;
         self.overlay_hovered = gpu.renderer.overlay_doc.as_ref().and_then(|doc| {
             let empty = BTreeMap::new();
             let layout = layout_ui(doc, vw, vh, &empty, &empty).ok()?;
@@ -674,11 +1144,7 @@ impl PlayApp {
     }
 
     fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
-        let gpu = self.gpu.as_ref()?;
-        let (w, h) = gpu.dims();
-        let vw = w as f32;
-        let vh = h as f32;
-        let (cx, cy) = self.cursor_pos;
+        let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
         let doc = w.scene.ui.as_ref()?;
         let bindings = w.ui_bindings();
@@ -693,62 +1159,49 @@ impl PlayApp {
         action: Option<String>,
         event_loop: &ActiveEventLoop,
     ) {
-        let mut play_direct_click = false;
-        let mut custom_gfx_outcome: Option<OverlayOutcome> = None;
-        let was_open_before = self.overlay_state.open;
-        {
+        let (outcome, gfx_cmds) = {
             let mut w = self.world.blocking_lock();
-            w.emit_event(
-                "ui-click",
-                Some("ui".to_string()),
-                Some(node_id.clone()),
-                json!({ "nodeId": node_id, "action": action }),
-            );
-            if let Some(ref act) = action {
-                w.emit_event(
-                    act.clone(),
-                    Some("ui".to_string()),
-                    Some(node_id.clone()),
-                    json!({ "nodeId": node_id }),
-                );
-                if act == "ui-open-graphics-settings" && !was_open_before {
-                    self.was_paused_before_overlay = w.clock.paused;
-                }
-                if let Some(outcome) = apply_custom_ui_graphics_action(&mut self.overlay_state, act)
-                {
-                    custom_gfx_outcome = Some(outcome);
-                } else {
-                    match act.as_str() {
-                        "ui-toggle-pause" => {
-                            w.clock.paused = !w.clock.paused;
-                        }
-                        "ui-reset" => {
-                            if let Some(ref snap) = self.initial_snapshot
-                                && w.restore(snap).is_ok()
-                            {
-                                self.accum_s = 0.0;
-                                self.last_event_seq = w.latest_event_seq();
-                                play_direct_click = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            w.was_paused_before_overlay = self.was_paused_before_overlay;
+            w.builtin_overlay_open = self.overlay_state.open;
+            let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
+            self.was_paused_before_overlay = w.was_paused_before_overlay;
+            if outcome.reset_performed {
+                self.accum_s = 0.0;
+                self.last_event_seq = w.latest_event_seq();
             }
+            let gfx_cmds = w.drain_graphics_commands();
+            (outcome, gfx_cmds)
+        };
+        if action.as_deref() == Some("ui-open-graphics-settings") {
+            self.set_mouse_look_captured(false);
+            self.rmb_held = false;
         }
-        if let Some(outcome) = custom_gfx_outcome {
-            self.handle_overlay_outcome(outcome, event_loop);
+        if !gfx_cmds.is_empty() {
+            self.apply_queued_graphics_commands(gfx_cmds);
         }
-        if play_direct_click && let Some(clip) = self.event_clips.get("ui-click") {
-            self.audio.play(PlayRequest {
-                clip: Arc::clone(clip),
-                label: "ui-click".to_string(),
-                position: None,
-                volume: 0.7,
-                spatial: false,
-                looped: false,
-                max_distance: 20.0,
-            });
+        if let Some(ref act) = action
+            && act == "ui-close-graphics-settings"
+        {
+            self.handle_overlay_outcome(OverlayOutcome::Close, event_loop);
+        }
+        if outcome.reset_performed
+            && let Some(clip) = self.event_clips.get("ui-click")
+        {
+            self.audio.play_with_options(
+                PlayRequest {
+                    clip: Arc::clone(clip),
+                    label: "ui-click".to_string(),
+                    position: None,
+                    volume: 0.7,
+                    spatial: false,
+                    looped: false,
+                    max_distance: 20.0,
+                },
+                AudioPlayOptions {
+                    bus: AudioBus::Ui,
+                    ..AudioPlayOptions::default()
+                },
+            );
         }
     }
 
@@ -756,16 +1209,28 @@ impl PlayApp {
         if self.local_split_players <= 1 || self.net_session.is_some() {
             let mut x = 0.0_f32;
             let mut y = 0.0_f32;
-            if self.pressed_keys.contains("KeyD") || self.pressed_keys.contains("ArrowRight") {
+            let arrow_right_unbound = self.map_button_action("ArrowRight").is_none();
+            let arrow_left_unbound = self.map_button_action("ArrowLeft").is_none();
+            let arrow_up_unbound = self.map_button_action("ArrowUp").is_none();
+            let arrow_down_unbound = self.map_button_action("ArrowDown").is_none();
+            if self.pressed_keys.contains("KeyD")
+                || (arrow_right_unbound && self.pressed_keys.contains("ArrowRight"))
+            {
                 x += 1.0;
             }
-            if self.pressed_keys.contains("KeyA") || self.pressed_keys.contains("ArrowLeft") {
+            if self.pressed_keys.contains("KeyA")
+                || (arrow_left_unbound && self.pressed_keys.contains("ArrowLeft"))
+            {
                 x -= 1.0;
             }
-            if self.pressed_keys.contains("KeyW") || self.pressed_keys.contains("ArrowUp") {
+            if self.pressed_keys.contains("KeyW")
+                || (arrow_up_unbound && self.pressed_keys.contains("ArrowUp"))
+            {
                 y += 1.0;
             }
-            if self.pressed_keys.contains("KeyS") || self.pressed_keys.contains("ArrowDown") {
+            if self.pressed_keys.contains("KeyS")
+                || (arrow_down_unbound && self.pressed_keys.contains("ArrowDown"))
+            {
                 y -= 1.0;
             }
             return [x, y];
@@ -886,6 +1351,11 @@ impl PlayApp {
             let gfx_cmds = w.drain_graphics_commands();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
+                let mut applied_look = false;
+                if self.mouse_policy.mouse_look_enabled && self.accum_s >= fixed_dt {
+                    applied_look =
+                        submit_look_delta_to_world(&mut w, &mut self.pending_look_delta);
+                }
                 while self.accum_s >= fixed_dt {
                     if self.net_session.is_some() {
                         let local_inp = self.sample_local_net_input();
@@ -896,13 +1366,25 @@ impl PlayApp {
                     } else {
                         w.step_tick();
                     }
+                    if applied_look {
+                        w.apply_input(InputCommand {
+                            action: "look".to_string(),
+                            pressed: None,
+                            axis: Some([0.0, 0.0]),
+                            frames: None,
+                        });
+                        applied_look = false;
+                    }
                     self.accum_s -= fixed_dt;
                 }
             }
             let alpha = (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
             let (vw, vh) = match self.gpu {
                 Some(ref gpu) => gpu.dims(),
-                None => (self.opts.width.max(1), self.opts.height.max(1)),
+                None => (
+                    self.overlay_state.window_width.max(1),
+                    self.overlay_state.window_height.max(1),
+                ),
             };
             let cam = resolve_camera(&w, vw, vh, alpha, None);
             let right = cam
@@ -942,16 +1424,24 @@ impl PlayApp {
         self.audio.set_listener(listener);
         for ev in new_events {
             if let Some(clip) = self.event_clips.get(&ev.name) {
-                let volume = if ev.name == "ui-click" { 0.7 } else { 0.8 };
-                self.audio.play(PlayRequest {
-                    clip: Arc::clone(clip),
-                    label: ev.name,
-                    position: None,
-                    volume,
-                    spatial: false,
-                    looped: false,
-                    max_distance: 20.0,
-                });
+                let is_ui = ev.name == "ui-click";
+                let volume = if is_ui { 0.7 } else { 0.8 };
+                let bus = if is_ui { AudioBus::Ui } else { AudioBus::Sfx };
+                self.audio.play_with_options(
+                    PlayRequest {
+                        clip: Arc::clone(clip),
+                        label: ev.name,
+                        position: None,
+                        volume,
+                        spatial: false,
+                        looped: false,
+                        max_distance: 20.0,
+                    },
+                    AudioPlayOptions {
+                        bus,
+                        ..AudioPlayOptions::default()
+                    },
+                );
             }
         }
         for (cue, resolved_path) in cues {
@@ -961,15 +1451,23 @@ impl PlayApp {
                 &cue.asset,
                 resolved_path.as_deref(),
             ) {
-                self.audio.play(PlayRequest {
-                    clip,
-                    label: cue.asset,
-                    position: cue.position,
-                    volume: cue.volume,
-                    spatial: cue.spatial,
-                    looped: cue.looped,
-                    max_distance: 20.0,
-                });
+                self.audio.play_with_options(
+                    PlayRequest {
+                        clip,
+                        label: cue.asset,
+                        position: cue.position,
+                        volume: cue.volume,
+                        spatial: cue.spatial,
+                        looped: cue.looped,
+                        max_distance: 20.0,
+                    },
+                    AudioPlayOptions {
+                        bus: cue.bus,
+                        attenuation: cue.attenuation,
+                        ref_distance: cue.ref_distance.unwrap_or(1.0),
+                        rolloff: cue.rolloff.unwrap_or(1.0),
+                    },
+                );
             }
         }
 
@@ -978,7 +1476,8 @@ impl PlayApp {
         };
         let frame_id = self.total_rendered;
         gpu.renderer.set_external_frame_id(Some(frame_id));
-        let want_fg = self.overlay_state.settings.frame_gen && !self.overlay_state.open;
+        let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
+        let want_fg = fg_cap && self.overlay_state.settings.frame_gen && !self.overlay_state.open;
         let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
         gpu.renderer
             .set_frame_gen_mvec_enabled(is_sl_proxy && want_fg);
@@ -1086,6 +1585,11 @@ impl PlayApp {
                         t
                     }
                     wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        let _ = gpu.renderer.notify_streamline_resize_pre(
+                            Some(surface),
+                            config.width,
+                            config.height,
+                        );
                         surface.configure(&gpu.renderer.device, config);
                         gpu.recreate_depth();
                         return;
@@ -1122,11 +1626,18 @@ impl PlayApp {
                 let _ = gpu
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, frame_id);
+                let _ = gpu.renderer.notify_streamline_present_begin(Some(surface));
                 gpu.renderer.queue.present(frame_tex);
+                let _ = gpu.renderer.notify_streamline_present_end();
                 let _ = gpu
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_END, frame_id);
                 if need_reconfigure {
+                    let _ = gpu.renderer.notify_streamline_resize_pre(
+                        Some(surface),
+                        config.width,
+                        config.height,
+                    );
                     surface.configure(&gpu.renderer.device, config);
                     gpu.recreate_depth();
                 }
@@ -1159,18 +1670,22 @@ impl PlayApp {
                     }
                 }
             };
+            let res_label = match s.render_width.zip(s.render_height) {
+                Some((rw, rh)) => format!("{rw}x{rh}"),
+                None => format!("{:.0}%", s.effective_render_scale() * 100.0),
+            };
             let up_tag = match s.upscaler {
-                UpscalerMode::Off => format!("{:.0}%", s.effective_render_scale() * 100.0),
-                UpscalerMode::Tsr => format!("TSR {:.0}%", s.effective_render_scale() * 100.0),
+                UpscalerMode::Off => res_label,
+                UpscalerMode::Tsr => format!("TSR {res_label}"),
                 UpscalerMode::Dlss => {
                     if st.dlss_rr_active {
-                        format!("DLSS-RR {:.0}%", s.effective_render_scale() * 100.0)
+                        format!("DLSS-RR {res_label}")
                     } else if st.dlss_sr_active {
-                        format!("DLSS {:.0}%", s.effective_render_scale() * 100.0)
+                        format!("DLSS {res_label}")
                     } else if st.dlss_sr_supported {
-                        format!("DLSS(SDK)/TSR {:.0}%", s.effective_render_scale() * 100.0)
+                        format!("DLSS(SDK)/TSR {res_label}")
                     } else {
-                        format!("DLSS->TSR {:.0}%", s.effective_render_scale() * 100.0)
+                        format!("DLSS->TSR {res_label}")
                     }
                 }
             };
@@ -1214,9 +1729,41 @@ impl ApplicationHandler for PlayApp {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title(self.opts.title.clone())
-            .with_inner_size(LogicalSize::new(self.opts.width, self.opts.height));
+            .with_resizable(self.effective_resizable)
+            .with_inner_size(LogicalSize::new(
+                self.overlay_state.window_width,
+                self.overlay_state.window_height,
+            ));
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        match self.overlay_state.window_mode {
+            WindowMode::Windowed => {}
+            WindowMode::WindowedFullscreen => {
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+            }
+            WindowMode::Fullscreen => {
+                let fs = monitor
+                    .as_ref()
+                    .and_then(|m| {
+                        select_exclusive_video_mode(
+                            m,
+                            self.overlay_state.window_width,
+                            self.overlay_state.window_height,
+                        )
+                        .map(Fullscreen::Exclusive)
+                    })
+                    .unwrap_or(Fullscreen::Borderless(monitor));
+                attrs = attrs.with_fullscreen(Some(fs));
+            }
+        }
+        self.applied_window_mode = self.overlay_state.window_mode;
+        self.applied_window_size = (
+            self.overlay_state.window_width,
+            self.overlay_state.window_height,
+        );
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -1271,8 +1818,9 @@ impl ApplicationHandler for PlayApp {
         let win_w = size.width.max(1);
         let win_h = size.height.max(1);
 
+        let sl_st = renderer.streamline_status();
         let sl_swapchain = if cfg!(all(target_os = "windows", feature = "nvidia-streamline"))
-            && renderer.streamline_status().dlss_fg_supported
+            && (sl_st.dlss_fg_supported || sl_st.dlss_sr_supported || sl_st.dlss_rr_supported)
         {
             #[cfg(target_os = "windows")]
             {
@@ -1309,7 +1857,11 @@ impl ApplicationHandler for PlayApp {
             let (final_tex, final_view, hudless_tex) =
                 WindowGpu::make_sl_offscreen(&renderer.device, win_w, win_h, format);
             self.surface_caps = None;
-            renderer.set_dlss_fg_proxy_state(self.overlay_state.settings.frame_gen, 0);
+            renderer.set_dlss_fg_proxy_state(
+                renderer.streamline_status().dlss_fg_supported
+                    && self.overlay_state.settings.frame_gen,
+                0,
+            );
             (
                 WindowSurfaceBackend::Streamline {
                     swapchain,
@@ -1379,7 +1931,7 @@ impl ApplicationHandler for PlayApp {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -1387,15 +1939,20 @@ impl ApplicationHandler for PlayApp {
 
         self.last_frame = Instant::now();
         self.fps_timer = Instant::now();
+        self.window_scale_factor = window.scale_factor();
         self.gpu = Some(WindowGpu {
             window,
             backend,
             depth_view,
             renderer,
         });
+        self.sync_ui_scale();
         if self.settings_doc.graphics.is_some()
             || self.opts.initial_graphics.is_some()
             || self.opts.graphics_preset.is_some()
+            || (self.opts.render_width.is_some() && self.opts.render_height.is_some())
+            || (self.overlay_state.settings.render_width.is_some()
+                && self.overlay_state.settings.render_height.is_some())
         {
             self.apply_graphics_to_gpu(false);
         } else {
@@ -1404,14 +1961,50 @@ impl ApplicationHandler for PlayApp {
         if self.overlay_state.open {
             let mut w = self.world.blocking_lock();
             self.was_paused_before_overlay = w.clock.paused;
+            w.was_paused_before_overlay = w.clock.paused;
+            w.builtin_overlay_open = true;
             w.clock.paused = true;
+        } else if self.mouse_policy.auto_capture_on_start {
+            self.set_mouse_look_captured(true);
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.mouse_policy.mouse_look_enabled
+            && !self.overlay_state.open
+            && (self.mouse_look_captured || self.rmb_held)
+        {
+            self.pending_look_delta[0] += dx;
+            self.pending_look_delta[1] += dy;
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.set_mouse_look_captured(false);
+                self.rmb_held = false;
+            }
             WindowEvent::Resized(new_size) => {
+                if self.applied_window_mode == WindowMode::Windowed
+                    && let Some((tw, th)) = self.pending_windowed_size.take()
+                    && let Some(ref gpu) = self.gpu
+                {
+                    let target_phys =
+                        LogicalSize::new(tw, th).to_physical::<u32>(gpu.window.scale_factor());
+                    if new_size.width.abs_diff(target_phys.width) > 1
+                        || new_size.height.abs_diff(target_phys.height) > 1
+                    {
+                        let _ = gpu.window.request_inner_size(LogicalSize::new(tw, th));
+                    }
+                }
                 if let Some(ref mut gpu) = self.gpu
                     && new_size.width > 0
                     && new_size.height > 0
@@ -1420,6 +2013,11 @@ impl ApplicationHandler for PlayApp {
                         WindowSurfaceBackend::Wgpu { surface, config } => {
                             config.width = new_size.width;
                             config.height = new_size.height;
+                            let _ = gpu.renderer.notify_streamline_resize_pre(
+                                Some(surface),
+                                config.width,
+                                config.height,
+                            );
                             surface.configure(&gpu.renderer.device, config);
                         }
                         WindowSurfaceBackend::Streamline {
@@ -1448,6 +2046,12 @@ impl ApplicationHandler for PlayApp {
                     }
                     gpu.recreate_depth();
                 }
+                self.sync_ui_scale();
+                self.update_hover_ui();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.window_scale_factor = scale_factor;
+                self.sync_ui_scale();
                 self.update_hover_ui();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1470,10 +2074,22 @@ impl ApplicationHandler for PlayApp {
             }
             WindowEvent::MouseInput {
                 state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.mouse_policy.mouse_look_enabled && !self.overlay_state.open {
+                    self.rmb_held = state == ElementState::Pressed;
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
                 button: MouseButton::Left,
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    if self.mouse_look_captured && !self.overlay_state.open {
+                        return;
+                    }
                     if let Some((oid, action)) = self.hit_test_overlay()
                         && (self.overlay_state.open || action.is_some())
                     {
@@ -1484,10 +2100,20 @@ impl ApplicationHandler for PlayApp {
                         self.active_ui = None;
                     } else {
                         self.overlay_active = None;
-                        self.active_ui = self.hit_test_cursor().map(|(id, _)| id);
+                        let hit_ui = self.hit_test_cursor();
+                        if hit_ui.is_none() && self.mouse_policy.capture_on_click {
+                            self.set_mouse_look_captured(true);
+                            return;
+                        }
+                        self.active_ui = hit_ui.map(|(id, _)| id);
                     }
                 }
                 ElementState::Released => {
+                    if self.mouse_look_captured && !self.overlay_state.open {
+                        self.active_ui = None;
+                        self.overlay_active = None;
+                        return;
+                    }
                     let prev_overlay = self.overlay_active.take();
                     if let Some((oid, Some(action))) = self.hit_test_overlay()
                         && prev_overlay.as_deref() == Some(oid.as_str())
@@ -1515,10 +2141,28 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if event.state == ElementState::Pressed {
+                        if code == KeyCode::Tab
+                            && (self.mouse_policy.capture_on_click
+                                || self.mouse_policy.auto_capture_on_start)
+                            && !self.overlay_state.open
+                        {
+                            self.set_mouse_look_captured(!self.mouse_look_captured);
+                            return;
+                        }
+                        if code == KeyCode::Escape
+                            && self.mouse_look_captured
+                            && !self.overlay_state.open
+                        {
+                            self.set_mouse_look_captured(false);
+                            self.rmb_held = false;
+                            return;
+                        }
                         let overlay_disabled = !self.overlay_state.open
                             && self.opts.builtin_graphics_overlay
                                 == BuiltinGraphicsOverlayMode::Disabled;
                         if overlay_disabled && code == KeyCode::Escape {
+                            self.set_mouse_look_captured(false);
+                            self.rmb_held = false;
                             let mut w = self.world.blocking_lock();
                             w.emit_event("ui-escape", Some("ui".to_string()), None, json!({}));
                             return;
@@ -1540,6 +2184,8 @@ impl ApplicationHandler for PlayApp {
                         {
                             let was_open = self.overlay_state.open;
                             if !was_open && matches!(ok, OverlayKey::F10 | OverlayKey::Escape) {
+                                self.set_mouse_look_captured(false);
+                                self.rmb_held = false;
                                 let w = self.world.blocking_lock();
                                 self.was_paused_before_overlay = w.clock.paused;
                             }
@@ -1597,6 +2243,19 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.applied_window_mode == WindowMode::Windowed
+                    && let Some((tw, th)) = self.pending_windowed_size.take()
+                    && let Some(ref gpu) = self.gpu
+                {
+                    let target_phys =
+                        LogicalSize::new(tw, th).to_physical::<u32>(gpu.window.scale_factor());
+                    let cur = gpu.window.inner_size();
+                    if cur.width.abs_diff(target_phys.width) > 1
+                        || cur.height.abs_diff(target_phys.height) > 1
+                    {
+                        let _ = gpu.window.request_inner_size(LogicalSize::new(tw, th));
+                    }
+                }
                 self.render_tick(event_loop);
             }
             _ => {}
@@ -1610,6 +2269,84 @@ impl ApplicationHandler for PlayApp {
     }
 }
 
+/// Resolves initial display presentation (`WindowMode`, display resolution, `resizable`)
+/// and [`GraphicsOverlayState`] using strict precedence:
+/// - `window_mode`, `width`, `height`: CLI (`opts`) > `settings.json` (when present) > `manifest.window` (`world`)
+/// - `resizable`: CLI (`opts`) > `manifest.window.resizable`
+/// - `render_width`/`render_height`: CLI (`opts`) > `settings.json` (when `graphics` present) > `opts.initial_graphics` > `world.manifest_render_width/height` > `Auto`
+pub fn resolve_initial_overlay_state(
+    world: &World,
+    scene_graphics: GraphicsSettings,
+    settings_doc: &SettingsDocument,
+    settings_present: bool,
+    manifest_resizable: bool,
+    opts: &WindowRunOptions,
+) -> (GraphicsOverlayState, bool) {
+    let effective_resizable = opts.resizable.unwrap_or(manifest_resizable);
+    let effective_mode = opts.window_mode.unwrap_or(if settings_present {
+        settings_doc.window_mode
+    } else {
+        world.window_mode
+    });
+    let base_w = if settings_present && settings_doc.width >= 64 {
+        settings_doc.width
+    } else {
+        world.window_width
+    };
+    let base_h = if settings_present && settings_doc.height >= 64 {
+        settings_doc.height
+    } else {
+        world.window_height
+    };
+    let effective_w = opts.width.unwrap_or(base_w).clamp(64, 7680);
+    let effective_h = opts.height.unwrap_or(base_h).clamp(64, 4320);
+
+    let settings_has_graphics = settings_present && settings_doc.graphics.is_some();
+    let mut initial_settings = if settings_has_graphics {
+        settings_doc.graphics.clone().unwrap()
+    } else {
+        GraphicsSettings {
+            present_mode: opts.present_mode,
+            ..scene_graphics
+        }
+    };
+    if let Some(preset) = opts.graphics_preset {
+        let pm = initial_settings.present_mode;
+        initial_settings = GraphicsSettings::from_preset(preset);
+        initial_settings.present_mode = pm;
+    }
+    if let Some(ref explicit) = opts.initial_graphics {
+        initial_settings = explicit.clone();
+    }
+    if let (Some(rw), Some(rh)) = (opts.render_width, opts.render_height) {
+        initial_settings.render_width = Some(rw.clamp(64, 7680));
+        initial_settings.render_height = Some(rh.clamp(64, 4320));
+        initial_settings.sync_quality_preset();
+    } else if !settings_has_graphics
+        && opts
+            .initial_graphics
+            .as_ref()
+            .is_none_or(|g| g.render_width.is_none() || g.render_height.is_none())
+        && let (Some(mrw), Some(mrh)) = (world.manifest_render_width, world.manifest_render_height)
+    {
+        initial_settings.render_width = Some(mrw.clamp(64, 7680));
+        initial_settings.render_height = Some(mrh.clamp(64, 4320));
+        initial_settings.sync_quality_preset();
+    }
+
+    let overlay_state = GraphicsOverlayState {
+        open: opts.open_settings_overlay,
+        settings: initial_settings,
+        ui_scale: settings_doc.ui_scale,
+        effective_ui_scale: 1.0,
+        window_mode: effective_mode,
+        window_width: effective_w,
+        window_height: effective_h,
+        ..GraphicsOverlayState::default()
+    };
+    (overlay_state, effective_resizable)
+}
+
 /// Runs the unlocked-FPS native Play window on the calling (main) thread, interpolating
 /// between fixed simulation ticks independently of `meta.tickRate`.
 pub fn run_play_window(
@@ -1620,8 +2357,30 @@ pub fn run_play_window(
 ) -> Result<(), RenderError> {
     let event_loop = EventLoop::new().map_err(|e| RenderError::Surface(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let (initial_snapshot, last_event_seq, scene_graphics, local_split_players, net_session) = {
+    let (
+        last_event_seq,
+        scene_graphics,
+        ui_config,
+        local_split_players,
+        net_session,
+        primary_cam,
+    ) = {
         let mut w = world.blocking_lock();
+        let _ = w.capture_initial_snapshot();
+        let primary_cam = w
+            .scene
+            .entities
+            .iter()
+            .find_map(|e| match e.components.get("camera") {
+                Some(Component::Camera(cam)) if cam.primary => Some(cam.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                w.scene.entities.iter().find_map(|e| match e.components.get("camera") {
+                    Some(Component::Camera(cam)) => Some(cam.clone()),
+                    _ => None,
+                })
+            });
         let split_players = opts
             .split_screen
             .as_ref()
@@ -1679,31 +2438,43 @@ pub fn run_play_window(
             None
         };
         (
-            w.snapshot().ok(),
             w.latest_event_seq(),
-            graphics_settings_from_scene(&w.scene),
+            graphics_settings_from_scene_with_profile(&w.scene, w.render_profile.as_deref()),
+            w.ui_config.clone(),
             split_players,
             net_sess,
+            primary_cam,
         )
     };
-    let settings_doc = load_project_settings(project_root.as_deref());
-    let mut initial_settings = settings_doc.graphics.clone().unwrap_or(GraphicsSettings {
-        present_mode: opts.present_mode,
-        ..scene_graphics
-    });
-    if let Some(preset) = opts.graphics_preset {
-        let pm = initial_settings.present_mode;
-        initial_settings = GraphicsSettings::from_preset(preset);
-        initial_settings.present_mode = pm;
-    }
-    if let Some(ref explicit) = opts.initial_graphics {
-        initial_settings = explicit.clone();
-    }
-    let overlay_state = GraphicsOverlayState {
-        open: opts.open_settings_overlay,
-        settings: initial_settings,
-        ..GraphicsOverlayState::default()
+    let has_look_action = input_map
+        .contexts
+        .get(&input_map.default_context)
+        .is_some_and(|ctx| ctx.contains_key("look"));
+    let mouse_policy = resolve_camera_mouse_policy(primary_cam.as_ref(), has_look_action);
+    let (settings_doc, settings_present) = load_project_settings_with_presence(project_root.as_deref());
+    let manifest_resizable = project_root
+        .as_deref()
+        .and_then(|root| std::fs::read_to_string(root.join("zulvox.project.json")).ok())
+        .and_then(|raw| zulvox_contract::parse_manifest_json(&raw).ok())
+        .map(|m| m.window.resizable)
+        .unwrap_or(true);
+    let (overlay_state, effective_resizable) = {
+        let mut w = world.blocking_lock();
+        let (state, resizable) = resolve_initial_overlay_state(
+            &w,
+            scene_graphics,
+            &settings_doc,
+            settings_present,
+            manifest_resizable,
+            &opts,
+        );
+        w.sync_display_presentation(state.window_mode, state.window_width, state.window_height);
+        w.sync_graphics_presentation(state.settings.clone(), None);
+        (state, resizable)
     };
+    let effective_mode = overlay_state.window_mode;
+    let effective_w = overlay_state.window_width;
+    let effective_h = overlay_state.window_height;
     let mut app = PlayApp {
         world,
         project_root,
@@ -1721,7 +2492,6 @@ pub fn run_play_window(
         caps_cache: None,
         was_paused_before_overlay: false,
         surface_caps: None,
-        initial_snapshot,
         audio: CpalAudioBackend::new_or_null(),
         audio_clips: BTreeMap::new(),
         event_clips: build_event_fallback_clips(),
@@ -1734,6 +2504,16 @@ pub fn run_play_window(
         init_error: None,
         net_session,
         local_split_players,
+        mouse_policy,
+        mouse_look_captured: false,
+        rmb_held: false,
+        pending_look_delta: [0.0, 0.0],
+        window_scale_factor: 1.0,
+        ui_config,
+        effective_resizable,
+        applied_window_mode: effective_mode,
+        applied_window_size: (effective_w, effective_h),
+        pending_windowed_size: None,
     };
     app.sync_audio_on_startup();
     event_loop
@@ -1743,4 +2523,87 @@ pub fn run_play_window(
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulvox_contract::parse_scene_json;
+
+    #[test]
+    fn camera_mouse_policy_matches_camera_kind_and_lock_cursor() {
+        let fp_default = CameraComponent {
+            kind: CameraKind::FirstPerson,
+            ..CameraComponent::default()
+        };
+        assert_eq!(
+            resolve_camera_mouse_policy(Some(&fp_default), false),
+            CameraMousePolicy {
+                mouse_look_enabled: true,
+                auto_capture_on_start: true,
+                capture_on_click: true,
+            }
+        );
+
+        let fp_unlocked = CameraComponent {
+            kind: CameraKind::FirstPerson,
+            lock_cursor: Some(false),
+            ..CameraComponent::default()
+        };
+        assert_eq!(
+            resolve_camera_mouse_policy(Some(&fp_unlocked), true),
+            CameraMousePolicy {
+                mouse_look_enabled: true,
+                auto_capture_on_start: false,
+                capture_on_click: false,
+            }
+        );
+
+        for kind in [CameraKind::ThirdPerson, CameraKind::Orbit, CameraKind::Follow] {
+            let cam = CameraComponent {
+                kind,
+                ..CameraComponent::default()
+            };
+            assert_eq!(
+                resolve_camera_mouse_policy(Some(&cam), false),
+                CameraMousePolicy {
+                    mouse_look_enabled: true,
+                    auto_capture_on_start: false,
+                    capture_on_click: true,
+                }
+            );
+        }
+
+        let fixed = CameraComponent {
+            kind: CameraKind::Fixed,
+            ..CameraComponent::default()
+        };
+        assert_eq!(
+            resolve_camera_mouse_policy(Some(&fixed), true),
+            CameraMousePolicy {
+                mouse_look_enabled: true,
+                auto_capture_on_start: false,
+                capture_on_click: false,
+            }
+        );
+    }
+
+    #[test]
+    fn look_delta_submission_emits_both_unclamped_and_normalized_axes_and_resets() {
+        let json = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "LookDeltaTest", "space": "3d" },
+            "entities": []
+        });
+        let mut world =
+            World::from_scene(parse_scene_json(&json.to_string()).expect("parse"), None, 1);
+        let mut pending = [240.0_f64, -60.0_f64];
+        assert!(submit_look_delta_to_world(&mut world, &mut pending));
+        assert_eq!(pending, [0.0, 0.0]);
+        assert_eq!(world.player_look_delta(0), [240.0, -60.0]);
+        assert_eq!(world.player_input(0).axis("look"), [1.0, -0.5]);
+
+        // Subsequent empty delta is a no-op.
+        assert!(!submit_look_delta_to_world(&mut world, &mut pending));
+    }
 }

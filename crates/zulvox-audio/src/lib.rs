@@ -11,11 +11,15 @@ pub use codec::{
     AudioFormat, AudioInfo, decode_audio, decode_mp3, decode_ogg, detect_audio_format,
     inspect_audio_file, is_supported_audio_extension, load_audio_file,
 };
-pub use mixer::{AudioEngine, AudioStatus, Listener, PlayRequest, SAMPLE_RATE};
+pub use mixer::{
+    AudioEngine, AudioPlayOptions, AudioStatus, Listener, PlayRequest, SAMPLE_RATE,
+    compute_spatial_attenuation,
+};
 pub use synth::{
     SynthReport, SynthSpec, Waveform, list_presets, preset_spec, synthesize, synthesize_to_wav_file,
 };
 pub use wav::{AudioClip, decode_wav, encode_wav_pcm16, load_wav_file};
+pub use zulvox_contract::{AudioAttenuation, AudioBus};
 
 /// Errors produced by WAV decoding, synthesis, or audio output backends.
 #[derive(Debug, thiserror::Error)]

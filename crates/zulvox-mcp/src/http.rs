@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use zulvox_contract::MCP_PROTOCOL_VERSION;
 
 use crate::server::ZulvoxMcpServer;
+use crate::tools::ToolSeparator;
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const JSONRPC_PARSE_ERROR: i32 = -32700;
@@ -33,6 +34,7 @@ pub struct HttpServerConfig {
     pub port: u16,
     pub allow_non_loopback: bool,
     pub print_ready_line: bool,
+    pub tool_separator: ToolSeparator,
 }
 
 impl Default for HttpServerConfig {
@@ -42,6 +44,7 @@ impl Default for HttpServerConfig {
             port: 7777,
             allow_non_loopback: false,
             print_ready_line: true,
+            tool_separator: ToolSeparator::Underscore,
         }
     }
 }
@@ -61,6 +64,7 @@ type SessionMap = Arc<RwLock<HashMap<String, ZulvoxMcpServer>>>;
 #[derive(Clone)]
 struct HttpState {
     sessions: SessionMap,
+    tool_separator: ToolSeparator,
 }
 
 pub struct RunningHttpServer {
@@ -331,7 +335,7 @@ async fn handle_mcp_post(
 
     if method == "initialize" {
         let session_id = uuid::Uuid::new_v4().simple().to_string();
-        let server = ZulvoxMcpServer::new();
+        let server = ZulvoxMcpServer::with_separator(state.tool_separator);
         let result = server.server_info_json();
         state
             .sessions
@@ -486,6 +490,7 @@ pub async fn start_http_server(
     let sessions: SessionMap = Arc::new(RwLock::new(HashMap::new()));
     let state = HttpState {
         sessions: sessions.clone(),
+        tool_separator: cfg.tool_separator,
     };
 
     let mut router = Router::new()

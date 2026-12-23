@@ -28,6 +28,10 @@ pub struct RenderFrameRequest {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_height: Option<u32>,
     #[serde(default)]
     pub alpha: Option<f32>,
     #[serde(default)]
@@ -38,6 +42,9 @@ pub struct RenderFrameRequest {
     pub include_base64: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_screen: Option<SplitScreenConfig>,
+    /// Optional logical UI scale factor override (`0.5..=4.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +232,111 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+fn norm_quat(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len <= 1e-6 || !len.is_finite() {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let inv = 1.0 / len;
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    }
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    norm_quat([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+/// Resolves an entity's interpolated world TRS `(position, rotation, scale)` by walking its
+/// `parent` hierarchy with cycle protection.
+pub fn resolve_entity_world_transform(
+    world: &World,
+    id: &str,
+    alpha: f32,
+) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut chain: Vec<&str> = Vec::with_capacity(8);
+    let mut cur = id;
+    while let Some(ent) = world.entities.get(cur) {
+        if chain.contains(&cur) {
+            break;
+        }
+        chain.push(cur);
+        match ent.parent.as_deref() {
+            Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => cur = pid,
+            _ => break,
+        }
+    }
+    if chain.is_empty() {
+        return None;
+    }
+    let mut pos = [0.0_f32; 3];
+    let mut rot = [0.0_f32, 0.0, 0.0, 1.0];
+    let mut scale = [1.0_f32; 3];
+    for eid in chain.into_iter().rev() {
+        let ent = world.entities.get(eid)?;
+        let lp = lerp3(ent.prev_transform.position, ent.transform.position, a);
+        let lr = slerp_quat(ent.prev_transform.rotation, ent.transform.rotation, a);
+        let ls = lerp3(ent.prev_transform.scale, ent.transform.scale, a);
+        let scaled = [lp[0] * scale[0], lp[1] * scale[1], lp[2] * scale[2]];
+        pos = add3(pos, quat_rotate(rot, scaled));
+        rot = quat_mul(rot, lr);
+        scale = [scale[0] * ls[0], scale[1] * ls[1], scale[2] * ls[2]];
+    }
+    Some((pos, rot, scale))
+}
+
+fn quat_from_yxz(yaw: f32, pitch: f32) -> [f32; 4] {
+    let (sy, cy) = (yaw * 0.5).sin_cos();
+    let (sx, cx) = (pitch * 0.5).sin_cos();
+    norm_quat([cy * sx, sy * cx, -sy * sx, cy * cx])
+}
+
+fn yaw_only_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let fwd = quat_rotate(norm_quat(q), [0.0, 0.0, -1.0]);
+    let len_xz = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
+    if len_xz <= 1e-4 {
+        return v;
+    }
+    let yaw = (-fwd[0]).atan2(-fwd[2]);
+    let (s, c) = yaw.sin_cos();
+    [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c]
+}
+
+fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let qa = norm_quat(a);
+    let mut qb = norm_quat(b);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+        dot = -dot;
+    }
+    let dot = dot.clamp(-1.0, 1.0);
+    if dot > 0.9995 {
+        return norm_quat([
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ]);
+    }
+    let theta_0 = dot.acos();
+    let theta = theta_0 * t;
+    let sin_theta_0 = theta_0.sin();
+    let s0 = (theta_0 - theta).sin() / sin_theta_0;
+    let s1 = theta.sin() / sin_theta_0;
+    norm_quat([
+        qa[0] * s0 + qb[0] * s1,
+        qa[1] * s0 + qb[1] * s1,
+        qa[2] * s0 + qb[2] * s1,
+        qa[3] * s0 + qb[3] * s1,
+    ])
+}
+
 /// Resolves the active camera basis in pure Rust math (shared logically with `zulvox-render`).
 pub fn resolve_camera_basis(
     world: &World,
@@ -326,11 +438,15 @@ pub fn resolve_camera_basis_for_player(
                 Some(Component::Controller(ctrl)) if ctrl.player_index == Some(player_index)
             )
     }) {
-        let tp = lerp3(
-            player_ent.prev_transform.position,
-            player_ent.transform.position,
-            a,
-        );
+        let tp = resolve_entity_world_transform(world, &player_ent.id, a)
+            .map(|(p, _, _)| p)
+            .unwrap_or_else(|| {
+                lerp3(
+                    player_ent.prev_transform.position,
+                    player_ent.transform.position,
+                    a,
+                )
+            });
         let dist = 9.0_f32;
         let is_ortho = base.projection == "orthographic";
         return CameraBasisInfo {
@@ -361,16 +477,26 @@ fn build_camera_basis_from_entity(
     cam: &zulvox_contract::CameraComponent,
     a: f32,
 ) -> CameraBasisInfo {
-    let cam_pos = lerp3(
-        cam_ent.prev_transform.position,
-        cam_ent.transform.position,
-        a,
-    );
-    let target_pos = cam
+    let (cam_pos, cam_rot, _) = resolve_entity_world_transform(world, &cam_ent.id, a)
+        .unwrap_or_else(|| {
+            (
+                lerp3(
+                    cam_ent.prev_transform.position,
+                    cam_ent.transform.position,
+                    a,
+                ),
+                slerp_quat(
+                    cam_ent.prev_transform.rotation,
+                    cam_ent.transform.rotation,
+                    a,
+                ),
+                lerp3(cam_ent.prev_transform.scale, cam_ent.transform.scale, a),
+            )
+        });
+    let target_world = cam
         .target
         .as_deref()
-        .and_then(|tid| world.entities.get(tid))
-        .map(|te| lerp3(te.prev_transform.position, te.transform.position, a));
+        .and_then(|tid| resolve_entity_world_transform(world, tid, a));
 
     let projection = match (cam.kind, cam.projection) {
         (CameraKind::Ortho2d, _) | (_, CameraProjection::Orthographic) => "orthographic",
@@ -381,30 +507,95 @@ fn build_camera_basis_from_entity(
 
     let (mut eye, mut target) = match cam.kind {
         CameraKind::Ortho2d => {
-            let center = target_pos.unwrap_or([cam_pos[0], cam_pos[1], 0.0]);
+            let center = target_world
+                .map(|(tp, _, _)| tp)
+                .unwrap_or([cam_pos[0], cam_pos[1], 0.0]);
             let ex = center[0];
             let ey = center[1];
             ([ex, ey, cam_pos[2].max(5.0)], [ex, ey, 0.0])
         }
         CameraKind::Follow | CameraKind::ThirdPerson | CameraKind::Orbit => {
-            if let Some(tp) = target_pos {
+            if let Some((tp, t_rot, _)) = target_world {
+                let look_at = add3(tp, cam.target_offset.unwrap_or([0.0, 0.0, 0.0]));
                 let dist = cam.distance.unwrap_or(10.0).max(1.0);
-                // Frame gently above and behind the target looking down toward player + forward path.
-                ([tp[0], tp[1] + dist * 0.55, tp[2] + dist * 0.95], tp)
+                let cr = norm_quat(cam_rot);
+                let is_cam_rotated = (1.0 - cr[3].abs()) > 1e-4;
+                let mut desired_eye =
+                    if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+                        let orbit_rot = quat_from_yxz(yaw, -pitch);
+                        add3(look_at, quat_rotate(orbit_rot, [0.0, 0.0, dist]))
+                    } else if is_cam_rotated {
+                        add3(look_at, quat_rotate(cr, [0.0, 0.0, dist]))
+                    } else if cam.kind == CameraKind::ThirdPerson {
+                        add3(
+                            look_at,
+                            yaw_only_rotate(t_rot, [0.0, dist * 0.55, dist * 0.95]),
+                        )
+                    } else {
+                        [
+                            look_at[0],
+                            look_at[1] + dist * 0.55,
+                            look_at[2] + dist * 0.95,
+                        ]
+                    };
+                let do_pullback = cam.collision_pullback.unwrap_or(matches!(
+                    cam.kind,
+                    CameraKind::ThirdPerson | CameraKind::Orbit
+                ));
+                if do_pullback {
+                    let delta = sub3(desired_eye, look_at);
+                    let full_dist = dot3(delta, delta).sqrt();
+                    if full_dist > 1e-3 {
+                        let dir = scale3(delta, 1.0 / full_dist);
+                        let margin = cam.collision_margin.unwrap_or(0.25).max(0.0);
+                        if let Some(hit) =
+                            world.raycast_solid(look_at, dir, full_dist, cam.target.as_deref())
+                            && hit.distance < full_dist
+                        {
+                            let clamped = (hit.distance - margin).max(0.35).min(full_dist);
+                            desired_eye = add3(look_at, scale3(dir, clamped));
+                        }
+                    }
+                }
+                (desired_eye, look_at)
             } else {
-                let fwd = quat_rotate(cam_ent.transform.rotation, [0.0, 0.0, -1.0]);
+                let rot = if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+                    quat_from_yxz(yaw, -pitch)
+                } else {
+                    cam_rot
+                };
+                let fwd = quat_rotate(rot, [0.0, 0.0, -1.0]);
                 (cam_pos, add3(cam_pos, fwd))
             }
         }
         CameraKind::FirstPerson => {
-            let fwd = quat_rotate(cam_ent.transform.rotation, [0.0, 0.0, -1.0]);
-            (cam_pos, add3(cam_pos, fwd))
+            let eye = if let Some((tp, _, _)) = target_world {
+                if let Some(off) = cam.target_offset {
+                    add3(tp, off)
+                } else if cam_ent.parent.as_deref() == cam.target.as_deref() {
+                    cam_pos
+                } else {
+                    tp
+                }
+            } else {
+                cam_pos
+            };
+            let rot = if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+                quat_from_yxz(yaw, pitch)
+            } else {
+                cam_rot
+            };
+            let fwd = quat_rotate(rot, [0.0, 0.0, -1.0]);
+            (eye, add3(eye, fwd))
         }
         CameraKind::Fixed => {
-            if let Some(tp) = target_pos {
-                (cam_pos, tp)
+            if let Some((tp, _, _)) = target_world {
+                (
+                    cam_pos,
+                    add3(tp, cam.target_offset.unwrap_or([0.0, 0.0, 0.0])),
+                )
             } else {
-                let fwd = quat_rotate(cam_ent.transform.rotation, [0.0, 0.0, -1.0]);
+                let fwd = quat_rotate(cam_rot, [0.0, 0.0, -1.0]);
                 (cam_pos, add3(cam_pos, fwd))
             }
         }
@@ -505,5 +696,210 @@ pub fn world_ray_from_pixel(
             ),
         ));
         (cam.eye, dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn third_person_and_orbit_camera_respect_rotation_target_offset_and_wall_pullback() {
+        let q_90 = [
+            0.0_f32,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "CamTest", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "target",
+                    "name": "Target",
+                    "transform": { "position": [0.0, 1.0, 0.0], "rotation": q_90, "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "camera": {
+                            "kind": "third-person",
+                            "primary": true,
+                            "target": "target",
+                            "distance": 10.0,
+                            "targetOffset": [0.0, 1.5, 0.0]
+                        }
+                    }
+                },
+                {
+                    "id": "wall",
+                    "name": "Wall",
+                    "transform": { "position": [4.0, 4.5, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {
+                        "collider": { "shape": "box", "size": [1.0, 8.0, 6.0] },
+                        "rigidbody": { "kind": "static" }
+                    }
+                }
+            ]
+        });
+        let scene = zulvox_contract::parse_scene_json(&raw.to_string()).unwrap();
+        let world = World::from_scene(scene, None, 1);
+        let basis = resolve_camera_basis(&world, 1.0, None);
+        assert!(
+            (basis.target[1] - 2.5).abs() < 1e-4,
+            "expected targetOffset applied: {:?}",
+            basis.target
+        );
+        // Rotated target yaw places camera toward -X/+X instead of pure +Z, and wall at x=-4 pulls it closer.
+        assert!(
+            basis.eye[0].abs() > 1.0,
+            "expected yaw-rotated ThirdPerson eye: {:?}",
+            basis.eye
+        );
+        let dx = basis.eye[0] - basis.target[0];
+        let dy = basis.eye[1] - basis.target[1];
+        let dz = basis.eye[2] - basis.target[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        assert!(
+            dist < 8.0,
+            "expected wall pullback to shorten distance from ~11m, got {dist}"
+        );
+
+        // Explicit camera rotation overrides target yaw.
+        let mut world2 = World::from_scene(
+            zulvox_contract::parse_scene_json(
+                &serde_json::json!({
+                    "schemaVersion": 1,
+                    "meta": { "name": "OrbitTest", "space": "3d" },
+                    "assets": {},
+                    "entities": [
+                        { "id": "t", "name": "T", "components": {} },
+                        {
+                            "id": "c",
+                            "name": "C",
+                            "transform": { "position": [0.0, 0.0, 0.0], "rotation": q_90, "scale": [1.0, 1.0, 1.0] },
+                            "components": { "camera": { "kind": "orbit", "primary": true, "target": "t", "distance": 6.0 } }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            None,
+            1,
+        );
+        let orb = resolve_camera_basis(&world2, 1.0, None);
+        assert!(
+            (orb.eye[0] - 6.0).abs() < 0.05,
+            "expected +X orbit eye, got {:?}",
+            orb.eye
+        );
+        assert!(
+            orb.eye[2].abs() < 0.05,
+            "expected z≈0 orbit eye, got {:?}",
+            orb.eye
+        );
+        let _ = &mut world2;
+    }
+
+    #[test]
+    fn third_person_orbit_angles_and_first_person_target_offset() {
+        // ThirdPerson with runtime orbit angles orbits around target independent of target rotation.
+        let q_180 = [0.0_f32, 1.0, 0.0, 0.0];
+        let raw_tp = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "TpOrbit", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "transform": { "position": [0.0, 1.0, 0.0], "rotation": q_180, "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": {
+                        "camera": {
+                            "kind": "third-person",
+                            "primary": true,
+                            "target": "player",
+                            "distance": 8.0,
+                            "targetOffset": [0.0, 1.5, 0.0]
+                        }
+                    }
+                }
+            ]
+        });
+        let mut world_tp = World::from_scene(
+            zulvox_contract::parse_scene_json(&raw_tp.to_string()).unwrap(),
+            None,
+            1,
+        );
+        // Yaw = -90 deg (camera sits at -X looking +X), pitch = 0 deg.
+        world_tp.set_camera_orbit_angles("cam", -std::f32::consts::FRAC_PI_2, 0.0);
+        let basis_tp = resolve_camera_basis(&world_tp, 1.0, None);
+        assert!((basis_tp.target[1] - 2.5).abs() < 1e-4);
+        assert!(
+            (basis_tp.eye[0] - (-8.0)).abs() < 0.05,
+            "expected -X eye, got {:?}",
+            basis_tp.eye
+        );
+        assert!(
+            basis_tp.eye[2].abs() < 0.05,
+            "expected z≈0 eye, got {:?}",
+            basis_tp.eye
+        );
+
+        // FirstPerson with target + targetOffset places eye at target + offset and looks along orbit angles.
+        let raw_fp = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "FpTarget", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "transform": { "position": [3.0, 1.0, -2.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                    "components": {}
+                },
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": {
+                        "camera": {
+                            "kind": "first-person",
+                            "primary": true,
+                            "target": "player",
+                            "targetOffset": [0.0, 1.6, 0.0],
+                            "orbitYawDeg": -90.0,
+                            "orbitPitchDeg": 0.0
+                        }
+                    }
+                }
+            ]
+        });
+        let world_fp = World::from_scene(
+            zulvox_contract::parse_scene_json(&raw_fp.to_string()).unwrap(),
+            None,
+            1,
+        );
+        let basis_fp = resolve_camera_basis(&world_fp, 1.0, None);
+        assert!((basis_fp.eye[0] - 3.0).abs() < 1e-4);
+        assert!((basis_fp.eye[1] - 2.6).abs() < 1e-4);
+        assert!((basis_fp.eye[2] - (-2.0)).abs() < 1e-4);
+        // -90 deg yaw looks toward +X.
+        let fwd_x = basis_fp.target[0] - basis_fp.eye[0];
+        let fwd_z = basis_fp.target[2] - basis_fp.eye[2];
+        assert!(
+            fwd_x > 0.9 && fwd_z.abs() < 0.05,
+            "expected +X look dir, got ({fwd_x}, {fwd_z})"
+        );
     }
 }

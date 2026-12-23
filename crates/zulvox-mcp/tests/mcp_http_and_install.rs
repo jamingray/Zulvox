@@ -9,6 +9,7 @@ use zulvox_mcp::http::{HttpServerConfig, HttpServerError, start_http_server};
 use zulvox_mcp::install::{
     EMBEDDED_ZULVOX_SKILL, InstallClient, InstallOptions, InstallTransport, run_install,
 };
+use zulvox_mcp::tools::ToolSeparator;
 
 #[tokio::test]
 async fn streamable_http_full_lifecycle() {
@@ -17,6 +18,7 @@ async fn streamable_http_full_lifecycle() {
         port: 0,
         allow_non_loopback: false,
         print_ready_line: false,
+        tool_separator: ToolSeparator::Underscore,
     })
     .await
     .expect("start http server");
@@ -68,6 +70,7 @@ async fn streamable_http_full_lifecycle() {
     assert_eq!(init_json["id"], 1);
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init_json["result"]["serverInfo"]["name"], "zulvox-mcp");
+    assert_eq!(init_json["result"]["serverInfo"]["version"], "2.3.0");
 
     // 3. notifications/initialized -> 202 Accepted
     let notif_resp = client
@@ -116,13 +119,13 @@ async fn streamable_http_full_lifecycle() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "tools.enable",
+                "name": "tools_enable",
                 "arguments": { "toolsets": ["asset_gen"] }
             }
         }))
         .send()
         .await
-        .expect("tools.enable");
+        .expect("tools_enable");
     assert_eq!(enable_resp.status(), reqwest::StatusCode::OK);
     let enable_json: Value = enable_resp.json().await.expect("enable json");
     assert_ne!(enable_json["result"]["isError"], true);
@@ -290,6 +293,7 @@ async fn streamable_http_refuses_non_loopback_without_opt_in() {
         port: 0,
         allow_non_loopback: false,
         print_ready_line: false,
+        tool_separator: ToolSeparator::Underscore,
     })
     .await
     .err()

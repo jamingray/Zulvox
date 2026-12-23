@@ -64,6 +64,61 @@ pub struct CameraComponent {
     pub far: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_offset: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_pullback: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_margin: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pitch_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pitch_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_yaw_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbit_pitch_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_cursor: Option<bool>,
+}
+
+impl Default for CameraComponent {
+    fn default() -> Self {
+        Self {
+            kind: CameraKind::Fixed,
+            projection: CameraProjection::Perspective,
+            fov: None,
+            ortho_size: None,
+            pixels_per_unit: None,
+            pixel_snap: None,
+            primary: false,
+            target: None,
+            distance: None,
+            near: None,
+            far: None,
+            player_index: None,
+            target_offset: None,
+            collision_pullback: None,
+            collision_margin: None,
+            mouse_sensitivity: None,
+            min_pitch_deg: None,
+            max_pitch_deg: None,
+            orbit_yaw_deg: None,
+            orbit_pitch_deg: None,
+            lock_cursor: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -102,6 +157,18 @@ pub struct MeshComponent {
     pub emissive: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_mode: Option<AlphaMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_cutoff: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ior: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_sided: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -129,6 +196,12 @@ pub struct SpriteComponent {
     pub opacity: f32,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub occluder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -152,6 +225,12 @@ pub struct TilemapComponent {
     pub legend: BTreeMap<String, u32>,
     #[serde(default)]
     pub layers: Vec<TilemapLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_tileset: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lit: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub occluders: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,6 +286,16 @@ pub struct ColliderComponent {
     pub friction: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restitution: Option<f32>,
+    #[serde(
+        default = "default_collision_layer",
+        skip_serializing_if = "is_default_collision_layer"
+    )]
+    pub collision_layer: u32,
+    #[serde(
+        default = "default_collision_mask",
+        skip_serializing_if = "is_default_collision_mask"
+    )]
+    pub collision_mask: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -268,6 +357,15 @@ impl ControllerKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MovementSpace {
+    #[default]
+    Auto,
+    CameraRelative,
+    World,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControllerComponent {
@@ -289,6 +387,32 @@ pub struct ControllerComponent {
     pub slope_limit_deg: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_speed_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_movement: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement_space: Option<MovementSpace>,
+}
+
+impl Default for ControllerComponent {
+    fn default() -> Self {
+        Self {
+            kind: ControllerKind::Character3d,
+            speed: 6.0,
+            jump: 0.0,
+            gravity: None,
+            max_fall_speed: None,
+            accel: None,
+            decel: None,
+            step_height: None,
+            slope_limit_deg: None,
+            player_index: None,
+            turn_speed_deg: None,
+            face_movement: None,
+            movement_space: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -347,6 +471,41 @@ pub struct ScriptComponent {
     pub props: BTreeMap<String, serde_json::Value>,
 }
 
+/// Audio bus routing target (`v2.1.0`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBus {
+    Master,
+    Music,
+    #[default]
+    Sfx,
+    Ambient,
+    Ui,
+}
+
+/// Spatial distance attenuation curve model (`v2.1.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioAttenuation {
+    #[default]
+    Linear,
+    Inverse,
+    Exponential,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AudioComponent {
@@ -361,6 +520,14 @@ pub struct AudioComponent {
     pub autoplay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<f32>,
+    #[serde(default)]
+    pub bus: AudioBus,
+    #[serde(default)]
+    pub attenuation: AudioAttenuation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolloff: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -371,7 +538,101 @@ pub struct HudComponent {
     pub text_key: Option<String>,
 }
 
-/// Strictly typed union of all canonical M0–M5 scene components.
+/// 2D dynamic light kind (`v2.2.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Light2dKind {
+    Point,
+    Spot,
+    Directional,
+}
+
+/// Dynamic 2D light source supporting normal maps and 2D shadow occluders (`v2.2.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Light2dComponent {
+    pub kind: Light2dKind,
+    pub color: String,
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default = "default_light2d_radius")]
+    pub radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone_angle_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f32; 2]>,
+    #[serde(default)]
+    pub cast_shadows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_softness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+}
+
+/// Camera-relative parallax scrolling layer for 2D sprites (`v2.2.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Parallax2dComponent {
+    #[serde(default = "default_parallax_scale")]
+    pub scroll_scale: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_size: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoscroll: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 2]>,
+}
+
+/// Physics joint/constraint kind (`v2.2.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum JointKind {
+    Fixed,
+    #[serde(alias = "revolute")]
+    Hinge,
+    #[serde(alias = "prismatic")]
+    Slider,
+    #[serde(alias = "distance")]
+    Spring,
+}
+
+/// Deterministic physics impulse joint connecting the owning entity to `targetEntity` (`v2.2.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JointComponent {
+    pub kind: JointKind,
+    pub target_entity: String,
+    #[serde(default)]
+    pub local_anchor_a: [f32; 3],
+    #[serde(default)]
+    pub local_anchor_b: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_target_velocity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_target_position: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_stiffness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_damping: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_max_force: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_length: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
+    #[serde(default)]
+    pub contacts_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Strictly typed union of all canonical M0–v2.3 scene components.
 ///
 /// In scene JSON, each component is stored as `{ "<kind>": { ...fields } }` inside
 /// `entity.components`. Unknown component keys and unknown fields are rejected.
@@ -397,6 +658,32 @@ pub enum Component {
     NavAgent(NavAgentComponent),
     Terrain(TerrainComponent),
     Vfx(VfxEmitterComponent),
+    Light2d(Light2dComponent),
+    Parallax2d(Parallax2dComponent),
+    Joint(JointComponent),
+    Decal(DecalComponent),
+    ReflectionProbe(ReflectionProbeComponent),
+}
+
+/// Declarative 2-bone analytical IK chain (with 1-bone fallback when `midJoint` is omitted) (`v2.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IkChainSpec {
+    pub name: String,
+    pub root_joint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_joint: Option<String>,
+    pub tip_joint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_offset: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pole_vector: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[f32; 3]>,
+    #[serde(default = "default_one")]
+    pub weight: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -414,6 +701,71 @@ pub struct AnimatorComponent {
     pub blend_s: f32,
     #[serde(default = "default_true")]
     pub auto_locomotion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_speed_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ik_chains: Vec<IkChainSpec>,
+}
+
+/// Oriented projected decal stamped onto scene geometry via depth reconstruction (`v2.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecalComponent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
+    #[serde(default = "default_white_hex")]
+    pub color: String,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<f32>,
+    #[serde(default = "default_decal_angle_fade")]
+    pub normal_angle_fade_deg: f32,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+/// Influence volume shape for a localized reflection probe (`v2.3.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReflectionProbeShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Localized cubemap reflection probe volume blending over global IBL (`v2.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReflectionProbeComponent {
+    #[serde(default)]
+    pub shape: ReflectionProbeShape,
+    #[serde(default = "default_probe_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_probe_radius")]
+    pub radius: f32,
+    #[serde(default = "default_probe_blend")]
+    pub blend_distance: f32,
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub preset: crate::scene::IblPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<String>,
+    #[serde(default = "default_true")]
+    pub box_projection: bool,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default = "default_probe_resolution")]
+    pub resolution: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -570,6 +922,11 @@ impl Component {
             Self::NavAgent(_) => "navAgent",
             Self::Terrain(_) => "terrain",
             Self::Vfx(_) => "vfx",
+            Self::Light2d(_) => "light2d",
+            Self::Parallax2d(_) => "parallax2d",
+            Self::Joint(_) => "joint",
+            Self::Decal(_) => "decal",
+            Self::ReflectionProbe(_) => "reflectionProbe",
         }
     }
 
@@ -601,6 +958,11 @@ impl Component {
             Self::NavAgent(c) => serde_json::to_value(c),
             Self::Terrain(c) => serde_json::to_value(c),
             Self::Vfx(c) => serde_json::to_value(c),
+            Self::Light2d(c) => serde_json::to_value(c),
+            Self::Parallax2d(c) => serde_json::to_value(c),
+            Self::Joint(c) => serde_json::to_value(c),
+            Self::Decal(c) => serde_json::to_value(c),
+            Self::ReflectionProbe(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -608,6 +970,58 @@ impl Component {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_collision_layer() -> u32 {
+    1
+}
+
+fn is_default_collision_layer(v: &u32) -> bool {
+    *v == 1
+}
+
+fn default_collision_mask() -> u32 {
+    u32::MAX
+}
+
+fn is_default_collision_mask(v: &u32) -> bool {
+    *v == u32::MAX
+}
+
+fn default_light2d_radius() -> f32 {
+    6.0
+}
+
+fn default_parallax_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+fn default_white_hex() -> String {
+    "#ffffff".to_string()
+}
+
+fn default_decal_angle_fade() -> f32 {
+    75.0
+}
+
+fn default_probe_extents() -> [f32; 3] {
+    [6.0, 6.0, 6.0]
+}
+
+fn default_probe_radius() -> f32 {
+    6.0
+}
+
+fn default_probe_blend() -> f32 {
+    1.5
+}
+
+fn default_probe_resolution() -> u32 {
+    64
 }
 
 fn default_one() -> f32 {
@@ -680,4 +1094,183 @@ fn default_vfx_color_end() -> String {
 
 fn default_vfx_max_particles() -> u32 {
     128
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_scene_json;
+
+    #[test]
+    fn r2_camera_and_controller_fields_backward_compat_and_roundtrip() {
+        // Legacy scene JSON without new R2 camera/controller fields must deserialize cleanly
+        // and omit the new None fields on serialization.
+        let legacy_json = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "Legacy R2 Compat", "space": "3d" },
+            "entities": [
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": {
+                        "camera": {
+                            "kind": "third-person",
+                            "primary": true,
+                            "target": "player",
+                            "distance": 6.0
+                        }
+                    }
+                },
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "components": {
+                        "controller": {
+                            "kind": "character3d",
+                            "speed": 6.0,
+                            "jump": 7.0
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let doc = parse_scene_json(legacy_json).expect("legacy scene parses");
+        match doc.entities[0].components.get("camera").unwrap() {
+            Component::Camera(c) => {
+                assert_eq!(c.kind, CameraKind::ThirdPerson);
+                assert_eq!(c.mouse_sensitivity, None);
+                assert_eq!(c.min_pitch_deg, None);
+                assert_eq!(c.max_pitch_deg, None);
+                assert_eq!(c.orbit_yaw_deg, None);
+                assert_eq!(c.orbit_pitch_deg, None);
+                assert_eq!(c.lock_cursor, None);
+            }
+            other => panic!("unexpected component: {other:?}"),
+        }
+        match doc.entities[1].components.get("controller").unwrap() {
+            Component::Controller(ctrl) => {
+                assert_eq!(ctrl.kind, ControllerKind::Character3d);
+                assert_eq!(ctrl.turn_speed_deg, None);
+                assert_eq!(ctrl.face_movement, None);
+                assert_eq!(ctrl.movement_space, None);
+            }
+            other => panic!("unexpected component: {other:?}"),
+        }
+
+        let legacy_out = doc.to_canonical_json().expect("serialize legacy");
+        for absent in [
+            "mouseSensitivity",
+            "minPitchDeg",
+            "maxPitchDeg",
+            "orbitYawDeg",
+            "orbitPitchDeg",
+            "lockCursor",
+            "turnSpeedDeg",
+            "faceMovement",
+            "movementSpace",
+        ] {
+            assert!(
+                !legacy_out.contains(absent),
+                "unexpected key {absent} in legacy serialized output"
+            );
+        }
+
+        // Modern scene JSON with all new R2 fields roundtrips cleanly.
+        let modern_json = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "Modern R2", "space": "3d" },
+            "entities": [
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": {
+                        "camera": {
+                            "kind": "third-person",
+                            "primary": true,
+                            "target": "player",
+                            "distance": 5.5,
+                            "mouseSensitivity": 0.2,
+                            "minPitchDeg": -45.0,
+                            "maxPitchDeg": 70.0,
+                            "orbitYawDeg": 15.0,
+                            "orbitPitchDeg": 22.0,
+                            "lockCursor": true
+                        }
+                    }
+                },
+                {
+                    "id": "player",
+                    "name": "Player",
+                    "components": {
+                        "controller": {
+                            "kind": "character3d",
+                            "speed": 6.5,
+                            "jump": 7.5,
+                            "turnSpeedDeg": 540.0,
+                            "faceMovement": true,
+                            "movementSpace": "camera_relative"
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let modern_doc = parse_scene_json(modern_json).expect("modern scene parses");
+        match modern_doc.entities[0].components.get("camera").unwrap() {
+            Component::Camera(c) => {
+                assert_eq!(c.mouse_sensitivity, Some(0.2));
+                assert_eq!(c.min_pitch_deg, Some(-45.0));
+                assert_eq!(c.max_pitch_deg, Some(70.0));
+                assert_eq!(c.orbit_yaw_deg, Some(15.0));
+                assert_eq!(c.orbit_pitch_deg, Some(22.0));
+                assert_eq!(c.lock_cursor, Some(true));
+            }
+            other => panic!("unexpected component: {other:?}"),
+        }
+        match modern_doc.entities[1].components.get("controller").unwrap() {
+            Component::Controller(ctrl) => {
+                assert_eq!(ctrl.turn_speed_deg, Some(540.0));
+                assert_eq!(ctrl.face_movement, Some(true));
+                assert_eq!(ctrl.movement_space, Some(MovementSpace::CameraRelative));
+            }
+            other => panic!("unexpected component: {other:?}"),
+        }
+        let rt = parse_scene_json(&modern_doc.to_canonical_json().unwrap()).unwrap();
+        assert_eq!(rt, modern_doc);
+
+        // MovementSpace snake_case variants roundtrip.
+        for (variant, expected) in [
+            (MovementSpace::Auto, "\"auto\""),
+            (MovementSpace::CameraRelative, "\"camera_relative\""),
+            (MovementSpace::World, "\"world\""),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<MovementSpace>(expected).unwrap(),
+                variant
+            );
+        }
+
+        // Unknown / snake_case component field rejection remains enforced.
+        let bad_cam = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "BadCam", "space": "3d" },
+            "entities": [{ "id": "c", "name": "C", "components": { "camera": { "kind": "fixed", "mouse_sensitivity": 0.2 } } }]
+        }"#;
+        assert!(parse_scene_json(bad_cam).is_err());
+
+        let bad_ctrl = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "BadCtrl", "space": "3d" },
+            "entities": [{ "id": "p", "name": "P", "components": { "controller": { "kind": "character3d", "speed": 5.0, "face_movement": true } } }]
+        }"#;
+        assert!(parse_scene_json(bad_ctrl).is_err());
+
+        // Default implementations work cleanly.
+        let def_cam = CameraComponent::default();
+        assert_eq!(def_cam.kind, CameraKind::Fixed);
+        assert_eq!(def_cam.mouse_sensitivity, None);
+        let def_ctrl = ControllerComponent::default();
+        assert_eq!(def_ctrl.kind, ControllerKind::Character3d);
+        assert_eq!(def_ctrl.movement_space, None);
+    }
 }

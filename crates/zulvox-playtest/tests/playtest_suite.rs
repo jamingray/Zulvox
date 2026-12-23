@@ -181,3 +181,92 @@ fn key_door_3d_playtest_is_deterministic() {
     assert_eq!(report_a.goals_reached, report_b.goals_reached);
     assert_eq!(report_a.pickups_visited, report_b.pickups_visited);
 }
+
+#[test]
+fn selftest_relative_path_ui_click_reset_and_state_assertions() {
+    let dir = std::env::temp_dir().join(format!(
+        "zulvox-selftest-ui-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("selftest")).unwrap();
+    fs::write(
+        dir.join("selftest/smoke.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "selfTest": 1,
+            "description": "UI click, reset, and state assertions",
+            "steps": [
+                { "frames": 4 },
+                { "uiClick": "btn_pause", "frames": 1 },
+                { "reset": true },
+                { "uiClick": "btn_pause", "frames": 0 },
+                { "uiClick": "btn_gfx", "frames": 0 }
+            ],
+            "expect": {
+                "overlayOpen": true,
+                "paused": true,
+                "uiTextContains": { "lbl_status": "Tick" },
+                "maxNonfinite": 0,
+                "maxScriptErrors": 0
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (name, scenario) =
+        zulvox_playtest::load_scenario("selftest/smoke.json", Some(&dir)).expect("load scenario");
+    assert_eq!(name, "selftest/smoke.json");
+
+    let mut scene = zulvox_contract::generate_template(
+        zulvox_contract::ProjectTemplate::ThreeDStarter,
+        "UiSelfTest",
+    )
+    .scene;
+    scene.ui = Some(
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "id": "hud",
+            "name": "HUD",
+            "root": {
+                "id": "root",
+                "kind": "container",
+                "style": { "display": "flex", "direction": "row", "gap": 8.0 },
+                "children": [
+                    {
+                        "id": "lbl_status",
+                        "kind": "text",
+                        "text": "Tick {tick}",
+                        "style": { "fontSize": 16.0 }
+                    },
+                    {
+                        "id": "btn_pause",
+                        "kind": "button",
+                        "text": "Pause",
+                        "action": "ui-toggle-pause",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    },
+                    {
+                        "id": "btn_gfx",
+                        "kind": "button",
+                        "text": "Graphics",
+                        "action": "ui-open-graphics-settings",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    );
+
+    let mut world = World::from_scene(scene, None, 11);
+    let report = zulvox_playtest::execute_self_test(&mut world, name, &scenario);
+    assert!(report.ok, "selftest failed: {:?}", report.failures);
+    assert!(report.overlay_open);
+    assert!(report.paused);
+    assert_eq!(report.frames, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

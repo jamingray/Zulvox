@@ -1,8 +1,31 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
+use clap::ValueEnum;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::{Value, json};
+
+/// Separator style used when advertising MCP tool identifiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ToolSeparator {
+    /// Host-compatible `namespace_action` names matching `^[a-zA-Z0-9_-]+$` (default).
+    #[default]
+    Underscore,
+    /// Legacy `namespace.action` names for older MCP clients.
+    Dot,
+}
+
+impl ToolSeparator {
+    fn format_tool_name(self, canonical_underscore: &str) -> String {
+        match self {
+            Self::Underscore => canonical_underscore.to_string(),
+            Self::Dot => match canonical_underscore.split_once('_') {
+                Some((ns, rest)) => format!("{ns}.{rest}"),
+                None => canonical_underscore.to_string(),
+            },
+        }
+    }
+}
 
 pub const TOOLSET_REPLAY: &str = "replay";
 pub const TOOLSET_SCRIPTS: &str = "scripts";
@@ -26,9 +49,44 @@ pub const TOOLSET_IMPORT: &str = "import";
 pub const TOOLSET_MULTIPLAYER: &str = "multiplayer";
 pub const TOOLSET_SIGNING: &str = "signing";
 
+pub const ALL_OPTIONAL_TOOLSETS: &[&str] = &[
+    TOOLSET_REPLAY,
+    TOOLSET_SCRIPTS,
+    TOOLSET_VIEW,
+    TOOLSET_UI,
+    TOOLSET_AUDIO,
+    TOOLSET_PROCGEN,
+    TOOLSET_CRITIC,
+    TOOLSET_ANIM,
+    TOOLSET_NAV,
+    TOOLSET_TERRAIN,
+    TOOLSET_VFX,
+    TOOLSET_WORKSPACE,
+    TOOLSET_PROFILE,
+    TOOLSET_SHADER,
+    TOOLSET_PREFAB,
+    TOOLSET_PERSISTENCE,
+    TOOLSET_EXPORT,
+    TOOLSET_ASSET_GEN,
+    TOOLSET_IMPORT,
+    TOOLSET_MULTIPLAYER,
+    TOOLSET_SIGNING,
+];
+
+/// Returns all 21 optional MCP toolset names accepted by `tools_enable`.
+pub fn all_optional_toolsets() -> &'static [&'static str] {
+    ALL_OPTIONAL_TOOLSETS
+}
+
 fn obj_schema(val: Value) -> Arc<JsonObject> {
     match val {
-        Value::Object(map) => Arc::new(map),
+        Value::Object(mut map) => {
+            if map.get("type").and_then(Value::as_str) == Some("object") {
+                map.entry("additionalProperties".to_string())
+                    .or_insert(Value::Bool(false));
+            }
+            Arc::new(map)
+        }
         _ => Arc::new(JsonObject::new()),
     }
 }
@@ -37,47 +95,128 @@ fn tool(name: &'static str, desc: &'static str, schema: Value) -> Tool {
     Tool::new(name, desc, obj_schema(schema))
 }
 
+/// Returns the tool descriptors (including full `inputSchema`) owned by `toolsets`.
+pub fn tools_for_toolsets(toolsets: &[String], separator: ToolSeparator) -> Vec<Tool> {
+    let set: HashSet<String> = toolsets.iter().cloned().collect();
+    build_tool_list_with_separator(&set, separator)
+        .into_iter()
+        .filter(|t| toolset_for_tool(t.name.as_ref()).is_some_and(|owner| set.contains(owner)))
+        .collect()
+}
+
+/// Validates that `args` is an object (or null) containing only keys declared in the tool's schema.
+///
+/// Unknown tool names return `Ok(())` so the caller can emit the standard `unknown tool` MCP error.
+pub fn validate_tool_args(canonical_tool_name: &str, args: &Value) -> Result<(), String> {
+    static ALLOWED_KEYS: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    let table = ALLOWED_KEYS.get_or_init(|| {
+        let all: HashSet<String> = ALL_OPTIONAL_TOOLSETS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut map = HashMap::new();
+        for t in build_tool_list_canonical(&all) {
+            let mut keys: Vec<String> = t
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            map.insert(t.name.to_string(), keys);
+        }
+        map
+    });
+
+    let Some(allowed) = table.get(canonical_tool_name) else {
+        return Ok(());
+    };
+    if args.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = args.as_object() else {
+        return Err(format!(
+            "arguments for tool '{canonical_tool_name}' must be a JSON object"
+        ));
+    };
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .filter(|k| allowed.binary_search(k).is_err())
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort();
+    Err(format!(
+        "unknown argument(s) [{}] for tool '{canonical_tool_name}'; valid arguments: [{}]",
+        unknown.join(", "),
+        allowed.join(", ")
+    ))
+}
+
 /// Returns the toolset name owning `tool_name`, or `None` if it belongs to the default lean set.
+/// Accepts both canonical underscore (`view_render`) and legacy dotted (`view_render`) names.
 pub fn toolset_for_tool(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "replay.verify" => Some(TOOLSET_REPLAY),
-        "script.list" | "script.logs" | "script.stats" => Some(TOOLSET_SCRIPTS),
-        "view.render" | "view.inspect" | "view.cameras" | "view.project" => Some(TOOLSET_VIEW),
-        "ui.read" | "ui.write" | "ui.check" | "ui.compile_tsx" => Some(TOOLSET_UI),
-        "audio.synth" | "audio.presets" | "audio.status" => Some(TOOLSET_AUDIO),
-        "procgen.mesh" | "procgen.texture" | "procgen.room" => Some(TOOLSET_PROCGEN),
-        "critic.play" | "critic.check_ui" => Some(TOOLSET_CRITIC),
-        "anim.clips" | "critic.feel" => Some(TOOLSET_ANIM),
-        "nav.path" | "nav.summary" => Some(TOOLSET_NAV),
-        "terrain.sample" | "terrain.add_op" => Some(TOOLSET_TERRAIN),
-        "vfx.presets" | "vfx.burst" => Some(TOOLSET_VFX),
-        "workspace.presence" | "workspace.revision" => Some(TOOLSET_WORKSPACE),
-        "profile.summary" | "profile.why" | "profile.diff" | "profile.trace" => {
+    let norm = tool_name.replace('.', "_");
+    match norm.as_str() {
+        "replay_verify" => Some(TOOLSET_REPLAY),
+        "script_list" | "script_logs" | "script_stats" => Some(TOOLSET_SCRIPTS),
+        "view_render" | "view_inspect" | "view_cameras" | "view_project" => Some(TOOLSET_VIEW),
+        "ui_read" | "ui_write" | "ui_check" | "ui_compile_tsx" => Some(TOOLSET_UI),
+        "audio_synth" | "audio_presets" | "audio_status" => Some(TOOLSET_AUDIO),
+        "procgen_mesh" | "procgen_texture" | "procgen_room" => Some(TOOLSET_PROCGEN),
+        "critic_play" | "critic_check_ui" => Some(TOOLSET_CRITIC),
+        "anim_clips" | "critic_feel" => Some(TOOLSET_ANIM),
+        "nav_path" | "nav_summary" => Some(TOOLSET_NAV),
+        "terrain_sample" | "terrain_add_op" => Some(TOOLSET_TERRAIN),
+        "vfx_presets" | "vfx_burst" => Some(TOOLSET_VFX),
+        "workspace_presence" | "workspace_revision" => Some(TOOLSET_WORKSPACE),
+        "profile_summary" | "profile_why" | "profile_diff" | "profile_trace" => {
             Some(TOOLSET_PROFILE)
         }
-        "shader.check" | "shader.templates" => Some(TOOLSET_SHADER),
-        "prefab.list" | "prefab.create" | "prefab.instantiate" => Some(TOOLSET_PREFAB),
-        "save.list" | "save.read" | "save.write" | "settings.read" | "settings.write"
-        | "strings.audit" | "strings.set" => Some(TOOLSET_PERSISTENCE),
-        "export.targets" | "export.build" | "export.verify" => Some(TOOLSET_EXPORT),
-        "assets.hooks_status" | "assets.hooks_configure" | "assets.generate" => {
+        "shader_check" | "shader_templates" => Some(TOOLSET_SHADER),
+        "prefab_list" | "prefab_create" | "prefab_instantiate" => Some(TOOLSET_PREFAB),
+        "save_list" | "save_read" | "save_write" | "settings_read" | "settings_write"
+        | "strings_audit" | "strings_set" => Some(TOOLSET_PERSISTENCE),
+        "export_targets" | "export_build" | "export_verify" => Some(TOOLSET_EXPORT),
+        "assets_hooks_status" | "assets_hooks_configure" | "assets_generate" => {
             Some(TOOLSET_ASSET_GEN)
         }
-        "assets.import_probe" | "assets.import" => Some(TOOLSET_IMPORT),
-        "net.simulate" | "net.loopback_verify" | "splitscreen.preview" => Some(TOOLSET_MULTIPLAYER),
-        "export.sign_probe" | "export.sign_plan" | "export.verify_checksums" => {
+        "assets_import_probe" | "assets_import" => Some(TOOLSET_IMPORT),
+        "net_simulate" | "net_loopback_verify" | "splitscreen_preview" => Some(TOOLSET_MULTIPLAYER),
+        "export_sign_probe" | "export_sign_plan" | "export_verify_checksums" => {
             Some(TOOLSET_SIGNING)
         }
         _ => None,
     }
 }
 
-/// Builds the active MCP tool list: 32 default core tools plus any enabled optional toolsets.
+/// Builds the active MCP tool list using default host-compatible underscore tool names.
 pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
+    build_tool_list_with_separator(enabled_toolsets, ToolSeparator::Underscore)
+}
+
+/// Builds the active MCP tool list: 32 default core tools plus any enabled optional toolsets,
+/// formatted with the requested [`ToolSeparator`].
+pub fn build_tool_list_with_separator(
+    enabled_toolsets: &HashSet<String>,
+    separator: ToolSeparator,
+) -> Vec<Tool> {
+    let mut tools = build_tool_list_canonical(enabled_toolsets);
+    if separator == ToolSeparator::Dot {
+        for t in &mut tools {
+            t.name = separator.format_tool_name(&t.name).into();
+        }
+    }
+    tools
+}
+
+fn build_tool_list_canonical(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
     let mut tools = vec![
         // Project & Scene (6)
         tool(
-            "project.create",
+            "project_create",
             "Create a new Zulvox project from a starter template (3d-starter, 2d-starter, 3d-empty, 2d-empty) and open it.",
             json!({
                 "type": "object",
@@ -90,23 +229,23 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "project.open",
+            "project_open",
             "Open an existing Zulvox project directory as the active session workspace.",
             json!({
                 "type": "object",
                 "required": ["dir"],
                 "properties": {
-                    "dir": { "type": "string", "description": "Path to project folder containing zulvox.project.json." }
+                    "dir": { "type": "string", "description": "Path to project folder containing zulvox.project_json." }
                 }
             }),
         ),
         tool(
-            "scene.list",
-            "List all *.scene.json files in the open project and identify the active scene.",
+            "scene_list",
+            "List all *.scene_json files in the open project and identify the active scene.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
-            "scene.open",
+            "scene_open",
             "Switch the active scene for editing and headless play.",
             json!({
                 "type": "object",
@@ -115,7 +254,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "scene.read",
+            "scene_read",
             "Read the canonical JSON of the active (or specified) scene.",
             json!({
                 "type": "object",
@@ -123,7 +262,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "scene.patch",
+            "scene_patch",
             "Apply an atomic RFC 6902 JSON Patch to a scene, validate via critic, commit a revision, and return its inverse patch.",
             json!({
                 "type": "object",
@@ -137,7 +276,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         ),
         // Entities (4)
         tool(
-            "entity.add",
+            "entity_add",
             "Add a new entity to the scene as one validated, revertible revision.",
             json!({
                 "type": "object",
@@ -150,7 +289,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "entity.delete",
+            "entity_delete",
             "Remove an entity by stable string ID as one validated, revertible revision.",
             json!({
                 "type": "object",
@@ -163,7 +302,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "entity.set_component",
+            "entity_set_component",
             "Set or replace a typed component on an entity by ID.",
             json!({
                 "type": "object",
@@ -178,7 +317,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "entity.reparent",
+            "entity_reparent",
             "Reparent an entity (set parent to null for root).",
             json!({
                 "type": "object",
@@ -193,7 +332,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         ),
         // Validation & Revision History (6)
         tool(
-            "critic.check",
+            "critic_check",
             "Run deterministic static contract validation rules against the active (or specified) scene.",
             json!({
                 "type": "object",
@@ -201,7 +340,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "critic.selftest",
+            "critic_selftest",
             "Run a deterministic headless self-test scenario (`smoke`, name in selftest/, or path) and return pass/fail + digest.",
             json!({
                 "type": "object",
@@ -232,7 +371,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "notes.read",
+            "notes_read",
             "Read persistent cross-session notes recorded for this project.",
             json!({
                 "type": "object",
@@ -240,7 +379,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "notes.append",
+            "notes_append",
             "Append a persistent note about this project for future agent sessions.",
             json!({
                 "type": "object",
@@ -250,7 +389,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         ),
         // Headless Play & Testing (8)
         tool(
-            "play.start",
+            "play_start",
             "Spawn an isolated ephemeral engine worker (headless or offscreen GPU) on the latest committed scene revision.",
             json!({
                 "type": "object",
@@ -262,7 +401,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.stop",
+            "play_stop",
             "Gracefully stop a running headless worker session.",
             json!({
                 "type": "object",
@@ -270,7 +409,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.step",
+            "play_step",
             "Inject optional input commands and advance an exact number of deterministic fixed ticks.",
             json!({
                 "type": "object",
@@ -284,7 +423,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.input",
+            "play_input",
             "Queue an input action or 2D axis hold on a running headless worker.",
             json!({
                 "type": "object",
@@ -299,7 +438,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.query",
+            "play_query",
             "Call a Query API route directly on the running headless worker (e.g. GET /entities, GET /entity/player, POST /raycast, GET /digest).",
             json!({
                 "type": "object",
@@ -313,7 +452,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.wait_event",
+            "play_wait_event",
             "Advance simulation ticks in small chunks until a named event arrives or maxTicks is reached.",
             json!({
                 "type": "object",
@@ -326,7 +465,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.snapshot",
+            "play_snapshot",
             "Capture a complete deterministic WorldSnapshot JSON from the running worker.",
             json!({
                 "type": "object",
@@ -334,7 +473,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.restore",
+            "play_restore",
             "Restore a previously captured WorldSnapshot into the running worker.",
             json!({
                 "type": "object",
@@ -346,7 +485,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "play.reload_module",
+            "play_reload_module",
             "Hot-reload a TypeScript/JavaScript behaviour module on the running worker while preserving ctx.state.",
             json!({
                 "type": "object",
@@ -360,7 +499,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         ),
         // Scripts (3 core)
         tool(
-            "script.read",
+            "script_read",
             "Read a project-relative TypeScript or JavaScript gameplay script file.",
             json!({
                 "type": "object",
@@ -369,7 +508,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "script.write",
+            "script_write",
             "Write a project-relative TypeScript or JavaScript gameplay script as a revertible revision and run static typechecking.",
             json!({
                 "type": "object",
@@ -382,7 +521,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "script.check",
+            "script_check",
             "Run strict tsc + Oxc typechecking and sandbox validation on all TypeScript files in the open project.",
             json!({
                 "type": "object",
@@ -393,8 +532,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
         ),
         // Toolset Discovery & Self-Docs (4)
         tool(
-            "tools.enable",
-            "Enable one or more optional domain toolsets for this session (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, `asset_gen`, `import`).",
+            "tools_enable",
+            "Enable one or more optional domain toolsets for this session and return full parameter schemas (`replay`, `scripts`, `view`, `ui`, `audio`, `procgen`, `critic`, `anim`, `nav`, `terrain`, `vfx`, `workspace`, `profile`, `shader`, `prefab`, `persistence`, `export`, `asset_gen`, `import`, `multiplayer`, `signing`).",
             json!({
                 "type": "object",
                 "required": ["toolsets"],
@@ -422,7 +561,9 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                                 "persistence",
                                 "export",
                                 "asset_gen",
-                                "import"
+                                "import",
+                                "multiplayer",
+                                "signing"
                             ]
                         }
                     }
@@ -430,7 +571,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "explain.search",
+            "explain_search",
             "Search Zulvox components, validation rule codes, and built-in assets.",
             json!({
                 "type": "object",
@@ -439,7 +580,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "explain.component",
+            "explain_component",
             "Inspect fields, defaults, allowed values, and JSON example for a scene component.",
             json!({
                 "type": "object",
@@ -448,7 +589,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ),
         tool(
-            "explain.rule",
+            "explain_rule",
             "Explain a validation rule code's severity, meaning, and remediation.",
             json!({
                 "type": "object",
@@ -460,7 +601,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_REPLAY) {
         tools.push(tool(
-            "replay.verify",
+            "replay_verify",
             "Verify a `.zreplay.json` input & digest recording against the active (or specified) scene.",
             json!({
                 "type": "object",
@@ -475,12 +616,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_SCRIPTS) {
         tools.push(tool(
-            "script.list",
+            "script_list",
             "List all `.ts` and `.js` gameplay script files inside the open project.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "script.logs",
+            "script_logs",
             "Read script console logs and runtime errors from the running headless worker.",
             json!({
                 "type": "object",
@@ -491,7 +632,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "script.stats",
+            "script_stats",
             "Inspect loaded modules, disabled modules, active instances, and call counts from the running worker.",
             json!({
                 "type": "object",
@@ -502,25 +643,28 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_VIEW) {
         tools.push(tool(
-            "view.render",
-            "Render an offscreen PNG frame from the running GPU worker (requires play.start({ offscreen: true })).",
+            "view_render",
+            "Render an offscreen PNG frame from the running GPU worker (requires play_start({ offscreen: true })).",
             json!({
                 "type": "object",
                 "properties": {
                     "width": { "type": "integer", "default": 640 },
                     "height": { "type": "integer", "default": 360 },
+                    "renderWidth": { "type": "integer", "minimum": 64, "maximum": 7680, "description": "Optional internal render width in pixels (64..=7680); must be paired with renderHeight." },
+                    "renderHeight": { "type": "integer", "minimum": 64, "maximum": 4320, "description": "Optional internal render height in pixels (64..=4320); must be paired with renderWidth." },
                     "eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "fov": { "type": "number" },
                     "orthoSize": { "type": "number" },
                     "savePath": { "type": "string" },
                     "includeBase64": { "type": "boolean", "default": false },
+                    "uiScale": { "type": "number", "description": "Optional logical UI scale factor override (0.5..=4.0)." },
                     "sessionId": { "type": "string" }
                 }
             }),
         ));
         tools.push(tool(
-            "view.inspect",
+            "view_inspect",
             "Run GPU ID+Depth perception audit on the running worker: visible entities, focus occlusion, Rapier ground gap, tone stats, and optional pixel pick.",
             json!({
                 "type": "object",
@@ -535,7 +679,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "view.cameras",
+            "view_cameras",
             "List scene cameras and the resolved primary camera basis.",
             json!({
                 "type": "object",
@@ -543,7 +687,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "view.project",
+            "view_project",
             "Project an entity or world position into pixel coordinates of the active camera.",
             json!({
                 "type": "object",
@@ -560,7 +704,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_UI) {
         tools.push(tool(
-            "ui.read",
+            "ui_read",
             "Read the declarative UiDocument embedded in the active (or specified) scene.",
             json!({
                 "type": "object",
@@ -568,8 +712,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "ui.write",
-            "Replace or set scene.ui with a validated UiDocument as a revertible revision.",
+            "ui_write",
+            "Replace or set scene_ui with a validated UiDocument as a revertible revision.",
             json!({
                 "type": "object",
                 "required": ["ui"],
@@ -581,8 +725,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "ui.check",
-            "Audit scene.ui across default viewports (1280x720, 1920x1080, 800x600) plus an optional custom viewport.",
+            "ui_check",
+            "Audit scene_ui across default viewports (1280x720, 1920x1080, 800x600) plus an optional custom viewport.",
             json!({
                 "type": "object",
                 "properties": {
@@ -594,7 +738,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "ui.compile_tsx",
+            "ui_compile_tsx",
             "Compile `@zulvox/ui` TSX (+ optional CSS) into a canonical UiDocument, optionally committing it to the scene as a validated, revertible revision.",
             json!({
                 "type": "object",
@@ -615,7 +759,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_AUDIO) {
         tools.push(tool(
-            "audio.synth",
+            "audio_synth",
             "Synthesize a deterministic procedural WAV sound effect into the project workspace.",
             json!({
                 "type": "object",
@@ -631,12 +775,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "audio.presets",
+            "audio_presets",
             "List built-in deterministic procedural audio synthesis presets.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "audio.status",
+            "audio_status",
             "Return audio subsystem metadata, sample rate, presets, and project WAV assets.",
             json!({
                 "type": "object",
@@ -647,7 +791,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_PROCGEN) {
         tools.push(tool(
-            "procgen.mesh",
+            "procgen_mesh",
             "Generate a deterministic watertight glTF 2.0 .glb mesh into the project workspace.",
             json!({
                 "type": "object",
@@ -665,7 +809,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "procgen.texture",
+            "procgen_texture",
             "Generate a deterministic RGBA .png texture, tileset, or pixel-art sprite into the project workspace.",
             json!({
                 "type": "object",
@@ -684,7 +828,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "procgen.room",
+            "procgen_room",
             "Generate a deterministic 3D or 2D room entity layout (optionally saved as JSON in the workspace).",
             json!({
                 "type": "object",
@@ -704,7 +848,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_CRITIC) {
         tools.push(tool(
-            "critic.play",
+            "critic_play",
             "Run automated deterministic headless playtesting on the latest committed scene revision with scripts attached.",
             json!({
                 "type": "object",
@@ -718,8 +862,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "critic.check_ui",
-            "Audit scene.ui layout, contrast, localization, overlap, overflow, and hit targets across viewports.",
+            "critic_check_ui",
+            "Audit scene_ui layout, contrast, localization, overlap, overflow, and hit targets across viewports.",
             json!({
                 "type": "object",
                 "properties": {
@@ -734,7 +878,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_ANIM) {
         tools.push(tool(
-            "anim.clips",
+            "anim_clips",
             "Inspect skeleton joints and animation clips inside a project-relative skinned `.glb` or `.gltf` asset.",
             json!({
                 "type": "object",
@@ -745,7 +889,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "critic.feel",
+            "critic_feel",
             "Run deterministic character-feel probes (jump height, airtime, accel, stopping, turn reversal) on the active scene revision.",
             json!({
                 "type": "object",
@@ -759,7 +903,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_NAV) {
         tools.push(tool(
-            "nav.path",
+            "nav_path",
             "Compute a deterministic A* navigation path between two world positions on the active scene revision.",
             json!({
                 "type": "object",
@@ -774,7 +918,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "nav.summary",
+            "nav_summary",
             "Inspect navigation agent counts and walkability grid dimensions/ratio for the active scene revision.",
             json!({
                 "type": "object",
@@ -789,7 +933,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_TERRAIN) {
         tools.push(tool(
-            "terrain.sample",
+            "terrain_sample",
             "Sample 3D terrain height, surface normal, and slope angle at world (x, z) on the active scene revision.",
             json!({
                 "type": "object",
@@ -803,7 +947,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "terrain.add_op",
+            "terrain_add_op",
             "Append a validated TerrainOp JSON object to a terrain entity's ops list as a revertible workspace revision.",
             json!({
                 "type": "object",
@@ -820,12 +964,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_VFX) {
         tools.push(tool(
-            "vfx.presets",
+            "vfx_presets",
             "List all built-in deterministic particle VFX presets.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "vfx.burst",
+            "vfx_burst",
             "Dispatch a `vfx-burst` event on the active worker if supported, or return the canonical burst event payload.",
             json!({
                 "type": "object",
@@ -844,12 +988,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_WORKSPACE) {
         tools.push(tool(
-            "workspace.presence",
+            "workspace_presence",
             "List live connected editors, MCP agents, and CLI sessions plus Shared Workspace Service status.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "workspace.revision",
+            "workspace_revision",
             "Return the full RevisionRecord (including inversePatches and changedFiles) by revisionId or latest head revision.",
             json!({
                 "type": "object",
@@ -862,7 +1006,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_PROFILE) {
         tools.push(tool(
-            "profile.summary",
+            "profile_summary",
             "Return aggregate tick timing, percentiles, and per-subsystem statistics from the running worker's flight recorder.",
             json!({
                 "type": "object",
@@ -870,7 +1014,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "profile.why",
+            "profile_why",
             "Diagnose dominant subsystems causing tick spikes or budget overruns on the running worker.",
             json!({
                 "type": "object",
@@ -881,7 +1025,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "profile.diff",
+            "profile_diff",
             "Compare a baseline ProfileSummary against `after` (or the running worker's live profile summary) to detect regressions.",
             json!({
                 "type": "object",
@@ -895,7 +1039,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "profile.trace",
+            "profile_trace",
             "Export Chrome Trace Event JSON (Perfetto UI compatible) from the running worker's flight recorder.",
             json!({
                 "type": "object",
@@ -906,18 +1050,18 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_SHADER) {
         tools.push(tool(
-            "shader.check",
+            "shader_check",
             "Validate a custom sandboxed WGSL surface shader offline via Naga (pass either project-relative `path` or inline `source`).",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Project-relative .shader.wgsl path." },
+                    "path": { "type": "string", "description": "Project-relative .shader_wgsl path." },
                     "source": { "type": "string", "description": "Inline WGSL surface shader snippet (alternative to path)." }
                 }
             }),
         ));
         tools.push(tool(
-            "shader.templates",
+            "shader_templates",
             "List all built-in custom WGSL surface shader templates, parameter hints, and source snippets.",
             json!({ "type": "object", "properties": {} }),
         ));
@@ -925,20 +1069,20 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_PREFAB) {
         tools.push(tool(
-            "prefab.list",
-            "List all reusable `prefabs/**/*.prefab.json` files inside the open project.",
+            "prefab_list",
+            "List all reusable `prefabs/**/*.prefab_json` files inside the open project.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "prefab.create",
-            "Extract selected scene entities and their assets into a reusable `.prefab.json` file as a revertible revision.",
+            "prefab_create",
+            "Extract selected scene entities and their assets into a reusable `.prefab_json` file as a revertible revision.",
             json!({
                 "type": "object",
                 "required": ["id", "name", "path", "entityIds"],
                 "properties": {
                     "id": { "type": "string" },
                     "name": { "type": "string" },
-                    "path": { "type": "string", "description": "Project-relative output path (e.g. prefabs/pillar.prefab.json)." },
+                    "path": { "type": "string", "description": "Project-relative output path (e.g. prefabs/pillar.prefab_json)." },
                     "entityIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "scene": { "type": "string" },
                     "summary": { "type": "string" }
@@ -946,13 +1090,13 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "prefab.instantiate",
+            "prefab_instantiate",
             "Instantiate a prefab into a scene at a world position via an atomic validated patch revision.",
             json!({
                 "type": "object",
                 "required": ["prefab", "id", "position"],
                 "properties": {
-                    "prefab": { "type": "string", "description": "Project-relative .prefab.json path." },
+                    "prefab": { "type": "string", "description": "Project-relative .prefab_json path." },
                     "id": { "type": "string", "description": "Stable entity ID prefix for the new instance." },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
@@ -967,12 +1111,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_PERSISTENCE) {
         tools.push(tool(
-            "save.list",
-            "List all persistent save slots under `.zulvox/saves/*.save.json`.",
+            "save_list",
+            "List all persistent save slots under `.zulvox/saves/*.save_json`.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "save.read",
+            "save_read",
             "Read a save slot by name and verify its SHA-256 tamper checksum.",
             json!({
                 "type": "object",
@@ -981,7 +1125,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "save.write",
+            "save_write",
             "Write a persistent save slot atomically with a computed SHA-256 tamper checksum.",
             json!({
                 "type": "object",
@@ -999,13 +1143,13 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "settings.read",
-            "Read persistent user settings from `.zulvox/settings.json` (returning defaults if absent).",
+            "settings_read",
+            "Read persistent user settings from `.zulvox/settings_json` (returning defaults if absent).",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "settings.write",
-            "Merge and persist user settings to `.zulvox/settings.json` atomically.",
+            "settings_write",
+            "Merge and persist user settings to `.zulvox/settings_json` atomically.",
             json!({
                 "type": "object",
                 "required": ["settings"],
@@ -1015,8 +1159,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "strings.audit",
-            "Audit localized string catalogs under `strings/<locale>.strings.json` against the base locale and scene `meta.strings`.",
+            "strings_audit",
+            "Audit localized string catalogs under `strings/<locale>.strings_json` against the base locale and scene `meta.strings`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1026,8 +1170,8 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "strings.set",
-            "Insert or update a localized string entry in `strings/<locale>.strings.json` as a revertible revision.",
+            "strings_set",
+            "Insert or update a localized string entry in `strings/<locale>.strings_json` as a revertible revision.",
             json!({
                 "type": "object",
                 "required": ["locale", "key", "value"],
@@ -1043,12 +1187,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_EXPORT) {
         tools.push(tool(
-            "export.targets",
+            "export_targets",
             "List all 6 standalone export targets (`windows`, `linux`, `macos`, `android`, `ios`, `web`), resolved native `zulvox-player` binaries, and WebGPU/WebGL2/signing capabilities.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "export.build",
+            "export_build",
             "Run preflight validation, pack a deterministic `.zpak` archive, emit `SHA256SUMS.txt`, and build a standalone `windows`, `linux`, `macos`, `android`, `ios`, or `web` export bundle.",
             json!({
                 "type": "object",
@@ -1065,7 +1209,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "export.verify",
+            "export_verify",
             "Verify a standalone executable with embedded `.zpak`, standalone `.zpak` archive, or Web/WASM export directory.",
             json!({
                 "type": "object",
@@ -1079,12 +1223,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_ASSET_GEN) {
         tools.push(tool(
-            "assets.hooks_status",
+            "assets_hooks_status",
             "Return the active project's `.zulvox/asset-gen.json` configuration (or disabled default) and built-in `procgen-local` provider metadata.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "assets.hooks_configure",
+            "assets_hooks_configure",
             "Configure opt-in asset generation hooks in `.zulvox/asset-gen.json` (disabled by default for safety).",
             json!({
                 "type": "object",
@@ -1116,7 +1260,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "assets.generate",
+            "assets_generate",
             "Generate a mesh, texture, audio, or shader asset via deterministic `procgen-local` (default) or an explicitly enabled external hook provider.",
             json!({
                 "type": "object",
@@ -1136,13 +1280,13 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_IMPORT) {
         tools.push(tool(
-            "assets.import_probe",
+            "assets_import_probe",
             "Probe native formats (`.glb`/`.gltf`/`.obj`, `.wav`/`.ogg`/`.mp3`, `.png`/`.jpg`/`.hdr`) and optional external converters (`Blender`, `Assimp`, `FBX2glTF`).",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "assets.import",
-            "Import an external mesh (`.glb`/`.gltf`/`.obj`/`.fbx`/`.blend`), audio (`.wav`/`.ogg`/`.mp3`), or texture into the active project and optionally register it in `scene.assets`.",
+            "assets_import",
+            "Import an external mesh (`.glb`/`.gltf`/`.obj`/`.fbx`/`.blend`), audio (`.wav`/`.ogg`/`.mp3`), or texture into the active project and optionally register it in `scene_assets`.",
             json!({
                 "type": "object",
                 "required": ["sourcePath"],
@@ -1153,7 +1297,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                     "scale": { "type": "number", "default": 1.0 },
                     "groundY": { "type": "boolean", "default": false },
                     "centerXz": { "type": "boolean", "default": false },
-                    "registerAssetKey": { "type": "string", "description": "Optional asset key to add/replace in scene.assets." },
+                    "registerAssetKey": { "type": "string", "description": "Optional asset key to add/replace in scene_assets." },
                     "scene": { "type": "string", "description": "Optional target scene file path." },
                     "timeoutS": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
                 }
@@ -1163,7 +1307,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_MULTIPLAYER) {
         tools.push(tool(
-            "net.simulate",
+            "net_simulate",
             "Run a deterministic multi-peer rollback simulation under simulated latency, jitter, packet loss, and reorder against the active scene.",
             json!({
                 "type": "object",
@@ -1184,7 +1328,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "net.loopback_verify",
+            "net_loopback_verify",
             "Run a 2-peer real OS loopback UDP handshake and deterministic rollback convergence verification on the active scene.",
             json!({
                 "type": "object",
@@ -1196,7 +1340,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "splitscreen.preview",
+            "splitscreen_preview",
             "Render a local multi-viewport split-screen PNG preview (`2h`, `2v`, `3`, `4g`) of the active scene offscreen.",
             json!({
                 "type": "object",
@@ -1214,12 +1358,12 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
 
     if enabled_toolsets.contains(TOOLSET_SIGNING) {
         tools.push(tool(
-            "export.sign_probe",
+            "export_sign_probe",
             "Probe host availability of cross-platform code-signing, notarization, Apple, Android, and Linux packaging tools.",
             json!({ "type": "object", "properties": {} }),
         ));
         tools.push(tool(
-            "export.sign_plan",
+            "export_sign_plan",
             "Refresh `SHA256SUMS.txt`, emit `signing-manifest.json`, and produce (or opt-in execute) a platform signing and notarization plan.",
             json!({
                 "type": "object",
@@ -1237,7 +1381,7 @@ pub fn build_tool_list(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
             }),
         ));
         tools.push(tool(
-            "export.verify_checksums",
+            "export_verify_checksums",
             "Verify `SHA256SUMS.txt` SHA-256 digests and optional Web `sri-manifest.json` SHA-384 Subresource Integrity hashes in an export directory.",
             json!({
                 "type": "object",

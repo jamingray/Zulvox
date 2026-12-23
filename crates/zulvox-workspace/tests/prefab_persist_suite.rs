@@ -71,6 +71,12 @@ fn prefab_create_list_read_instantiate_and_revert() {
         normal_scale: None,
         emissive: None,
         emissive_strength: None,
+        alpha_mode: None,
+        alpha_cutoff: None,
+        opacity: None,
+        transmission: None,
+        ior: None,
+        double_sided: None,
     }));
     proj.ws
         .entity_add("tester", None, root, Some("add crate root"))
@@ -96,6 +102,12 @@ fn prefab_create_list_read_instantiate_and_revert() {
         normal_scale: None,
         emissive: None,
         emissive_strength: None,
+        alpha_mode: None,
+        alpha_cutoff: None,
+        opacity: None,
+        transmission: None,
+        ior: None,
+        double_sided: None,
     }));
     proj.ws
         .entity_add("tester", None, child, Some("add crate lid"))
@@ -355,7 +367,9 @@ fn settings_default_clamp_and_reload() {
         height: 1080,
         locale: "es".to_string(),
         graphics: None,
+        ui_scale: None,
         custom,
+        ..SettingsDocument::default()
     };
 
     let (path, written) = proj.ws.write_settings(&to_write).expect("write settings");

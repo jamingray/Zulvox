@@ -6,16 +6,16 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{ImageBuffer, ImageFormat, Rgba};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
-    AssetKind, BUILTIN_ASSETS, Component, DxrConfig, GraphicsCapabilities, GraphicsSettings,
-    IblConfig, LightKind, LowLatencyMode, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig,
-    SceneSpace, ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument, UpscalerMode,
-    UpscalerQuality, VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl,
-    pack_shader_params,
+    AlphaMode, AntiAliasingMode, AssetKind, BUILTIN_ASSETS, ColliderShape, Component, DxrConfig,
+    GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig, LightKind,
+    LowLatencyMode, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig, SceneSpace,
+    ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument, UpscalerMode, UpscalerQuality,
+    VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -28,18 +28,28 @@ use crate::camera::{
     resolve_camera_for_player,
 };
 use crate::clouds::VolumetricCloudsPass;
+use crate::decal::{DecalDrawItem, DecalPass, GpuDecalUniform};
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
 use crate::dxr::{DxrMeshDraw, DxrPass};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
-    collider_visual_scale, load_gltf_mesh, parse_hex_color_linear,
+    collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
+};
+use crate::gpu_cull::{
+    DrawIndexedIndirectArgsPod, GpuClusterInput, GpuCullInstance, GpuCullPass,
+    INDIRECT_ARGS_STRIDE, RenderBatchStats,
 };
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
+use crate::light2d::{
+    GpuLight2d, GpuOccluder2d, Light2dPass, MAX_LIGHTS_2D, MAX_OCCLUDERS_2D,
+    extract_tilemap_occluders,
+};
 use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities_with_bridge};
 use crate::ocean::OceanPass;
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
+use crate::probes::{ActiveProbeInput, ReflectionProbeManager};
 use crate::rtgi::{RtGiPass, VoxelMeshInput};
-use crate::shaders::{ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
+use crate::shaders::{GLASS_PBR_SHADER_WGSL, ID_DEPTH_SHADER_WGSL, PBR_SHADER_WGSL};
 use crate::shadow::{
     SHADOW_LAYER_COUNT, SHADOW_LAYER_CSM_START, SHADOW_LAYER_POINT_START, SHADOW_LAYER_SPOT_START,
     ShadowDraw, ShadowPassSlice, ShadowResources, ShadowUniforms, compute_csm_cascades,
@@ -49,19 +59,19 @@ use crate::splitscreen::{
     SplitScreenBlitPass, ViewportRect, build_player_badges_doc, compute_split_viewports,
 };
 use crate::streamline::{
-    D3D12_STATE_COMMON, D3D12_STATE_COPY_SOURCE, D3D12_STATE_NON_PIXEL_SRV,
-    D3D12_STATE_RENDER_TARGET, SlCameraFrameParams, SlDlssOptions, SlDlssRrInputs, SlDlssSrInputs,
-    SlDlssdOptions, SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
+    D3D12_STATE_COPY_SOURCE, D3D12_STATE_NON_PIXEL_SRV, D3D12_STATE_RENDER_TARGET,
+    SlCameraFrameParams, SlDlssOptions, SlDlssRrInputs, SlDlssSrInputs, SlDlssdOptions,
+    SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
 };
 use crate::ui_pass::UiPass;
 use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
 use crate::virtual_geo::{
-    ClusterRange, VirtualGeoStats, VirtualMesh, build_virtual_mesh, extract_frustum_planes,
-    select_visible_clusters,
+    ClusterRange, VirtualGeoStats, VirtualMesh, aabb_in_frustum, build_virtual_mesh,
+    coalesce_cluster_ranges, extract_frustum_planes, select_visible_clusters, transform_aabb,
 };
 
 const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const LINEAR_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const MAX_LIGHTS: usize = 8;
@@ -78,6 +88,8 @@ pub enum RenderError {
     Png(String),
     #[error("buffer map error: {0}")]
     Map(String),
+    #[error("invalid render request: {0}")]
+    InvalidRequest(String),
 }
 
 #[repr(C)]
@@ -107,7 +119,7 @@ struct FrameUniforms {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct DrawUniform {
+pub(crate) struct DrawUniform {
     model: [[f32; 4]; 4],
     normal_mat: [[f32; 4]; 4],
     base_color: [f32; 4],
@@ -162,6 +174,7 @@ struct FrameSetup {
     upscaler_active: bool,
     apply_jitter: bool,
     jitter_ndc: [f32; 2],
+    fxaa_enabled: bool,
     render_w: u32,
     render_h: u32,
 }
@@ -177,8 +190,10 @@ struct GpuMesh {
     index_count: u32,
     cpu_positions: Vec<[f32; 3]>,
     cpu_normals: Vec<[f32; 3]>,
+    cpu_uvs: Vec<[f32; 2]>,
     cpu_colors: Vec<[f32; 4]>,
     cpu_indices: Vec<u32>,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
     virtual_mesh: Option<VirtualMeshGpu>,
     base_color: [f32; 4],
     metallic: f32,
@@ -186,6 +201,11 @@ struct GpuMesh {
     normal_scale: f32,
     emissive_factor: [f32; 3],
     emissive_strength: f32,
+    alpha_mode: u8,
+    alpha_cutoff: f32,
+    double_sided: bool,
+    transmission: f32,
+    ior: f32,
     texture_key: Option<String>,
     normal_key: Option<String>,
     mr_key: Option<String>,
@@ -214,13 +234,44 @@ struct GpuDynamicMesh {
 
 enum DrawBuffer {
     Static(String),
-    Skinned(String),
+    Skinned {
+        entity_id: String,
+        first_index: u32,
+        index_count: u32,
+    },
     Vfx,
 }
 
 enum MeshAssetRef {
     Static(String),
+    StaticMulti(Vec<String>),
     Skinned(String),
+}
+
+struct ColorPipelines {
+    opaque: wgpu::RenderPipeline,
+    opaque_ds: wgpu::RenderPipeline,
+    trans: wgpu::RenderPipeline,
+    trans_ds: wgpu::RenderPipeline,
+    sprite: wgpu::RenderPipeline,
+    glass: Option<wgpu::RenderPipeline>,
+    glass_ds: Option<wgpu::RenderPipeline>,
+}
+
+fn pack_material_pad(
+    alpha_mode: u8,
+    alpha_cutoff: f32,
+    double_sided: bool,
+    transmission: f32,
+    ior: f32,
+) -> (u32, u32) {
+    let cutoff_u16 = (alpha_cutoff.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    let flags = ((alpha_mode as u32) & 3) | (u32::from(double_sided) << 2);
+    let z = (flags << 16) | cutoff_u16;
+    let trans_u16 = (transmission.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    let ior_u16 = (((ior.clamp(1.0, 3.0) - 1.0) * 0.5).clamp(0.0, 1.0) * 65535.0).round() as u32;
+    let w = (ior_u16 << 16) | trans_u16;
+    (z, w)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -251,6 +302,113 @@ struct GpuTexture {
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    mean_linear_rgb: [f32; 3],
+    active_luma_fraction: f32,
+    rgba_512: Vec<u8>,
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn compute_tex_stats_and_512(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    srgb: bool,
+) -> ([f32; 3], f32, Vec<u8>) {
+    const DST: usize = crate::dxr::DXR_TEX_SIZE as usize;
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    if rgba.len() < w * h * 4 {
+        return ([1.0, 1.0, 1.0], 1.0, vec![255; DST * DST * 4]);
+    }
+    let rgba_512 = if w == DST && h == DST {
+        rgba[..DST * DST * 4].to_vec()
+    } else if w == 1 && h == 1 {
+        let px = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        px.repeat(DST * DST)
+    } else {
+        let mut out = vec![0u8; DST * DST * 4];
+        let sx_step = w as f32 / DST as f32;
+        let sy_step = h as f32 / DST as f32;
+        for y in 0..DST {
+            let fy = ((y as f32 + 0.5) * sy_step - 0.5).clamp(0.0, (h - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - y0 as f32;
+            for x in 0..DST {
+                let fx = ((x as f32 + 0.5) * sx_step - 0.5).clamp(0.0, (w - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - x0 as f32;
+                let i00 = (y0 * w + x0) * 4;
+                let i10 = (y0 * w + x1) * 4;
+                let i01 = (y1 * w + x0) * 4;
+                let i11 = (y1 * w + x1) * 4;
+                let oi = (y * DST + x) * 4;
+                for c in 0..4 {
+                    let top = rgba[i00 + c] as f32 * (1.0 - wx) + rgba[i10 + c] as f32 * wx;
+                    let bot = rgba[i01 + c] as f32 * (1.0 - wx) + rgba[i11 + c] as f32 * wx;
+                    out[oi + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    };
+    let mut sum = [0.0f64; 3];
+    let mut active = 0u64;
+    let total = (DST * DST) as u64;
+    for px in rgba_512.as_chunks::<4>().0 {
+        let (r, g, b) = if srgb {
+            (
+                srgb_u8_to_linear(px[0]),
+                srgb_u8_to_linear(px[1]),
+                srgb_u8_to_linear(px[2]),
+            )
+        } else {
+            (
+                px[0] as f32 / 255.0,
+                px[1] as f32 / 255.0,
+                px[2] as f32 / 255.0,
+            )
+        };
+        sum[0] += r as f64;
+        sum[1] += g as f64;
+        sum[2] += b as f64;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if luma > 0.04 {
+            active += 1;
+        }
+    }
+    let inv = 1.0 / total as f64;
+    (
+        [
+            (sum[0] * inv) as f32,
+            (sum[1] * inv) as f32,
+            (sum[2] * inv) as f32,
+        ],
+        (active as f64 * inv) as f32,
+        rgba_512,
+    )
+}
+
+struct GpuInstBatch {
+    mesh_key: String,
+    start_idx: usize,
+    count: u32,
+    base_instance: u32,
+    index_count: u32,
+}
+
+struct InstancedCullPlan {
+    batches: Vec<GpuInstBatch>,
+    batch_of_item: Vec<Option<usize>>,
 }
 
 struct DrawItem {
@@ -260,8 +418,30 @@ struct DrawItem {
     custom_shader_key: Option<String>,
     is_alpha_2d: bool,
     is_unlit_2d: bool,
+    is_lit_2d: bool,
+    is_translucent_3d: bool,
+    double_sided: bool,
+    transmission: f32,
+    cam_dist_sq: f32,
     cast_shadow: bool,
     sort_key: (i32, i32, String),
+    world_aabb: Option<([f32; 3], [f32; 3])>,
+    in_camera_frustum: bool,
+}
+
+fn compute_local_aabb_from_verts(vertices: &[Vertex3D]) -> Option<([f32; 3], [f32; 3])> {
+    let mut min_p = Vec3::splat(f32::INFINITY);
+    let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for v in vertices {
+        let p = Vec3::from_array(v.pos);
+        if p.is_finite() {
+            min_p = min_p.min(p);
+            max_p = max_p.max(p);
+            any = true;
+        }
+    }
+    any.then(|| (min_p.to_array(), max_p.to_array()))
 }
 
 #[cfg(target_os = "windows")]
@@ -322,21 +502,275 @@ fn align_up(value: u32, align: u32) -> u32 {
     value.div_ceil(align) * align
 }
 
+const RESAMPLE_BLIT_WGSL: &str = r#"
+@group(0) @binding(0)
+var t_src: texture_2d<f32>;
+@group(0) @binding(1)
+var s_linear: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let p = positions[idx];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(t_src, s_linear, in.uv, 0.0);
+}
+"#;
+
+struct ResampleTargets {
+    render_w: u32,
+    render_h: u32,
+    format: wgpu::TextureFormat,
+    _color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+}
+
+struct ResampleBlitPass {
+    bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    targets: Option<ResampleTargets>,
+}
+
+impl ResampleBlitPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-resample-blit-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-resample-blit-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-resample-blit-shader"),
+            source: wgpu::ShaderSource::Wgsl(RESAMPLE_BLIT_WGSL.into()),
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("zulvox-resample-blit-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Self {
+            bgl,
+            layout,
+            shader,
+            sampler,
+            pipelines: HashMap::new(),
+            targets: None,
+        }
+    }
+
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("zulvox-resample-blit-pipe"),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs_blit"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(format, pipe);
+    }
+
+    fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        render_w: u32,
+        render_h: u32,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::TextureView, wgpu::TextureView) {
+        let rw = render_w.max(1);
+        let rh = render_h.max(1);
+        let matches = self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.render_w == rw && t.render_h == rh && t.format == format);
+        if !matches {
+            let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("zulvox-resample-color"),
+                size: wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("zulvox-resample-depth"),
+                size: wgpu::Extent3d {
+                    width: rw,
+                    height: rh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zulvox-resample-blit-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.targets = Some(ResampleTargets {
+                render_w: rw,
+                render_h: rh,
+                format,
+                _color_tex: color_tex,
+                color_view,
+                _depth_tex: depth_tex,
+                depth_view,
+                blit_bg,
+            });
+        }
+        let t = self.targets.as_ref().expect("resample targets initialized");
+        (t.color_view.clone(), t.depth_view.clone())
+    }
+
+    fn encode_blit(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        self.ensure_pipeline(device, format);
+        let Some(ref targets) = self.targets else {
+            return;
+        };
+        let pipe = &self.pipelines[&format];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("zulvox-resample-blit-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &targets.blit_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
 pub struct WgpuRenderer {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     adapter_name: String,
     backend_name: String,
     dxr_supported: bool,
+    indirect_first_instance: bool,
     nvidia_probe: NvidiaProbeReport,
     project_root: Option<PathBuf>,
+    frame_bgl: wgpu::BindGroupLayout,
     draws_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     pbr_shader: wgpu::ShaderModule,
     pbr_layout: wgpu::PipelineLayout,
+    glass_shader: wgpu::ShaderModule,
+    glass_bgl: wgpu::BindGroupLayout,
+    glass_layout: wgpu::PipelineLayout,
+    glass_scene_copy: Option<(u32, u32, u64, wgpu::Texture, wgpu::TextureView)>,
+    glass_scene_gen: u64,
+    glass_bg_cache: Option<((u64, u64), wgpu::BindGroup)>,
     id_depth_pipeline: wgpu::RenderPipeline,
-    color_pipelines: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    color_pipelines: HashMap<wgpu::TextureFormat, ColorPipelines>,
     custom_pipelines: HashMap<(String, wgpu::TextureFormat), Option<wgpu::RenderPipeline>>,
+    custom_blend_pipelines: HashMap<(String, wgpu::TextureFormat), Option<wgpu::RenderPipeline>>,
     frame_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     draws_buf: wgpu::Buffer,
@@ -345,6 +779,7 @@ pub struct WgpuRenderer {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     meshes: BTreeMap<String, GpuMesh>,
+    static_multi_meshes: BTreeMap<String, Vec<String>>,
     skinned_assets: BTreeMap<String, zulvox_anim::SkinnedAsset>,
     skinned_meshes: BTreeMap<String, GpuSkinnedMesh>,
     vfx_mesh: Option<GpuDynamicMesh>,
@@ -353,7 +788,7 @@ pub struct WgpuRenderer {
     shadow_resources: ShadowResources,
     ibl: IblResources,
     skybox: SkyboxPass,
-    group3_cache: Option<((u64, u64), wgpu::BindGroup)>,
+    group3_cache: Option<((u64, u64, u64), wgpu::BindGroup)>,
     prev_view_proj: Option<Mat4>,
     postfx: PostFxPass,
     dlss_postfx: PostFxPass,
@@ -362,18 +797,28 @@ pub struct WgpuRenderer {
     clouds: VolumetricCloudsPass,
     ocean: OceanPass,
     dxr: DxrPass,
+    light2d: Light2dPass,
+    gpu_cull: GpuCullPass,
+    decal: DecalPass,
+    probes: ReflectionProbeManager,
     upscaler: TemporalUpscaler,
+    resample_blit: ResampleBlitPass,
     streamline: StreamlineBridge,
     splitscreen_blit: SplitScreenBlitPass,
     ui_pass: UiPass,
     pub last_virtual_geo_stats: VirtualGeoStats,
+    pub last_batch_stats: RenderBatchStats,
     pub hovered_ui: Option<String>,
     pub pressed_ui: Option<String>,
     pub graphics_override: Option<GraphicsSettings>,
     pub splitscreen_override: Option<SplitScreenConfig>,
     pub overlay_doc: Option<UiDocument>,
+    pub overlay_is_modal: bool,
     pub overlay_hovered: Option<String>,
     pub overlay_pressed: Option<String>,
+    pub ui_scale: f32,
+    pub ignore_manifest_render_res: bool,
+    last_output_dims: (u32, u32),
     last_scene_dxr_mode: Option<RayTracingMode>,
     frame_counter: u64,
     external_frame_id: Option<u64>,
@@ -408,7 +853,10 @@ impl WgpuRenderer {
         let adapter_has_rq = adapter
             .features()
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
-        let (device, queue, dxr_supported) = if adapter_has_rq {
+        let adapter_has_ifi = adapter
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        let (device, queue, dxr_supported, indirect_first_instance) = if adapter_has_rq {
             let mut required_limits =
                 wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
             required_limits.max_storage_textures_per_shader_stage =
@@ -418,9 +866,13 @@ impl WgpuRenderer {
                         .max_storage_textures_per_shader_stage
                         .min(8),
                 );
+            let mut req_features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            if adapter_has_ifi {
+                req_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+            }
             let desc = wgpu::DeviceDescriptor {
                 label: Some("zulvox-dxr-device"),
-                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                required_features: req_features,
                 required_limits,
                 // SAFETY: `EXPERIMENTAL_RAY_QUERY` is only requested when reported by the adapter
                 // and falls back to a standard device on any failure.
@@ -432,25 +884,47 @@ impl WgpuRenderer {
                     let ok = d
                         .features()
                         .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
-                    (d, q, ok)
+                    let ifi = d
+                        .features()
+                        .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+                    (d, q, ok, ifi)
                 }
                 Err(err) => {
                     tracing::warn!(
                         %err,
                         "EXPERIMENTAL_RAY_QUERY device request failed; falling back to standard device"
                     );
-                    let (d, q) = pollster::block_on(
-                        adapter.request_device(&wgpu::DeviceDescriptor::default()),
-                    )
+                    let mut fb_features = wgpu::Features::empty();
+                    if adapter_has_ifi {
+                        fb_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+                    }
+                    let (d, q) = pollster::block_on(adapter.request_device(
+                        &wgpu::DeviceDescriptor {
+                            required_features: fb_features,
+                            ..wgpu::DeviceDescriptor::default()
+                        },
+                    ))
                     .map_err(|e| RenderError::Device(e.to_string()))?;
-                    (d, q, false)
+                    let ifi = d
+                        .features()
+                        .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+                    (d, q, false, ifi)
                 }
             }
         } else {
-            let (d, q) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                    .map_err(|e| RenderError::Device(e.to_string()))?;
-            (d, q, false)
+            let mut req_features = wgpu::Features::empty();
+            if adapter_has_ifi {
+                req_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+            }
+            let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: req_features,
+                ..wgpu::DeviceDescriptor::default()
+            }))
+            .map_err(|e| RenderError::Device(e.to_string()))?;
+            let ifi = d
+                .features()
+                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+            (d, q, false, ifi)
         };
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -512,6 +986,57 @@ impl WgpuRenderer {
             label: Some("zulvox-pbr-shader"),
             source: wgpu::ShaderSource::Wgsl(PBR_SHADER_WGSL.into()),
         });
+        let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-glass-shader"),
+            source: wgpu::ShaderSource::Wgsl(GLASS_PBR_SHADER_WGSL.into()),
+        });
+        let glass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-glass-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let id_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zulvox-id-depth-shader"),
             source: wgpu::ShaderSource::Wgsl(ID_DEPTH_SHADER_WGSL.into()),
@@ -539,10 +1064,13 @@ impl WgpuRenderer {
         let clouds = VolumetricCloudsPass::new(&device);
         let ocean = OceanPass::new(&device, &shadow_resources.shadow_bgl);
         let dxr = if dxr_supported {
-            DxrPass::new(&device)
+            DxrPass::new(&device, &queue)
         } else {
             DxrPass::stub()
         };
+        let gpu_cull = GpuCullPass::new(&device, &draws_bgl);
+        let decal = DecalPass::new(&device);
+        let probes = ReflectionProbeManager::new(&device);
         let upscaler = TemporalUpscaler::new(&device);
         let streamline =
             StreamlineBridge::try_init_with_adapter(Some(&adapter), &device, &nvidia_probe);
@@ -554,6 +1082,16 @@ impl WgpuRenderer {
                 Some(&draws_bgl),
                 Some(&tex_bgl),
                 Some(&shadow_resources.shadow_bgl),
+            ],
+            immediate_size: 0,
+        });
+        let glass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("zulvox-glass-layout"),
+            bind_group_layouts: &[
+                Some(&frame_bgl),
+                Some(&draws_bgl),
+                Some(&tex_bgl),
+                Some(&glass_bgl),
             ],
             immediate_size: 0,
         });
@@ -657,6 +1195,8 @@ impl WgpuRenderer {
         });
 
         let splitscreen_blit = SplitScreenBlitPass::new(&device);
+        let resample_blit = ResampleBlitPass::new(&device);
+        let light2d = Light2dPass::new(&device);
         let ui_pass = UiPass::new(&device, &queue);
         let mut this = Self {
             device,
@@ -664,15 +1204,24 @@ impl WgpuRenderer {
             adapter_name,
             backend_name,
             dxr_supported,
+            indirect_first_instance,
             nvidia_probe,
             project_root,
+            frame_bgl,
             draws_bgl,
             tex_bgl,
             pbr_shader,
             pbr_layout,
+            glass_shader,
+            glass_bgl,
+            glass_layout,
+            glass_scene_copy: None,
+            glass_scene_gen: 0,
+            glass_bg_cache: None,
             id_depth_pipeline,
             color_pipelines: HashMap::new(),
             custom_pipelines: HashMap::new(),
+            custom_blend_pipelines: HashMap::new(),
             frame_buf,
             frame_bg,
             draws_buf,
@@ -681,6 +1230,7 @@ impl WgpuRenderer {
             linear_sampler,
             nearest_sampler,
             meshes: BTreeMap::new(),
+            static_multi_meshes: BTreeMap::new(),
             skinned_assets: BTreeMap::new(),
             skinned_meshes: BTreeMap::new(),
             vfx_mesh: None,
@@ -698,18 +1248,28 @@ impl WgpuRenderer {
             clouds,
             ocean,
             dxr,
+            light2d,
+            gpu_cull,
+            decal,
+            probes,
             upscaler,
+            resample_blit,
             streamline,
             splitscreen_blit,
             ui_pass,
             last_virtual_geo_stats: VirtualGeoStats::default(),
+            last_batch_stats: RenderBatchStats::default(),
             hovered_ui: None,
             pressed_ui: None,
             graphics_override: None,
             splitscreen_override: None,
             overlay_doc: None,
+            overlay_is_modal: false,
             overlay_hovered: None,
             overlay_pressed: None,
+            ui_scale: 1.0,
+            ignore_manifest_render_res: false,
+            last_output_dims: (1280, 720),
             last_scene_dxr_mode: None,
             frame_counter: 0,
             external_frame_id: None,
@@ -962,6 +1522,32 @@ impl WgpuRenderer {
         self.streamline.set_reflex_marker(marker, frame_id)
     }
 
+    pub fn notify_streamline_present_begin(&self, surface: Option<&wgpu::Surface<'_>>) -> bool {
+        self.streamline.notify_common_present_begin(surface)
+    }
+
+    pub fn notify_streamline_present_end(&self) -> bool {
+        self.streamline.notify_common_present_end()
+    }
+
+    pub fn notify_streamline_resize_pre(
+        &self,
+        surface: Option<&wgpu::Surface<'_>>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.streamline
+            .notify_common_resize_pre(surface, width, height)
+    }
+
+    pub fn streamline_common_present_count(&self) -> u64 {
+        self.streamline.common_present_hook_count()
+    }
+
+    pub fn streamline_present_common_missing_warnings(&self) -> u64 {
+        self.streamline.present_common_missing_warnings()
+    }
+
     pub fn graphics_capabilities(&self) -> GraphicsCapabilities {
         resolve_capabilities_with_bridge(
             &self.nvidia_probe,
@@ -974,10 +1560,40 @@ impl WgpuRenderer {
 
     pub fn invalidate_custom_shaders(&mut self) {
         self.custom_pipelines.clear();
+        self.custom_blend_pipelines.clear();
     }
 
     pub fn reset_temporal_caches(&mut self) {
         self.dxr.reset_path_tracing();
+        self.upscaler.reset_history();
+    }
+
+    /// Switches the active project root in place without recreating the `wgpu::Device`,
+    /// keeping the swapchain surface, Streamline bridge, built-in primitives, and fallback
+    /// textures alive while dropping project-scoped caches.
+    pub fn set_project_root(&mut self, project_root: Option<PathBuf>) {
+        self.project_root = project_root;
+        self.custom_pipelines.clear();
+        self.custom_blend_pipelines.clear();
+        self.meshes
+            .retain(|k, _| BUILTIN_ASSETS.contains(&k.as_str()));
+        self.static_multi_meshes.clear();
+        self.skinned_assets.clear();
+        self.skinned_meshes.clear();
+        self.vfx_mesh = None;
+        self.textures.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "__white" | "__flat_normal" | "__white_linear" | "__black"
+            )
+        });
+        self.material_bgs.clear();
+        self.group3_cache = None;
+        self.glass_bg_cache = None;
+        self.prev_view_proj = None;
+        self.last_scene_dxr_mode = None;
+        self.dxr.reset_scene_caches();
+        self.ibl.invalidate();
         self.upscaler.reset_history();
     }
 
@@ -1000,12 +1616,13 @@ impl WgpuRenderer {
                     ..SlReflexOptions::default()
                 });
             }
+            let (out_w, out_h) = self.last_output_dims;
             if self.streamline.status().dlss_sr_supported && gfx.upscaler == UpscalerMode::Dlss {
                 let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
                 let _ = self.streamline.configure_dlss(&SlDlssOptions {
                     mode,
-                    output_width: 1280,
-                    output_height: 720,
+                    output_width: out_w.max(1),
+                    output_height: out_h.max(1),
                     ..SlDlssOptions::default()
                 });
             }
@@ -1016,8 +1633,8 @@ impl WgpuRenderer {
                 let mode = Self::dlss_mode_for_quality(gfx.upscaler_quality);
                 let _ = self.streamline.configure_dlss_rr(&SlDlssdOptions {
                     mode,
-                    output_width: 1280,
-                    output_height: 720,
+                    output_width: out_w.max(1),
+                    output_height: out_h.max(1),
                     normal_roughness_mode: 1,
                     ..SlDlssdOptions::default()
                 });
@@ -1041,8 +1658,40 @@ impl WgpuRenderer {
         }
     }
 
-    fn resolve_render_dims(&self, out_w: u32, out_h: u32) -> (u32, u32, bool, bool) {
-        let Some(ref gfx) = self.graphics_override else {
+    pub fn resolve_render_dims(
+        &self,
+        world: Option<&World>,
+        req_render_res: Option<(u32, u32)>,
+        out_w: u32,
+        out_h: u32,
+    ) -> (u32, u32, bool, bool) {
+        let out_w = out_w.max(1);
+        let out_h = out_h.max(1);
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(7680);
+        let max_h = max_dim.min(4320);
+
+        let gfx = self.graphics_override.as_ref();
+        let use_temporal = gfx.is_some_and(|g| {
+            g.upscaler != UpscalerMode::Off || g.anti_aliasing == AntiAliasingMode::Taa
+        });
+
+        let explicit = req_render_res
+            .or_else(|| gfx.and_then(|g| g.render_width.zip(g.render_height)))
+            .or_else(|| {
+                if self.ignore_manifest_render_res {
+                    None
+                } else {
+                    world.and_then(|w| w.manifest_render_width.zip(w.manifest_render_height))
+                }
+            });
+
+        if let Some((ew, eh)) = explicit {
+            let rw = ew.clamp(64, max_dim);
+            let rh = eh.clamp(64, max_h);
+            return (rw, rh, use_temporal, use_temporal);
+        }
+
+        let Some(gfx) = gfx else {
             return (out_w, out_h, false, false);
         };
         if gfx.upscaler == UpscalerMode::Dlss {
@@ -1069,9 +1718,7 @@ impl WgpuRenderer {
         let rh = ((out_h as f32) * scale).round().max(16.0) as u32;
         let rw = rw.min(out_w.max(16));
         let rh = rh.min(out_h.max(16));
-        let use_temporal = gfx.upscaler != UpscalerMode::Off;
-        let scaled = rw != out_w || rh != out_h;
-        (rw, rh, use_temporal || scaled, use_temporal)
+        (rw, rh, use_temporal, use_temporal)
     }
 
     fn build_sl_cam_params(
@@ -1129,12 +1776,22 @@ impl WgpuRenderer {
     }
 
     fn ensure_color_pipelines(&mut self, format: wgpu::TextureFormat) {
+        self.light2d.ensure_pipelines(
+            &self.device,
+            format,
+            &self.frame_bgl,
+            &self.draws_bgl,
+            &self.tex_bgl,
+        );
         if self.color_pipelines.contains_key(&format) {
             return;
         }
         let is_hdr_mrt = format == HDR_COLOR_FORMAT;
         let entry_point = if is_hdr_mrt { "fs_main_hdr" } else { "fs_main" };
-        let make = |label: &str, alpha_blend: bool, depth_write: bool| {
+        let make = |label: &str,
+                    alpha_blend: bool,
+                    depth_write: bool,
+                    cull_mode: Option<wgpu::Face>| {
             let targets_single = [Some(wgpu::ColorTargetState {
                 format,
                 blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
@@ -1149,7 +1806,7 @@ impl WgpuRenderer {
                 Some(wgpu::ColorTargetState {
                     format: HDR_COLOR_FORMAT,
                     blend: None,
-                    // Alpha-blended sprites & VFX must never overwrite opaque normal/roughness.
+                    // Alpha-blended sprites, glass & VFX must never overwrite opaque normal/roughness.
                     write_mask: if alpha_blend {
                         wgpu::ColorWrites::empty()
                     } else {
@@ -1174,7 +1831,7 @@ impl WgpuRenderer {
                     },
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: None,
+                        cull_mode,
                         ..wgpu::PrimitiveState::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -1195,9 +1852,69 @@ impl WgpuRenderer {
                     cache: None,
                 })
         };
-        let opaque = make("zulvox-pbr-opaque", false, true);
-        let sprite = make("zulvox-sprite-alpha", true, false);
-        self.color_pipelines.insert(format, (opaque, sprite));
+        let make_glass = |label: &str, cull_mode: Option<wgpu::Face>| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.glass_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.glass_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(vertex_layout())],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode,
+                        ..wgpu::PrimitiveState::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.glass_shader,
+                        entry_point: Some("fs_glass"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        };
+        let opaque = make("zulvox-pbr-opaque", false, true, Some(wgpu::Face::Back));
+        let opaque_ds = make("zulvox-pbr-opaque-ds", false, true, None);
+        let trans = make("zulvox-pbr-trans", true, false, Some(wgpu::Face::Back));
+        let trans_ds = make("zulvox-pbr-trans-ds", true, false, None);
+        let sprite = make("zulvox-sprite-alpha", true, false, None);
+        let (glass, glass_ds) = if is_hdr_mrt {
+            (
+                Some(make_glass("zulvox-pbr-glass", Some(wgpu::Face::Back))),
+                Some(make_glass("zulvox-pbr-glass-ds", None)),
+            )
+        } else {
+            (None, None)
+        };
+        self.color_pipelines.insert(
+            format,
+            ColorPipelines {
+                opaque,
+                opaque_ds,
+                trans,
+                trans_ds,
+                sprite,
+                glass,
+                glass_ds,
+            },
+        );
     }
 
     fn is_safe_relative_path(path: &str) -> bool {
@@ -1222,11 +1939,15 @@ impl WgpuRenderer {
                 continue;
             };
             let cache_key = (shader_key.clone(), format);
-            if self.custom_pipelines.contains_key(&cache_key) {
-                continue;
+            if item.is_translucent_3d {
+                if !self.custom_blend_pipelines.contains_key(&cache_key) {
+                    let built = self.compile_custom_pipeline(world, shader_key, format, true);
+                    self.custom_blend_pipelines.insert(cache_key, built);
+                }
+            } else if !self.custom_pipelines.contains_key(&cache_key) {
+                let built = self.compile_custom_pipeline(world, shader_key, format, false);
+                self.custom_pipelines.insert(cache_key, built);
             }
-            let built = self.compile_custom_pipeline(world, shader_key, format);
-            self.custom_pipelines.insert(cache_key, built);
         }
     }
 
@@ -1235,6 +1956,7 @@ impl WgpuRenderer {
         world: &World,
         shader_key: &str,
         format: wgpu::TextureFormat,
+        alpha_blend: bool,
     ) -> Option<wgpu::RenderPipeline> {
         let decl = world.scene.assets.get(shader_key)?;
         if decl.kind != AssetKind::Shader {
@@ -1289,19 +2011,23 @@ impl WgpuRenderer {
         let entry_point = if is_hdr_mrt { "fs_main_hdr" } else { "fs_main" };
         let targets_single = [Some(wgpu::ColorTargetState {
             format,
-            blend: None,
+            blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
         let targets_mrt = [
             Some(wgpu::ColorTargetState {
                 format,
-                blend: None,
+                blend: alpha_blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
             Some(wgpu::ColorTargetState {
                 format: HDR_COLOR_FORMAT,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: if alpha_blend {
+                    wgpu::ColorWrites::empty()
+                } else {
+                    wgpu::ColorWrites::ALL
+                },
             }),
         ];
         let targets: &[Option<wgpu::ColorTargetState>] = if is_hdr_mrt {
@@ -1327,7 +2053,7 @@ impl WgpuRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(!alpha_blend),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -1417,6 +2143,8 @@ impl WgpuRenderer {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (mean_linear_rgb, active_luma_fraction, rgba_512) =
+            compute_tex_stats_and_512(width, height, rgba, srgb);
         self.textures.insert(
             key.to_string(),
             GpuTexture {
@@ -1424,6 +2152,9 @@ impl WgpuRenderer {
                 view,
                 width,
                 height,
+                mean_linear_rgb,
+                active_luma_fraction,
+                rgba_512,
             },
         );
     }
@@ -1585,14 +2316,17 @@ impl WgpuRenderer {
                 contents: bytemuck::cast_slice(&cpu.indices),
                 usage: ib_usage,
             });
+        let local_aabb = compute_local_aabb_from_verts(&cpu.vertices);
         GpuMesh {
             vb,
             ib,
             index_count: cpu.indices.len() as u32,
             cpu_positions: cpu.vertices.iter().map(|v| v.pos).collect(),
             cpu_normals: cpu.vertices.iter().map(|v| v.normal).collect(),
+            cpu_uvs: cpu.vertices.iter().map(|v| v.uv).collect(),
             cpu_colors: cpu.vertices.iter().map(|v| v.color).collect(),
             cpu_indices: cpu.indices.clone(),
+            local_aabb,
             virtual_mesh: None,
             base_color: cpu.base_color,
             metallic: cpu.metallic,
@@ -1600,6 +2334,11 @@ impl WgpuRenderer {
             normal_scale: cpu.normal_scale,
             emissive_factor: cpu.emissive_factor,
             emissive_strength: cpu.emissive_strength,
+            alpha_mode: cpu.alpha_mode,
+            alpha_cutoff: cpu.alpha_cutoff,
+            double_sided: cpu.double_sided,
+            transmission: cpu.transmission,
+            ior: cpu.ior,
             texture_key,
             normal_key,
             mr_key,
@@ -1618,6 +2357,9 @@ impl WgpuRenderer {
         if self.skinned_assets.contains_key(asset_key) {
             return Some(MeshAssetRef::Skinned(asset_key.to_string()));
         }
+        if let Some(keys) = self.static_multi_meshes.get(asset_key) {
+            return Some(MeshAssetRef::StaticMulti(keys.clone()));
+        }
         if self.meshes.contains_key(asset_key) {
             return Some(MeshAssetRef::Static(asset_key.to_string()));
         }
@@ -1631,10 +2373,23 @@ impl WgpuRenderer {
             self.skinned_assets.insert(asset_key.to_string(), asset);
             return Some(MeshAssetRef::Skinned(asset_key.to_string()));
         }
-        let cpu = load_gltf_mesh(&full).ok()?;
-        let gpu = self.upload_cpu_mesh(asset_key, &cpu, None);
-        self.meshes.insert(asset_key.to_string(), gpu);
-        Some(MeshAssetRef::Static(asset_key.to_string()))
+        let cpus = load_gltf_meshes(&full).ok()?;
+        if cpus.len() == 1 {
+            let gpu = self.upload_cpu_mesh(asset_key, &cpus[0], None);
+            self.meshes.insert(asset_key.to_string(), gpu);
+            Some(MeshAssetRef::Static(asset_key.to_string()))
+        } else {
+            let mut keys = Vec::with_capacity(cpus.len());
+            for (i, cpu) in cpus.iter().enumerate() {
+                let sub_key = format!("{asset_key}#sub{i}");
+                let gpu = self.upload_cpu_mesh(&sub_key, cpu, None);
+                self.meshes.insert(sub_key.clone(), gpu);
+                keys.push(sub_key);
+            }
+            self.static_multi_meshes
+                .insert(asset_key.to_string(), keys.clone());
+            Some(MeshAssetRef::StaticMulti(keys))
+        }
     }
 
     fn update_skinned_mesh(
@@ -1642,29 +2397,56 @@ impl WgpuRenderer {
         entity_id: &str,
         asset_key: &str,
         ent: &zulvox_sim::EntityState,
+        model: Mat4,
+        world: &World,
     ) -> Option<(f32, f32, [f32; 3], f32)> {
         let asset = self.skinned_assets.get(asset_key)?;
         if asset.vertices.is_empty() || asset.indices.is_empty() {
             return None;
         }
-        let (clip_name, time_s, looped) = match ent.components.get("animator") {
-            Some(Component::Animator(anim)) => {
-                let requested = ent.anim_clip.as_deref().unwrap_or(anim.clip.as_str());
-                let resolved = if asset.clips.contains_key(requested) {
-                    requested
-                } else if asset.clips.contains_key("idle") {
-                    "idle"
-                } else {
-                    requested
-                };
-                (resolved, ent.anim_time, anim.looped)
-            }
-            _ => {
-                let requested = ent.anim_clip.as_deref().unwrap_or("idle");
-                (requested, ent.anim_time, true)
+        let mut pose = if let Some(Component::Animator(anim)) = ent.components.get("animator")
+            && let Some(ref gkey) = anim.graph
+            && let Some(graph) = world.anim_graph(gkey)
+            && let Some(ref gs) = ent.anim_graph_state
+        {
+            zulvox_anim::evaluate_anim_graph_pose(asset, graph, gs)
+        } else {
+            let (clip_name, time_s, looped) = match ent.components.get("animator") {
+                Some(Component::Animator(anim)) => {
+                    let requested = ent.anim_clip.as_deref().unwrap_or(anim.clip.as_str());
+                    let resolved = resolve_anim_clip_name(asset, requested);
+                    (
+                        resolved,
+                        ent.anim_time,
+                        ent.anim_loop_override.unwrap_or(anim.looped),
+                    )
+                }
+                _ => {
+                    let requested = ent.anim_clip.as_deref().unwrap_or("idle");
+                    let resolved = resolve_anim_clip_name(asset, requested);
+                    (resolved, ent.anim_time, ent.anim_loop_override.unwrap_or(true))
+                }
+            };
+            let curr_pose = zulvox_anim::evaluate_clip(asset, clip_name, time_s, looped);
+            if let Some(ref prev_clip) = ent.anim_prev_clip
+                && ent.anim_blend_duration > 1e-5
+                && ent.anim_blend_elapsed < ent.anim_blend_duration
+            {
+                let prev_resolved = resolve_anim_clip_name(asset, prev_clip);
+                let prev_pose =
+                    zulvox_anim::evaluate_clip(asset, prev_resolved, ent.anim_prev_time, looped);
+                let factor = (ent.anim_blend_elapsed / ent.anim_blend_duration).clamp(0.0, 1.0);
+                zulvox_anim::blend_poses(&prev_pose, &curr_pose, factor)
+            } else {
+                curr_pose
             }
         };
-        let pose = zulvox_anim::evaluate_clip(asset, clip_name, time_s, looped);
+        if let Some(Component::Animator(anim)) = ent.components.get("animator") {
+            for chain in &anim.ik_chains {
+                let ov = ent.ik_overrides.get(&chain.name);
+                zulvox_anim::solve_two_bone_ik(asset, &mut pose, model, chain, ov);
+            }
+        }
         let skinned = zulvox_anim::skin_mesh_vertices(asset, &pose);
         let metallic = asset.metallic;
         let roughness = asset.roughness;
@@ -1689,19 +2471,31 @@ impl WgpuRenderer {
                     color: src.color,
                 });
             }
+            let vb_usage = if self.dxr_supported {
+                wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::BLAS_INPUT
+            } else {
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+            };
+            let ib_usage = if self.dxr_supported {
+                wgpu::BufferUsages::INDEX | wgpu::BufferUsages::BLAS_INPUT
+            } else {
+                wgpu::BufferUsages::INDEX
+            };
             let vb = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(entity_id),
                     contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: vb_usage,
                 });
             let ib = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(entity_id),
                     contents: bytemuck::cast_slice(&asset.indices),
-                    usage: wgpu::BufferUsages::INDEX,
+                    usage: ib_usage,
                 });
             self.skinned_meshes.insert(
                 entity_id.to_string(),
@@ -1733,6 +2527,113 @@ impl WgpuRenderer {
                 .write_buffer(&gm.vb, 0, bytemuck::cast_slice(&gm.scratch_verts));
         }
         Some((metallic, roughness, emissive_factor, emissive_strength))
+    }
+
+    fn ensure_skinned_tex(
+        &mut self,
+        asset_key: &str,
+        tex_idx: usize,
+        srgb: bool,
+    ) -> Option<String> {
+        let key = format!(
+            "skin-tex:{asset_key}:{tex_idx}:{}",
+            if srgb { "srgb" } else { "lin" }
+        );
+        if self.textures.contains_key(&key) {
+            return Some(key);
+        }
+        let (w, h, rgba) = {
+            let asset = self.skinned_assets.get(asset_key)?;
+            let tex = asset.textures.get(tex_idx)?;
+            if tex.width == 0 || tex.height == 0 || tex.rgba.is_empty() {
+                return None;
+            }
+            (tex.width, tex.height, tex.rgba.clone())
+        };
+        self.upload_texture_rgba(&key, w, h, &rgba, srgb);
+        Some(key)
+    }
+
+    fn ensure_glass_scene_copy(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_hdr: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> wgpu::BindGroup {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_alloc = !self
+            .glass_scene_copy
+            .as_ref()
+            .is_some_and(|(cw, ch, _, _, _)| *cw == w && *ch == h);
+        if needs_alloc {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("zulvox-glass-scene-copy"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.glass_scene_gen = self.glass_scene_gen.wrapping_add(1);
+            self.glass_scene_copy = Some((w, h, self.glass_scene_gen, tex, view));
+            self.glass_bg_cache = None;
+        }
+        let (_, _, copy_gen, dst_tex, dst_view) =
+            self.glass_scene_copy.as_ref().expect("glass scene copy");
+        encoder.copy_texture_to_texture(
+            src_hdr.as_image_copy(),
+            dst_tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let cache_key = (*copy_gen, self.ibl.generation);
+        if !self
+            .glass_bg_cache
+            .as_ref()
+            .is_some_and(|(k, _)| *k == cache_key)
+        {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zulvox-glass-bg"),
+                layout: &self.glass_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.ibl.prefilter_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.ibl.sampler),
+                    },
+                ],
+            });
+            self.glass_bg_cache = Some((cache_key, bg));
+        }
+        self.glass_bg_cache.as_ref().expect("glass bg").1.clone()
     }
 
     fn upload_vfx_billboards(&mut self, world: &World, cam_forward: Vec3) -> bool {
@@ -1814,9 +2715,28 @@ impl WgpuRenderer {
         };
 
         let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
+        let standard_only = world.render_profile.as_deref() == Some("standard");
+        let allow_hd_features = is_3d && !standard_only;
         let mut shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
         let mut postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
-        let deferred_cfg = if is_3d {
+        if !allow_hd_features {
+            if let Some(ref mut s) = postfx_cfg.ssao {
+                s.enabled = false;
+            }
+            if let Some(ref mut s) = postfx_cfg.ssr {
+                s.enabled = false;
+            }
+            if let Some(ref mut d) = postfx_cfg.dof {
+                d.enabled = false;
+            }
+            if let Some(ref mut b) = postfx_cfg.bloom {
+                b.enabled = false;
+            }
+            if let Some(ref mut m) = postfx_cfg.motion_blur {
+                m.enabled = false;
+            }
+        }
+        let deferred_cfg = if allow_hd_features {
             env.and_then(|e| e.deferred.as_ref()).filter(|c| c.enabled)
         } else {
             None
@@ -1825,28 +2745,28 @@ impl WgpuRenderer {
         let max_lights_limit = deferred_cfg
             .map(|c| c.max_lights.clamp(1, MAX_DEFERRED_LIGHTS as u32) as usize)
             .unwrap_or(MAX_LIGHTS);
-        let vg_cfg = if is_3d {
+        let vg_cfg = if allow_hd_features {
             env.and_then(|e| e.virtual_geometry.clone())
                 .filter(|c| c.enabled)
         } else {
             None
         };
-        let mut gi_cfg = if is_3d {
+        let mut gi_cfg = if allow_hd_features {
             env.and_then(|e| e.gi.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let mut clouds_cfg = if is_3d {
+        let mut clouds_cfg = if allow_hd_features {
             env.and_then(|e| e.clouds.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let mut ocean_cfg = if is_3d {
+        let mut ocean_cfg = if allow_hd_features {
             env.and_then(|e| e.ocean.clone()).filter(|c| c.enabled)
         } else {
             None
         };
-        let mut dxr_cfg = if is_3d {
+        let mut dxr_cfg = if allow_hd_features {
             env.and_then(|e| e.dxr.clone())
                 .filter(|c| c.enabled && c.mode != RayTracingMode::Off)
         } else {
@@ -1892,17 +2812,17 @@ impl WgpuRenderer {
                     shadows_allowed = is_3d;
                 }
             }
-            if gfx.ssao {
+            if allow_hd_features && gfx.ssao {
                 postfx_cfg.ssao.get_or_insert_with(Default::default).enabled = true;
             } else if let Some(ref mut s) = postfx_cfg.ssao {
                 s.enabled = false;
             }
-            if gfx.ssr {
+            if allow_hd_features && gfx.ssr {
                 postfx_cfg.ssr.get_or_insert_with(Default::default).enabled = true;
             } else if let Some(ref mut s) = postfx_cfg.ssr {
                 s.enabled = false;
             }
-            if gfx.bloom {
+            if allow_hd_features && gfx.bloom {
                 postfx_cfg
                     .bloom
                     .get_or_insert_with(Default::default)
@@ -1910,27 +2830,36 @@ impl WgpuRenderer {
             } else if let Some(ref mut b) = postfx_cfg.bloom {
                 b.enabled = false;
             }
-            if gfx.dof {
-                if let Some(ref mut d) = postfx_cfg.dof {
-                    d.enabled = true;
-                }
-            } else if let Some(ref mut d) = postfx_cfg.dof {
+            if (!allow_hd_features || !gfx.dof)
+                && let Some(ref mut d) = postfx_cfg.dof
+            {
                 d.enabled = false;
             }
-            if gfx.motion_blur {
-                if let Some(ref mut m) = postfx_cfg.motion_blur {
-                    m.enabled = true;
-                }
-            } else if let Some(ref mut m) = postfx_cfg.motion_blur {
+            if (!allow_hd_features || !gfx.motion_blur)
+                && let Some(ref mut m) = postfx_cfg.motion_blur
+            {
                 m.enabled = false;
             }
-            if !gfx.volumetric_clouds {
+            if !allow_hd_features || !gfx.volumetric_clouds {
                 clouds_cfg = None;
             }
-            if !gfx.ocean {
+            if !allow_hd_features || !gfx.ocean {
                 ocean_cfg = None;
             }
-            if is_3d && gfx.ray_tracing != RayTracingMode::Off {
+            if matches!(
+                gfx.quality_preset,
+                GraphicsQualityPreset::Low | GraphicsQualityPreset::Medium
+            ) {
+                gi_cfg = None;
+            }
+            if gfx.quality_preset == GraphicsQualityPreset::Low {
+                shadow_cfg.softness = 0.0;
+            } else if gfx.quality_preset == GraphicsQualityPreset::Medium
+                && let Some(ref mut s) = postfx_cfg.ssao
+            {
+                s.samples = s.samples.min(8);
+            }
+            if allow_hd_features && gfx.ray_tracing != RayTracingMode::Off {
                 let mut cfg = env.and_then(|e| e.dxr.clone()).unwrap_or_default();
                 cfg.enabled = true;
                 cfg.mode = gfx.ray_tracing;
@@ -1949,8 +2878,13 @@ impl WgpuRenderer {
             } else {
                 dxr_cfg = None;
             }
+            let ssao_on = postfx_cfg.ssao.as_ref().is_some_and(|s| s.enabled);
+            let ssr_on = postfx_cfg.ssr.as_ref().is_some_and(|s| s.enabled);
+            let bloom_on = postfx_cfg.bloom.as_ref().is_some_and(|b| b.enabled);
+            let dof_on = postfx_cfg.dof.as_ref().is_some_and(|d| d.enabled);
+            let mb_on = postfx_cfg.motion_blur.as_ref().is_some_and(|m| m.enabled);
             postfx_override_force =
-                is_3d && (gfx.ssao || gfx.ssr || gfx.bloom || gfx.dof || gfx.motion_blur);
+                allow_hd_features && (ssao_on || ssr_on || bloom_on || dof_on || mb_on);
         }
 
         let dxr_active = self.dxr_supported && dxr_cfg.is_some();
@@ -1965,11 +2899,18 @@ impl WgpuRenderer {
             {
                 ssr.enabled = false;
             }
-            if matches!(
-                cfg.mode,
-                RayTracingMode::RtxLighting | RayTracingMode::PathTracing
-            ) {
+            if cfg.gi
+                || matches!(
+                    cfg.mode,
+                    RayTracingMode::RtxLighting | RayTracingMode::PathTracing
+                )
+            {
                 gi_cfg = None;
+            }
+            if cfg.mode == RayTracingMode::PathTracing
+                && let Some(ref mut ssao) = postfx_cfg.ssao
+            {
+                ssao.enabled = false;
             }
         }
 
@@ -2009,10 +2950,10 @@ impl WgpuRenderer {
                 };
                 let col = parse_hex_color_linear(&l.color);
                 let q = Quat::from_xyzw(
-                    ent.transform.rotation[0],
-                    ent.transform.rotation[1],
-                    ent.transform.rotation[2],
-                    ent.transform.rotation[3],
+                    ent.world_transform.rotation[0],
+                    ent.world_transform.rotation[1],
+                    ent.world_transform.rotation[2],
+                    ent.world_transform.rotation[3],
                 );
                 let q = if q.length_squared() > 1e-6 {
                     q.normalize()
@@ -2040,7 +2981,7 @@ impl WgpuRenderer {
                 if l.kind == LightKind::Directional && first_dir_light.is_none() {
                     first_dir_light = Some((dir, [col[0], col[1], col[2], l.intensity]));
                 }
-                let pos = Vec3::from_array(ent.transform.position);
+                let pos = Vec3::from_array(ent.world_transform.position);
                 let range = l.range.unwrap_or(25.0).max(1.0);
                 let outer_rad = l.angle_deg.unwrap_or(35.0).to_radians();
                 if shadows_allowed && l.cast_shadow {
@@ -2265,6 +3206,15 @@ impl WgpuRenderer {
             upscaler_active,
             apply_jitter,
             jitter_ndc,
+            fxaa_enabled: is_3d
+                && !standard_only
+                && !upscaler_active
+                && self
+                    .graphics_override
+                    .as_ref()
+                    .map(|g| g.anti_aliasing)
+                    .unwrap_or(zulvox_contract::AntiAliasingMode::Fxaa)
+                    == zulvox_contract::AntiAliasingMode::Fxaa,
             render_w,
             render_h,
         }
@@ -2316,7 +3266,44 @@ impl WgpuRenderer {
                 &world.scene.assets,
             );
         }
-        let key = (self.shadow_resources.generation, self.ibl.generation);
+        let probe_inputs: Vec<ActiveProbeInput<'_>> =
+            if world.scene.meta.space == SceneSpace::ThreeD {
+                world
+                    .entities
+                    .iter()
+                    .filter_map(|(id, ent)| {
+                        if !ent.alive {
+                            return None;
+                        }
+                        if let Some(Component::ReflectionProbe(p)) =
+                            ent.components.get("reflectionProbe")
+                            && p.enabled
+                        {
+                            Some(ActiveProbeInput {
+                                id: id.as_str(),
+                                position: ent.world_transform.position,
+                                rotation: ent.world_transform.rotation,
+                                probe: p,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        self.probes.update(
+            &self.queue,
+            probe_inputs,
+            setup.sky_color,
+            setup.sun_dir_to_sun,
+        );
+        let key = (
+            self.shadow_resources.generation,
+            self.ibl.generation,
+            self.probes.generation,
+        );
         if !self
             .group3_cache
             .as_ref()
@@ -2324,7 +3311,7 @@ impl WgpuRenderer {
         {
             let bg = self
                 .shadow_resources
-                .create_bind_group(&self.device, &self.ibl);
+                .create_bind_group(&self.device, &self.ibl, &self.probes);
             self.group3_cache = Some((key, bg));
         }
         if setup.draw_skybox {
@@ -2347,15 +3334,76 @@ impl WgpuRenderer {
         cam: &ResolvedCamera,
     ) -> (Vec<DrawItem>, Vec<Option<String>>) {
         let snap_step = cam.snap_step;
+        let cam_planes = extract_frustum_planes(cam.view_proj);
         let mut id_to_entity: Vec<Option<String>> = vec![None];
         let mut items = Vec::new();
+        let mut world_mat_cache: HashMap<String, Mat4> = HashMap::new();
+        let mut lights_2d: Vec<GpuLight2d> = Vec::new();
+        let mut occluders_2d: Vec<GpuOccluder2d> = Vec::new();
+        let sim_time = (world.clock.tick as f32 + alpha.clamp(0.0, 1.0))
+            / (world.clock.tick_rate.max(1) as f32);
+        let cam_xy = Vec2::new(cam.basis.eye[0], cam.basis.eye[1]);
+        let ortho_half_w = if cam.basis.projection == "orthographic" && cam.proj.x_axis.x.abs() > 1e-6
+        {
+            1.0 / cam.proj.x_axis.x.abs()
+        } else {
+            16.0
+        };
+        let ortho_half_h = if cam.basis.projection == "orthographic" && cam.proj.y_axis.y.abs() > 1e-6
+        {
+            1.0 / cam.proj.y_axis.y.abs()
+        } else {
+            9.0
+        };
 
         for (eid, ent) in &world.entities {
-            if !ent.alive || !ent.visible {
+            if !ent.alive {
                 continue;
             }
-            let (mut pos, rot, scale) =
+            if let Some(Component::Light2d(l2d)) = ent.components.get("light2d")
+                && lights_2d.len() < MAX_LIGHTS_2D
+            {
+                let (lp, _, _) = interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
+                let lpos = match ent.parent.as_deref() {
+                    Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                        let mut visiting = Vec::with_capacity(8);
+                        visiting.push(eid.as_str());
+                        let pmat = resolve_interpolated_world_matrix(
+                            world,
+                            pid,
+                            alpha,
+                            &mut world_mat_cache,
+                            &mut visiting,
+                        );
+                        pmat.transform_point3(lp).to_array()
+                    }
+                    _ => lp.to_array(),
+                };
+                lights_2d.push(GpuLight2d::from_component(lpos, l2d));
+            }
+            if !ent.visible {
+                continue;
+            }
+            let (local_pos, local_rot, local_scale) =
                 interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
+            let parent_mat = match ent.parent.as_deref() {
+                Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                    let mut visiting = Vec::with_capacity(8);
+                    visiting.push(eid.as_str());
+                    resolve_interpolated_world_matrix(
+                        world,
+                        pid,
+                        alpha,
+                        &mut world_mat_cache,
+                        &mut visiting,
+                    )
+                }
+                _ => Mat4::IDENTITY,
+            };
+            let world_mat =
+                parent_mat * Mat4::from_scale_rotation_translation(local_scale, local_rot, local_pos);
+            let (w_scale, w_rot, w_pos) = world_mat.to_scale_rotation_translation();
+            let (mut pos, rot, scale) = (w_pos, w_rot, w_scale);
             if let Some(step) = snap_step
                 && (ent.components.contains_key("tilemap") || ent.components.contains_key("sprite"))
             {
@@ -2381,8 +3429,9 @@ impl WgpuRenderer {
             if let Some(Component::Mesh(mesh)) = ent.components.get("mesh")
                 && let Some(asset_ref) = self.ensure_mesh_asset(world, &mesh.asset)
             {
-                let vis_scale = collider_visual_scale(&mesh.asset, col_comp, scale);
-                let model = Mat4::from_scale_rotation_translation(vis_scale, rot, pos);
+                let vis_scale = collider_visual_scale(&mesh.asset, col_comp, local_scale);
+                let model = parent_mat
+                    * Mat4::from_scale_rotation_translation(vis_scale, local_rot, local_pos);
                 let normal_mat = model.inverse().transpose();
                 let custom_shader_key = mesh.shader.clone();
                 let custom_params = if custom_shader_key.is_some() {
@@ -2390,154 +3439,107 @@ impl WgpuRenderer {
                 } else {
                     [[0.0; 4]; 4]
                 };
+                let cam_eye = Vec3::from_array(cam.basis.eye);
+                let cam_dist_sq = (model.w_axis.truncate() - cam_eye).length_squared();
+                let mesh_alpha_override = mesh.alpha_mode.map(|m| match m {
+                    AlphaMode::Opaque => 0u8,
+                    AlphaMode::Mask => 1u8,
+                    AlphaMode::Blend => 2u8,
+                });
+                let opacity = mesh.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
                 match asset_ref {
                     MeshAssetRef::Static(mesh_key) => {
-                        let (
-                            mesh_base_color,
-                            mesh_metallic,
-                            mesh_roughness,
-                            mesh_normal_scale,
-                            mesh_emissive_factor,
-                            mesh_emissive_strength,
-                            emb_albedo,
-                            emb_normal,
-                            emb_mr,
-                            emb_emissive,
-                            emb_ao,
-                        ) = {
-                            let gpu_m = &self.meshes[&mesh_key];
-                            (
-                                gpu_m.base_color,
-                                gpu_m.metallic,
-                                gpu_m.roughness,
-                                gpu_m.normal_scale,
-                                gpu_m.emissive_factor,
-                                gpu_m.emissive_strength,
-                                gpu_m.texture_key.clone(),
-                                gpu_m.normal_key.clone(),
-                                gpu_m.mr_key.clone(),
-                                gpu_m.emissive_key.clone(),
-                                gpu_m.ao_key.clone(),
-                            )
-                        };
-                        let ext_albedo =
-                            self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
-                        let ext_normal =
-                            self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
-                        let ext_mr = self.resolve_mesh_map(
-                            world,
-                            mesh.metallic_roughness_map.as_deref(),
-                            false,
-                        );
-                        let ext_emissive =
-                            self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
-                        let ext_ao = self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
-
-                        let albedo_opt = ext_albedo.or(emb_albedo);
-                        let normal_opt = ext_normal.or(emb_normal);
-                        let mr_opt = ext_mr.or(emb_mr);
-                        let emissive_opt = ext_emissive.or(emb_emissive);
-                        let ao_opt = ext_ao.or(emb_ao);
-
-                        let base_color = mesh
-                            .color
-                            .as_deref()
-                            .map(parse_hex_color_linear)
-                            .unwrap_or(mesh_base_color);
-                        let metallic = mesh.metallic.unwrap_or(mesh_metallic).clamp(0.0, 1.0);
-                        let roughness = mesh.roughness.unwrap_or(mesh_roughness).clamp(0.05, 1.0);
-                        let normal_scale = mesh.normal_scale.unwrap_or(mesh_normal_scale);
-                        let mut em_rgb = mesh
-                            .emissive
-                            .as_deref()
-                            .map(|h| {
-                                let c = parse_hex_color_linear(h);
-                                [c[0], c[1], c[2]]
-                            })
-                            .unwrap_or(mesh_emissive_factor);
-                        if emissive_opt.is_some()
-                            && mesh.emissive.is_none()
-                            && mesh_emissive_factor == [0.0, 0.0, 0.0]
-                        {
-                            em_rgb = [1.0, 1.0, 1.0];
-                        }
-                        let em_strength = mesh
-                            .emissive_strength
-                            .unwrap_or(mesh_emissive_strength)
-                            .max(0.0);
-                        let emissive_factor = [
-                            em_rgb[0] * em_strength,
-                            em_rgb[1] * em_strength,
-                            em_rgb[2] * em_strength,
-                            normal_scale,
-                        ];
-                        let map_flags = [
-                            if normal_opt.is_some() { 1.0 } else { 0.0 },
-                            if mr_opt.is_some() { 1.0 } else { 0.0 },
-                            if emissive_opt.is_some() { 1.0 } else { 0.0 },
-                            if ao_opt.is_some() { 1.0 } else { 0.0 },
-                        ];
-                        let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
-                        let material_key = MaterialKey {
-                            albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
-                            normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
-                            mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
-                            emissive: emissive_opt.unwrap_or_else(|| "__black".to_string()),
-                            ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
-                            nearest: false,
-                        };
-                        let pid = ensure_pick_id();
-                        items.push(DrawItem {
-                            uniform: DrawUniform {
-                                model: model.to_cols_array_2d(),
-                                normal_mat: normal_mat.to_cols_array_2d(),
-                                base_color,
-                                pbr_flags: [metallic, roughness, 0.0, use_tex],
-                                entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
-                                custom_params,
-                                emissive_factor,
-                                map_flags,
-                            },
-                            buffer: DrawBuffer::Static(mesh_key),
-                            material_key,
-                            custom_shader_key,
-                            is_alpha_2d: false,
-                            is_unlit_2d: false,
-                            cast_shadow: mesh.cast_shadow,
-                            sort_key: (0, 0, eid.clone()),
-                        });
-                    }
-                    MeshAssetRef::Skinned(asset_key) => {
-                        if let Some((
-                            metallic,
-                            roughness,
-                            skin_emissive_factor,
-                            skin_emissive_strength,
-                        )) = self.update_skinned_mesh(eid, &asset_key, ent)
-                        {
-                            let albedo_opt =
+                        let static_keys = vec![mesh_key];
+                        for mesh_key in static_keys {
+                            let (
+                                mesh_base_color,
+                                mesh_metallic,
+                                mesh_roughness,
+                                mesh_normal_scale,
+                                mesh_emissive_factor,
+                                mesh_emissive_strength,
+                                m_alpha_mode,
+                                m_alpha_cutoff,
+                                m_double_sided,
+                                m_transmission,
+                                m_ior,
+                                emb_albedo,
+                                emb_normal,
+                                emb_mr,
+                                emb_emissive,
+                                emb_ao,
+                                local_aabb,
+                            ) = {
+                                let gpu_m = &self.meshes[&mesh_key];
+                                (
+                                    gpu_m.base_color,
+                                    gpu_m.metallic,
+                                    gpu_m.roughness,
+                                    gpu_m.normal_scale,
+                                    gpu_m.emissive_factor,
+                                    gpu_m.emissive_strength,
+                                    gpu_m.alpha_mode,
+                                    gpu_m.alpha_cutoff,
+                                    gpu_m.double_sided,
+                                    gpu_m.transmission,
+                                    gpu_m.ior,
+                                    gpu_m.texture_key.clone(),
+                                    gpu_m.normal_key.clone(),
+                                    gpu_m.mr_key.clone(),
+                                    gpu_m.emissive_key.clone(),
+                                    gpu_m.ao_key.clone(),
+                                    gpu_m.local_aabb,
+                                )
+                            };
+                            let ext_albedo =
                                 self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
-                            let normal_opt =
+                            let ext_normal =
                                 self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
-                            let mr_opt = self.resolve_mesh_map(
+                            let ext_mr = self.resolve_mesh_map(
                                 world,
                                 mesh.metallic_roughness_map.as_deref(),
                                 false,
                             );
-                            let emissive_opt =
+                            let ext_emissive =
                                 self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
-                            let ao_opt =
+                            let ext_ao =
                                 self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
 
-                            let base_color = mesh
+                            let albedo_opt = ext_albedo.or(emb_albedo);
+                            let normal_opt = ext_normal.or(emb_normal);
+                            let mr_opt = ext_mr.or(emb_mr);
+                            let emissive_opt = ext_emissive.or(emb_emissive);
+                            let ao_opt = ext_ao.or(emb_ao);
+
+                            let mut base_color = mesh
                                 .color
                                 .as_deref()
                                 .map(parse_hex_color_linear)
-                                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                            let eff_metallic = mesh.metallic.unwrap_or(metallic).clamp(0.0, 1.0);
-                            let eff_roughness =
-                                mesh.roughness.unwrap_or(roughness).clamp(0.05, 1.0);
-                            let normal_scale = mesh.normal_scale.unwrap_or(1.0);
+                                .unwrap_or(mesh_base_color);
+                            base_color[3] *= opacity;
+                            let transmission =
+                                mesh.transmission.unwrap_or(m_transmission).clamp(0.0, 1.0);
+                            let ior = mesh.ior.unwrap_or(m_ior).clamp(1.0, 3.0);
+                            let double_sided = mesh.double_sided.unwrap_or(m_double_sided);
+                            let alpha_cutoff =
+                                mesh.alpha_cutoff.unwrap_or(m_alpha_cutoff).clamp(0.0, 1.0);
+                            let mut alpha_mode = mesh_alpha_override.unwrap_or(m_alpha_mode);
+                            if alpha_mode == 0 && (base_color[3] < 0.999 || transmission > 0.01) {
+                                alpha_mode = 2;
+                            }
+                            let is_translucent_3d = alpha_mode == 2 || transmission > 0.01;
+                            let (pad_z, pad_w) = pack_material_pad(
+                                alpha_mode,
+                                alpha_cutoff,
+                                double_sided,
+                                transmission,
+                                ior,
+                            );
+
+                            let metallic = mesh.metallic.unwrap_or(mesh_metallic).clamp(0.0, 1.0);
+                            let roughness =
+                                mesh.roughness.unwrap_or(mesh_roughness).clamp(0.05, 1.0);
+                            let normal_scale = mesh.normal_scale.unwrap_or(mesh_normal_scale);
                             let mut em_rgb = mesh
                                 .emissive
                                 .as_deref()
@@ -2545,24 +3547,30 @@ impl WgpuRenderer {
                                     let c = parse_hex_color_linear(h);
                                     [c[0], c[1], c[2]]
                                 })
-                                .unwrap_or(skin_emissive_factor);
+                                .unwrap_or(mesh_emissive_factor);
                             if emissive_opt.is_some()
                                 && mesh.emissive.is_none()
-                                && skin_emissive_factor == [0.0, 0.0, 0.0]
+                                && mesh_emissive_factor == [0.0, 0.0, 0.0]
                             {
                                 em_rgb = [1.0, 1.0, 1.0];
                             }
                             let em_strength = mesh
                                 .emissive_strength
-                                .unwrap_or(skin_emissive_strength)
+                                .unwrap_or(mesh_emissive_strength)
                                 .max(0.0);
-                            let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                            let emissive_factor = [
+                                em_rgb[0] * em_strength,
+                                em_rgb[1] * em_strength,
+                                em_rgb[2] * em_strength,
+                                normal_scale,
+                            ];
                             let map_flags = [
                                 if normal_opt.is_some() { 1.0 } else { 0.0 },
                                 if mr_opt.is_some() { 1.0 } else { 0.0 },
                                 if emissive_opt.is_some() { 1.0 } else { 0.0 },
                                 if ao_opt.is_some() { 1.0 } else { 0.0 },
                             ];
+                            let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
                             let material_key = MaterialKey {
                                 albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
                                 normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
@@ -2572,30 +3580,399 @@ impl WgpuRenderer {
                                 nearest: false,
                             };
                             let pid = ensure_pick_id();
+                            let world_aabb = local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
+                            let in_camera_frustum = world_aabb
+                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
                             items.push(DrawItem {
                                 uniform: DrawUniform {
                                     model: model.to_cols_array_2d(),
                                     normal_mat: normal_mat.to_cols_array_2d(),
                                     base_color,
-                                    pbr_flags: [eff_metallic, eff_roughness, 0.0, use_tex],
-                                    entity_id_pad: [pid, u32::from(mesh.receive_shadow), 0, 0],
-                                    custom_params,
-                                    emissive_factor: [
-                                        em_rgb[0] * em_strength,
-                                        em_rgb[1] * em_strength,
-                                        em_rgb[2] * em_strength,
-                                        normal_scale,
+                                    pbr_flags: [metallic, roughness, 0.0, use_tex],
+                                    entity_id_pad: [
+                                        pid,
+                                        u32::from(mesh.receive_shadow),
+                                        pad_z,
+                                        pad_w,
                                     ],
+                                    custom_params,
+                                    emissive_factor,
                                     map_flags,
                                 },
-                                buffer: DrawBuffer::Skinned(eid.clone()),
+                                buffer: DrawBuffer::Static(mesh_key),
                                 material_key,
-                                custom_shader_key,
+                                custom_shader_key: custom_shader_key.clone(),
                                 is_alpha_2d: false,
                                 is_unlit_2d: false,
-                                cast_shadow: mesh.cast_shadow,
+                                is_lit_2d: false,
+                                is_translucent_3d,
+                                double_sided,
+                                transmission,
+                                cam_dist_sq,
+                                cast_shadow: mesh.cast_shadow && !is_translucent_3d,
                                 sort_key: (0, 0, eid.clone()),
+                                world_aabb,
+                                in_camera_frustum,
                             });
+                        }
+                    }
+                    MeshAssetRef::StaticMulti(static_keys) => {
+                        for mesh_key in static_keys {
+                            let (
+                                mesh_base_color,
+                                mesh_metallic,
+                                mesh_roughness,
+                                mesh_normal_scale,
+                                mesh_emissive_factor,
+                                mesh_emissive_strength,
+                                m_alpha_mode,
+                                m_alpha_cutoff,
+                                m_double_sided,
+                                m_transmission,
+                                m_ior,
+                                emb_albedo,
+                                emb_normal,
+                                emb_mr,
+                                emb_emissive,
+                                emb_ao,
+                                local_aabb,
+                            ) = {
+                                let gpu_m = &self.meshes[&mesh_key];
+                                (
+                                    gpu_m.base_color,
+                                    gpu_m.metallic,
+                                    gpu_m.roughness,
+                                    gpu_m.normal_scale,
+                                    gpu_m.emissive_factor,
+                                    gpu_m.emissive_strength,
+                                    gpu_m.alpha_mode,
+                                    gpu_m.alpha_cutoff,
+                                    gpu_m.double_sided,
+                                    gpu_m.transmission,
+                                    gpu_m.ior,
+                                    gpu_m.texture_key.clone(),
+                                    gpu_m.normal_key.clone(),
+                                    gpu_m.mr_key.clone(),
+                                    gpu_m.emissive_key.clone(),
+                                    gpu_m.ao_key.clone(),
+                                    gpu_m.local_aabb,
+                                )
+                            };
+                            let ext_albedo =
+                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                            let ext_normal =
+                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                            let ext_mr = self.resolve_mesh_map(
+                                world,
+                                mesh.metallic_roughness_map.as_deref(),
+                                false,
+                            );
+                            let ext_emissive =
+                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ext_ao =
+                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+
+                            let albedo_opt = ext_albedo.or(emb_albedo);
+                            let normal_opt = ext_normal.or(emb_normal);
+                            let mr_opt = ext_mr.or(emb_mr);
+                            let emissive_opt = ext_emissive.or(emb_emissive);
+                            let ao_opt = ext_ao.or(emb_ao);
+
+                            let mut base_color = mesh
+                                .color
+                                .as_deref()
+                                .map(parse_hex_color_linear)
+                                .unwrap_or(mesh_base_color);
+                            base_color[3] *= opacity;
+                            let transmission =
+                                mesh.transmission.unwrap_or(m_transmission).clamp(0.0, 1.0);
+                            let ior = mesh.ior.unwrap_or(m_ior).clamp(1.0, 3.0);
+                            let double_sided = mesh.double_sided.unwrap_or(m_double_sided);
+                            let alpha_cutoff =
+                                mesh.alpha_cutoff.unwrap_or(m_alpha_cutoff).clamp(0.0, 1.0);
+                            let mut alpha_mode = mesh_alpha_override.unwrap_or(m_alpha_mode);
+                            if alpha_mode == 0 && (base_color[3] < 0.999 || transmission > 0.01) {
+                                alpha_mode = 2;
+                            }
+                            let is_translucent_3d = alpha_mode == 2 || transmission > 0.01;
+                            let (pad_z, pad_w) = pack_material_pad(
+                                alpha_mode,
+                                alpha_cutoff,
+                                double_sided,
+                                transmission,
+                                ior,
+                            );
+
+                            let metallic = mesh.metallic.unwrap_or(mesh_metallic).clamp(0.0, 1.0);
+                            let roughness =
+                                mesh.roughness.unwrap_or(mesh_roughness).clamp(0.05, 1.0);
+                            let normal_scale = mesh.normal_scale.unwrap_or(mesh_normal_scale);
+                            let mut em_rgb = mesh
+                                .emissive
+                                .as_deref()
+                                .map(|h| {
+                                    let c = parse_hex_color_linear(h);
+                                    [c[0], c[1], c[2]]
+                                })
+                                .unwrap_or(mesh_emissive_factor);
+                            if emissive_opt.is_some()
+                                && mesh.emissive.is_none()
+                                && mesh_emissive_factor == [0.0, 0.0, 0.0]
+                            {
+                                em_rgb = [1.0, 1.0, 1.0];
+                            }
+                            let em_strength = mesh
+                                .emissive_strength
+                                .unwrap_or(mesh_emissive_strength)
+                                .max(0.0);
+                            let emissive_factor = [
+                                em_rgb[0] * em_strength,
+                                em_rgb[1] * em_strength,
+                                em_rgb[2] * em_strength,
+                                normal_scale,
+                            ];
+                            let map_flags = [
+                                if normal_opt.is_some() { 1.0 } else { 0.0 },
+                                if mr_opt.is_some() { 1.0 } else { 0.0 },
+                                if emissive_opt.is_some() { 1.0 } else { 0.0 },
+                                if ao_opt.is_some() { 1.0 } else { 0.0 },
+                            ];
+                            let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                            let material_key = MaterialKey {
+                                albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
+                                normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
+                                mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                emissive: emissive_opt.unwrap_or_else(|| "__black".to_string()),
+                                ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                nearest: false,
+                            };
+                            let pid = ensure_pick_id();
+                            let world_aabb = local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
+                            let in_camera_frustum = world_aabb
+                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                            items.push(DrawItem {
+                                uniform: DrawUniform {
+                                    model: model.to_cols_array_2d(),
+                                    normal_mat: normal_mat.to_cols_array_2d(),
+                                    base_color,
+                                    pbr_flags: [metallic, roughness, 0.0, use_tex],
+                                    entity_id_pad: [
+                                        pid,
+                                        u32::from(mesh.receive_shadow),
+                                        pad_z,
+                                        pad_w,
+                                    ],
+                                    custom_params,
+                                    emissive_factor,
+                                    map_flags,
+                                },
+                                buffer: DrawBuffer::Static(mesh_key),
+                                material_key,
+                                custom_shader_key: custom_shader_key.clone(),
+                                is_alpha_2d: false,
+                                is_unlit_2d: false,
+                                is_lit_2d: false,
+                                is_translucent_3d,
+                                double_sided,
+                                transmission,
+                                cam_dist_sq,
+                                cast_shadow: mesh.cast_shadow && !is_translucent_3d,
+                                sort_key: (0, 0, eid.clone()),
+                                world_aabb,
+                                in_camera_frustum,
+                            });
+                        }
+                    }
+                    MeshAssetRef::Skinned(asset_key) => {
+                        if let Some((
+                            fallback_metallic,
+                            fallback_roughness,
+                            fallback_emissive_factor,
+                            fallback_emissive_strength,
+                        )) = self.update_skinned_mesh(eid, &asset_key, ent, model, world)
+                        {
+                            let skinned_world_aabb = self
+                                .skinned_meshes
+                                .get(eid)
+                                .and_then(|sk| compute_local_aabb_from_verts(&sk.scratch_verts))
+                                .map(|(mn, mx)| transform_aabb(model, mn, mx));
+                            let skinned_in_frustum = skinned_world_aabb
+                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                            let ext_albedo =
+                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                            let ext_normal =
+                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                            let ext_mr = self.resolve_mesh_map(
+                                world,
+                                mesh.metallic_roughness_map.as_deref(),
+                                false,
+                            );
+                            let ext_emissive =
+                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ext_ao =
+                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+                            let submeshes: Vec<zulvox_anim::SkinnedSubMesh> = self
+                                .skinned_assets
+                                .get(&asset_key)
+                                .map(|a| {
+                                    if a.submeshes.is_empty() {
+                                        vec![zulvox_anim::SkinnedSubMesh {
+                                            first_index: 0,
+                                            index_count: a.indices.len() as u32,
+                                            base_color: a.base_color,
+                                            metallic: fallback_metallic,
+                                            roughness: fallback_roughness,
+                                            normal_scale: 1.0,
+                                            emissive_factor: fallback_emissive_factor,
+                                            emissive_strength: fallback_emissive_strength,
+                                            alpha_mode: 0,
+                                            alpha_cutoff: 0.5,
+                                            double_sided: false,
+                                            transmission: 0.0,
+                                            ior: 1.5,
+                                            albedo_tex: None,
+                                            normal_tex: None,
+                                            mr_tex: None,
+                                            emissive_tex: None,
+                                            ao_tex: None,
+                                        }]
+                                    } else {
+                                        a.submeshes.clone()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            for sub in submeshes {
+                                let albedo_opt = ext_albedo.clone().or_else(|| {
+                                    sub.albedo_tex
+                                        .and_then(|ti| self.ensure_skinned_tex(&asset_key, ti, true))
+                                });
+                                let normal_opt = ext_normal.clone().or_else(|| {
+                                    sub.normal_tex.and_then(|ti| {
+                                        self.ensure_skinned_tex(&asset_key, ti, false)
+                                    })
+                                });
+                                let mr_opt = ext_mr.clone().or_else(|| {
+                                    sub.mr_tex.and_then(|ti| {
+                                        self.ensure_skinned_tex(&asset_key, ti, false)
+                                    })
+                                });
+                                let emissive_opt = ext_emissive.clone().or_else(|| {
+                                    sub.emissive_tex
+                                        .and_then(|ti| self.ensure_skinned_tex(&asset_key, ti, true))
+                                });
+                                let ao_opt = ext_ao.clone().or_else(|| {
+                                    sub.ao_tex.and_then(|ti| {
+                                        self.ensure_skinned_tex(&asset_key, ti, false)
+                                    })
+                                });
+
+                                let mut base_color = mesh
+                                    .color
+                                    .as_deref()
+                                    .map(parse_hex_color_linear)
+                                    .unwrap_or(sub.base_color);
+                                base_color[3] *= opacity;
+                                let transmission =
+                                    mesh.transmission.unwrap_or(sub.transmission).clamp(0.0, 1.0);
+                                let ior = mesh.ior.unwrap_or(sub.ior).clamp(1.0, 3.0);
+                                let double_sided = mesh.double_sided.unwrap_or(sub.double_sided);
+                                let alpha_cutoff =
+                                    mesh.alpha_cutoff.unwrap_or(sub.alpha_cutoff).clamp(0.0, 1.0);
+                                let mut alpha_mode = mesh_alpha_override.unwrap_or(sub.alpha_mode);
+                                if alpha_mode == 0 && (base_color[3] < 0.999 || transmission > 0.01)
+                                {
+                                    alpha_mode = 2;
+                                }
+                                let is_translucent_3d = alpha_mode == 2 || transmission > 0.01;
+                                let (pad_z, pad_w) = pack_material_pad(
+                                    alpha_mode,
+                                    alpha_cutoff,
+                                    double_sided,
+                                    transmission,
+                                    ior,
+                                );
+
+                                let eff_metallic =
+                                    mesh.metallic.unwrap_or(sub.metallic).clamp(0.0, 1.0);
+                                let eff_roughness =
+                                    mesh.roughness.unwrap_or(sub.roughness).clamp(0.05, 1.0);
+                                let normal_scale = mesh.normal_scale.unwrap_or(sub.normal_scale);
+                                let mut em_rgb = mesh
+                                    .emissive
+                                    .as_deref()
+                                    .map(|h| {
+                                        let c = parse_hex_color_linear(h);
+                                        [c[0], c[1], c[2]]
+                                    })
+                                    .unwrap_or(sub.emissive_factor);
+                                if emissive_opt.is_some()
+                                    && mesh.emissive.is_none()
+                                    && sub.emissive_factor == [0.0, 0.0, 0.0]
+                                {
+                                    em_rgb = [1.0, 1.0, 1.0];
+                                }
+                                let em_strength = mesh
+                                    .emissive_strength
+                                    .unwrap_or(sub.emissive_strength)
+                                    .max(0.0);
+                                let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                                let map_flags = [
+                                    if normal_opt.is_some() { 1.0 } else { 0.0 },
+                                    if mr_opt.is_some() { 1.0 } else { 0.0 },
+                                    if emissive_opt.is_some() { 1.0 } else { 0.0 },
+                                    if ao_opt.is_some() { 1.0 } else { 0.0 },
+                                ];
+                                let material_key = MaterialKey {
+                                    albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
+                                    normal: normal_opt
+                                        .unwrap_or_else(|| "__flat_normal".to_string()),
+                                    mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                    emissive: emissive_opt.unwrap_or_else(|| "__black".to_string()),
+                                    ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                    nearest: false,
+                                };
+                                let pid = ensure_pick_id();
+                                items.push(DrawItem {
+                                    uniform: DrawUniform {
+                                        model: model.to_cols_array_2d(),
+                                        normal_mat: normal_mat.to_cols_array_2d(),
+                                        base_color,
+                                        pbr_flags: [eff_metallic, eff_roughness, 0.0, use_tex],
+                                        entity_id_pad: [
+                                            pid,
+                                            u32::from(mesh.receive_shadow),
+                                            pad_z,
+                                            pad_w,
+                                        ],
+                                        custom_params,
+                                        emissive_factor: [
+                                            em_rgb[0] * em_strength,
+                                            em_rgb[1] * em_strength,
+                                            em_rgb[2] * em_strength,
+                                            normal_scale,
+                                        ],
+                                        map_flags,
+                                    },
+                                    buffer: DrawBuffer::Skinned {
+                                        entity_id: eid.clone(),
+                                        first_index: sub.first_index,
+                                        index_count: sub.index_count,
+                                    },
+                                    material_key,
+                                    custom_shader_key: custom_shader_key.clone(),
+                                    is_alpha_2d: false,
+                                    is_unlit_2d: false,
+                                    is_lit_2d: false,
+                                    is_translucent_3d,
+                                    double_sided,
+                                    transmission,
+                                    cam_dist_sq,
+                                    cast_shadow: mesh.cast_shadow && !is_translucent_3d,
+                                    sort_key: (0, 0, eid.clone()),
+                                    world_aabb: skinned_world_aabb,
+                                    in_camera_frustum: skinned_in_frustum,
+                                });
+                            }
                         }
                     }
                 }
@@ -2656,6 +4033,13 @@ impl WgpuRenderer {
                     let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
                     let normal_mat = model.inverse().transpose();
                     let pid = ensure_pick_id();
+                    let world_aabb = self
+                        .meshes
+                        .get(&mesh_key)
+                        .and_then(|gm| gm.local_aabb)
+                        .map(|(mn, mx)| transform_aabb(model, mn, mx));
+                    let in_camera_frustum = world_aabb
+                        .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
                     items.push(DrawItem {
                         uniform: DrawUniform {
                             model: model.to_cols_array_2d(),
@@ -2672,18 +4056,36 @@ impl WgpuRenderer {
                         custom_shader_key: None,
                         is_alpha_2d: false,
                         is_unlit_2d: false,
+                        is_lit_2d: false,
+                        is_translucent_3d: false,
+                        double_sided: false,
+                        transmission: 0.0,
+                        cam_dist_sq: 0.0,
                         cast_shadow: false,
                         sort_key: (-5, 0, eid.clone()),
+                        world_aabb,
+                        in_camera_frustum,
                     });
                 }
             }
 
             if let Some(Component::Tilemap(tm)) = ent.components.get("tilemap") {
+                if tm.occluders && occluders_2d.len() < MAX_OCCLUDERS_2D {
+                    let mut occs = extract_tilemap_occluders(tm, pos, scale);
+                    let rem = MAX_OCCLUDERS_2D.saturating_sub(occluders_2d.len());
+                    occs.truncate(rem);
+                    occluders_2d.extend(occs);
+                }
                 let tex_info = world
                     .scene
                     .assets
                     .get(&tm.tileset)
                     .and_then(|decl| self.load_image_texture(&decl.path, true));
+                let normal_info = tm
+                    .normal_tileset
+                    .as_deref()
+                    .and_then(|k| world.scene.assets.get(k))
+                    .and_then(|decl| self.load_image_texture(&decl.path, false));
                 let dims = tex_info.as_ref().map(|(_, w, h)| (*w, *h));
                 let mut hasher = DefaultHasher::new();
                 eid.hash(&mut hasher);
@@ -2709,26 +4111,52 @@ impl WgpuRenderer {
                         Some((tk, _, _)) => (tk, 1.0),
                         None => ("__white".to_string(), 0.0),
                     };
+                    let (normal_key, has_normal) = match normal_info {
+                        Some((nk, _, _)) => (nk, 1.0),
+                        None => ("__flat_normal".to_string(), 0.0),
+                    };
+                    let is_lit_2d = tm.lit || has_normal > 0.5;
                     let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
                     let pid = ensure_pick_id();
+                    let world_aabb = self
+                        .meshes
+                        .get(&mesh_key)
+                        .and_then(|gm| gm.local_aabb)
+                        .map(|(mn, mx)| transform_aabb(model, mn, mx));
+                    let in_camera_frustum = world_aabb
+                        .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
                     items.push(DrawItem {
                         uniform: DrawUniform {
                             model: model.to_cols_array_2d(),
-                            normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                            normal_mat: Mat4::from_quat(rot).to_cols_array_2d(),
                             base_color: [1.0, 1.0, 1.0, 1.0],
                             pbr_flags: [0.0, 1.0, 1.0, use_tex],
                             entity_id_pad: [pid, 0, 0, 0],
                             custom_params: [[0.0; 4]; 4],
                             emissive_factor: [0.0, 0.0, 0.0, 1.0],
-                            map_flags: [0.0; 4],
+                            map_flags: [has_normal, 0.0, 0.0, 0.0],
                         },
                         buffer: DrawBuffer::Static(mesh_key),
-                        material_key: MaterialKey::albedo_only(tex_key, true),
+                        material_key: MaterialKey {
+                            albedo: tex_key,
+                            normal: normal_key,
+                            mr: "__white_linear".to_string(),
+                            emissive: "__black".to_string(),
+                            ao: "__white_linear".to_string(),
+                            nearest: true,
+                        },
                         custom_shader_key: None,
                         is_alpha_2d: false,
-                        is_unlit_2d: true,
+                        is_unlit_2d: !is_lit_2d,
+                        is_lit_2d,
+                        is_translucent_3d: false,
+                        double_sided: true,
+                        transmission: 0.0,
+                        cam_dist_sq: 0.0,
                         cast_shadow: false,
                         sort_key: (-10, 0, eid.clone()),
+                        world_aabb,
+                        in_camera_frustum,
                     });
                 }
             }
@@ -2741,10 +4169,20 @@ impl WgpuRenderer {
                     .as_deref()
                     .and_then(|key| world.scene.assets.get(key))
                     .and_then(|decl| self.load_image_texture(&decl.path, true));
+                let normal_info = sp
+                    .normal_map
+                    .as_deref()
+                    .and_then(|key| world.scene.assets.get(key))
+                    .and_then(|decl| self.load_image_texture(&decl.path, false));
                 let (tex_key, use_tex) = match tex_info {
                     Some((tk, _, _)) => (tk, 1.0),
                     None => ("__white".to_string(), 0.0),
                 };
+                let (normal_key, has_normal) = match normal_info {
+                    Some((nk, _, _)) => (nk, 1.0),
+                    None => ("__flat_normal".to_string(), 0.0),
+                };
+                let is_lit_2d = sp.lit || has_normal > 0.5;
                 let mesh_key = format!(
                     "sprite:{:08x}:{:08x}:{:08x}:{:08x}:{}:{}",
                     sp.size[0].to_bits(),
@@ -2767,29 +4205,119 @@ impl WgpuRenderer {
                 base_color[3] *= sp.opacity.clamp(0.0, 1.0);
                 let mut sp_pos = pos;
                 sp_pos.z += (sp.sort_layer as f32) * 0.01 + (sp.order as f32) * 0.001;
-                let model = Mat4::from_scale_rotation_translation(scale, rot, sp_pos);
+                if sp.occluder && occluders_2d.len() < MAX_OCCLUDERS_2D {
+                    let w = (sp.size[0] * scale.x).abs();
+                    let h = (sp.size[1] * scale.y).abs();
+                    let min_x = sp_pos.x - w * sp.anchor[0];
+                    let min_y = sp_pos.y - h * sp.anchor[1];
+                    occluders_2d.push(GpuOccluder2d {
+                        bounds: [min_x, min_y, min_x + w, min_y + h],
+                    });
+                }
+                let mut draw_positions = Vec::new();
+                if let Some(Component::Parallax2d(px)) = ent.components.get("parallax2d") {
+                    let off = Vec2::from(px.offset.unwrap_or([0.0, 0.0]));
+                    let auto = Vec2::from(px.autoscroll.unwrap_or([0.0, 0.0]));
+                    let sc = Vec2::from(px.scroll_scale);
+                    let shifted = Vec2::new(sp_pos.x, sp_pos.y)
+                        + off
+                        + cam_xy * (Vec2::ONE - sc)
+                        + auto * sim_time;
+                    let rep = px.repeat_size.unwrap_or([0.0, 0.0]);
+                    let xs: Vec<f32> = if rep[0] > 1e-3 {
+                        let rx = rep[0];
+                        let wrapped = (shifted.x - cam_xy.x).rem_euclid(rx) + cam_xy.x;
+                        let n = ((ortho_half_w / rx).ceil() as i32 + 1).clamp(1, 7);
+                        (-n..=n).map(|k| wrapped + (k as f32) * rx).collect()
+                    } else {
+                        vec![shifted.x]
+                    };
+                    let ys: Vec<f32> = if rep[1] > 1e-3 {
+                        let ry = rep[1];
+                        let wrapped = (shifted.y - cam_xy.y).rem_euclid(ry) + cam_xy.y;
+                        let n = ((ortho_half_h / ry).ceil() as i32 + 1).clamp(1, 7);
+                        (-n..=n).map(|k| wrapped + (k as f32) * ry).collect()
+                    } else {
+                        vec![shifted.y]
+                    };
+                    for y in ys {
+                        for &x in &xs {
+                            let mut p = Vec3::new(x, y, sp_pos.z);
+                            if let Some(step) = snap_step {
+                                p.x = (p.x / step).round() * step;
+                                p.y = (p.y / step).round() * step;
+                            }
+                            draw_positions.push(p);
+                        }
+                    }
+                } else {
+                    draw_positions.push(sp_pos);
+                }
                 let pid = ensure_pick_id();
-                items.push(DrawItem {
-                    uniform: DrawUniform {
-                        model: model.to_cols_array_2d(),
-                        normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
-                        base_color,
-                        pbr_flags: [0.0, 1.0, 1.0, use_tex],
-                        entity_id_pad: [pid, 0, 0, 0],
-                        custom_params: [[0.0; 4]; 4],
-                        emissive_factor: [0.0, 0.0, 0.0, 1.0],
-                        map_flags: [0.0; 4],
-                    },
-                    buffer: DrawBuffer::Static(mesh_key),
-                    material_key: MaterialKey::albedo_only(tex_key, true),
-                    custom_shader_key: None,
-                    is_alpha_2d: true,
-                    is_unlit_2d: true,
-                    cast_shadow: false,
-                    sort_key: (sp.sort_layer, sp.order, eid.clone()),
-                });
+                let mat_key = MaterialKey {
+                    albedo: tex_key,
+                    normal: normal_key,
+                    mr: "__white_linear".to_string(),
+                    emissive: "__black".to_string(),
+                    ao: "__white_linear".to_string(),
+                    nearest: true,
+                };
+                let normal_mat = Mat4::from_quat(rot).to_cols_array_2d();
+                let map_flags = [
+                    has_normal,
+                    if sp.flip_x { 1.0 } else { 0.0 },
+                    if sp.flip_y { 1.0 } else { 0.0 },
+                    0.0,
+                ];
+                let local_aabb = self.meshes.get(&mesh_key).and_then(|gm| gm.local_aabb);
+                for dp in draw_positions {
+                    let model = Mat4::from_scale_rotation_translation(scale, rot, dp);
+                    let world_aabb = local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
+                    let in_camera_frustum = world_aabb
+                        .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                    items.push(DrawItem {
+                        uniform: DrawUniform {
+                            model: model.to_cols_array_2d(),
+                            normal_mat,
+                            base_color,
+                            pbr_flags: [0.0, 1.0, 1.0, use_tex],
+                            entity_id_pad: [pid, 0, 0, 0],
+                            custom_params: [[0.0; 4]; 4],
+                            emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                            map_flags,
+                        },
+                        buffer: DrawBuffer::Static(mesh_key.clone()),
+                        material_key: mat_key.clone(),
+                        custom_shader_key: None,
+                        is_alpha_2d: true,
+                        is_unlit_2d: !is_lit_2d,
+                        is_lit_2d,
+                        is_translucent_3d: false,
+                        double_sided: true,
+                        transmission: 0.0,
+                        cam_dist_sq: 0.0,
+                        cast_shadow: false,
+                        sort_key: (sp.sort_layer, sp.order, eid.clone()),
+                        world_aabb,
+                        in_camera_frustum,
+                    });
+                }
             }
         }
+
+        let ambient_2d = if lights_2d.is_empty() {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            let env = world.scene.meta.environment.as_ref();
+            let col = env
+                .and_then(|e| e.ambient_color.as_deref())
+                .map(parse_hex_color_linear)
+                .unwrap_or([0.22, 0.26, 0.32, 1.0]);
+            let inten = env.and_then(|e| e.ambient_intensity).unwrap_or(0.65);
+            [col[0], col[1], col[2], inten]
+        };
+        self.light2d
+            .upload(&self.queue, ambient_2d, &lights_2d, &occluders_2d);
 
         if self.upload_vfx_billboards(world, cam.forward) {
             items.push(DrawItem {
@@ -2808,16 +4336,79 @@ impl WgpuRenderer {
                 custom_shader_key: None,
                 is_alpha_2d: true,
                 is_unlit_2d: true,
+                is_lit_2d: false,
+                is_translucent_3d: false,
+                double_sided: true,
+                transmission: 0.0,
+                cam_dist_sq: 0.0,
                 cast_shadow: false,
                 sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
+                world_aabb: None,
+                in_camera_frustum: true,
             });
         }
 
-        // Opaque 3D/tilemaps first, then back-to-front sorted 2D sprites and VFX particles.
+        // Preload declared decal textures so `collect_decal_draws` can borrow immutably.
+        if world.scene.meta.space == SceneSpace::ThreeD {
+            for ent in world.entities.values() {
+                if !ent.alive || !ent.visible {
+                    continue;
+                }
+                if let Some(Component::Decal(d)) = ent.components.get("decal")
+                    && let Some(ref tex) = d.texture
+                {
+                    let _ = self.resolve_mesh_map(world, Some(tex), true);
+                }
+            }
+        }
+
+        // Opaque 3D/tilemaps first (0), then back-to-front translucent 3D (1), then 2D sprites/VFX (2).
+        // Within bucket 0, group identical static 3D `(shader, double_sided, material, mesh)` runs
+        // contiguously so GPU-driven indirect instancing collapses duplicate draws automatically.
         items.sort_by(|a, b| {
-            a.is_alpha_2d
-                .cmp(&b.is_alpha_2d)
-                .then_with(|| a.sort_key.cmp(&b.sort_key))
+            let bucket = |i: &DrawItem| -> u8 {
+                if i.is_alpha_2d {
+                    2
+                } else if i.is_translucent_3d {
+                    1
+                } else {
+                    0
+                }
+            };
+            let ba = bucket(a);
+            let bb = bucket(b);
+            ba.cmp(&bb).then_with(|| {
+                if ba == 1 {
+                    b.cam_dist_sq
+                        .partial_cmp(&a.cam_dist_sq)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.sort_key.cmp(&b.sort_key))
+                } else if ba == 0 {
+                    fn static_key(i: &DrawItem) -> (u8, &str) {
+                        match &i.buffer {
+                            DrawBuffer::Static(mk) if !i.is_unlit_2d && !i.is_lit_2d => {
+                                (0u8, mk.as_str())
+                            }
+                            _ => (1u8, ""),
+                        }
+                    }
+                    let ka = static_key(a);
+                    let kb = static_key(b);
+                    ka.0.cmp(&kb.0)
+                        .then_with(|| a.custom_shader_key.cmp(&b.custom_shader_key))
+                        .then_with(|| a.double_sided.cmp(&b.double_sided))
+                        .then_with(|| a.material_key.albedo.cmp(&b.material_key.albedo))
+                        .then_with(|| a.material_key.normal.cmp(&b.material_key.normal))
+                        .then_with(|| a.material_key.mr.cmp(&b.material_key.mr))
+                        .then_with(|| a.material_key.emissive.cmp(&b.material_key.emissive))
+                        .then_with(|| a.material_key.ao.cmp(&b.material_key.ao))
+                        .then_with(|| a.material_key.nearest.cmp(&b.material_key.nearest))
+                        .then_with(|| ka.1.cmp(kb.1))
+                        .then_with(|| a.sort_key.cmp(&b.sort_key))
+                } else {
+                    a.sort_key.cmp(&b.sort_key)
+                }
+            })
         });
         for item in &items {
             self.ensure_material_bg(&item.material_key);
@@ -2845,7 +4436,12 @@ impl WgpuRenderer {
     fn ensure_virtual_meshes(&mut self, items: &[DrawItem], cluster_size: u32) {
         let clamped = cluster_size.clamp(16, 256);
         for item in items {
-            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+            if item.is_alpha_2d
+                || item.is_unlit_2d
+                || item.is_lit_2d
+                || item.is_translucent_3d
+                || item.custom_shader_key.is_some()
+            {
                 continue;
             }
             let DrawBuffer::Static(ref mesh_key) = item.buffer else {
@@ -2906,7 +4502,11 @@ impl WgpuRenderer {
         let mut selections = Vec::with_capacity(items.len());
 
         for item in items {
-            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+            if item.is_alpha_2d
+                || item.is_unlit_2d
+                || item.is_lit_2d
+                || item.custom_shader_key.is_some()
+            {
                 selections.push(None);
                 continue;
             }
@@ -2922,6 +4522,13 @@ impl WgpuRenderer {
                 selections.push(None);
                 continue;
             };
+            if !item.in_camera_frustum {
+                let n = vg.mesh.clusters.len() as u32;
+                total_stats.total_clusters += n;
+                total_stats.culled_clusters += n;
+                selections.push(None);
+                continue;
+            }
             let model = Mat4::from_cols_array_2d(&item.uniform.model);
             let (ranges, stats) = select_visible_clusters(
                 &vg.mesh,
@@ -2933,7 +4540,15 @@ impl WgpuRenderer {
                 vg_cfg,
             );
             total_stats.accumulate(&stats);
-            selections.push(Some(ranges));
+            let all_lod0 = stats.visible_clusters == stats.total_clusters
+                && stats.lod1_clusters == 0
+                && stats.lod2_clusters == 0;
+            if all_lod0 {
+                // Fast path: draw the full original index buffer in a single call.
+                selections.push(None);
+            } else {
+                selections.push(Some(coalesce_cluster_ranges(&ranges)));
+            }
         }
         self.last_virtual_geo_stats = total_stats;
         Some(selections)
@@ -2960,12 +4575,32 @@ impl WgpuRenderer {
             }
             let mut skinned_tmp: Vec<SkinnedVoxelScratch> = Vec::new();
             for item in items {
-                if item.is_alpha_2d || item.is_unlit_2d {
+                if item.is_alpha_2d || item.is_unlit_2d || item.is_lit_2d {
                     continue;
                 }
-                if let DrawBuffer::Skinned(eid) = &item.buffer
+                if let DrawBuffer::Skinned { entity_id: eid, .. } = &item.buffer
                     && let Some(sk) = self.skinned_meshes.get(eid)
                 {
+                    let mut bc = item.uniform.base_color;
+                    if !item.material_key.albedo.starts_with("__")
+                        && let Some(t) = self.textures.get(&item.material_key.albedo)
+                    {
+                        bc[0] *= t.mean_linear_rgb[0];
+                        bc[1] *= t.mean_linear_rgb[1];
+                        bc[2] *= t.mean_linear_rgb[2];
+                    }
+                    let mut em = [
+                        item.uniform.emissive_factor[0],
+                        item.uniform.emissive_factor[1],
+                        item.uniform.emissive_factor[2],
+                    ];
+                    if !item.material_key.emissive.starts_with("__")
+                        && let Some(t) = self.textures.get(&item.material_key.emissive)
+                    {
+                        em[0] *= t.mean_linear_rgb[0];
+                        em[1] *= t.mean_linear_rgb[1];
+                        em[2] *= t.mean_linear_rgb[2];
+                    }
                     skinned_tmp.push(SkinnedVoxelScratch {
                         eid: eid.clone(),
                         positions: sk.scratch_verts.iter().map(|v| v.pos).collect(),
@@ -2973,24 +4608,40 @@ impl WgpuRenderer {
                         colors: sk.scratch_verts.iter().map(|v| v.color).collect(),
                         model: Mat4::from_cols_array_2d(&item.uniform.model),
                         normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
-                        base_color: item.uniform.base_color,
-                        emissive: [
-                            item.uniform.emissive_factor[0],
-                            item.uniform.emissive_factor[1],
-                            item.uniform.emissive_factor[2],
-                        ],
+                        base_color: bc,
+                        emissive: em,
                         metallic: item.uniform.pbr_flags[0],
                     });
                 }
             }
             let mut voxel_inputs: Vec<VoxelMeshInput<'_>> = Vec::new();
             for item in items {
-                if item.is_alpha_2d || item.is_unlit_2d {
+                if item.is_alpha_2d || item.is_unlit_2d || item.is_lit_2d {
                     continue;
                 }
                 if let DrawBuffer::Static(mesh_key) = &item.buffer
                     && let Some(gm) = self.meshes.get(mesh_key)
                 {
+                    let mut bc = item.uniform.base_color;
+                    if !item.material_key.albedo.starts_with("__")
+                        && let Some(t) = self.textures.get(&item.material_key.albedo)
+                    {
+                        bc[0] *= t.mean_linear_rgb[0];
+                        bc[1] *= t.mean_linear_rgb[1];
+                        bc[2] *= t.mean_linear_rgb[2];
+                    }
+                    let mut em = [
+                        item.uniform.emissive_factor[0],
+                        item.uniform.emissive_factor[1],
+                        item.uniform.emissive_factor[2],
+                    ];
+                    if !item.material_key.emissive.starts_with("__")
+                        && let Some(t) = self.textures.get(&item.material_key.emissive)
+                    {
+                        em[0] *= t.mean_linear_rgb[0];
+                        em[1] *= t.mean_linear_rgb[1];
+                        em[2] *= t.mean_linear_rgb[2];
+                    }
                     voxel_inputs.push(VoxelMeshInput {
                         positions: &gm.cpu_positions,
                         normals: &gm.cpu_normals,
@@ -2998,12 +4649,8 @@ impl WgpuRenderer {
                         indices: &gm.cpu_indices,
                         model: Mat4::from_cols_array_2d(&item.uniform.model),
                         normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
-                        base_color: item.uniform.base_color,
-                        emissive: [
-                            item.uniform.emissive_factor[0],
-                            item.uniform.emissive_factor[1],
-                            item.uniform.emissive_factor[2],
-                        ],
+                        base_color: bc,
+                        emissive: em,
                         metallic: item.uniform.pbr_flags[0],
                     });
                 }
@@ -3099,6 +4746,9 @@ impl WgpuRenderer {
         hdr_depth_view: &wgpu::TextureView,
         items: &[DrawItem],
         cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+        cull_plan: Option<&InstancedCullPlan>,
+        cluster_indirect: Option<&[Option<(usize, usize)>]>,
+        batch_stats: &mut RenderBatchStats,
     ) {
         let gbuf = self.deferred.targets();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3152,9 +4802,55 @@ impl WgpuRenderer {
         pass.set_pipeline(&self.deferred.gbuffer_pipeline);
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
+        let mut g1_is_culled = false;
         for (idx, item) in items.iter().enumerate() {
-            if item.is_alpha_2d || item.is_unlit_2d || item.custom_shader_key.is_some() {
+            if item.is_alpha_2d
+                || item.is_unlit_2d
+                || item.is_lit_2d
+                || item.is_translucent_3d
+                || item.custom_shader_key.is_some()
+            {
                 continue;
+            }
+            if let Some(plan) = cull_plan
+                && let Some(bid) = plan.batch_of_item[idx]
+            {
+                let b = &plan.batches[bid];
+                if idx != b.start_idx {
+                    continue;
+                }
+                let mat_bg = &self.material_bgs[&item.material_key];
+                pass.set_bind_group(2, mat_bg, &[]);
+                let gpu_m = &self.meshes[&b.mesh_key];
+                pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
+                pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                if self.indirect_first_instance || b.base_instance == 0 {
+                    if !g1_is_culled {
+                        pass.set_bind_group(1, &self.gpu_cull.culled_draws_bg, &[]);
+                        g1_is_culled = true;
+                    }
+                    pass.draw_indexed_indirect(
+                        &self.gpu_cull.indirect_buf,
+                        (bid as u64) * INDIRECT_ARGS_STRIDE,
+                    );
+                    batch_stats.indirect_batches += 1;
+                } else {
+                    if g1_is_culled {
+                        pass.set_bind_group(1, &self.draws_bg, &[]);
+                        g1_is_culled = false;
+                    }
+                    pass.draw_indexed(0..b.index_count, 0, b.start_idx as u32..(b.start_idx as u32 + b.count));
+                }
+                batch_stats.draw_calls += 1;
+                batch_stats.instanced_batches += 1;
+                continue;
+            }
+            if !item.in_camera_frustum {
+                continue;
+            }
+            if g1_is_culled {
+                pass.set_bind_group(1, &self.draws_bg, &[]);
+                g1_is_culled = false;
             }
             let mat_bg = &self.material_bgs[&item.material_key];
             pass.set_bind_group(2, mat_bg, &[]);
@@ -3162,7 +4858,23 @@ impl WgpuRenderer {
                 DrawBuffer::Static(mesh_key) => {
                     let gpu_m = &self.meshes[mesh_key];
                     pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
-                    if let Some(ranges) = cluster_selections
+                    if let Some((slot_start, slot_count)) = cluster_indirect
+                        .and_then(|s| s.get(idx))
+                        .and_then(Option::as_ref)
+                        .copied()
+                        && let Some(vg) = gpu_m.virtual_mesh.as_ref()
+                        && (self.indirect_first_instance || idx == 0)
+                    {
+                        pass.set_index_buffer(vg.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        for s in 0..slot_count {
+                            pass.draw_indexed_indirect(
+                                &self.gpu_cull.cluster_indirect_buf,
+                                ((slot_start + s) as u64) * INDIRECT_ARGS_STRIDE,
+                            );
+                            batch_stats.draw_calls += 1;
+                            batch_stats.indirect_cluster_draws += 1;
+                        }
+                    } else if let Some(ranges) = cluster_selections
                         .and_then(|s| s.get(idx))
                         .and_then(Option::as_ref)
                         && let Some(vg) = gpu_m.virtual_mesh.as_ref()
@@ -3177,17 +4889,28 @@ impl WgpuRenderer {
                                 0,
                                 idx as u32..(idx as u32 + 1),
                             );
+                            batch_stats.draw_calls += 1;
                         }
                     } else {
                         pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+                        batch_stats.draw_calls += 1;
                     }
                 }
-                DrawBuffer::Skinned(eid) => {
+                DrawBuffer::Skinned {
+                    entity_id: eid,
+                    first_index,
+                    index_count,
+                } => {
                     let gpu_sk = &self.skinned_meshes[eid];
                     pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
                     pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
+                    pass.draw_indexed(
+                        *first_index..(*first_index + *index_count),
+                        0,
+                        idx as u32..(idx as u32 + 1),
+                    );
+                    batch_stats.draw_calls += 1;
                 }
                 DrawBuffer::Vfx => continue,
             }
@@ -3213,7 +4936,10 @@ impl WgpuRenderer {
         cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
     ) {
         let format = HDR_COLOR_FORMAT;
-        let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
+        let pipes = &self.color_pipelines[&format];
+        let opaque_pipe = &pipes.opaque;
+        let opaque_ds_pipe = &pipes.opaque_ds;
+        let sprite_pipe = &pipes.sprite;
         let group3_bg = &self
             .group3_cache
             .as_ref()
@@ -3259,15 +4985,25 @@ impl WgpuRenderer {
         #[derive(PartialEq, Eq)]
         enum ActivePipe<'a> {
             Opaque,
+            OpaqueDs,
             Sprite,
+            TilemapLit2d,
+            SpriteLit2d,
             Custom(&'a str),
         }
         let mut active_pipe: Option<ActivePipe<'_>> = None;
+        let mut group3_is_light2d = false;
         for (idx, item) in items.iter().enumerate() {
-            if !filter(item) {
+            if !item.in_camera_frustum || !filter(item) {
                 continue;
             }
-            let desired = if item.is_alpha_2d {
+            let desired = if item.is_lit_2d {
+                if item.is_alpha_2d {
+                    ActivePipe::SpriteLit2d
+                } else {
+                    ActivePipe::TilemapLit2d
+                }
+            } else if item.is_alpha_2d {
                 ActivePipe::Sprite
             } else if let Some(ref sk) = item.custom_shader_key
                 && self
@@ -3276,13 +5012,44 @@ impl WgpuRenderer {
                     .is_some_and(Option::is_some)
             {
                 ActivePipe::Custom(sk.as_str())
+            } else if item.double_sided {
+                ActivePipe::OpaqueDs
             } else {
                 ActivePipe::Opaque
             };
+            let needs_light2d_bg = matches!(
+                desired,
+                ActivePipe::TilemapLit2d | ActivePipe::SpriteLit2d
+            );
+            if needs_light2d_bg != group3_is_light2d {
+                if needs_light2d_bg {
+                    pass.set_bind_group(3, self.light2d.bind_group(), &[]);
+                } else {
+                    pass.set_bind_group(3, group3_bg, &[]);
+                }
+                group3_is_light2d = needs_light2d_bg;
+            }
             if active_pipe.as_ref() != Some(&desired) {
                 match desired {
                     ActivePipe::Opaque => pass.set_pipeline(opaque_pipe),
+                    ActivePipe::OpaqueDs => pass.set_pipeline(opaque_ds_pipe),
                     ActivePipe::Sprite => pass.set_pipeline(sprite_pipe),
+                    ActivePipe::TilemapLit2d => {
+                        let pipe = &self
+                            .light2d
+                            .pipelines_for(format)
+                            .expect("light2d pipeline ensured")
+                            .tilemap;
+                        pass.set_pipeline(pipe);
+                    }
+                    ActivePipe::SpriteLit2d => {
+                        let pipe = &self
+                            .light2d
+                            .pipelines_for(format)
+                            .expect("light2d pipeline ensured")
+                            .sprite;
+                        pass.set_pipeline(pipe);
+                    }
                     ActivePipe::Custom(sk) => {
                         let pipe = self
                             .custom_pipelines
@@ -3321,11 +5088,19 @@ impl WgpuRenderer {
                         pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
                     }
                 }
-                DrawBuffer::Skinned(eid) => {
+                DrawBuffer::Skinned {
+                    entity_id: eid,
+                    first_index,
+                    index_count,
+                } => {
                     let gpu_sk = &self.skinned_meshes[eid];
                     pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
                     pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
+                    pass.draw_indexed(
+                        *first_index..(*first_index + *index_count),
+                        0,
+                        idx as u32..(idx as u32 + 1),
+                    );
                 }
                 DrawBuffer::Vfx => {
                     let Some(gm) = self.vfx_mesh.as_ref() else {
@@ -3357,8 +5132,16 @@ impl WgpuRenderer {
         draw_skybox: bool,
         items: &[DrawItem],
         cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+        cull_plan: Option<&InstancedCullPlan>,
+        cluster_indirect: Option<&[Option<(usize, usize)>]>,
+        batch_stats: &mut RenderBatchStats,
     ) {
-        let (opaque_pipe, sprite_pipe) = &self.color_pipelines[&format];
+        let pipes = &self.color_pipelines[&format];
+        let opaque_pipe = &pipes.opaque;
+        let opaque_ds_pipe = &pipes.opaque_ds;
+        let trans_pipe = &pipes.trans;
+        let trans_ds_pipe = &pipes.trans_ds;
+        let sprite_pipe = &pipes.sprite;
         let group3_bg = &self
             .group3_cache
             .as_ref()
@@ -3426,23 +5209,69 @@ impl WgpuRenderer {
         #[derive(PartialEq, Eq)]
         enum ActivePipe<'a> {
             Opaque,
+            OpaqueDs,
+            Trans,
+            TransDs,
             Sprite,
+            TilemapLit2d,
+            SpriteLit2d,
             Custom(&'a str),
+            CustomBlend(&'a str),
         }
         let mut active_pipe: Option<ActivePipe<'_>> = Some(ActivePipe::Opaque);
+        let mut group3_is_light2d = false;
+        let mut g1_is_culled = false;
         let mut skybox_drawn = !draw_skybox;
         pass.set_pipeline(opaque_pipe);
         for (idx, item) in items.iter().enumerate() {
-            if !skybox_drawn && item.is_alpha_2d {
+            let batch_id_opt = cull_plan.and_then(|p| p.batch_of_item[idx]);
+            if batch_id_opt.is_none() && !item.in_camera_frustum {
+                continue;
+            }
+            if let Some(plan) = cull_plan
+                && let Some(bid) = batch_id_opt
+                && idx != plan.batches[bid].start_idx
+            {
+                continue;
+            }
+            if !skybox_drawn && (item.is_translucent_3d || item.is_alpha_2d) {
                 self.skybox.draw(&mut pass, format);
                 skybox_drawn = true;
                 pass.set_bind_group(0, &self.frame_bg, &[]);
-                pass.set_bind_group(1, &self.draws_bg, &[]);
+                pass.set_bind_group(
+                    1,
+                    if g1_is_culled {
+                        &self.gpu_cull.culled_draws_bg
+                    } else {
+                        &self.draws_bg
+                    },
+                    &[],
+                );
                 pass.set_bind_group(3, group3_bg, &[]);
+                group3_is_light2d = false;
                 active_pipe = None;
             }
-            let desired = if item.is_alpha_2d {
+            let desired = if item.is_lit_2d {
+                if item.is_alpha_2d {
+                    ActivePipe::SpriteLit2d
+                } else {
+                    ActivePipe::TilemapLit2d
+                }
+            } else if item.is_alpha_2d {
                 ActivePipe::Sprite
+            } else if item.is_translucent_3d {
+                if let Some(ref sk) = item.custom_shader_key
+                    && self
+                        .custom_blend_pipelines
+                        .get(&(sk.clone(), format))
+                        .is_some_and(Option::is_some)
+                {
+                    ActivePipe::CustomBlend(sk.as_str())
+                } else if item.double_sided {
+                    ActivePipe::TransDs
+                } else {
+                    ActivePipe::Trans
+                }
             } else if let Some(ref sk) = item.custom_shader_key
                 && self
                     .custom_pipelines
@@ -3450,13 +5279,46 @@ impl WgpuRenderer {
                     .is_some_and(Option::is_some)
             {
                 ActivePipe::Custom(sk.as_str())
+            } else if item.double_sided {
+                ActivePipe::OpaqueDs
             } else {
                 ActivePipe::Opaque
             };
+            let needs_light2d_bg = matches!(
+                desired,
+                ActivePipe::TilemapLit2d | ActivePipe::SpriteLit2d
+            );
+            if needs_light2d_bg != group3_is_light2d {
+                if needs_light2d_bg {
+                    pass.set_bind_group(3, self.light2d.bind_group(), &[]);
+                } else {
+                    pass.set_bind_group(3, group3_bg, &[]);
+                }
+                group3_is_light2d = needs_light2d_bg;
+            }
             if active_pipe.as_ref() != Some(&desired) {
                 match desired {
                     ActivePipe::Opaque => pass.set_pipeline(opaque_pipe),
+                    ActivePipe::OpaqueDs => pass.set_pipeline(opaque_ds_pipe),
+                    ActivePipe::Trans => pass.set_pipeline(trans_pipe),
+                    ActivePipe::TransDs => pass.set_pipeline(trans_ds_pipe),
                     ActivePipe::Sprite => pass.set_pipeline(sprite_pipe),
+                    ActivePipe::TilemapLit2d => {
+                        let pipe = &self
+                            .light2d
+                            .pipelines_for(format)
+                            .expect("light2d pipeline ensured")
+                            .tilemap;
+                        pass.set_pipeline(pipe);
+                    }
+                    ActivePipe::SpriteLit2d => {
+                        let pipe = &self
+                            .light2d
+                            .pipelines_for(format)
+                            .expect("light2d pipeline ensured")
+                            .sprite;
+                        pass.set_pipeline(pipe);
+                    }
                     ActivePipe::Custom(sk) => {
                         let pipe = self
                             .custom_pipelines
@@ -3465,16 +5327,76 @@ impl WgpuRenderer {
                             .expect("checked custom pipeline presence");
                         pass.set_pipeline(pipe);
                     }
+                    ActivePipe::CustomBlend(sk) => {
+                        let pipe = self
+                            .custom_blend_pipelines
+                            .get(&(sk.to_string(), format))
+                            .and_then(Option::as_ref)
+                            .expect("checked custom blend pipeline presence");
+                        pass.set_pipeline(pipe);
+                    }
                 }
                 active_pipe = Some(desired);
             }
             let mat_bg = &self.material_bgs[&item.material_key];
             pass.set_bind_group(2, mat_bg, &[]);
+            if let Some(plan) = cull_plan
+                && let Some(bid) = batch_id_opt
+            {
+                let b = &plan.batches[bid];
+                let gpu_m = &self.meshes[&b.mesh_key];
+                pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
+                pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                if self.indirect_first_instance || b.base_instance == 0 {
+                    if !g1_is_culled {
+                        pass.set_bind_group(1, &self.gpu_cull.culled_draws_bg, &[]);
+                        g1_is_culled = true;
+                    }
+                    pass.draw_indexed_indirect(
+                        &self.gpu_cull.indirect_buf,
+                        (bid as u64) * INDIRECT_ARGS_STRIDE,
+                    );
+                    batch_stats.indirect_batches += 1;
+                } else {
+                    if g1_is_culled {
+                        pass.set_bind_group(1, &self.draws_bg, &[]);
+                        g1_is_culled = false;
+                    }
+                    pass.draw_indexed(
+                        0..b.index_count,
+                        0,
+                        b.start_idx as u32..(b.start_idx as u32 + b.count),
+                    );
+                }
+                batch_stats.draw_calls += 1;
+                batch_stats.instanced_batches += 1;
+                continue;
+            }
+            if g1_is_culled {
+                pass.set_bind_group(1, &self.draws_bg, &[]);
+                g1_is_culled = false;
+            }
             match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
                     let gpu_m = &self.meshes[mesh_key];
                     pass.set_vertex_buffer(0, gpu_m.vb.slice(..));
-                    if let Some(ranges) = cluster_selections
+                    if let Some((slot_start, slot_count)) = cluster_indirect
+                        .and_then(|s| s.get(idx))
+                        .and_then(Option::as_ref)
+                        .copied()
+                        && let Some(vg) = gpu_m.virtual_mesh.as_ref()
+                        && (self.indirect_first_instance || idx == 0)
+                    {
+                        pass.set_index_buffer(vg.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        for s in 0..slot_count {
+                            pass.draw_indexed_indirect(
+                                &self.gpu_cull.cluster_indirect_buf,
+                                ((slot_start + s) as u64) * INDIRECT_ARGS_STRIDE,
+                            );
+                            batch_stats.draw_calls += 1;
+                            batch_stats.indirect_cluster_draws += 1;
+                        }
+                    } else if let Some(ranges) = cluster_selections
                         .and_then(|s| s.get(idx))
                         .and_then(Option::as_ref)
                         && let Some(vg) = gpu_m.virtual_mesh.as_ref()
@@ -3489,17 +5411,28 @@ impl WgpuRenderer {
                                 0,
                                 idx as u32..(idx as u32 + 1),
                             );
+                            batch_stats.draw_calls += 1;
                         }
                     } else {
                         pass.set_index_buffer(gpu_m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..gpu_m.index_count, 0, idx as u32..(idx as u32 + 1));
+                        batch_stats.draw_calls += 1;
                     }
                 }
-                DrawBuffer::Skinned(eid) => {
+                DrawBuffer::Skinned {
+                    entity_id: eid,
+                    first_index,
+                    index_count,
+                } => {
                     let gpu_sk = &self.skinned_meshes[eid];
                     pass.set_vertex_buffer(0, gpu_sk.vb.slice(..));
                     pass.set_index_buffer(gpu_sk.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..gpu_sk.index_count, 0, idx as u32..(idx as u32 + 1));
+                    pass.draw_indexed(
+                        *first_index..(*first_index + *index_count),
+                        0,
+                        idx as u32..(idx as u32 + 1),
+                    );
+                    batch_stats.draw_calls += 1;
                 }
                 DrawBuffer::Vfx => {
                     let Some(gm) = self.vfx_mesh.as_ref() else {
@@ -3508,6 +5441,7 @@ impl WgpuRenderer {
                     pass.set_vertex_buffer(0, gm.vb.slice(..));
                     pass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gm.index_count, 0, idx as u32..(idx as u32 + 1));
+                    batch_stats.draw_calls += 1;
                 }
             };
         }
@@ -3531,25 +5465,71 @@ impl WgpuRenderer {
         if !self.dxr_supported {
             return;
         }
-        let meshes = &self.meshes;
-        let draws: Vec<DxrMeshDraw<'_>> = items
-            .iter()
-            .filter_map(|item| {
-                if item.is_alpha_2d || item.is_unlit_2d {
-                    return None;
+        struct SkinnedDxrScratch {
+            mesh_key: String,
+            entity_id: String,
+            positions: Vec<[f32; 3]>,
+            normals: Vec<[f32; 3]>,
+            uvs: Vec<[f32; 2]>,
+            colors: Vec<[f32; 4]>,
+            indices: Vec<u32>,
+            first_index: u32,
+            index_count: u32,
+            model: Mat4,
+            normal_mat: Mat4,
+            base_color: [f32; 4],
+            emissive: [f32; 3],
+            metallic: f32,
+            roughness: f32,
+            albedo_tex_key: Option<String>,
+            mr_tex_key: Option<String>,
+            emissive_tex_key: Option<String>,
+            is_custom_shader: bool,
+            alpha_mode: u8,
+            alpha_cutoff: f32,
+            has_emissive_map: bool,
+            emissive_coverage: f32,
+            emissive_mean_rgb: [f32; 3],
+        }
+        let textures = &self.textures;
+        let em_stats = |key: &str| -> (bool, f32, [f32; 3]) {
+            if key.starts_with("__") {
+                return (false, 1.0, [1.0, 1.0, 1.0]);
+            }
+            if let Some(t) = textures.get(key) {
+                (true, t.active_luma_fraction, t.mean_linear_rgb)
+            } else {
+                (false, 1.0, [1.0, 1.0, 1.0])
+            }
+        };
+        let mut skinned_scratch: Vec<SkinnedDxrScratch> = Vec::new();
+        for item in items {
+            if item.is_alpha_2d || item.is_unlit_2d || item.is_lit_2d || item.is_translucent_3d {
+                continue;
+            }
+            if let DrawBuffer::Skinned {
+                ref entity_id,
+                first_index,
+                index_count,
+            } = item.buffer
+                && let Some(sk) = self.skinned_meshes.get(entity_id)
+            {
+                let start = first_index as usize;
+                let end = (start + index_count as usize).min(sk.indices.len());
+                if end <= start {
+                    continue;
                 }
-                let DrawBuffer::Static(ref mesh_key) = item.buffer else {
-                    return None;
-                };
-                let gm = meshes.get(mesh_key)?;
-                Some(DxrMeshDraw {
-                    mesh_key: mesh_key.as_str(),
-                    vb: &gm.vb,
-                    ib: &gm.ib,
-                    positions: &gm.cpu_positions,
-                    normals: &gm.cpu_normals,
-                    colors: &gm.cpu_colors,
-                    indices: &gm.cpu_indices,
+                let (has_em, em_cov, em_mean) = em_stats(&item.material_key.emissive);
+                skinned_scratch.push(SkinnedDxrScratch {
+                    mesh_key: format!("__skin:{entity_id}:{first_index}:{index_count}"),
+                    entity_id: entity_id.clone(),
+                    positions: sk.scratch_verts.iter().map(|v| v.pos).collect(),
+                    normals: sk.scratch_verts.iter().map(|v| v.normal).collect(),
+                    uvs: sk.scratch_verts.iter().map(|v| v.uv).collect(),
+                    colors: sk.scratch_verts.iter().map(|v| v.color).collect(),
+                    indices: sk.indices[start..end].to_vec(),
+                    first_index,
+                    index_count: (end - start) as u32,
                     model: Mat4::from_cols_array_2d(&item.uniform.model),
                     normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
                     base_color: item.uniform.base_color,
@@ -3560,9 +5540,106 @@ impl WgpuRenderer {
                     ],
                     metallic: item.uniform.pbr_flags[0],
                     roughness: item.uniform.pbr_flags[1],
+                    albedo_tex_key: (!item.material_key.albedo.starts_with("__"))
+                        .then(|| item.material_key.albedo.clone()),
+                    mr_tex_key: (!item.material_key.mr.starts_with("__"))
+                        .then(|| item.material_key.mr.clone()),
+                    emissive_tex_key: (!item.material_key.emissive.starts_with("__"))
+                        .then(|| item.material_key.emissive.clone()),
+                    is_custom_shader: item.custom_shader_key.is_some(),
+                    alpha_mode: ((item.uniform.entity_id_pad[2] >> 16) & 3) as u8,
+                    alpha_cutoff: (item.uniform.entity_id_pad[2] & 0xFFFF) as f32 / 65535.0,
+                    has_emissive_map: has_em,
+                    emissive_coverage: em_cov,
+                    emissive_mean_rgb: em_mean,
+                });
+            }
+        }
+        let meshes = &self.meshes;
+        let skinned_meshes = &self.skinned_meshes;
+        let mut draws: Vec<DxrMeshDraw<'_>> = items
+            .iter()
+            .filter_map(|item| {
+                if item.is_alpha_2d || item.is_unlit_2d || item.is_lit_2d || item.is_translucent_3d
+                {
+                    return None;
+                }
+                let DrawBuffer::Static(ref mesh_key) = item.buffer else {
+                    return None;
+                };
+                let gm = meshes.get(mesh_key)?;
+                let (has_em, em_cov, em_mean) = em_stats(&item.material_key.emissive);
+                Some(DxrMeshDraw {
+                    mesh_key: mesh_key.as_str(),
+                    vb: &gm.vb,
+                    ib: &gm.ib,
+                    positions: &gm.cpu_positions,
+                    normals: &gm.cpu_normals,
+                    uvs: &gm.cpu_uvs,
+                    colors: &gm.cpu_colors,
+                    indices: &gm.cpu_indices,
+                    first_index: 0,
+                    index_count: gm.index_count,
+                    is_dynamic: false,
+                    model: Mat4::from_cols_array_2d(&item.uniform.model),
+                    normal_mat: Mat4::from_cols_array_2d(&item.uniform.normal_mat),
+                    base_color: item.uniform.base_color,
+                    emissive: [
+                        item.uniform.emissive_factor[0],
+                        item.uniform.emissive_factor[1],
+                        item.uniform.emissive_factor[2],
+                    ],
+                    metallic: item.uniform.pbr_flags[0],
+                    roughness: item.uniform.pbr_flags[1],
+                    albedo_tex_key: (!item.material_key.albedo.starts_with("__"))
+                        .then_some(item.material_key.albedo.as_str()),
+                    mr_tex_key: (!item.material_key.mr.starts_with("__"))
+                        .then_some(item.material_key.mr.as_str()),
+                    emissive_tex_key: (!item.material_key.emissive.starts_with("__"))
+                        .then_some(item.material_key.emissive.as_str()),
+                    is_custom_shader: item.custom_shader_key.is_some(),
+                    alpha_mode: ((item.uniform.entity_id_pad[2] >> 16) & 3) as u8,
+                    alpha_cutoff: (item.uniform.entity_id_pad[2] & 0xFFFF) as f32 / 65535.0,
+                    has_emissive_map: has_em,
+                    emissive_coverage: em_cov,
+                    emissive_mean_rgb: em_mean,
                 })
             })
             .collect();
+        for sd in &skinned_scratch {
+            if let Some(sk) = skinned_meshes.get(&sd.entity_id) {
+                draws.push(DxrMeshDraw {
+                    mesh_key: sd.mesh_key.as_str(),
+                    vb: &sk.vb,
+                    ib: &sk.ib,
+                    positions: &sd.positions,
+                    normals: &sd.normals,
+                    uvs: &sd.uvs,
+                    colors: &sd.colors,
+                    indices: &sd.indices,
+                    first_index: sd.first_index,
+                    index_count: sd.index_count,
+                    is_dynamic: true,
+                    model: sd.model,
+                    normal_mat: sd.normal_mat,
+                    base_color: sd.base_color,
+                    emissive: sd.emissive,
+                    metallic: sd.metallic,
+                    roughness: sd.roughness,
+                    albedo_tex_key: sd.albedo_tex_key.as_deref(),
+                    mr_tex_key: sd.mr_tex_key.as_deref(),
+                    emissive_tex_key: sd.emissive_tex_key.as_deref(),
+                    is_custom_shader: sd.is_custom_shader,
+                    alpha_mode: sd.alpha_mode,
+                    alpha_cutoff: sd.alpha_cutoff,
+                    has_emissive_map: sd.has_emissive_map,
+                    emissive_coverage: sd.emissive_coverage,
+                    emissive_mean_rgb: sd.emissive_mean_rgb,
+                });
+            }
+        }
+        let ibl_enabled = setup.ibl_cfg.as_ref().is_some_and(|c| c.enabled);
+        let tex_lookup = |key: &str| textures.get(key).map(|t| t.rgba_512.as_slice());
         let pfx_t = self.postfx.targets();
         self.dxr.encode_trace_and_apply(
             &self.device,
@@ -3580,15 +5657,322 @@ impl WgpuRenderer {
             setup.sky_color,
             setup.ambient_color,
             setup.ambient_intensity,
+            setup.camera_far,
+            setup.ocean_cfg.as_ref().map(|o| o.water_level),
+            &self.ibl.prefilter_view,
+            &self.ibl.sampler,
+            self.ibl.generation,
+            ibl_enabled,
+            setup.shadow_uniforms.ibl_params,
+            setup.fog_color_density,
+            &tex_lookup,
             &pfx_t.hdr_color,
             &pfx_t.hdr_color_view,
             &pfx_t.g_normal_rough_view,
             &pfx_t.hdr_depth_view,
+            setup
+                .deferred_active
+                .then(|| &self.deferred.targets().albedo_metal_view),
             pfx_t.generation,
             pack_dlss_rr,
             width,
             height,
         );
+    }
+
+    fn build_instanced_cull_plan(
+        &self,
+        items: &[DrawItem],
+        cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+        gpu_cull_enabled: bool,
+    ) -> (
+        Option<InstancedCullPlan>,
+        Vec<GpuCullInstance>,
+        Vec<u32>,
+        Vec<DrawIndexedIndirectArgsPod>,
+    ) {
+        if !gpu_cull_enabled || items.is_empty() {
+            return (None, Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut batches: Vec<GpuInstBatch> = Vec::new();
+        let mut batch_of_item: Vec<Option<usize>> = vec![None; items.len()];
+        let mut instances: Vec<GpuCullInstance> = Vec::new();
+        let mut batch_bases: Vec<u32> = Vec::new();
+        let mut init_args: Vec<DrawIndexedIndirectArgsPod> = Vec::new();
+
+        fn is_batchable<'a>(
+            idx: usize,
+            item: &'a DrawItem,
+            cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+        ) -> Option<&'a str> {
+            if item.is_alpha_2d
+                || item.is_unlit_2d
+                || item.is_lit_2d
+                || item.is_translucent_3d
+            {
+                return None;
+            }
+            if cluster_selections
+                .and_then(|s| s.get(idx))
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                return None;
+            }
+            match &item.buffer {
+                DrawBuffer::Static(mk) => Some(mk.as_str()),
+                _ => None,
+            }
+        }
+
+        let mut i = 0usize;
+        while i < items.len() {
+            let Some(mk) = is_batchable(i, &items[i], cluster_selections) else {
+                i += 1;
+                continue;
+            };
+            let mut j = i + 1;
+            while j < items.len() {
+                if let Some(mk2) = is_batchable(j, &items[j], cluster_selections)
+                    && mk2 == mk
+                    && items[j].material_key == items[i].material_key
+                    && items[j].double_sided == items[i].double_sided
+                    && items[j].custom_shader_key == items[i].custom_shader_key
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let count = j - i;
+            if count >= 2 {
+                let bid = batches.len();
+                let base = instances.len() as u32;
+                let index_count = self.meshes[mk].index_count;
+                batches.push(GpuInstBatch {
+                    mesh_key: mk.to_string(),
+                    start_idx: i,
+                    count: count as u32,
+                    base_instance: base,
+                    index_count,
+                });
+                batch_bases.push(base);
+                init_args.push(DrawIndexedIndirectArgsPod {
+                    index_count,
+                    instance_count: 0,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: base,
+                });
+                for (k, item) in items.iter().enumerate().take(j).skip(i) {
+                    batch_of_item[k] = Some(bid);
+                    let sphere = match item.world_aabb {
+                        Some((mn, mx)) => {
+                            let c = [
+                                (mn[0] + mx[0]) * 0.5,
+                                (mn[1] + mx[1]) * 0.5,
+                                (mn[2] + mx[2]) * 0.5,
+                            ];
+                            let dx = (mx[0] - mn[0]) * 0.5;
+                            let dy = (mx[1] - mn[1]) * 0.5;
+                            let dz = (mx[2] - mn[2]) * 0.5;
+                            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(0.01);
+                            [c[0], c[1], c[2], r]
+                        }
+                        None => [0.0, 0.0, 0.0, 0.0],
+                    };
+                    instances.push(GpuCullInstance {
+                        sphere_center_radius: sphere,
+                        batch_id: bid as u32,
+                        draw_idx: k as u32,
+                        _pad0: 0,
+                        _pad1: 0,
+                    });
+                }
+            }
+            i = j;
+        }
+        if batches.is_empty() {
+            (None, Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                Some(InstancedCullPlan {
+                    batches,
+                    batch_of_item,
+                }),
+                instances,
+                batch_bases,
+                init_args,
+            )
+        }
+    }
+
+    fn build_cluster_indirect_inputs(
+        &self,
+        items: &[DrawItem],
+        cluster_selections: Option<&[Option<Vec<ClusterRange>>]>,
+        gpu_cull_enabled: bool,
+    ) -> (Vec<GpuClusterInput>, Vec<Option<(usize, usize)>>) {
+        if !gpu_cull_enabled {
+            return (Vec::new(), vec![None; items.len()]);
+        }
+        let Some(sels) = cluster_selections else {
+            return (Vec::new(), vec![None; items.len()]);
+        };
+        let mut inputs = Vec::new();
+        let mut slots = vec![None; items.len()];
+        for (idx, item) in items.iter().enumerate() {
+            if sels.get(idx).and_then(Option::as_ref).is_none() {
+                continue;
+            }
+            let DrawBuffer::Static(ref mk) = item.buffer else {
+                continue;
+            };
+            let Some(vg) = self.meshes.get(mk).and_then(|g| g.virtual_mesh.as_ref()) else {
+                continue;
+            };
+            if vg.mesh.clusters.is_empty() {
+                continue;
+            }
+            let model = Mat4::from_cols_array_2d(&item.uniform.model);
+            let max_scale = model
+                .x_axis
+                .truncate()
+                .length()
+                .max(model.y_axis.truncate().length())
+                .max(model.z_axis.truncate().length())
+                .max(1e-5);
+            let start = inputs.len();
+            for c in &vg.mesh.clusters {
+                let wc = model.transform_point3(Vec3::from_array(c.center));
+                let wr = c.radius * max_scale;
+                let slot_idx = inputs.len() as u32;
+                let pack = |li: usize| {
+                    let l = c.lods[li];
+                    [
+                        l.index_offset,
+                        l.index_count,
+                        (l.geom_error_m * max_scale).to_bits(),
+                        0,
+                    ]
+                };
+                inputs.push(GpuClusterInput {
+                    sphere_center_radius: [wc.x, wc.y, wc.z, wr],
+                    lod0: pack(0),
+                    lod1: pack(1),
+                    lod2: pack(2),
+                    meta: [idx as u32, slot_idx, 0, 0],
+                });
+            }
+            slots[idx] = Some((start, vg.mesh.clusters.len()));
+        }
+        (inputs, slots)
+    }
+
+    fn collect_decal_draws(
+        &self,
+        world: &World,
+        setup: &FrameSetup,
+        target_format: wgpu::TextureFormat,
+    ) -> Vec<DecalDrawItem<'_>> {
+        if world.scene.meta.space != SceneSpace::ThreeD {
+            return Vec::new();
+        }
+        let mut entries: Vec<(i32, &str, &zulvox_sim::EntityState, &zulvox_contract::DecalComponent)> =
+            Vec::new();
+        for (eid, ent) in &world.entities {
+            if !ent.alive || !ent.visible {
+                continue;
+            }
+            if let Some(Component::Decal(d)) = ent.components.get("decal") {
+                entries.push((d.sort_order, eid.as_str(), ent, d));
+            }
+        }
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        let inv_vp = setup.view_proj.inverse();
+        let vp_cols = setup.view_proj.to_cols_array_2d();
+        let inv_vp_cols = inv_vp.to_cols_array_2d();
+        let apply_tonemap = if target_format == HDR_COLOR_FORMAT {
+            0.0
+        } else {
+            1.0
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (_, _, ent, d) in entries {
+            let wt = &ent.world_transform;
+            let model = Mat4::from_scale_rotation_translation(
+                Vec3::from_array(wt.scale),
+                Quat::from_xyzw(
+                    wt.rotation[0],
+                    wt.rotation[1],
+                    wt.rotation[2],
+                    wt.rotation[3],
+                )
+                .normalize(),
+                Vec3::from_array(wt.position),
+            );
+            let inv_model = model.inverse();
+            let tex_key = d.texture.as_deref().and_then(|raw| {
+                let rel = world
+                    .scene
+                    .assets
+                    .get(raw)
+                    .map(|a| a.path.as_str())
+                    .unwrap_or(raw);
+                let k = format!("tex:srgb:{rel}");
+                self.textures.contains_key(&k).then_some(k)
+            });
+            let (use_tex, albedo_view) = match tex_key.as_deref() {
+                Some(k) => (1.0, &self.textures[k].view),
+                None => (0.0, &self.textures["__white"].view),
+            };
+            let color = parse_hex_color_linear(&d.color);
+            out.push(DecalDrawItem {
+                uniform: GpuDecalUniform {
+                    view_proj: vp_cols,
+                    inv_view_proj: inv_vp_cols,
+                    model: model.to_cols_array_2d(),
+                    inv_model: inv_model.to_cols_array_2d(),
+                    color_opacity: [color[0], color[1], color[2], d.opacity.clamp(0.0, 1.0)],
+                    params: [
+                        d.normal_angle_fade_deg.clamp(1.0, 180.0).to_radians().cos(),
+                        use_tex,
+                        d.metallic.unwrap_or(-1.0),
+                        d.roughness.unwrap_or(-1.0),
+                    ],
+                    screen_params: [
+                        setup.render_w as f32,
+                        setup.render_h as f32,
+                        apply_tonemap,
+                        0.0,
+                    ],
+                    sun_dir_intensity: [
+                        setup.sun_dir_to_sun.x,
+                        setup.sun_dir_to_sun.y,
+                        setup.sun_dir_to_sun.z,
+                        setup.sun_color_intensity[3],
+                    ],
+                    sun_color_ambient: [
+                        setup.sun_color_intensity[0],
+                        setup.sun_color_intensity[1],
+                        setup.sun_color_intensity[2],
+                        setup.ambient_intensity,
+                    ],
+                    ambient_color: [
+                        setup.ambient_color[0],
+                        setup.ambient_color[1],
+                        setup.ambient_color[2],
+                        0.0,
+                    ],
+                },
+                albedo_view,
+                sampler: &self.linear_sampler,
+            });
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3611,16 +5995,76 @@ impl WgpuRenderer {
         let width = setup.render_w;
         let height = setup.render_h;
         let cluster_selections = self.build_cluster_selections(items, setup, height);
+        let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
+        let gpu_cull_enabled = is_3d && setup.vg_cfg.as_ref().is_none_or(|c| c.gpu_cull);
+        let hi_z_enabled = is_3d && setup.vg_cfg.as_ref().is_none_or(|c| c.hi_z_occlusion);
+        let frustum_cull = setup.vg_cfg.as_ref().is_none_or(|c| c.frustum_cull);
+        let (cull_plan, cull_instances, batch_bases, init_args) =
+            self.build_instanced_cull_plan(items, cluster_selections.as_deref(), gpu_cull_enabled);
+        let (cluster_inputs, cluster_indirect) = self.build_cluster_indirect_inputs(
+            items,
+            cluster_selections.as_deref(),
+            gpu_cull_enabled,
+        );
+        let mut batch_stats = RenderBatchStats {
+            opaque_items: items
+                .iter()
+                .filter(|i| !i.is_alpha_2d && !i.is_translucent_3d)
+                .count() as u32,
+            gpu_cull_active: cull_plan.is_some() || !cluster_inputs.is_empty(),
+            hiz_active: hi_z_enabled && self.gpu_cull.hiz_valid,
+            probes_active: self.probes.active_count,
+            ..RenderBatchStats::default()
+        };
+        if cull_plan.is_some() {
+            let planes = extract_frustum_planes(setup.view_proj);
+            self.gpu_cull.encode_instance_cull(
+                &self.device,
+                &self.queue,
+                encoder,
+                &self.draws_bgl,
+                &self.draws_buf,
+                planes,
+                prev_view_proj,
+                frustum_cull,
+                hi_z_enabled,
+                &cull_instances,
+                &batch_bases,
+                &init_args,
+            );
+        }
+        if !cluster_inputs.is_empty() {
+            let planes = extract_frustum_planes(setup.view_proj);
+            let tan_half_fov = (setup.fov_rad.clamp(0.1, 3.0) * 0.5).tan().max(1e-4);
+            let proj_factor = height.max(1) as f32 / (2.0 * tan_half_fov);
+            let bias_mul = setup
+                .vg_cfg
+                .as_ref()
+                .map_or(1.0, |c| 2.0_f32.powf(c.lod_bias.clamp(-8.0, 8.0)));
+            let threshold = setup
+                .vg_cfg
+                .as_ref()
+                .map_or(1.5, |c| c.error_threshold_px.max(0.0));
+            self.gpu_cull.encode_cluster_cull(
+                &self.device,
+                &self.queue,
+                encoder,
+                planes,
+                prev_view_proj,
+                Vec3::from_array(setup.camera_pos),
+                proj_factor,
+                bias_mul,
+                threshold,
+                frustum_cull,
+                &cluster_inputs,
+            );
+        }
+        let cluster_ind_opt = (!cluster_inputs.is_empty()).then_some(cluster_indirect.as_slice());
+
         let hd_any_active = setup.deferred_active
             || setup.gi_cfg.is_some()
             || setup.clouds_cfg.is_some()
             || setup.ocean_cfg.is_some();
-        let dxr_active = self.dxr_supported && setup.dxr_cfg.is_some();
-        let is_path_tracing = dxr_active
-            && setup
-                .dxr_cfg
-                .as_ref()
-                .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
         let clear = Self::clear_color(world);
 
         if !setup.postfx_active {
@@ -3634,7 +6078,29 @@ impl WgpuRenderer {
                 setup.draw_skybox,
                 items,
                 cluster_selections.as_deref(),
+                cull_plan.as_ref(),
+                cluster_ind_opt,
+                &mut batch_stats,
             );
+            if is_3d {
+                self.decal.ensure_forward_pipeline(&self.device, format);
+                let decals = self.collect_decal_draws(world, setup, format);
+                batch_stats.decals_drawn = decals.len() as u32;
+                self.decal.encode_forward(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    color_view,
+                    depth_view,
+                    format,
+                    &decals,
+                );
+                if hi_z_enabled {
+                    self.gpu_cull
+                        .encode_hiz_build(&self.device, encoder, depth_view, width, height);
+                }
+            }
+            self.last_batch_stats = batch_stats;
             return;
         }
 
@@ -3652,7 +6118,6 @@ impl WgpuRenderer {
             );
         }
         if !hd_any_active {
-            // 100% unchanged v1.3.0/v1.4.0 forward HDR path when dxr_cfg is None.
             {
                 let targets = self.postfx.targets();
                 self.encode_color_pass(
@@ -3665,8 +6130,36 @@ impl WgpuRenderer {
                     setup.draw_skybox,
                     items,
                     cluster_selections.as_deref(),
+                    cull_plan.as_ref(),
+                    cluster_ind_opt,
+                    &mut batch_stats,
                 );
+                if is_3d {
+                    self.decal
+                        .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
+                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                    batch_stats.decals_drawn = decals.len() as u32;
+                    self.decal.encode_forward(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        &targets.hdr_color_view,
+                        &targets.hdr_depth_view,
+                        HDR_COLOR_FORMAT,
+                        &decals,
+                    );
+                    if hi_z_enabled {
+                        self.gpu_cull.encode_hiz_build(
+                            &self.device,
+                            encoder,
+                            &targets.hdr_depth_view,
+                            width,
+                            height,
+                        );
+                    }
+                }
             }
+            self.last_batch_stats = batch_stats;
             if let Some(ref dxr_cfg) = setup.dxr_cfg
                 && self.dxr_supported
             {
@@ -3707,6 +6200,7 @@ impl WgpuRenderer {
                     setup.view_proj,
                     prev_view_proj,
                     setup.camera_pos,
+                    false,
                 );
                 self.upscaler.encode_resolve_and_present(
                     &self.device,
@@ -3729,13 +6223,17 @@ impl WgpuRenderer {
                     setup.view_proj,
                     prev_view_proj,
                     setup.camera_pos,
+                    setup.fxaa_enabled,
                 );
             }
             return;
         }
 
         self.prepare_hd_resources(setup, items, width, height);
-        let has_alpha_2d = items.iter().any(|i| i.is_alpha_2d);
+        let has_alpha_2d = items.iter().any(|i| i.in_camera_frustum && i.is_alpha_2d);
+        let skip_voxel_rtgi =
+            self.dxr_supported && setup.dxr_cfg.as_ref().is_some_and(|c| c.gi);
+        let run_voxel_rtgi = setup.gi_cfg.is_some() && !skip_voxel_rtgi;
 
         if setup.deferred_active {
             {
@@ -3746,9 +6244,43 @@ impl WgpuRenderer {
                     &pfx_t.hdr_depth_view,
                     items,
                     cluster_selections.as_deref(),
+                    cull_plan.as_ref(),
+                    cluster_ind_opt,
+                    &mut batch_stats,
                 );
+                let has_fwd_custom_shader = items.iter().any(|i| {
+                    i.in_camera_frustum
+                        && !i.is_alpha_2d
+                        && !i.is_translucent_3d
+                        && i.custom_shader_key.is_some()
+                });
+                if is_3d {
+                    if !has_fwd_custom_shader {
+                        let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                        batch_stats.decals_drawn = decals.len() as u32;
+                        let gbuf = self.deferred.targets();
+                        self.decal.encode_deferred(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            &gbuf.albedo_metal_view,
+                            &pfx_t.hdr_depth_view,
+                            &decals,
+                        );
+                    }
+                    if hi_z_enabled {
+                        self.gpu_cull.encode_hiz_build(
+                            &self.device,
+                            encoder,
+                            &pfx_t.hdr_depth_view,
+                            width,
+                            height,
+                        );
+                    }
+                }
             }
-            if let Some(ref gi_cfg) = setup.gi_cfg {
+            self.last_batch_stats = batch_stats;
+            if run_voxel_rtgi && let Some(ref gi_cfg) = setup.gi_cfg {
                 self.rtgi.encode_raymarch_and_blur(
                     &self.queue,
                     encoder,
@@ -3766,7 +6298,7 @@ impl WgpuRenderer {
                     .as_ref()
                     .expect("prepare_ibl_and_group3 must run before encode_frame_color_passes")
                     .1;
-                let (gi_view, gi_gen) = self.rtgi.active_gi_view(setup.gi_cfg.is_some());
+                let (gi_view, gi_gen) = self.rtgi.active_gi_view(run_voxel_rtgi);
                 self.deferred.encode_light_pass(
                     &self.device,
                     encoder,
@@ -3780,9 +6312,18 @@ impl WgpuRenderer {
                     group3_bg,
                 );
             }
-            let has_fwd_opaque = items
-                .iter()
-                .any(|i| !i.is_alpha_2d && (i.is_unlit_2d || i.custom_shader_key.is_some()));
+            let has_fwd_custom_shader = items.iter().any(|i| {
+                i.in_camera_frustum
+                    && !i.is_alpha_2d
+                    && !i.is_translucent_3d
+                    && i.custom_shader_key.is_some()
+            });
+            let has_fwd_opaque = items.iter().any(|i| {
+                i.in_camera_frustum
+                    && !i.is_alpha_2d
+                    && !i.is_translucent_3d
+                    && (i.is_unlit_2d || i.is_lit_2d || i.custom_shader_key.is_some())
+            });
             if has_fwd_opaque || setup.draw_skybox || setup.clouds_cfg.is_some() {
                 let pfx_t = self.postfx.targets();
                 self.encode_forward_subset_pass(
@@ -3797,9 +6338,32 @@ impl WgpuRenderer {
                     setup.draw_skybox,
                     setup.clouds_cfg.is_some(),
                     items,
-                    |i| !i.is_alpha_2d && (i.is_unlit_2d || i.custom_shader_key.is_some()),
+                    |i| {
+                        !i.is_alpha_2d
+                            && !i.is_translucent_3d
+                            && (i.is_unlit_2d || i.is_lit_2d || i.custom_shader_key.is_some())
+                    },
                     None,
                 );
+            }
+            if is_3d && has_fwd_custom_shader {
+                self.decal
+                    .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
+                let drawn = {
+                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                    let pfx_t = self.postfx.targets();
+                    self.decal.encode_forward(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        &pfx_t.hdr_color_view,
+                        &pfx_t.hdr_depth_view,
+                        HDR_COLOR_FORMAT,
+                        &decals,
+                    );
+                    decals.len() as u32
+                };
+                self.last_batch_stats.decals_drawn = drawn;
             }
         } else {
             {
@@ -3821,11 +6385,36 @@ impl WgpuRenderer {
                     setup.draw_skybox,
                     false,
                     items,
-                    |i| !i.is_alpha_2d,
+                    |i| !i.is_alpha_2d && !i.is_translucent_3d,
                     cluster_selections.as_deref(),
                 );
+                if is_3d {
+                    self.decal
+                        .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
+                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                    batch_stats.decals_drawn = decals.len() as u32;
+                    self.decal.encode_forward(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        &pfx_t.hdr_color_view,
+                        &pfx_t.hdr_depth_view,
+                        HDR_COLOR_FORMAT,
+                        &decals,
+                    );
+                    if hi_z_enabled {
+                        self.gpu_cull.encode_hiz_build(
+                            &self.device,
+                            encoder,
+                            &pfx_t.hdr_depth_view,
+                            width,
+                            height,
+                        );
+                    }
+                }
             }
-            if let Some(ref gi_cfg) = setup.gi_cfg {
+            self.last_batch_stats = batch_stats;
+            if run_voxel_rtgi && let Some(ref gi_cfg) = setup.gi_cfg {
                 self.rtgi.encode_raymarch_and_blur(
                     &self.queue,
                     encoder,
@@ -3873,7 +6462,7 @@ impl WgpuRenderer {
             );
         }
 
-        if setup.ocean_cfg.is_some() && !is_path_tracing {
+        if setup.ocean_cfg.is_some() {
             let pfx_t = self.postfx.targets();
             let group3_bg = &self
                 .group3_cache
@@ -3889,6 +6478,212 @@ impl WgpuRenderer {
                 &pfx_t.hdr_depth_view,
                 group3_bg,
             );
+        }
+
+        if items
+            .iter()
+            .any(|i| i.in_camera_frustum && i.is_translucent_3d)
+        {
+            let pipes = &self.color_pipelines[&HDR_COLOR_FORMAT];
+            let glass_supported = pipes.glass.is_some() && pipes.glass_ds.is_some();
+            let has_trans = items.iter().any(|i| {
+                i.in_camera_frustum
+                    && i.is_translucent_3d
+                    && !(glass_supported && i.transmission > 0.01)
+            });
+            let has_glass = glass_supported
+                && items
+                    .iter()
+                    .any(|i| i.in_camera_frustum && i.is_translucent_3d && i.transmission > 0.01);
+
+            if has_trans {
+                let pfx_t = self.postfx.targets();
+                let group3_bg = &self
+                    .group3_cache
+                    .as_ref()
+                    .expect("prepare_ibl_and_group3 must run before translucent pass")
+                    .1;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zulvox-hd-trans-pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &pfx_t.hdr_color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &pfx_t.g_normal_rough_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &pfx_t.hdr_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.set_bind_group(1, &self.draws_bg, &[]);
+                pass.set_bind_group(3, group3_bg, &[]);
+                #[derive(PartialEq, Eq)]
+                enum ActiveTransPipe<'a> {
+                    Trans,
+                    TransDs,
+                    CustomBlend(&'a str),
+                }
+                let mut active_pipe: Option<ActiveTransPipe<'_>> = None;
+                for (idx, item) in items.iter().enumerate() {
+                    if !item.in_camera_frustum
+                        || !item.is_translucent_3d
+                        || (glass_supported && item.transmission > 0.01)
+                    {
+                        continue;
+                    }
+                    let desired = if let Some(ref sk) = item.custom_shader_key
+                        && self
+                            .custom_blend_pipelines
+                            .get(&(sk.clone(), HDR_COLOR_FORMAT))
+                            .is_some_and(Option::is_some)
+                    {
+                        ActiveTransPipe::CustomBlend(sk.as_str())
+                    } else if item.double_sided {
+                        ActiveTransPipe::TransDs
+                    } else {
+                        ActiveTransPipe::Trans
+                    };
+                    if active_pipe.as_ref() != Some(&desired) {
+                        match desired {
+                            ActiveTransPipe::Trans => pass.set_pipeline(&pipes.trans),
+                            ActiveTransPipe::TransDs => pass.set_pipeline(&pipes.trans_ds),
+                            ActiveTransPipe::CustomBlend(sk) => {
+                                let cp = self
+                                    .custom_blend_pipelines
+                                    .get(&(sk.to_string(), HDR_COLOR_FORMAT))
+                                    .and_then(Option::as_ref)
+                                    .expect("checked custom blend pipeline presence");
+                                pass.set_pipeline(cp);
+                            }
+                        }
+                        active_pipe = Some(desired);
+                    }
+                    let mat_bg = &self.material_bgs[&item.material_key];
+                    pass.set_bind_group(2, mat_bg, &[]);
+                    match &item.buffer {
+                        DrawBuffer::Static(mk) => {
+                            let gm = &self.meshes[mk];
+                            pass.set_vertex_buffer(0, gm.vb.slice(..));
+                            pass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..gm.index_count, 0, idx as u32..(idx as u32 + 1));
+                        }
+                        DrawBuffer::Skinned {
+                            entity_id,
+                            first_index,
+                            index_count,
+                        } => {
+                            let gs = &self.skinned_meshes[entity_id];
+                            pass.set_vertex_buffer(0, gs.vb.slice(..));
+                            pass.set_index_buffer(gs.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(
+                                *first_index..(*first_index + *index_count),
+                                0,
+                                idx as u32..(idx as u32 + 1),
+                            );
+                        }
+                        DrawBuffer::Vfx => {}
+                    }
+                }
+            }
+
+            if has_glass {
+                let src_hdr = self.postfx.targets().hdr_color.clone();
+                let glass_bg = self.ensure_glass_scene_copy(encoder, &src_hdr, width, height);
+                let pfx_t = self.postfx.targets();
+                let pipes = &self.color_pipelines[&HDR_COLOR_FORMAT];
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("zulvox-hd-glass-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pfx_t.hdr_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &pfx_t.hdr_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.set_bind_group(1, &self.draws_bg, &[]);
+                pass.set_bind_group(3, &glass_bg, &[]);
+                let mut active_ds: Option<bool> = None;
+                for (idx, item) in items.iter().enumerate() {
+                    if !item.in_camera_frustum
+                        || !item.is_translucent_3d
+                        || item.transmission <= 0.01
+                    {
+                        continue;
+                    }
+                    if active_ds != Some(item.double_sided) {
+                        let gpipe = if item.double_sided {
+                            pipes.glass_ds.as_ref().expect("glass_ds")
+                        } else {
+                            pipes.glass.as_ref().expect("glass")
+                        };
+                        pass.set_pipeline(gpipe);
+                        active_ds = Some(item.double_sided);
+                    }
+                    let mat_bg = &self.material_bgs[&item.material_key];
+                    pass.set_bind_group(2, mat_bg, &[]);
+                    match &item.buffer {
+                        DrawBuffer::Static(mk) => {
+                            let gm = &self.meshes[mk];
+                            pass.set_vertex_buffer(0, gm.vb.slice(..));
+                            pass.set_index_buffer(gm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..gm.index_count, 0, idx as u32..(idx as u32 + 1));
+                        }
+                        DrawBuffer::Skinned {
+                            entity_id,
+                            first_index,
+                            index_count,
+                        } => {
+                            let gs = &self.skinned_meshes[entity_id];
+                            pass.set_vertex_buffer(0, gs.vb.slice(..));
+                            pass.set_index_buffer(gs.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(
+                                *first_index..(*first_index + *index_count),
+                                0,
+                                idx as u32..(idx as u32 + 1),
+                            );
+                        }
+                        DrawBuffer::Vfx => {}
+                    }
+                }
+            }
         }
 
         if has_alpha_2d {
@@ -3937,6 +6732,7 @@ impl WgpuRenderer {
                 setup.view_proj,
                 prev_view_proj,
                 setup.camera_pos,
+                false,
             );
             self.upscaler.encode_resolve_and_present(
                 &self.device,
@@ -3959,7 +6755,31 @@ impl WgpuRenderer {
                 setup.view_proj,
                 prev_view_proj,
                 setup.camera_pos,
+                setup.fxaa_enabled,
             );
+        }
+    }
+
+    fn ensure_dlss_out_initialized(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.upscaler.dlss_out_was_sampled()
+            && let Some(out_view) = self.upscaler.dlss_out_view()
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("zulvox-dlss-out-init-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         }
     }
 
@@ -3986,9 +6806,9 @@ impl WgpuRenderer {
         let state_before = if self.upscaler.dlss_out_was_sampled() {
             D3D12_STATE_COPY_SOURCE
         } else {
-            D3D12_STATE_COMMON
+            D3D12_STATE_RENDER_TARGET
         };
-        let state_after = D3D12_STATE_COPY_SOURCE;
+        let state_after = state_before;
 
         if want_rr
             && let (Some(guides), Some(color_out)) =
@@ -4109,6 +6929,7 @@ impl WgpuRenderer {
                 setup.view_proj,
                 prev_view_proj,
                 setup.camera_pos,
+                false,
             );
             self.upscaler.mark_dlss_out_sampled();
             self.upscaler.mark_dlss_frame_done(setup.view_proj);
@@ -4125,6 +6946,7 @@ impl WgpuRenderer {
                 setup.view_proj,
                 prev_view_proj,
                 setup.camera_pos,
+                false,
             );
             self.upscaler.encode_resolve_and_present(
                 &self.device,
@@ -4147,6 +6969,7 @@ impl WgpuRenderer {
                 setup.view_proj,
                 prev_view_proj,
                 setup.camera_pos,
+                setup.fxaa_enabled,
             );
         }
     }
@@ -4202,14 +7025,21 @@ impl WgpuRenderer {
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_bind_group(1, &self.draws_bg, &[]);
         for (idx, item) in items.iter().enumerate() {
-            let (vb, ib, index_count) = match &item.buffer {
+            if !item.in_camera_frustum {
+                continue;
+            }
+            let (vb, ib, first_index, index_count) = match &item.buffer {
                 DrawBuffer::Static(mesh_key) => {
                     let gpu_m = &self.meshes[mesh_key];
-                    (&gpu_m.vb, &gpu_m.ib, gpu_m.index_count)
+                    (&gpu_m.vb, &gpu_m.ib, 0, gpu_m.index_count)
                 }
-                DrawBuffer::Skinned(eid) => {
+                DrawBuffer::Skinned {
+                    entity_id: eid,
+                    first_index,
+                    index_count,
+                } => {
                     let gpu_sk = &self.skinned_meshes[eid];
-                    (&gpu_sk.vb, &gpu_sk.ib, gpu_sk.index_count)
+                    (&gpu_sk.vb, &gpu_sk.ib, *first_index, *index_count)
                 }
                 // Particles carry entity_id = 0 and use alpha blending; skip them in ID+Depth
                 // so they never overwrite picking IDs or linear depth of geometry behind them.
@@ -4217,7 +7047,11 @@ impl WgpuRenderer {
             };
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..index_count, 0, idx as u32..(idx as u32 + 1));
+            pass.draw_indexed(
+                first_index..(first_index + index_count),
+                0,
+                idx as u32..(idx as u32 + 1),
+            );
         }
     }
 
@@ -4264,14 +7098,18 @@ impl WgpuRenderer {
                     if !item.cast_shadow || item.is_alpha_2d {
                         return None;
                     }
-                    let (vb, ib, index_count) = match &item.buffer {
+                    let (vb, ib, first_index, index_count) = match &item.buffer {
                         DrawBuffer::Static(mesh_key) => {
                             let gm = meshes.get(mesh_key)?;
-                            (&gm.vb, &gm.ib, gm.index_count)
+                            (&gm.vb, &gm.ib, 0, gm.index_count)
                         }
-                        DrawBuffer::Skinned(eid) => {
+                        DrawBuffer::Skinned {
+                            entity_id: eid,
+                            first_index,
+                            index_count,
+                        } => {
                             let gs = skinned_meshes.get(eid)?;
-                            (&gs.vb, &gs.ib, gs.index_count)
+                            (&gs.vb, &gs.ib, *first_index, *index_count)
                         }
                         DrawBuffer::Vfx => return None,
                     };
@@ -4279,7 +7117,9 @@ impl WgpuRenderer {
                         draw_idx: idx as u32,
                         vb,
                         ib,
+                        first_index,
                         index_count,
+                        world_aabb: item.world_aabb,
                     })
                 })
                 .collect();
@@ -4327,22 +7167,12 @@ impl WgpuRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("zulvox-split-ui-encoder"),
                 });
-            self.ui_pass.encode(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                color_view,
-                format,
-                width,
-                height,
-                world,
-                self.hovered_ui.as_deref(),
-                self.pressed_ui.as_deref(),
-            );
-            if split_cfg.show_player_badges {
-                let badges = build_player_badges_doc(&vps, width, height);
-                let empty_map = BTreeMap::new();
-                self.ui_pass.encode_document_slot(
+            let suppress_scene_ui = self
+                .overlay_doc
+                .as_ref()
+                .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+            if !suppress_scene_ui {
+                self.ui_pass.encode_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4350,6 +7180,24 @@ impl WgpuRenderer {
                     format,
                     width,
                     height,
+                    self.ui_scale,
+                    world,
+                    self.hovered_ui.as_deref(),
+                    self.pressed_ui.as_deref(),
+                );
+            }
+            if split_cfg.show_player_badges && !suppress_scene_ui {
+                let badges = build_player_badges_doc(&vps, width, height);
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot_scaled(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    color_view,
+                    format,
+                    width,
+                    height,
+                    1.0,
                     &badges,
                     &empty_map,
                     &empty_map,
@@ -4360,7 +7208,7 @@ impl WgpuRenderer {
             }
             if let Some(ref overlay_doc) = self.overlay_doc {
                 let empty_map = BTreeMap::new();
-                self.ui_pass.encode_document_slot(
+                self.ui_pass.encode_document_slot_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4368,6 +7216,7 @@ impl WgpuRenderer {
                     format,
                     width,
                     height,
+                    self.ui_scale,
                     overlay_doc,
                     &empty_map,
                     &empty_map,
@@ -4380,8 +7229,9 @@ impl WgpuRenderer {
             self.frame_counter = self.frame_counter.wrapping_add(1);
             return;
         }
+        self.last_output_dims = (width.max(1), height.max(1));
         let (render_w, render_h, upscaler_active, apply_jitter) =
-            self.resolve_render_dims(width, height);
+            self.resolve_render_dims(Some(world), None, width, height);
         let mut cam = resolve_camera(world, render_w, render_h, alpha, override_cam);
         let unjittered_vp = cam.view_proj;
         let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
@@ -4430,33 +7280,64 @@ impl WgpuRenderer {
                 .dxr_cfg
                 .as_ref()
                 .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
-        let want_rr =
-            setup.postfx_active && req_dlss && is_pt && self.streamline.status().dlss_rr_supported;
+        let supersampled = setup.render_w > width || setup.render_h > height;
+        let want_rr = setup.postfx_active
+            && req_dlss
+            && is_pt
+            && !supersampled
+            && self.streamline.status().dlss_rr_supported;
         let want_sr = setup.postfx_active
             && req_dlss
             && !want_rr
+            && !supersampled
             && self.streamline.status().dlss_sr_supported;
         let try_dlss = want_rr || want_sr;
         let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
-        self.encode_frame_color_passes(
-            &mut encoder,
-            world,
-            &setup,
-            &items,
-            color_view,
-            depth_view,
-            format,
-            width,
-            height,
-            prev_view_proj,
-            try_dlss,
-            want_rr,
-            compute_mvec,
-        );
+        let needs_resample_blit =
+            !setup.upscaler_active && (setup.render_w != width || setup.render_h != height);
+        if needs_resample_blit {
+            let (res_color, res_depth) =
+                self.resample_blit
+                    .ensure_targets(&self.device, setup.render_w, setup.render_h, format);
+            self.encode_frame_color_passes(
+                &mut encoder,
+                world,
+                &setup,
+                &items,
+                &res_color,
+                &res_depth,
+                format,
+                setup.render_w,
+                setup.render_h,
+                prev_view_proj,
+                false,
+                false,
+                compute_mvec,
+            );
+            self.resample_blit
+                .encode_blit(&self.device, &mut encoder, color_view, format);
+        } else {
+            self.encode_frame_color_passes(
+                &mut encoder,
+                world,
+                &setup,
+                &items,
+                color_view,
+                depth_view,
+                format,
+                width,
+                height,
+                prev_view_proj,
+                try_dlss,
+                want_rr,
+                compute_mvec,
+            );
+        }
         if try_dlss {
+            self.ensure_dlss_out_initialized(&mut encoder);
             self.queue.submit(std::iter::once(encoder.finish()));
             let dlss_ok =
                 self.try_eval_native_dlss(&setup, prev_view_proj, width, height, want_rr, want_sr);
@@ -4485,21 +7366,12 @@ impl WgpuRenderer {
                 !self.upscaler.has_history(),
             ));
         }
-        self.ui_pass.encode(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            color_view,
-            format,
-            width,
-            height,
-            world,
-            self.hovered_ui.as_deref(),
-            self.pressed_ui.as_deref(),
-        );
-        if let Some(ref overlay_doc) = self.overlay_doc {
-            let empty_map = BTreeMap::new();
-            self.ui_pass.encode_document_slot(
+        let suppress_scene_ui = self
+            .overlay_doc
+            .as_ref()
+            .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+        if !suppress_scene_ui {
+            self.ui_pass.encode_scaled(
                 &self.device,
                 &self.queue,
                 &mut encoder,
@@ -4507,6 +7379,23 @@ impl WgpuRenderer {
                 format,
                 width,
                 height,
+                self.ui_scale,
+                world,
+                self.hovered_ui.as_deref(),
+                self.pressed_ui.as_deref(),
+            );
+        }
+        if let Some(ref overlay_doc) = self.overlay_doc {
+            let empty_map = BTreeMap::new();
+            self.ui_pass.encode_document_slot_scaled(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                color_view,
+                format,
+                width,
+                height,
+                self.ui_scale,
                 overlay_doc,
                 &empty_map,
                 &empty_map,
@@ -4569,22 +7458,14 @@ impl WgpuRenderer {
                     depth_or_array_layers: 1,
                 },
             );
-            let mut final_drawn_ui = self.ui_pass.encode(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                final_view,
-                format,
-                width,
-                height,
-                world,
-                self.hovered_ui.as_deref(),
-                self.pressed_ui.as_deref(),
-            );
-            if split_cfg.show_player_badges {
-                let badges = build_player_badges_doc(&vps, width, height);
-                let empty_map = BTreeMap::new();
-                final_drawn_ui |= self.ui_pass.encode_document_slot(
+            let suppress_scene_ui = self
+                .overlay_doc
+                .as_ref()
+                .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+            let mut final_drawn_ui = if suppress_scene_ui {
+                false
+            } else {
+                self.ui_pass.encode_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4592,6 +7473,24 @@ impl WgpuRenderer {
                     format,
                     width,
                     height,
+                    self.ui_scale,
+                    world,
+                    self.hovered_ui.as_deref(),
+                    self.pressed_ui.as_deref(),
+                )
+            };
+            if split_cfg.show_player_badges && !suppress_scene_ui {
+                let badges = build_player_badges_doc(&vps, width, height);
+                let empty_map = BTreeMap::new();
+                final_drawn_ui |= self.ui_pass.encode_document_slot_scaled(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    final_view,
+                    format,
+                    width,
+                    height,
+                    1.0,
                     &badges,
                     &empty_map,
                     &empty_map,
@@ -4602,7 +7501,7 @@ impl WgpuRenderer {
             }
             if let Some(ref overlay_doc) = self.overlay_doc {
                 let empty_map = BTreeMap::new();
-                final_drawn_ui |= self.ui_pass.encode_document_slot(
+                final_drawn_ui |= self.ui_pass.encode_document_slot_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4610,6 +7509,7 @@ impl WgpuRenderer {
                     format,
                     width,
                     height,
+                    self.ui_scale,
                     overlay_doc,
                     &empty_map,
                     &empty_map,
@@ -4626,8 +7526,9 @@ impl WgpuRenderer {
                 D3D12_STATE_COPY_SOURCE
             };
         }
+        self.last_output_dims = (width.max(1), height.max(1));
         let (render_w, render_h, upscaler_active, apply_jitter) =
-            self.resolve_render_dims(width, height);
+            self.resolve_render_dims(Some(world), None, width, height);
         let mut cam = resolve_camera(world, render_w, render_h, alpha, None);
         let unjittered_vp = cam.view_proj;
         let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
@@ -4674,33 +7575,64 @@ impl WgpuRenderer {
                 .dxr_cfg
                 .as_ref()
                 .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
-        let want_rr =
-            setup.postfx_active && req_dlss && is_pt && self.streamline.status().dlss_rr_supported;
+        let supersampled = setup.render_w > width || setup.render_h > height;
+        let want_rr = setup.postfx_active
+            && req_dlss
+            && is_pt
+            && !supersampled
+            && self.streamline.status().dlss_rr_supported;
         let want_sr = setup.postfx_active
             && req_dlss
             && !want_rr
+            && !supersampled
             && self.streamline.status().dlss_sr_supported;
         let try_dlss = want_rr || want_sr;
         let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
         self.encode_shadow_for_items(&mut encoder, &setup, &items);
         self.prepare_ibl_and_group3(world, &setup, color_format);
-        self.encode_frame_color_passes(
-            &mut encoder,
-            world,
-            &setup,
-            &items,
-            final_view,
-            depth_view,
-            format,
-            width,
-            height,
-            prev_view_proj,
-            try_dlss,
-            want_rr,
-            compute_mvec,
-        );
+        let needs_resample_blit =
+            !setup.upscaler_active && (setup.render_w != width || setup.render_h != height);
+        if needs_resample_blit {
+            let (res_color, res_depth) =
+                self.resample_blit
+                    .ensure_targets(&self.device, setup.render_w, setup.render_h, format);
+            self.encode_frame_color_passes(
+                &mut encoder,
+                world,
+                &setup,
+                &items,
+                &res_color,
+                &res_depth,
+                format,
+                setup.render_w,
+                setup.render_h,
+                prev_view_proj,
+                false,
+                false,
+                compute_mvec,
+            );
+            self.resample_blit
+                .encode_blit(&self.device, &mut encoder, final_view, format);
+        } else {
+            self.encode_frame_color_passes(
+                &mut encoder,
+                world,
+                &setup,
+                &items,
+                final_view,
+                depth_view,
+                format,
+                width,
+                height,
+                prev_view_proj,
+                try_dlss,
+                want_rr,
+                compute_mvec,
+            );
+        }
         if try_dlss {
+            self.ensure_dlss_out_initialized(&mut encoder);
             self.queue.submit(std::iter::once(encoder.finish()));
             let dlss_ok =
                 self.try_eval_native_dlss(&setup, prev_view_proj, width, height, want_rr, want_sr);
@@ -4748,21 +7680,14 @@ impl WgpuRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        let mut final_drawn_ui = self.ui_pass.encode(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            final_view,
-            format,
-            width,
-            height,
-            world,
-            self.hovered_ui.as_deref(),
-            self.pressed_ui.as_deref(),
-        );
-        if let Some(ref overlay_doc) = self.overlay_doc {
-            let empty_map = BTreeMap::new();
-            final_drawn_ui |= self.ui_pass.encode_document_slot(
+        let suppress_scene_ui = self
+            .overlay_doc
+            .as_ref()
+            .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+        let mut final_drawn_ui = if suppress_scene_ui {
+            false
+        } else {
+            self.ui_pass.encode_scaled(
                 &self.device,
                 &self.queue,
                 &mut encoder,
@@ -4770,6 +7695,23 @@ impl WgpuRenderer {
                 format,
                 width,
                 height,
+                self.ui_scale,
+                world,
+                self.hovered_ui.as_deref(),
+                self.pressed_ui.as_deref(),
+            )
+        };
+        if let Some(ref overlay_doc) = self.overlay_doc {
+            let empty_map = BTreeMap::new();
+            final_drawn_ui |= self.ui_pass.encode_document_slot_scaled(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                final_view,
+                format,
+                width,
+                height,
+                self.ui_scale,
                 overlay_doc,
                 &empty_map,
                 &empty_map,
@@ -4913,10 +7855,37 @@ impl WgpuRenderer {
         req: &RenderFrameRequest,
         frame_count: u32,
     ) -> Result<RenderedFrame, RenderError> {
+        let req_render_res = match (req.render_width, req.render_height) {
+            (Some(rw), Some(rh)) => Some((rw, rh)),
+            (None, None) => None,
+            _ => {
+                return Err(RenderError::InvalidRequest(
+                    "renderWidth and renderHeight must both be provided together".to_string(),
+                ));
+            }
+        };
         let w = req.width.unwrap_or(640).clamp(16, 4096);
         let h = req.height.unwrap_or(360).clamp(16, 4096);
+        self.last_output_dims = (w, h);
         let alpha = req.alpha.unwrap_or(1.0);
         let total_frames = frame_count.clamp(1, 64);
+        let frame_ui_scale = if let Some(s) = req.ui_scale
+            && s.is_finite()
+            && s > 0.0
+        {
+            s.clamp(0.5, 4.0)
+        } else if world.ui_scale_override.is_some()
+            || world.ui_config.scale_mode == zulvox_contract::UiScaleMode::ReferenceHeight
+        {
+            crate::graphics_ui::compute_effective_ui_scale(
+                h,
+                self.ui_scale as f64,
+                &world.ui_config,
+                world.ui_scale_override,
+            )
+        } else {
+            self.ui_scale
+        };
 
         let color_tex = self.create_tex(
             "zulvox-offscreen-color",
@@ -4930,7 +7899,7 @@ impl WgpuRenderer {
             w,
             h,
             DEPTH_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -4964,22 +7933,12 @@ impl WgpuRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("zulvox-offscreen-split-ui"),
                 });
-            self.ui_pass.encode(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &color_view,
-                OFFSCREEN_COLOR_FORMAT,
-                w,
-                h,
-                world,
-                self.hovered_ui.as_deref(),
-                self.pressed_ui.as_deref(),
-            );
-            if split_cfg.show_player_badges {
-                let badges = build_player_badges_doc(&vps, w, h);
-                let empty_map = BTreeMap::new();
-                self.ui_pass.encode_document_slot(
+            let suppress_scene_ui = self
+                .overlay_doc
+                .as_ref()
+                .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+            if !suppress_scene_ui {
+                self.ui_pass.encode_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -4987,6 +7946,24 @@ impl WgpuRenderer {
                     OFFSCREEN_COLOR_FORMAT,
                     w,
                     h,
+                    frame_ui_scale,
+                    world,
+                    self.hovered_ui.as_deref(),
+                    self.pressed_ui.as_deref(),
+                );
+            }
+            if split_cfg.show_player_badges && !suppress_scene_ui {
+                let badges = build_player_badges_doc(&vps, w, h);
+                let empty_map = BTreeMap::new();
+                self.ui_pass.encode_document_slot_scaled(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &color_view,
+                    OFFSCREEN_COLOR_FORMAT,
+                    w,
+                    h,
+                    1.0,
                     &badges,
                     &empty_map,
                     &empty_map,
@@ -4997,7 +7974,7 @@ impl WgpuRenderer {
             }
             if let Some(ref overlay_doc) = self.overlay_doc {
                 let empty_map = BTreeMap::new();
-                self.ui_pass.encode_document_slot(
+                self.ui_pass.encode_document_slot_scaled(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -5005,6 +7982,7 @@ impl WgpuRenderer {
                     OFFSCREEN_COLOR_FORMAT,
                     w,
                     h,
+                    frame_ui_scale,
                     overlay_doc,
                     &empty_map,
                     &empty_map,
@@ -5028,7 +8006,7 @@ impl WgpuRenderer {
                     .filter(|c| c.enabled)
                     .map(|c| c.mode);
                 let (render_w, render_h, upscaler_active, apply_jitter) =
-                    self.resolve_render_dims(w, h);
+                    self.resolve_render_dims(Some(world), req_render_res, w, h);
                 let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
                 let unjittered_vp = cam.view_proj;
                 let jitter_ndc =
@@ -5083,35 +8061,71 @@ impl WgpuRenderer {
                         .dxr_cfg
                         .as_ref()
                         .is_some_and(|c| c.mode == RayTracingMode::PathTracing);
+                let supersampled = setup.render_w > w || setup.render_h > h;
                 let want_rr = setup.postfx_active
                     && req_dlss
                     && is_pt
+                    && !supersampled
                     && self.streamline.status().dlss_rr_supported;
                 let want_sr = setup.postfx_active
                     && req_dlss
                     && !want_rr
+                    && !supersampled
                     && self.streamline.status().dlss_sr_supported;
                 let try_dlss = want_rr || want_sr;
                 let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
                 self.encode_shadow_for_items(&mut encoder, &setup, &items);
                 self.prepare_ibl_and_group3(world, &setup, color_format);
-                self.encode_frame_color_passes(
-                    &mut encoder,
-                    world,
-                    &setup,
-                    &items,
-                    &color_view,
-                    &depth_view,
-                    OFFSCREEN_COLOR_FORMAT,
-                    w,
-                    h,
-                    prev_view_proj,
-                    try_dlss,
-                    want_rr,
-                    compute_mvec,
-                );
+                let needs_resample_blit =
+                    !setup.upscaler_active && (setup.render_w != w || setup.render_h != h);
+                if needs_resample_blit {
+                    let (res_color, res_depth) = self.resample_blit.ensure_targets(
+                        &self.device,
+                        setup.render_w,
+                        setup.render_h,
+                        OFFSCREEN_COLOR_FORMAT,
+                    );
+                    self.encode_frame_color_passes(
+                        &mut encoder,
+                        world,
+                        &setup,
+                        &items,
+                        &res_color,
+                        &res_depth,
+                        OFFSCREEN_COLOR_FORMAT,
+                        setup.render_w,
+                        setup.render_h,
+                        prev_view_proj,
+                        false,
+                        false,
+                        compute_mvec,
+                    );
+                    self.resample_blit.encode_blit(
+                        &self.device,
+                        &mut encoder,
+                        &color_view,
+                        OFFSCREEN_COLOR_FORMAT,
+                    );
+                } else {
+                    self.encode_frame_color_passes(
+                        &mut encoder,
+                        world,
+                        &setup,
+                        &items,
+                        &color_view,
+                        &depth_view,
+                        OFFSCREEN_COLOR_FORMAT,
+                        w,
+                        h,
+                        prev_view_proj,
+                        try_dlss,
+                        want_rr,
+                        compute_mvec,
+                    );
+                }
                 if try_dlss {
+                    self.ensure_dlss_out_initialized(&mut encoder);
                     self.queue.submit(std::iter::once(encoder.finish()));
                     let dlss_ok =
                         self.try_eval_native_dlss(&setup, prev_view_proj, w, h, want_rr, want_sr);
@@ -5136,21 +8150,12 @@ impl WgpuRenderer {
                     self.streamline.set_dlss_rr_active(false);
                 }
                 if is_last {
-                    self.ui_pass.encode(
-                        &self.device,
-                        &self.queue,
-                        &mut encoder,
-                        &color_view,
-                        OFFSCREEN_COLOR_FORMAT,
-                        w,
-                        h,
-                        world,
-                        self.hovered_ui.as_deref(),
-                        self.pressed_ui.as_deref(),
-                    );
-                    if let Some(ref overlay_doc) = self.overlay_doc {
-                        let empty_map = BTreeMap::new();
-                        self.ui_pass.encode_document_slot(
+                    let suppress_scene_ui = self
+                        .overlay_doc
+                        .as_ref()
+                        .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
+                    if !suppress_scene_ui {
+                        self.ui_pass.encode_scaled(
                             &self.device,
                             &self.queue,
                             &mut encoder,
@@ -5158,6 +8163,23 @@ impl WgpuRenderer {
                             OFFSCREEN_COLOR_FORMAT,
                             w,
                             h,
+                            frame_ui_scale,
+                            world,
+                            self.hovered_ui.as_deref(),
+                            self.pressed_ui.as_deref(),
+                        );
+                    }
+                    if let Some(ref overlay_doc) = self.overlay_doc {
+                        let empty_map = BTreeMap::new();
+                        self.ui_pass.encode_document_slot_scaled(
+                            &self.device,
+                            &self.queue,
+                            &mut encoder,
+                            &color_view,
+                            OFFSCREEN_COLOR_FORMAT,
+                            w,
+                            h,
+                            frame_ui_scale,
                             overlay_doc,
                             &empty_map,
                             &empty_map,
@@ -5170,6 +8192,12 @@ impl WgpuRenderer {
                     final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
                 } else {
                     self.queue.submit(std::iter::once(encoder.finish()));
+                    if total_frames > 1 {
+                        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                    }
+                }
+                if try_dlss {
+                    let _ = self.streamline.notify_common_present(None);
                 }
                 self.prev_view_proj = Some(setup.view_proj);
                 self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -5458,7 +8486,7 @@ impl WgpuRenderer {
                 continue;
             };
             let (px, py, _vz, _in_front, in_bounds) =
-                project_point(&cam, ent.transform.position, w, h);
+                project_point(&cam, ent.world_transform.position, w, h);
             let screen_fraction = visible_by_id
                 .get(&fid)
                 .map(|m| m.screen_fraction)
@@ -5477,17 +8505,76 @@ impl WgpuRenderer {
                     (false, None)
                 };
             let ground_gap_m = if ent.alive && ent.components.contains_key("controller") {
+                let sx = ent.world_transform.scale[0].abs();
+                let sy = ent.world_transform.scale[1].abs();
+                let sz = ent.world_transform.scale[2].abs();
+                let bottom_offset = match ent.components.get("collider") {
+                    Some(Component::Collider(c)) => match c.shape {
+                        ColliderShape::Box => {
+                            c.size.map(|s| s[1] * sy * 0.5).unwrap_or(0.5 * sy) - c.center[1] * sy
+                        }
+                        ColliderShape::Sphere => {
+                            c.radius.unwrap_or(0.5) * sx.max(sy).max(sz) - c.center[1] * sy
+                        }
+                        ColliderShape::Capsule => {
+                            let r = c.radius.unwrap_or(0.4) * sx.max(sz);
+                            let total_h = c.height.unwrap_or(1.8) * sy;
+                            let half_seg = ((total_h - 2.0 * r) * 0.5).max(0.01);
+                            (half_seg + r) - c.center[1] * sy
+                        }
+                        ColliderShape::Cylinder => {
+                            (c.height.unwrap_or(1.0) * sy * 0.5).max(0.01) - c.center[1] * sy
+                        }
+                        ColliderShape::Rect2d => {
+                            c.size.map(|s| s[1] * sy * 0.5).unwrap_or(0.5 * sy) - c.center[1] * sy
+                        }
+                        ColliderShape::Circle2d => {
+                            c.radius.unwrap_or(0.5) * sx.max(sy) - c.center[1] * sy
+                        }
+                        ColliderShape::Capsule2d => {
+                            let r = c.radius.unwrap_or(0.4) * sx;
+                            let total_h = c.height.unwrap_or(1.8) * sy;
+                            let half_seg = ((total_h - 2.0 * r) * 0.5).max(0.01);
+                            (half_seg + r) - c.center[1] * sy
+                        }
+                        _ => 0.0,
+                    },
+                    _ => 0.0,
+                };
                 world
-                    .raycast(ent.transform.position, [0.0, -1.0, 0.0], 20.0, Some(&fid))
-                    .map(|hit| hit.distance)
+                    .raycast_solid(ent.world_transform.position, [0.0, -1.0, 0.0], 40.0, Some(&fid))
+                    .map(|hit| (hit.distance - bottom_offset.max(0.0)).max(0.0))
             } else {
                 None
             };
-            if ent.alive && ent.visible && occluded {
-                warnings.push(format!(
-                    "focus entity '{fid}' is occluded by {:?}",
-                    occluder_id
-                ));
+            if ent.alive && ent.visible {
+                if !in_bounds {
+                    warnings.push(format!("focus entity '{fid}' is outside the camera frustum"));
+                } else if occluded {
+                    warnings.push(format!(
+                        "focus entity '{fid}' is occluded by {:?}",
+                        occluder_id
+                    ));
+                } else if let Some(m) = visible_by_id.get(&fid)
+                    && m.screen_fraction >= 0.005
+                    && (m.bbox_px[0] == 0
+                        || m.bbox_px[1] == 0
+                        || m.bbox_px[2] >= w.saturating_sub(1)
+                        || m.bbox_px[3] >= h.saturating_sub(1))
+                {
+                    warnings.push(format!(
+                        "focus entity '{fid}' is clipped by viewport edge (bbox={:?})",
+                        m.bbox_px
+                    ));
+                }
+                if !ent.grounded
+                    && let Some(gap) = ground_gap_m
+                    && gap > 1.5
+                {
+                    warnings.push(format!(
+                        "focus entity '{fid}' is floating {gap:.2}m above ground"
+                    ));
+                }
             }
             focus.push(FocusEntityAudit {
                 id: fid,
@@ -5507,6 +8594,12 @@ impl WgpuRenderer {
             warnings.push("rendered frame is flat black".to_string());
         } else if tone.is_flat_color {
             warnings.push("rendered frame is a single flat color".to_string());
+        }
+        if (tone.mean_luma > 0.78 && tone.dark_fraction < 0.01) || tone.bright_fraction > 0.45 {
+            warnings.push(format!(
+                "rendered frame appears overexposed/whiteout (meanLuma={:.3}, brightFraction={:.3}, darkFraction={:.3})",
+                tone.mean_luma, tone.bright_fraction, tone.dark_fraction
+            ));
         }
 
         let pixel_pick = req.pick.map(|[px, py]| {
@@ -5552,6 +8645,54 @@ impl WgpuRenderer {
             warnings,
         })
     }
+}
+
+fn resolve_anim_clip_name<'a>(
+    asset: &'a zulvox_anim::SkinnedAsset,
+    requested: &'a str,
+) -> &'a str {
+    if asset.clips.contains_key(requested) {
+        requested
+    } else if requested == "run" && asset.clips.contains_key("walk") {
+        "walk"
+    } else if asset.clips.contains_key("idle") {
+        "idle"
+    } else {
+        requested
+    }
+}
+
+fn resolve_interpolated_world_matrix<'a>(
+    world: &'a World,
+    id: &'a str,
+    alpha: f32,
+    cache: &mut HashMap<String, Mat4>,
+    visiting: &mut Vec<&'a str>,
+) -> Mat4 {
+    if let Some(mat) = cache.get(id) {
+        return *mat;
+    }
+    let Some(ent) = world.entities.get(id) else {
+        return Mat4::IDENTITY;
+    };
+    let (lp, lr, ls) = interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
+    let local = Mat4::from_scale_rotation_translation(ls, lr, lp);
+    let parent_mat = match ent.parent.as_deref() {
+        Some(pid)
+            if !pid.is_empty()
+                && world.entities.contains_key(pid)
+                && !visiting.contains(&pid) =>
+        {
+            visiting.push(id);
+            let pm = resolve_interpolated_world_matrix(world, pid, alpha, cache, visiting);
+            visiting.pop();
+            pm
+        }
+        _ => Mat4::IDENTITY,
+    };
+    let world_mat = parent_mat * local;
+    cache.insert(id.to_string(), world_mat);
+    world_mat
 }
 
 pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {

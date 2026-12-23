@@ -365,7 +365,7 @@ var s_linear: sampler;
 @fragment
 fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let full_dim = vec2<i32>(max(i32(pfx.ssr_extra.y), 1), max(i32(pfx.ssr_extra.z), 1));
-    let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let coord = clamp(vec2<i32>(in.uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
     let nr = textureLoad(t_normal_rough, coord, 0);
     let depth = textureLoad(t_depth, coord, 0);
     let roughness = nr.b;
@@ -516,7 +516,32 @@ fn fs_ssr(in: FullscreenOut) -> @location(0) vec4<f32> {{
         return vec4<f32>(0.0);
     }}
 
-    let refl_col = sanitize_hdr(textureSampleLevel(t_hdr, s_linear, hit_uv, 0.0).rgb);
+    let hit_coord = clamp(vec2<i32>(hit_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let hit_center_depth = textureLoad(t_depth, hit_coord, 0);
+    let r2 = roughness * roughness;
+    let mip_lod = clamp(r2 * 3.0, 0.0, 3.0);
+    let disk_spread = r2 * 0.012;
+    let vogel = array<vec2<f32>, 5>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.45, 0.0),
+        vec2<f32>(-0.33, 0.52),
+        vec2<f32>(0.07, -0.78),
+        vec2<f32>(0.68, 0.61),
+    );
+    var refl_acc = vec3<f32>(0.0);
+    var refl_wsum = 0.0;
+    let depth_rej = max(hit_center_depth * 0.04, 0.002);
+    for (var ti = 0; ti < 5; ti = ti + 1) {{
+        let tap_uv = clamp(hit_uv + vogel[ti] * disk_spread, vec2<f32>(0.0), vec2<f32>(1.0));
+        let tap_c = clamp(vec2<i32>(tap_uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
+        let tap_d = textureLoad(t_depth, tap_c, 0);
+        let dw = select(0.0, 1.0, abs(tap_d - hit_center_depth) <= depth_rej || ti == 0);
+        if (dw > 0.0) {{
+            refl_acc = refl_acc + sanitize_hdr(textureSampleLevel(t_hdr, s_linear, tap_uv, mip_lod).rgb) * dw;
+            refl_wsum = refl_wsum + dw;
+        }}
+    }}
+    let refl_col = refl_acc / max(refl_wsum, 1.0);
     let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
     let edge_fade = smoothstep(0.0, 0.1, edge);
     let rough_fade = 1.0 - smoothstep(0.0, max_roughness, roughness);
@@ -603,6 +628,8 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let dist = length(centered * 2.0);
     let vig_mask = 1.0 - vignette * smoothstep(0.45, 1.45, dist);
     col = clamp(col * vig_mask, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    col = clamp(col + (ign - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
 
     return vec4<f32>(col, 1.0);
 }}
@@ -670,7 +697,7 @@ fn signed_coc(dist: f32) -> f32 {{
 @fragment
 fn fs_dof(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let full_dim = vec2<i32>(max(i32(pfx.ssr_extra.y), 1), max(i32(pfx.ssr_extra.z), 1));
-    let coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full_dim - vec2<i32>(1));
+    let coord = clamp(vec2<i32>(in.uv * vec2<f32>(full_dim)), vec2<i32>(0), full_dim - vec2<i32>(1));
     let c_depth = textureLoad(t_depth, coord, 0);
     let c_dist = depth_to_cam_dist(in.uv, c_depth);
     let c_coc = signed_coc(c_dist);
@@ -812,8 +839,142 @@ fn fs_cinematic_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let dist = length(centered * 2.0);
     let vig_mask = 1.0 - vignette * smoothstep(0.45, 1.45, dist);
     col = clamp(col * vig_mask, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    col = clamp(col + (ign - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
 
     return vec4<f32>(col, 1.0);
+}}
+"#
+    )
+}
+
+fn ssr_downsample_shader_wgsl() -> String {
+    format!(
+        r#"{FULLSCREEN_COMMON_WGSL}
+
+@group(0) @binding(0)
+var<uniform> pfx: PostFxUniforms;
+@group(1) @binding(0)
+var t_src: texture_2d<f32>;
+@group(1) @binding(1)
+var s_linear: sampler;
+
+@fragment
+fn fs_ssr_downsample(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let td = textureDimensions(t_src, 0);
+    let dims = vec2<f32>(f32(max(td.x, 1u)), f32(max(td.y, 1u)));
+    let inv = 0.5 / dims;
+    let c0 = sanitize_hdr(textureSampleLevel(t_src, s_linear, in.uv + vec2<f32>(-inv.x, -inv.y), 0.0).rgb);
+    let c1 = sanitize_hdr(textureSampleLevel(t_src, s_linear, in.uv + vec2<f32>( inv.x, -inv.y), 0.0).rgb);
+    let c2 = sanitize_hdr(textureSampleLevel(t_src, s_linear, in.uv + vec2<f32>(-inv.x,  inv.y), 0.0).rgb);
+    let c3 = sanitize_hdr(textureSampleLevel(t_src, s_linear, in.uv + vec2<f32>( inv.x,  inv.y), 0.0).rgb);
+    return vec4<f32>((c0 + c1 + c2 + c3) * 0.25, 1.0);
+}}
+"#
+    )
+}
+
+fn fxaa_shader_wgsl() -> String {
+    format!(
+        r#"{FULLSCREEN_COMMON_WGSL}
+
+@group(0) @binding(0)
+var<uniform> pfx: PostFxUniforms;
+@group(1) @binding(0)
+var t_ldr: texture_2d<f32>;
+@group(1) @binding(1)
+var s_linear: sampler;
+
+fn fxaa_luma(c: vec3<f32>) -> f32 {{
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}}
+
+@fragment
+fn fs_fxaa(in: FullscreenOut) -> @location(0) vec4<f32> {{
+    let inv = pfx.texel_params.xy;
+    let uv = in.uv;
+    let rgb_m = textureSampleLevel(t_ldr, s_linear, uv, 0.0).rgb;
+    let l_m = fxaa_luma(rgb_m);
+    let l_n = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>(0.0, -inv.y), 0.0).rgb);
+    let l_s = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>(0.0,  inv.y), 0.0).rgb);
+    let l_w = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>(-inv.x, 0.0), 0.0).rgb);
+    let l_e = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>( inv.x, 0.0), 0.0).rgb);
+
+    let l_min = min(l_m, min(min(l_n, l_s), min(l_w, l_e)));
+    let l_max = max(l_m, max(max(l_n, l_s), max(l_w, l_e)));
+    let l_range = l_max - l_min;
+    if (l_range < max(0.0312, l_max * 0.125)) {{
+        return vec4<f32>(rgb_m, 1.0);
+    }}
+
+    let l_nw = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>(-inv.x, -inv.y), 0.0).rgb);
+    let l_ne = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>( inv.x, -inv.y), 0.0).rgb);
+    let l_sw = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>(-inv.x,  inv.y), 0.0).rgb);
+    let l_se = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv + vec2<f32>( inv.x,  inv.y), 0.0).rgb);
+
+    let edge_h = abs(-2.0 * l_w + l_nw + l_sw) + abs(-2.0 * l_m + l_n + l_s) * 2.0 + abs(-2.0 * l_e + l_ne + l_se);
+    let edge_v = abs(-2.0 * l_n + l_nw + l_ne) + abs(-2.0 * l_m + l_w + l_e) * 2.0 + abs(-2.0 * l_s + l_sw + l_se);
+    let is_horz = edge_h >= edge_v;
+
+    let step_len = select(inv.x, inv.y, is_horz);
+    let l_1 = select(l_w, l_n, is_horz);
+    let l_2 = select(l_e, l_s, is_horz);
+    let g_1 = l_1 - l_m;
+    let g_2 = l_2 - l_m;
+    let is_1_steep = abs(g_1) >= abs(g_2);
+    let grad_scaled = 0.25 * max(abs(g_1), abs(g_2));
+    var signed_step = select(step_len, -step_len, is_1_steep);
+    var l_avg = 0.5 * (select(l_2, l_1, is_1_steep) + l_m);
+
+    var cur_uv = uv;
+    if (is_horz) {{
+        cur_uv.y = cur_uv.y + signed_step * 0.5;
+    }} else {{
+        cur_uv.x = cur_uv.x + signed_step * 0.5;
+    }}
+    let off = select(vec2<f32>(0.0, inv.y), vec2<f32>(inv.x, 0.0), is_horz);
+    var uv1 = cur_uv - off;
+    var uv2 = cur_uv + off;
+    var done1 = false;
+    var done2 = false;
+    var le1 = 0.0;
+    var le2 = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {{
+        if (!done1) {{
+            le1 = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv1, 0.0).rgb) - l_avg;
+            done1 = abs(le1) >= grad_scaled;
+            if (!done1) {{ uv1 = uv1 - off * 1.5; }}
+        }}
+        if (!done2) {{
+            le2 = fxaa_luma(textureSampleLevel(t_ldr, s_linear, uv2, 0.0).rgb) - l_avg;
+            done2 = abs(le2) >= grad_scaled;
+            if (!done2) {{ uv2 = uv2 + off * 1.5; }}
+        }}
+        if (done1 && done2) {{ break; }}
+    }}
+    let d1 = select(uv.y - uv1.y, uv.x - uv1.x, is_horz);
+    let d2 = select(uv2.y - uv.y, uv2.x - uv.x, is_horz);
+    let dist_min = min(d1, d2);
+    let span = max(d1 + d2, 1e-5);
+    let pixel_off = -dist_min / span + 0.5;
+    let is_l_center_smaller = l_m < l_avg;
+    let le_near = select(le2, le1, d1 < d2);
+    let good_span = (le_near < 0.0) != is_l_center_smaller;
+    var final_off = select(0.0, pixel_off, good_span);
+
+    let l_sub = (2.0 * (l_n + l_s + l_w + l_e) + (l_nw + l_ne + l_sw + l_se)) / 12.0;
+    let sub_1 = clamp(abs(l_sub - l_m) / max(l_range, 1e-5), 0.0, 1.0);
+    let sub_2 = (-2.0 * sub_1 + 3.0) * sub_1 * sub_1;
+    let sub_off = sub_2 * sub_2 * 0.75;
+    final_off = max(final_off, sub_off);
+
+    var out_uv = uv;
+    if (is_horz) {{
+        out_uv.y = out_uv.y + final_off * signed_step;
+    }} else {{
+        out_uv.x = out_uv.x + final_off * signed_step;
+    }}
+    return vec4<f32>(textureSampleLevel(t_ldr, s_linear, clamp(out_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, 1.0);
 }}
 "#
     )
@@ -847,6 +1008,10 @@ pub struct PostFxTargets {
     post_hdr_view: wgpu::TextureView,
     _dof_tex: wgpu::Texture,
     dof_view: wgpu::TextureView,
+    _ssr_hdr_pyr: wgpu::Texture,
+    ssr_pyr_mip_views: [wgpu::TextureView; 4],
+    ssr_pyr_down_bgs: [wgpu::BindGroup; 3],
+    ldr_pre_aa: HashMap<wgpu::TextureFormat, (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     ssao_bg: wgpu::BindGroup,
     ssao_blur_bg: wgpu::BindGroup,
     ssr_bg: wgpu::BindGroup,
@@ -943,7 +1108,13 @@ impl PostFxTargets {
             HDR_COLOR_FORMAT,
             hdr_usage,
         );
-        let ssr_tex = make_tex("zulvox-ssr-tex", width, height, HDR_COLOR_FORMAT, hdr_usage);
+        let ssr_tex = make_tex(
+            "zulvox-ssr-tex",
+            half_w,
+            half_h,
+            HDR_COLOR_FORMAT,
+            hdr_usage,
+        );
         let bloom_a = make_tex(
             "zulvox-bloom-a",
             half_w,
@@ -973,6 +1144,33 @@ impl PostFxTargets {
             hdr_usage,
         );
         let dof_tex = make_tex("zulvox-dof-tex", width, height, HDR_COLOR_FORMAT, hdr_usage);
+        let ssr_hdr_pyr = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-ssr-hdr-pyr"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 4,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_COLOR_FORMAT,
+            usage: copyable_hdr_usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let ssr_pyr_full_view = ssr_hdr_pyr.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 0,
+            mip_level_count: Some(4),
+            ..Default::default()
+        });
+        let ssr_pyr_mip_views: [wgpu::TextureView; 4] = std::array::from_fn(|mip| {
+            ssr_hdr_pyr.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: mip as u32,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        });
 
         let hdr_color_view = hdr_color.create_view(&wgpu::TextureViewDescriptor::default());
         let g_normal_rough_view =
@@ -1042,7 +1240,7 @@ impl PostFxTargets {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&hdr_color_view),
+                    resource: wgpu::BindingResource::TextureView(&ssr_pyr_full_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1058,6 +1256,11 @@ impl PostFxTargets {
                 },
             ],
         });
+        let ssr_pyr_down_bgs: [wgpu::BindGroup; 3] = [
+            make_single("zulvox-ssr-pyr-bg-0", &ssr_pyr_mip_views[0]),
+            make_single("zulvox-ssr-pyr-bg-1", &ssr_pyr_mip_views[1]),
+            make_single("zulvox-ssr-pyr-bg-2", &ssr_pyr_mip_views[2]),
+        ];
 
         let prefilter_bg = make_single("zulvox-pfx-prefilter-bg", &hdr_color_view);
         let down_bg = make_single("zulvox-pfx-down-bg", &bloom_a_view);
@@ -1145,6 +1348,10 @@ impl PostFxTargets {
             post_hdr_view,
             _dof_tex: dof_tex,
             dof_view,
+            _ssr_hdr_pyr: ssr_hdr_pyr,
+            ssr_pyr_mip_views,
+            ssr_pyr_down_bgs,
+            ldr_pre_aa: HashMap::new(),
             ssao_bg,
             ssao_blur_bg,
             ssr_bg,
@@ -1177,9 +1384,12 @@ pub struct PostFxPass {
     cinematic_layout: wgpu::PipelineLayout,
     comp_shader: wgpu::ShaderModule,
     cinematic_shader: wgpu::ShaderModule,
+    fxaa_shader: wgpu::ShaderModule,
+    single_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
     ssao_pipeline: wgpu::RenderPipeline,
     ssao_blur_pipeline: wgpu::RenderPipeline,
+    ssr_downsample_pipeline: wgpu::RenderPipeline,
     ssr_pipeline: wgpu::RenderPipeline,
     prefilter_pipeline: wgpu::RenderPipeline,
     downsample_pipeline: wgpu::RenderPipeline,
@@ -1189,6 +1399,7 @@ pub struct PostFxPass {
     dof_pipeline: wgpu::RenderPipeline,
     composite_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     cinematic_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    fxaa_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     targets: Option<PostFxTargets>,
     next_gen: u64,
 }
@@ -1343,6 +1554,14 @@ impl PostFxPass {
             label: Some("zulvox-pfx-cinematic-shader"),
             source: wgpu::ShaderSource::Wgsl(cinematic_composite_shader_wgsl().into()),
         });
+        let ssr_down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-pfx-ssr-down-shader"),
+            source: wgpu::ShaderSource::Wgsl(ssr_downsample_shader_wgsl().into()),
+        });
+        let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("zulvox-pfx-fxaa-shader"),
+            source: wgpu::ShaderSource::Wgsl(fxaa_shader_wgsl().into()),
+        });
 
         let make_layout = |label: &str, src_bgl: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1401,6 +1620,12 @@ impl PostFxPass {
             &ssao_blur_shader,
             "fs_ssao_blur",
         );
+        let ssr_downsample_pipeline = make_pipe(
+            "zulvox-pfx-ssr-down",
+            &single_layout,
+            &ssr_down_shader,
+            "fs_ssr_downsample",
+        );
         let ssr_pipeline = make_pipe("zulvox-pfx-ssr", &ssr_layout, &ssr_shader, "fs_ssr");
         let prefilter_pipeline = make_pipe(
             "zulvox-pfx-prefilter",
@@ -1448,9 +1673,12 @@ impl PostFxPass {
             cinematic_layout,
             comp_shader,
             cinematic_shader,
+            fxaa_shader,
+            single_layout,
             sampler,
             ssao_pipeline,
             ssao_blur_pipeline,
+            ssr_downsample_pipeline,
             ssr_pipeline,
             prefilter_pipeline,
             downsample_pipeline,
@@ -1460,6 +1688,7 @@ impl PostFxPass {
             dof_pipeline,
             composite_pipelines: HashMap::new(),
             cinematic_pipelines: HashMap::new(),
+            fxaa_pipelines: HashMap::new(),
             targets: None,
             next_gen: 1,
         }
@@ -1563,6 +1792,38 @@ impl PostFxPass {
             });
             self.cinematic_pipelines.insert(format, pipe);
         }
+        if !self.fxaa_pipelines.contains_key(&format) {
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("zulvox-pfx-fxaa"),
+                layout: Some(&self.single_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.fxaa_shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.fxaa_shader,
+                    entry_point: Some("fs_fxaa"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.fxaa_pipelines.insert(format, pipe);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1577,6 +1838,7 @@ impl PostFxPass {
         view_proj: Mat4,
         prev_view_proj: Mat4,
         camera_pos: [f32; 3],
+        fxaa_enabled: bool,
     ) {
         self.ensure_composite_pipeline(device, target_format);
         let targets = self
@@ -1692,6 +1954,35 @@ impl PostFxPass {
         }
 
         if ssr_enabled {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets.hdr_color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &targets._ssr_hdr_pyr,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: targets.width,
+                    height: targets.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            for mip in 0..3usize {
+                run_fullscreen_pass(
+                    encoder,
+                    "zulvox-pfx-ssr-pyr-down",
+                    &targets.ssr_pyr_mip_views[mip + 1],
+                    &self.ssr_downsample_pipeline,
+                    &self.uniform_bg,
+                    &targets.ssr_pyr_down_bgs[mip],
+                );
+            }
             run_fullscreen_pass(
                 encoder,
                 "zulvox-pfx-ssr-pass",
@@ -1755,6 +2046,48 @@ impl PostFxPass {
             targets.bloom_initialized = true;
         }
 
+        let use_fxaa = fxaa_enabled && target_format != HDR_COLOR_FORMAT;
+        if use_fxaa && !targets.ldr_pre_aa.contains_key(&target_format) {
+            let pre_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("zulvox-pfx-ldr-pre-aa"),
+                size: wgpu::Extent3d {
+                    width: targets.width,
+                    height: targets.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let pre_view = pre_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let pre_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zulvox-pfx-fxaa-bg"),
+                layout: &self.single_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&pre_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            targets
+                .ldr_pre_aa
+                .insert(target_format, (pre_tex, pre_view, pre_bg));
+        }
+        let comp_target = if use_fxaa {
+            &targets.ldr_pre_aa[&target_format].1
+        } else {
+            target_view
+        };
+
         if dof_enabled || mb_enabled {
             run_fullscreen_pass(
                 encoder,
@@ -1781,7 +2114,7 @@ impl PostFxPass {
             run_fullscreen_pass(
                 encoder,
                 "zulvox-pfx-cinematic-composite-pass",
-                target_view,
+                comp_target,
                 cin_pipe,
                 &self.uniform_bg,
                 cin_src_bg,
@@ -1791,10 +2124,22 @@ impl PostFxPass {
             run_fullscreen_pass(
                 encoder,
                 "zulvox-pfx-composite-pass",
-                target_view,
+                comp_target,
                 comp_pipe,
                 &self.uniform_bg,
                 &targets.composite_bg,
+            );
+        }
+        if use_fxaa {
+            let fxaa_pipe = &self.fxaa_pipelines[&target_format];
+            let pre_bg = &targets.ldr_pre_aa[&target_format].2;
+            run_fullscreen_pass(
+                encoder,
+                "zulvox-pfx-fxaa-pass",
+                target_view,
+                fxaa_pipe,
+                &self.uniform_bg,
+                pre_bg,
             );
         }
     }
@@ -1852,4 +2197,48 @@ fn run_fullscreen_pass(
     pass.set_bind_group(0, uniform_bg, &[]);
     pass.set_bind_group(1, src_bg, &[]);
     pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postfx_ssr_uses_uv_mapping_for_half_res_target_and_validates() {
+        let ssr_wgsl = ssr_shader_wgsl();
+        assert!(ssr_wgsl.contains("in.uv * vec2<f32>(full_dim)"));
+        let instance = crate::create_wgpu_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("zulvox-postfx-test-dev"),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        for (name, src) in [
+            ("bloom", bloom_shader_wgsl()),
+            ("ssao", ssao_shader_wgsl()),
+            ("ssao_blur", ssao_blur_shader_wgsl()),
+            ("ssr", ssr_wgsl),
+            ("composite", composite_shader_wgsl()),
+            ("dof", dof_shader_wgsl()),
+            ("cinematic", cinematic_composite_shader_wgsl()),
+            ("ssr_down", ssr_downsample_shader_wgsl()),
+            ("fxaa", fxaa_shader_wgsl()),
+        ] {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            if let Some(err) = pollster::block_on(scope.pop()) {
+                panic!("postfx {name} WGSL validation failed: {err}");
+            }
+        }
+    }
 }

@@ -1,0 +1,21 @@
+{
+  "selfTest": 1,
+  "description": "Claim the Aether Prism, unseal the Sanctum Gate via emitTo, and reach the Orrery Beacon.",
+  "maxFrames": 540,
+  "steps": [
+    { "axis": "move", "value": [1.0, 0.0], "frames": 42 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 42 },
+    { "axis": "move", "value": [-1.0, 0.0], "frames": 42 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 110 }
+  ],
+  "expect": {
+    "goals": 1,
+    "events": ["prism-collected", "gate-unlocked", "sensor-ray-locked", "goal-reached"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "scriptState": {
+      "aether_prism": { "collected": true },
+      "sanctum_gate": { "unlocked": true }
+    }
+  }
+}

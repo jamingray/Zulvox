@@ -6082,7 +6082,7 @@ checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
 
 [[package]]
 name = "zulvox-anim"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "glam 0.33.12",
  "gltf",
@@ -6094,20 +6094,22 @@ dependencies = [
 
 [[package]]
 name = "zulvox-audio"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "cpal",
  "hex",
  "rand_chacha 0.10.1",
  "serde",
+ "serde_json",
  "sha2",
  "symphonia",
  "thiserror 2.0.21",
+ "zulvox-contract",
 ]
 
 [[package]]
 name = "zulvox-contract"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "hex",
  "json-patch",
@@ -6120,7 +6122,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-critic"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "naga",
  "schemars",
@@ -6132,7 +6134,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-editor"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "bytemuck",
  "clap",
@@ -6161,7 +6163,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-export"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -6180,7 +6182,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-mcp"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -6212,7 +6214,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-nav"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6223,7 +6225,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-net"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "rand_chacha 0.10.1",
  "serde",
@@ -6235,7 +6237,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-physics"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "rapier2d",
  "rapier3d",
@@ -6248,7 +6250,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-player"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -6266,7 +6268,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-playtest"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6274,11 +6276,12 @@ dependencies = [
  "zulvox-critic",
  "zulvox-script",
  "zulvox-sim",
+ "zulvox-ui",
 ]
 
 [[package]]
 name = "zulvox-procgen"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "image",
  "rand_chacha 0.10.1",
@@ -6290,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-profiler"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "schemars",
  "serde",
@@ -6299,7 +6302,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-query"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6319,9 +6322,11 @@ dependencies = [
 
 [[package]]
 name = "zulvox-render"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
+ "epaint_default_fonts",
  "glam 0.33.12",
  "gltf",
  "image",
@@ -6349,7 +6354,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-runtime"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "clap",
  "reqwest",
@@ -6380,7 +6385,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-script"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -6399,7 +6404,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-sim"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "hex",
  "rand_chacha 0.10.1",
@@ -6407,6 +6412,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "zulvox-anim",
  "zulvox-contract",
  "zulvox-critic",
  "zulvox-nav",
@@ -6418,7 +6424,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-terrain"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "rand_chacha 0.10.1",
  "serde",
@@ -6428,7 +6434,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-ui"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -6442,7 +6448,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-vfx"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "hex",
  "rand_chacha 0.10.1",
@@ -6455,7 +6461,7 @@ dependencies = [
 
 [[package]]
 name = "zulvox-workspace"
-version = "1.4.0"
+version = "2.3.0"
 dependencies = [
  "axum",
  "hex",

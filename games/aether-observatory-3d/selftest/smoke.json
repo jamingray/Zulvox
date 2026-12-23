@@ -1,0 +1,24 @@
+{
+  "selfTest": 1,
+  "description": "Verify UI window-mode & render-resolution button clicks update HUD bindings without breaking determinism, then move toward the Aether Prism.",
+  "maxFrames": 360,
+  "steps": [
+    { "uiClick": "btn_mode_borderless", "frames": 2 },
+    { "uiClick": "btn_res_1080p", "frames": 2 },
+    { "uiClick": "btn_mode_windowed", "frames": 2 },
+    { "uiClick": "btn_res_auto", "frames": 2 },
+    { "uiClick": "btn_res_720p", "frames": 2 },
+    { "axis": "move", "value": [1.0, 0.0], "frames": 42 },
+    { "axis": "move", "value": [0.0, 1.0], "frames": 42 }
+  ],
+  "expect": {
+    "events": ["ui-click", "prism-collected"],
+    "maxNonfinite": 0,
+    "maxScriptErrors": 0,
+    "entityMoved": { "player": 3.0 },
+    "uiTextContains": {
+      "lbl_window_mode": "windowed",
+      "lbl_render_res": "1280x720"
+    }
+  }
+}

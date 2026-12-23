@@ -115,6 +115,15 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             near: Some(0.1),
                             far: Some(500.0),
                             player_index: None,
+                            target_offset: None,
+                            collision_pullback: None,
+                            collision_margin: None,
+                            mouse_sensitivity: None,
+                            min_pitch_deg: None,
+                            max_pitch_deg: None,
+                            orbit_yaw_deg: None,
+                            orbit_pitch_deg: None,
+                            lock_cursor: None,
                         })),
                     floor_3d(),
                     player_3d([0.0, 1.0, 0.0]),
@@ -182,6 +191,15 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             near: Some(0.1),
                             far: Some(100.0),
                             player_index: None,
+                            target_offset: None,
+                            collision_pullback: None,
+                            collision_margin: None,
+                            mouse_sensitivity: None,
+                            min_pitch_deg: None,
+                            max_pitch_deg: None,
+                            orbit_yaw_deg: None,
+                            orbit_pitch_deg: None,
+                            lock_cursor: None,
                         })),
                     floor_2d(),
                     player_2d([0.0, 1.0, 0.0]),
@@ -243,6 +261,15 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             near: Some(0.1),
                             far: Some(500.0),
                             player_index: None,
+                            target_offset: None,
+                            collision_pullback: None,
+                            collision_margin: None,
+                            mouse_sensitivity: None,
+                            min_pitch_deg: None,
+                            max_pitch_deg: None,
+                            orbit_yaw_deg: None,
+                            orbit_pitch_deg: None,
+                            lock_cursor: None,
                         })),
                     EntityDoc::new("player_spawn", "Player Spawn")
                         .with_position([0.0, 0.0, 0.0])
@@ -296,6 +323,15 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                             near: Some(0.1),
                             far: Some(100.0),
                             player_index: None,
+                            target_offset: None,
+                            collision_pullback: None,
+                            collision_margin: None,
+                            mouse_sensitivity: None,
+                            min_pitch_deg: None,
+                            max_pitch_deg: None,
+                            orbit_yaw_deg: None,
+                            orbit_pitch_deg: None,
+                            lock_cursor: None,
                         })),
                     EntityDoc::new("player_spawn", "Player Spawn")
                         .with_position([0.0, 0.0, 0.0])
@@ -337,6 +373,12 @@ fn floor_3d() -> EntityDoc {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -356,6 +398,8 @@ fn floor_3d() -> EntityDoc {
             is_trigger: false,
             friction: Some(0.8),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }
 
@@ -385,6 +429,12 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule,
@@ -395,6 +445,8 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             is_trigger: false,
             friction: Some(0.0),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
         .with_component(Component::Controller(ControllerComponent {
             kind: ControllerKind::Character3d,
@@ -407,6 +459,9 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             step_height: Some(0.35),
             slope_limit_deg: Some(45.0),
             player_index: None,
+            turn_speed_deg: None,
+            face_movement: None,
+            movement_space: None,
         }))
 }
 
@@ -432,6 +487,12 @@ fn crate_3d(id: &str, pos: [f32; 3]) -> EntityDoc {
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -451,6 +512,8 @@ fn crate_3d(id: &str, pos: [f32; 3]) -> EntityDoc {
             is_trigger: false,
             friction: Some(0.6),
             restitution: Some(0.1),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }
 
@@ -476,6 +539,12 @@ fn goal_3d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             normal_scale: None,
             emissive: None,
             emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Cylinder,
@@ -486,6 +555,8 @@ fn goal_3d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             is_trigger: true,
             friction: None,
             restitution: None,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
         .with_component(Component::Trigger(TriggerComponent {
             event: "goal-reached".to_string(),
@@ -514,6 +585,9 @@ fn floor_2d() -> EntityDoc {
             flip_y: false,
             opacity: 1.0,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -533,6 +607,8 @@ fn floor_2d() -> EntityDoc {
             is_trigger: false,
             friction: Some(0.8),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }
 
@@ -556,6 +632,9 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             flip_y: false,
             opacity: 1.0,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule2d,
@@ -566,6 +645,8 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             is_trigger: false,
             friction: Some(0.0),
             restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
         .with_component(Component::Controller(ControllerComponent {
             kind: ControllerKind::Character2d,
@@ -578,6 +659,9 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             step_height: Some(0.25),
             slope_limit_deg: Some(45.0),
             player_index: None,
+            turn_speed_deg: None,
+            face_movement: None,
+            movement_space: None,
         }))
 }
 
@@ -597,6 +681,9 @@ fn crate_2d(id: &str, pos: [f32; 3]) -> EntityDoc {
             flip_y: false,
             opacity: 1.0,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -616,6 +703,8 @@ fn crate_2d(id: &str, pos: [f32; 3]) -> EntityDoc {
             is_trigger: false,
             friction: Some(0.6),
             restitution: Some(0.1),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
 }
 
@@ -635,6 +724,9 @@ fn goal_2d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             flip_y: false,
             opacity: 0.9,
             visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Rect2d,
@@ -645,6 +737,8 @@ fn goal_2d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             is_trigger: true,
             friction: None,
             restitution: None,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
         }))
         .with_component(Component::Trigger(TriggerComponent {
             event: "goal-reached".to_string(),

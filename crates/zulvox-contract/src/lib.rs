@@ -4,6 +4,7 @@
 //! RFC 6902 patching with inverse patches, rule metadata, self-documentation
 //! (`explain.*`), and starter project templates live here.
 
+pub mod anim_graph;
 pub mod asset_gen;
 pub mod components;
 pub mod explain;
@@ -18,16 +19,23 @@ pub mod shader;
 pub mod templates;
 pub mod ui;
 
+pub use anim_graph::{
+    AnimBlendTree, AnimCondition, AnimConditionOp, AnimEventMarker, AnimGraphDocument,
+    AnimParamDef, AnimStateDef, AnimTransitionDef, BlendChild1D, BlendChild2D,
+    parse_anim_graph_json,
+};
 pub use asset_gen::{
     AssetGenHooksConfig, AssetGenKind, AssetGenProviderConfig, AssetGenRequest, AssetGenResult,
     DEFAULT_PROCGEN_PROVIDER_ID,
 };
 pub use components::{
-    AnimatorComponent, AudioComponent, BUILTIN_ASSETS, CameraComponent, CameraKind,
-    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
-    ControllerKind, GoalComponent, HudComponent, LightComponent, LightKind, LockAxes,
-    MeshComponent, NavAgentComponent, NavAgentMode, RigidBodyComponent, RigidBodyKind,
-    ScriptComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
+    AlphaMode, AnimatorComponent, AudioAttenuation, AudioBus, AudioComponent, BUILTIN_ASSETS,
+    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
+    ControllerComponent, ControllerKind, DecalComponent, GoalComponent, HudComponent,
+    IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
+    LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode,
+    Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, RigidBodyComponent,
+    RigidBodyKind, ScriptComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
     TilemapComponent, TilemapLayer, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
@@ -39,14 +47,14 @@ pub use manifest::{
     ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, DistributionConfig,
     InputActionDecl, InputActionKind, InputMapConfig, MAX_TICK_RATE, MIN_TICK_RATE,
     MobileOrientation, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
-    ProjectRenderConfig, ProjectWindowConfig, WebBackendPreference, default_input_map_2d,
-    default_input_map_3d,
+    ProjectRenderConfig, ProjectUiConfig, ProjectWindowConfig, UiScaleMode, WebBackendPreference,
+    WindowMode, default_input_map_2d, default_input_map_3d,
 };
 pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
 pub use persistence::{
-    GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, RayTracingMode,
-    SaveSlotDocument, SettingsDocument, ShadowQuality, StringsAuditReport, StringsCatalog,
-    UpscalerMode, UpscalerQuality, resolve_string,
+    AntiAliasingMode, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    LowLatencyMode, RayTracingMode, SaveSlotDocument, SettingsDocument, ShadowQuality,
+    StringsAuditReport, StringsCatalog, UpscalerMode, UpscalerQuality, resolve_string,
 };
 pub use prefab::{InstantiatedPrefab, PrefabDocument, instantiate_prefab, parse_prefab_json};
 pub use rules::{RuleMeta, RuleSeverity, all_rules, find_rule};
@@ -62,7 +70,10 @@ pub use shader::{
     pack_shader_params, render_shader_wgsl_docs, shader_template_source,
 };
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
-pub use ui::{UiDocument, UiNode, UiNodeKind, UiStyle};
+pub use ui::{
+    BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, BuiltinUiActionMeta, RuntimeEventMeta, UiDocument,
+    UiNode, UiNodeKind, UiStyle, is_builtin_ui_action,
+};
 
 /// Current canonical schema version for manifests and scenes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -74,7 +85,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.0.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "2.3.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
