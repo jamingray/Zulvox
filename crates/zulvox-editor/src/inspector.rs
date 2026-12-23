@@ -17,7 +17,8 @@ use zulvox_contract::{
     NavObstacleShape, OceanConfig, Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode,
     ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset, RigidBodyComponent,
     RigidBodyKind, RtGiConfig, ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality,
-    SplineComponent, SplineKind, SpriteComponent, SsaoConfig, SsrConfig, TrailComponent,
+    SplineComponent, SplineKind, SpriteAnimatorComponent, SpriteComponent, SsaoConfig, SsrConfig,
+    StreamVolumeComponent, StreamVolumeShape, TrailComponent,
     TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualCameraComponent,
     VirtualCameraMode, VirtualGeometryConfig, VolumetricCloudsConfig,
 };
@@ -57,6 +58,8 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "dialogue",
     "virtualCamera",
     "boneSocket",
+    "streamVolume",
+    "spriteAnimator",
     "collider",
     "rigidbody",
     "controller",
@@ -209,6 +212,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             face_movement: None,
             movement_space: None,
             carry_on_moving_platforms: true,
+            coyote_time_s: 0.0,
+            jump_buffer_s: 0.0,
         }),
         "light2d" => Component::Light2d(Light2dComponent {
             kind: Light2dKind::Point,
@@ -288,6 +293,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "dialogue" => Component::Dialogue(DialogueComponent::default()),
         "virtualCamera" => Component::VirtualCamera(VirtualCameraComponent::default()),
         "boneSocket" => Component::BoneSocket(BoneSocketComponent::default()),
+        "streamVolume" => Component::StreamVolume(StreamVolumeComponent::default()),
+        "spriteAnimator" => Component::SpriteAnimator(SpriteAnimatorComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -448,6 +455,12 @@ impl EditorApp {
                                 && let Some(e) = self.world.entities.get_mut(&sel_id)
                             {
                                 e.visible = vis;
+                            }
+                            let mut pers = ent_snapshot.persistent;
+                            if ui.checkbox(&mut pers, "Persistent").changed()
+                                && let Some(e) = self.world.entities.get_mut(&sel_id)
+                            {
+                                e.persistent = pers;
                             }
                         });
                     });
@@ -752,6 +765,12 @@ impl EditorApp {
                                 }
                                 Component::BoneSocket(bs) => {
                                     live_changed |= draw_bone_socket_editor(ui, &sel_id, bs);
+                                }
+                                Component::StreamVolume(sv) => {
+                                    live_changed |= draw_stream_volume_editor(ui, &sel_id, sv);
+                                }
+                                Component::SpriteAnimator(sa) => {
+                                    live_changed |= draw_sprite_animator_editor(ui, &sel_id, sa);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1733,6 +1752,8 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::Dialogue(_)
             | Component::VirtualCamera(_)
             | Component::BoneSocket(_)
+            | Component::StreamVolume(_)
+            | Component::SpriteAnimator(_)
     )
 }
 
@@ -2239,6 +2260,8 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
     changed |= ui
         .checkbox(&mut c.carry_on_moving_platforms, "Carry on Moving Platforms")
         .changed();
+    changed |= slider_f32_row(ui, "Coyote Time (s)", &mut c.coyote_time_s, 0.0..=0.5);
+    changed |= slider_f32_row(ui, "Jump Buffer (s)", &mut c.jump_buffer_s, 0.0..=0.5);
     changed |= draw_player_index_row(ui, ("ctrl_pidx", sel_id), &mut c.player_index);
     changed
 }
@@ -3377,6 +3400,80 @@ fn draw_bone_socket_editor(ui: &mut Ui, sel_id: &str, bs: &mut BoneSocketCompone
             changed |= vec3_grid_row(ui, "Rot Deg", &mut bs.rotation_euler_deg, 1.0);
             changed |= vec3_grid_row(ui, "Scale", &mut bs.scale, 0.05);
         });
+    changed
+}
+
+fn draw_stream_volume_editor(ui: &mut Ui, sel_id: &str, sv: &mut StreamVolumeComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut sv.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut sv.auto_stream, "Auto Stream").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Sub-Scene").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut sv.sub_scene).desired_width(140.0))
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Prefix").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut sv.prefix).desired_width(100.0))
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("stream_shape", sel_id))
+            .selected_text(format!("{:?}", sv.shape))
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                for sh in [StreamVolumeShape::Box, StreamVolumeShape::Sphere] {
+                    changed |= ui.selectable_value(&mut sv.shape, sh, format!("{sh:?}")).changed();
+                }
+            });
+    });
+    changed |= slider_f32_row(ui, "Load R", &mut sv.load_radius, 0.5..=200.0);
+    changed |= slider_f32_row(ui, "Unload R", &mut sv.unload_radius, 0.5..=300.0);
+    if sv.shape == StreamVolumeShape::Sphere {
+        changed |= slider_f32_row(ui, "Radius", &mut sv.radius, 0.5..=100.0);
+    } else {
+        egui::Grid::new(("stream_ext", sel_id))
+            .num_columns(4)
+            .spacing(Vec2::new(4.0, 4.0))
+            .show(ui, |ui| {
+                changed |= vec3_grid_row(ui, "Extents", &mut sv.extents, 0.25);
+            });
+    }
+    changed
+}
+
+fn draw_sprite_animator_editor(
+    ui: &mut Ui,
+    _sel_id: &str,
+    sa: &mut SpriteAnimatorComponent,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Sheet").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut sa.sheet).desired_width(130.0))
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Clip").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut sa.clip).desired_width(110.0))
+            .changed();
+    });
+    changed |= slider_f32_row(ui, "Speed", &mut sa.speed, 0.0..=4.0);
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut sa.playing, "Playing").changed();
+        changed |= ui.checkbox(&mut sa.looped, "Loop").changed();
+    });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut sa.auto_locomotion, "Auto Loco").changed();
+        changed |= ui.checkbox(&mut sa.flip_x_from_velocity, "FlipX Vel").changed();
+    });
     changed
 }
 

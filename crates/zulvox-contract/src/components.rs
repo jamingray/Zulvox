@@ -395,6 +395,10 @@ pub struct ControllerComponent {
     pub movement_space: Option<MovementSpace>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub carry_on_moving_platforms: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub coyote_time_s: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub jump_buffer_s: f32,
 }
 
 impl Default for ControllerComponent {
@@ -414,6 +418,8 @@ impl Default for ControllerComponent {
             face_movement: None,
             movement_space: None,
             carry_on_moving_platforms: true,
+            coyote_time_s: 0.0,
+            jump_buffer_s: 0.0,
         }
     }
 }
@@ -680,6 +686,97 @@ pub enum Component {
     Dialogue(DialogueComponent),
     VirtualCamera(VirtualCameraComponent),
     BoneSocket(BoneSocketComponent),
+    StreamVolume(StreamVolumeComponent),
+    SpriteAnimator(SpriteAnimatorComponent),
+}
+
+/// Volume shape for additive sub-scene streaming triggers (`v3.1.0`, `GAP-W3`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamVolumeShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Additive sub-scene / chunk streaming volume loaded deterministically at tick boundaries (`v3.1.0`, `GAP-W3`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StreamVolumeComponent {
+    #[serde(default)]
+    pub shape: StreamVolumeShape,
+    #[serde(default = "default_stream_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_stream_radius")]
+    pub radius: f32,
+    pub sub_scene: String,
+    pub prefix: String,
+    #[serde(default = "default_stream_load_radius")]
+    pub load_radius: f32,
+    #[serde(default = "default_stream_unload_radius")]
+    pub unload_radius: f32,
+    #[serde(default = "default_true")]
+    pub auto_stream: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for StreamVolumeComponent {
+    fn default() -> Self {
+        Self {
+            shape: StreamVolumeShape::Box,
+            extents: default_stream_extents(),
+            radius: default_stream_radius(),
+            sub_scene: String::new(),
+            prefix: String::new(),
+            load_radius: default_stream_load_radius(),
+            unload_radius: default_stream_unload_radius(),
+            auto_stream: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Deterministic 2D sprite sheet flipbook animator (`v3.1.0`, `GAP-2D1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpriteAnimatorComponent {
+    pub sheet: String,
+    #[serde(default = "default_idle_clip")]
+    pub clip: String,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(rename = "loop", default = "default_true")]
+    pub looped: bool,
+    #[serde(default)]
+    pub auto_locomotion: bool,
+    #[serde(default)]
+    pub flip_x_from_velocity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_clip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_clip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_clip: Option<String>,
+}
+
+impl Default for SpriteAnimatorComponent {
+    fn default() -> Self {
+        Self {
+            sheet: String::new(),
+            clip: default_idle_clip(),
+            speed: default_one(),
+            playing: true,
+            looped: true,
+            auto_locomotion: false,
+            flip_x_from_velocity: false,
+            idle_clip: None,
+            walk_clip: None,
+            jump_clip: None,
+        }
+    }
 }
 
 /// Deterministic ribbon/trail VFX component sampled per simulation tick (`v2.6.0`, `GAP-V1`).
@@ -1553,6 +1650,8 @@ impl Component {
             Self::Dialogue(_) => "dialogue",
             Self::VirtualCamera(_) => "virtualCamera",
             Self::BoneSocket(_) => "boneSocket",
+            Self::StreamVolume(_) => "streamVolume",
+            Self::SpriteAnimator(_) => "spriteAnimator",
         }
     }
 
@@ -1603,6 +1702,8 @@ impl Component {
             Self::Dialogue(c) => serde_json::to_value(c),
             Self::VirtualCamera(c) => serde_json::to_value(c),
             Self::BoneSocket(c) => serde_json::to_value(c),
+            Self::StreamVolume(c) => serde_json::to_value(c),
+            Self::SpriteAnimator(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1618,6 +1719,26 @@ fn is_true(v: &bool) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn default_stream_extents() -> [f32; 3] {
+    [6.0, 4.0, 6.0]
+}
+
+fn default_stream_radius() -> f32 {
+    6.0
+}
+
+fn default_stream_load_radius() -> f32 {
+    8.0
+}
+
+fn default_stream_unload_radius() -> f32 {
+    14.0
 }
 
 fn default_collision_layer() -> u32 {

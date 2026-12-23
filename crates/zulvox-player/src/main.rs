@@ -234,6 +234,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     );
 
     let mut world = World::from_scene(scene, Some(&manifest), cli.seed);
+    let scene_rel = scene_path
+        .strip_prefix(&project_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| manifest.startup_scene.replace('\\', "/"));
+    world.set_active_scene_path(scene_rel);
+    world.set_project_save_root(Some(project_root.clone()), true);
     if has_scripts {
         let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
         world.attach_script_engine(Box::new(engine))?;

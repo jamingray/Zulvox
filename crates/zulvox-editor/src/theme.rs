@@ -134,6 +134,8 @@ pub fn component_badge(key: &str) -> (&'static str, Color32) {
         "dialogue" => ("DLG", AMBER),
         "virtualCamera" => ("VCM", ACCENT),
         "boneSocket" => ("SCK", PURPLE),
+        "streamVolume" => ("STR", TEAL),
+        "spriteAnimator" => ("SPA", GREEN),
         "script" => ("SCR", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         "hud" => ("UI", ACCENT),
         "mesh" => ("MSH", Color32::from_rgb(0x94, 0xa3, 0xb8)),

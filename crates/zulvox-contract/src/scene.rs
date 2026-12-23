@@ -47,6 +47,8 @@ pub enum AssetKind {
     Sequence,
     Behavior,
     Dialogue,
+    #[serde(rename = "spritesheet", alias = "sprite_sheet")]
+    SpriteSheet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -76,6 +78,10 @@ fn default_true() -> bool {
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_shadow_resolution() -> u32 {
@@ -1138,6 +1144,8 @@ pub struct EntityDoc {
     pub parent: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1155,6 +1163,7 @@ impl EntityDoc {
             name: name.into(),
             parent: None,
             tags: Vec::new(),
+            persistent: false,
             layer: None,
             prefab: None,
             transform: TransformDoc::default(),

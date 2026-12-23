@@ -36,8 +36,8 @@ use crate::dxr::{DxrMeshDraw, DxrPass};
 use crate::fog_volume::{FogVolumePass, FogVolumeUniforms, GpuFogVolume, MAX_FOG_VOLUMES};
 use crate::foliage::{FoliageInstance, foliage_cache_key, generate_foliage_instances};
 use crate::geometry::{
-    CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
-    collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
+    CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_sprite_quad_uv,
+    build_tilemap_mesh, collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
 };
 use crate::gpu_cull::{
     DrawIndexedIndirectArgsPod, GpuClusterInput, GpuCullInstance, GpuCullPass,
@@ -780,6 +780,7 @@ pub struct WgpuRenderer {
     glass_layout: wgpu::PipelineLayout,
     glass_scene_copy: Option<(u32, u32, u64, wgpu::Texture, wgpu::TextureView)>,
     glass_scene_gen: u64,
+    last_scene_generation: u64,
     glass_bg_cache: Option<((u64, u64), wgpu::BindGroup)>,
     id_depth_pipeline: wgpu::RenderPipeline,
     color_pipelines: HashMap<wgpu::TextureFormat, ColorPipelines>,
@@ -1270,6 +1271,7 @@ impl WgpuRenderer {
             glass_layout,
             glass_scene_copy: None,
             glass_scene_gen: 0,
+            last_scene_generation: 0,
             glass_bg_cache: None,
             id_depth_pipeline,
             color_pipelines: HashMap::new(),
@@ -3679,6 +3681,20 @@ impl WgpuRenderer {
         alpha: f32,
         cam: &ResolvedCamera,
     ) -> (Vec<DrawItem>, Vec<Option<String>>) {
+        if world.scene_generation != self.last_scene_generation {
+            self.foliage_cache.clear();
+            self.meshes.retain(|k, _| {
+                !k.starts_with("terrain:")
+                    && !k.starts_with("tilemap:")
+                    && !k.starts_with("sprite:")
+            });
+            self.group3_cache = None;
+            self.glass_scene_gen = 0;
+            self.glass_bg_cache = None;
+            self.prev_view_proj = None;
+            self.upscaler.reset_history();
+            self.last_scene_generation = world.scene_generation;
+        }
         let snap_step = cam.snap_step;
         let cam_planes = extract_frustum_planes(cam.view_proj);
         let mut id_to_entity: Vec<Option<String>> = vec![None];
@@ -4857,11 +4873,29 @@ impl WgpuRenderer {
             if let Some(Component::Sprite(sp)) = ent.components.get("sprite")
                 && sp.visible
             {
-                let tex_info = sp
-                    .asset
-                    .as_deref()
-                    .and_then(|key| world.scene.assets.get(key))
-                    .and_then(|decl| self.load_image_texture(&decl.path, true));
+                let anim_sheet = ent.sprite_anim_state.as_ref().and_then(|sa| {
+                    world
+                        .spritesheets
+                        .get(&sa.sheet_id)
+                        .map(|doc| (sa, doc))
+                });
+                let (tex_path_opt, uv_rect, flip_x_override) = if let Some((sa, sheet_doc)) = anim_sheet {
+                    let resolved = world
+                        .scene
+                        .assets
+                        .get(&sheet_doc.texture)
+                        .map(|d| d.path.as_str())
+                        .unwrap_or(sheet_doc.texture.as_str());
+                    (Some(resolved), sa.uv_rect, sa.flip_x_override)
+                } else {
+                    let p = sp
+                        .asset
+                        .as_deref()
+                        .and_then(|key| world.scene.assets.get(key))
+                        .map(|decl| decl.path.as_str());
+                    (p, [0.0, 0.0, 1.0, 1.0], None)
+                };
+                let tex_info = tex_path_opt.and_then(|p| self.load_image_texture(p, true));
                 let normal_info = sp
                     .normal_map
                     .as_deref()
@@ -4876,17 +4910,38 @@ impl WgpuRenderer {
                     None => ("__flat_normal".to_string(), 0.0),
                 };
                 let is_lit_2d = sp.lit || has_normal > 0.5;
-                let mesh_key = format!(
-                    "sprite:{:08x}:{:08x}:{:08x}:{:08x}:{}:{}",
-                    sp.size[0].to_bits(),
-                    sp.size[1].to_bits(),
-                    sp.anchor[0].to_bits(),
-                    sp.anchor[1].to_bits(),
-                    sp.flip_x as u8,
-                    sp.flip_y as u8
-                );
+                let eff_flip_x = flip_x_override.unwrap_or(sp.flip_x);
+                let mesh_key = if anim_sheet.is_some() {
+                    format!(
+                        "sprite:{:08x}:{:08x}:{:08x}:{:08x}:{}:{}:{:08x}:{:08x}:{:08x}:{:08x}",
+                        sp.size[0].to_bits(),
+                        sp.size[1].to_bits(),
+                        sp.anchor[0].to_bits(),
+                        sp.anchor[1].to_bits(),
+                        eff_flip_x as u8,
+                        sp.flip_y as u8,
+                        uv_rect[0].to_bits(),
+                        uv_rect[1].to_bits(),
+                        uv_rect[2].to_bits(),
+                        uv_rect[3].to_bits(),
+                    )
+                } else {
+                    format!(
+                        "sprite:{:08x}:{:08x}:{:08x}:{:08x}:{}:{}",
+                        sp.size[0].to_bits(),
+                        sp.size[1].to_bits(),
+                        sp.anchor[0].to_bits(),
+                        sp.anchor[1].to_bits(),
+                        sp.flip_x as u8,
+                        sp.flip_y as u8
+                    )
+                };
                 if !self.meshes.contains_key(&mesh_key) {
-                    let cpu = build_sprite_quad(sp);
+                    let cpu = if anim_sheet.is_some() {
+                        build_sprite_quad_uv(sp, uv_rect, flip_x_override)
+                    } else {
+                        build_sprite_quad(sp)
+                    };
                     let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
                     self.meshes.insert(mesh_key.clone(), gpu_m);
                 }
@@ -9067,7 +9122,7 @@ impl WgpuRenderer {
             w,
             h,
             DEPTH_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let id_view = id_tex.create_view(&wgpu::TextureViewDescriptor::default());

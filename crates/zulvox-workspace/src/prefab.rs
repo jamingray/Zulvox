@@ -105,6 +105,10 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             Component::Dialogue(dlg) => {
                 out.insert(dlg.graph.clone());
             }
+            Component::SpriteAnimator(sa) => {
+                out.insert(sa.sheet.clone());
+            }
+            Component::StreamVolume(_) => {}
             Component::Foliage(fol) => {
                 out.insert(fol.asset.clone());
                 if let Some(ref mat) = fol.material {

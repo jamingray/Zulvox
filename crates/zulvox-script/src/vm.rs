@@ -1542,6 +1542,157 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         })?,
     )?;
     host.set(
+        "worldActiveScene",
+        Function::new(ctx.clone(), || -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.active_scene_path.clone())
+        })?,
+    )?;
+    host.set(
+        "worldLoadScene",
+        Function::new(
+            ctx.clone(),
+            |scene_path: String, fade_s: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.queue_scene_transition(&scene_path, fade_s as f32))
+            },
+        )?,
+    )?;
+    host.set(
+        "worldLoadSubScene",
+        Function::new(
+            ctx.clone(),
+            |scene_path: String, prefix: String| -> rquickjs::Result<i32> {
+                with_host(|_, w| match w.load_sub_scene(&scene_path, &prefix) {
+                    Ok(n) => n as i32,
+                    Err(_) => -1,
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "worldUnloadSubScene",
+        Function::new(ctx.clone(), |prefix: String| -> rquickjs::Result<i32> {
+            with_host(|_, w| w.unload_sub_scene(&prefix) as i32)
+        })?,
+    )?;
+    host.set(
+        "worldLoadedSubScenesJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| {
+                serde_json::to_string(&w.loaded_sub_scenes).unwrap_or_else(|_| "{}".to_string())
+            })
+        })?,
+    )?;
+    host.set(
+        "spriteAnimPlay",
+        Function::new(
+            ctx.clone(),
+            |id: String, clip: String, restart: bool, loop_mode: i32| -> rquickjs::Result<bool> {
+                let looped = match loop_mode {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                };
+                with_host(|_, w| w.sprite_anim_play(&id, &clip, restart, looped))
+            },
+        )?,
+    )?;
+    host.set(
+        "spriteAnimStop",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.sprite_anim_stop(&id))
+        })?,
+    )?;
+    host.set(
+        "spriteAnimSetSpeed",
+        Function::new(
+            ctx.clone(),
+            |id: String, speed: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.sprite_anim_set_speed(&id, speed as f32))
+            },
+        )?,
+    )?;
+    host.set(
+        "spriteAnimCurrentClip",
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<String>> {
+                with_host(|_, w| w.sprite_anim_current_clip(&id).map(ToOwned::to_owned))
+            },
+        )?,
+    )?;
+    host.set(
+        "spriteAnimCurrentFrame",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<i32> {
+            with_host(|_, w| {
+                w.sprite_anim_current_frame(&id)
+                    .map(|f| f as i32)
+                    .unwrap_or(-1)
+            })
+        })?,
+    )?;
+    host.set(
+        "inputIsTriggered",
+        Function::new(
+            ctx.clone(),
+            |pidx: i32, action: String| -> rquickjs::Result<bool> {
+                let p = pidx.clamp(0, 3) as u8;
+                with_host(|_, w| w.input_is_triggered(p, &action))
+            },
+        )?,
+    )?;
+    host.set(
+        "inputJustTriggered",
+        Function::new(
+            ctx.clone(),
+            |pidx: i32, action: String| -> rquickjs::Result<bool> {
+                let p = pidx.clamp(0, 3) as u8;
+                with_host(|_, w| w.input_just_triggered(p, &action))
+            },
+        )?,
+    )?;
+    host.set(
+        "inputRumble",
+        Function::new(
+            ctx.clone(),
+            |pidx: i32, low: f64, high: f64, dur_ms: i32| -> rquickjs::Result<bool> {
+                let p = pidx.clamp(0, 3) as u8;
+                with_host(|_, w| {
+                    w.queue_rumble(p, low as f32, high as f32, dur_ms.max(0) as u32);
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "inputRebindJson",
+        Function::new(
+            ctx.clone(),
+            |action: String, keys_json: String| -> rquickjs::Result<bool> {
+                let Ok(keys) = serde_json::from_str::<Vec<String>>(&keys_json) else {
+                    return Ok(false);
+                };
+                with_host(|_, w| w.set_input_binding(&action, keys))
+            },
+        )?,
+    )?;
+    host.set(
+        "inputGetBindingsJson",
+        Function::new(ctx.clone(), || -> rquickjs::Result<String> {
+            with_host(|_, w| {
+                serde_json::to_string(&w.get_input_bindings()).unwrap_or_else(|_| "{}".to_string())
+            })
+        })?,
+    )?;
+    host.set(
+        "inputResetBindings",
+        Function::new(ctx.clone(), || -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                w.reset_input_bindings();
+                true
+            })
+        })?,
+    )?;
+    host.set(
         "animTriggerHitReaction",
         Function::new(
             ctx.clone(),
@@ -1915,6 +2066,14 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       clearTrail() {
         return host.entityClearTrail(id);
       },
+      playSpriteAnim(clip, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        const lm = o.loop === undefined ? -1 : (o.loop ? 1 : 0);
+        return host.spriteAnimPlay(id, String(clip), !!o.restart, lm);
+      },
+      stopSpriteAnim() { return host.spriteAnimStop(id); },
+      get spriteAnimClip() { const c = host.spriteAnimCurrentClip(id); return c === undefined ? null : c; },
+      get spriteAnimFrame() { const f = host.spriteAnimCurrentFrame(id); return f < 0 ? null : f; },
       despawn() { return host.despawn(id); },
     };
   }
@@ -2004,6 +2163,17 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       return host.worldReachGoal(goalId, target ? unwrapId(target) : "");
     },
     get goalsReached() { return host.worldGoalsReached(); },
+    get activeScene() { const s = host.worldActiveScene(); return s === undefined ? null : s; },
+    get loadedSubScenes() { return JSON.parse(host.worldLoadedSubScenesJson()); },
+    loadScene(path, fadeS) {
+      return host.worldLoadScene(String(path), fadeS === undefined ? 0.25 : Number(fadeS));
+    },
+    loadSubScene(path, prefix) {
+      return host.worldLoadSubScene(String(path), String(prefix));
+    },
+    unloadSubScene(prefix) {
+      return host.worldUnloadSubScene(String(prefix));
+    },
     spawn(options) {
       const id = host.worldSpawn(JSON.stringify(options));
       return makeEntity(id);
@@ -2019,6 +2189,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       pressed(name) { return host.inputPressedFor(p, name); },
       held(name) { return host.inputHeldFor(p, name); },
       released(name) { return host.inputReleasedFor(p, name); },
+      isTriggered(name) { return host.inputIsTriggered(p, String(name)); },
+      justTriggered(name) { return host.inputJustTriggered(p, String(name)); },
+      rumble(low, high, durMs) { host.inputRumble(p, Number(low), Number(high), Number(durMs) | 0); },
+      rebind(action, keys) { return host.inputRebindJson(String(action), JSON.stringify(keys)); },
+      getBindings() { return JSON.parse(host.inputGetBindingsJson()); },
+      resetBindings() { host.inputResetBindings(); },
       player(next) { return makePlayerInput(next); },
     };
   }
@@ -2037,6 +2213,20 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     released(name, playerIndex) {
       return playerIndex === undefined ? host.inputReleased(name) : host.inputReleasedFor(playerIndex | 0, name);
     },
+    isTriggered(name, playerIndex) {
+      return host.inputIsTriggered(playerIndex === undefined ? 0 : (playerIndex | 0), String(name));
+    },
+    justTriggered(name, playerIndex) {
+      return host.inputJustTriggered(playerIndex === undefined ? 0 : (playerIndex | 0), String(name));
+    },
+    rumble(low, high, durMs, playerIndex) {
+      host.inputRumble(playerIndex === undefined ? 0 : (playerIndex | 0), Number(low), Number(high), Number(durMs) | 0);
+    },
+    rebind(action, keys) {
+      return Array.isArray(keys) ? host.inputRebindJson(String(action), JSON.stringify(keys)) : false;
+    },
+    getBindings() { return JSON.parse(host.inputGetBindingsJson()); },
+    resetBindings() { host.inputResetBindings(); },
     player(index) { return makePlayerInput(index); },
   };
 
@@ -2195,6 +2385,18 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     activeId() { const r = host.cameraActiveId(); return r === undefined ? null : r; },
   };
 
+  const spriteAnim = {
+    play(entity, clip, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const lm = o.loop === undefined ? -1 : (o.loop ? 1 : 0);
+      return host.spriteAnimPlay(unwrapId(entity), String(clip), !!o.restart, lm);
+    },
+    stop(entity) { return host.spriteAnimStop(unwrapId(entity)); },
+    setSpeed(entity, speed) { return host.spriteAnimSetSpeed(unwrapId(entity), Number(speed)); },
+    currentClip(entity) { const c = host.spriteAnimCurrentClip(unwrapId(entity)); return c === undefined ? null : c; },
+    currentFrame(entity) { const f = host.spriteAnimCurrentFrame(unwrapId(entity)); return f < 0 ? null : f; },
+  };
+
   const ai = {
     getBlackboard(entity, key) {
       return JSON.parse(host.aiGetBlackboardJson(unwrapId(entity), String(key)));
@@ -2270,6 +2472,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ai,
       dialogue,
       camera,
+      spriteAnim,
       time,
       rng,
       get state() { return ensureState(id); },

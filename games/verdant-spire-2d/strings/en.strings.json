@@ -22,6 +22,14 @@
     "dlg.shrine.speaker": "Canopy Shrine",
     "dlg.shrine.awaken": "The Sunseed returns warm light to the high canopy.",
     "dlg.shrine.choiceAccept": "Accept the Canopy Blessing.",
-    "dlg.shrine.blessed": "May the verdant spire guide your step."
+    "dlg.shrine.blessed": "May the verdant spire guide your step.",
+    "title.subtitle": "Canopy Flipbook Edition — v3.1.0",
+    "title.play": "Play Spire",
+    "title.canopy": "Enter Upper Canopy",
+    "title.rebindJump": "Rebind Jump ({input.bind.jump})",
+    "title.resetKeys": "Reset Keybinds",
+    "canopy.title": "Upper Canopy Ledges",
+    "canopy.return": "Return to Spire",
+    "canopy.goal": "Reach the Canopy Beacon"
   }
 }

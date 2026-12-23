@@ -3,10 +3,11 @@ use std::path::Path;
 
 use zulvox_contract::{
     AssetKind, BehaviorTreeDocument, BtNode, Component, DialogueDocument, FoliageAreaShape,
-    GraphicsSettings, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest,
-    RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, SplineKind, StringsCatalog,
-    VirtualCameraMode, find_rule, is_builtin_asset, parse_behavior_tree_json, parse_dialogue_json,
-    parse_material_json, parse_prefab_json,
+    GraphicsSettings, IblPreset, InputTriggerKind, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument,
+    ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, SplineKind,
+    SpriteSheetDocument, StreamVolumeShape, StringsCatalog, VirtualCameraMode, find_rule,
+    is_builtin_asset, parse_behavior_tree_json, parse_dialogue_json, parse_material_json,
+    parse_prefab_json, parse_spritesheet_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -151,6 +152,53 @@ pub fn validate_scene(
                             ),
                             None,
                             Some(format!("/meta/input/contexts/{ctx_name}/{action_name}")),
+                        );
+                    }
+                }
+            }
+        }
+        for (act_name, trig) in &imap.action_triggers {
+            let path = format!("/meta/input/actionTriggers/{act_name}");
+            match trig.kind {
+                InputTriggerKind::Press => {}
+                InputTriggerKind::Hold => {
+                    if trig.hold_s.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "input-binding-invalid",
+                            format!("actionTrigger '{act_name}' (hold) requires finite holdS > 0"),
+                            None,
+                            Some(path),
+                        );
+                    }
+                }
+                InputTriggerKind::DoubleTap => {
+                    if trig.window_s.is_none_or(|v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "input-binding-invalid",
+                            format!(
+                                "actionTrigger '{act_name}' (double-tap) requires finite windowS > 0"
+                            ),
+                            None,
+                            Some(path),
+                        );
+                    }
+                }
+                InputTriggerKind::Chord => {
+                    if trig
+                        .chord_with
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "input-binding-invalid",
+                            format!(
+                                "actionTrigger '{act_name}' (chord) requires non-empty chordWith"
+                            ),
+                            None,
+                            Some(path),
                         );
                     }
                 }
@@ -1327,6 +1375,28 @@ pub fn validate_scene(
                         Some(format!("/assets/{key}/path")),
                     ),
                 }
+            } else if decl.kind == AssetKind::SpriteSheet {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => match parse_spritesheet_json(&raw) {
+                        Ok(sheet) => {
+                            validate_spritesheet_doc(&mut findings, key, &sheet, doc, None);
+                        }
+                        Err(err) => push_finding(
+                            &mut findings,
+                            "spritesheet-invalid",
+                            format!("invalid spritesheet '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        ),
+                    },
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "spritesheet-invalid",
+                        format!("failed to read spritesheet '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
+                }
             } else if decl.kind == AssetKind::Material {
                 match std::fs::read_to_string(&full) {
                     Ok(raw) => match parse_material_json(&raw) {
@@ -1991,6 +2061,32 @@ pub fn validate_scene(
                             format!("controller gravity {g} must be finite and >= 0"),
                             Some(eid),
                             Some(format!("/entities/{idx}/components/controller/gravity")),
+                        );
+                    }
+                    if !ctrl.coyote_time_s.is_finite() || !(0.0..=2.0).contains(&ctrl.coyote_time_s)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "input-binding-invalid",
+                            format!(
+                                "controller coyoteTimeS {} must be finite in 0.0..=2.0",
+                                ctrl.coyote_time_s
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/controller/coyoteTimeS")),
+                        );
+                    }
+                    if !ctrl.jump_buffer_s.is_finite() || !(0.0..=2.0).contains(&ctrl.jump_buffer_s)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "input-binding-invalid",
+                            format!(
+                                "controller jumpBufferS {} must be finite in 0.0..=2.0",
+                                ctrl.jump_buffer_s
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/controller/jumpBufferS")),
                         );
                     }
                     if let Some(pidx) = ctrl.player_index
@@ -4027,6 +4123,145 @@ pub fn validate_scene(
                         );
                     }
                 }
+                Component::StreamVolume(sv) => {
+                    let base = format!("/entities/{idx}/components/streamVolume");
+                    match sv.shape {
+                        StreamVolumeShape::Box => {
+                            if !sv.extents.iter().all(|v| v.is_finite() && *v > 0.0) {
+                                push_finding(
+                                    &mut findings,
+                                    "stream-volume-invalid",
+                                    "streamVolume box extents must be finite and > 0",
+                                    Some(eid),
+                                    Some(format!("{base}/extents")),
+                                );
+                            }
+                        }
+                        StreamVolumeShape::Sphere => {
+                            if !sv.radius.is_finite() || sv.radius <= 0.0 {
+                                push_finding(
+                                    &mut findings,
+                                    "stream-volume-invalid",
+                                    "streamVolume sphere radius must be finite and > 0",
+                                    Some(eid),
+                                    Some(format!("{base}/radius")),
+                                );
+                            }
+                        }
+                    }
+                    if !sv.load_radius.is_finite()
+                        || sv.load_radius <= 0.0
+                        || !sv.unload_radius.is_finite()
+                        || sv.unload_radius < sv.load_radius
+                    {
+                        push_finding(
+                            &mut findings,
+                            "stream-volume-invalid",
+                            format!(
+                                "streamVolume requires finite loadRadius > 0 and unloadRadius >= loadRadius (got {}, {})",
+                                sv.load_radius, sv.unload_radius
+                            ),
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if sv.prefix.trim().is_empty()
+                        || !sv
+                            .prefix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        push_finding(
+                            &mut findings,
+                            "stream-volume-invalid",
+                            format!(
+                                "streamVolume prefix '{}' must be non-empty ASCII alphanumeric/'_'/'-'",
+                                sv.prefix
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/prefix")),
+                        );
+                    }
+                    validate_scene_ref_path(
+                        &mut findings,
+                        &sv.sub_scene,
+                        project_root,
+                        Some(eid),
+                        format!("{base}/subScene"),
+                        "streamVolume.subScene",
+                    );
+                }
+                Component::SpriteAnimator(sa) => {
+                    let base = format!("/entities/{idx}/components/spriteAnimator");
+                    if !sa.speed.is_finite() || sa.speed < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "spritesheet-invalid",
+                            format!("spriteAnimator speed {} must be finite and >= 0", sa.speed),
+                            Some(eid),
+                            Some(format!("{base}/speed")),
+                        );
+                    }
+                    match doc.assets.get(&sa.sheet) {
+                        Some(decl) if decl.kind == AssetKind::SpriteSheet => {
+                            if let Some(root) = project_root {
+                                let full = root.join(&decl.path);
+                                if full.is_file()
+                                    && let Ok(raw) = std::fs::read_to_string(&full)
+                                    && let Ok(sheet) = parse_spritesheet_json(&raw)
+                                {
+                                    let clip_names: BTreeSet<&str> =
+                                        sheet.clips.iter().map(|c| c.name.as_str()).collect();
+                                    if !clip_names.contains(sa.clip.as_str()) {
+                                        push_finding(
+                                            &mut findings,
+                                            "spritesheet-invalid",
+                                            format!(
+                                                "spriteAnimator clip '{}' not found in sheet '{}'",
+                                                sa.clip, sa.sheet
+                                            ),
+                                            Some(eid),
+                                            Some(format!("{base}/clip")),
+                                        );
+                                    }
+                                    for ov in [
+                                        sa.idle_clip.as_deref(),
+                                        sa.walk_clip.as_deref(),
+                                        sa.jump_clip.as_deref(),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    {
+                                        if !clip_names.contains(ov) {
+                                            push_finding(
+                                                &mut findings,
+                                                "spritesheet-invalid",
+                                                format!(
+                                                    "spriteAnimator override clip '{ov}' not found in sheet '{}'",
+                                                    sa.sheet
+                                                ),
+                                                Some(eid),
+                                                Some(base.clone()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            push_finding(
+                                &mut findings,
+                                "spritesheet-invalid",
+                                format!(
+                                    "spriteAnimator references missing or non-spritesheet asset '{}'",
+                                    sa.sheet
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/sheet")),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -4103,6 +4338,10 @@ pub fn validate_scene(
 
     if let Some(root) = project_root {
         check_localized_strings(&mut findings, doc, root);
+    }
+
+    if let Some(ref ui) = doc.ui {
+        check_ui_scene_load_refs(&mut findings, &ui.root, project_root);
     }
 
     ValidationReport::from_findings(findings)
@@ -5367,6 +5606,183 @@ fn check_localized_strings(out: &mut Vec<Finding>, doc: &SceneDocument, project_
                 );
             }
         }
+    }
+}
+
+fn validate_scene_ref_path(
+    findings: &mut Vec<Finding>,
+    raw_path: &str,
+    project_root: Option<&Path>,
+    eid: Option<&str>,
+    json_path: String,
+    label: &str,
+) {
+    let valid_rel = !raw_path.is_empty()
+        && raw_path.ends_with(".scene.json")
+        && is_safe_relative_path(raw_path)
+        && !raw_path.contains('\\')
+        && !raw_path.contains(':');
+    if !valid_rel {
+        push_finding(
+            findings,
+            "scene-ref-invalid",
+            format!("{label} '{raw_path}' must be a safe relative .scene.json path"),
+            eid,
+            Some(json_path),
+        );
+        return;
+    }
+    if let Some(root) = project_root {
+        let full = root.join(raw_path);
+        if !full.is_file() {
+            push_finding(
+                findings,
+                "scene-ref-invalid",
+                format!("{label} '{raw_path}' does not exist on disk"),
+                eid,
+                Some(json_path),
+            );
+        }
+    }
+}
+
+fn validate_spritesheet_doc(
+    findings: &mut Vec<Finding>,
+    asset_key: &str,
+    sheet: &SpriteSheetDocument,
+    scene: &SceneDocument,
+    eid: Option<&str>,
+) {
+    let base = format!("/assets/{asset_key}");
+    if sheet.id.trim().is_empty() {
+        push_finding(
+            findings,
+            "spritesheet-invalid",
+            format!("spritesheet '{asset_key}' id must be non-empty"),
+            eid,
+            Some(format!("{base}/id")),
+        );
+    }
+    match scene.assets.get(&sheet.texture) {
+        Some(decl) if decl.kind == AssetKind::Texture || decl.kind == AssetKind::Tileset => {}
+        _ => push_finding(
+            findings,
+            "spritesheet-invalid",
+            format!(
+                "spritesheet '{asset_key}' references missing or non-texture asset '{}'",
+                sheet.texture
+            ),
+            eid,
+            Some(format!("{base}/texture")),
+        ),
+    }
+    let frame_count = sheet.frame_count();
+    if frame_count == 0 {
+        push_finding(
+            findings,
+            "spritesheet-invalid",
+            format!("spritesheet '{asset_key}' defines zero addressable frames"),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    if sheet.clips.is_empty() {
+        push_finding(
+            findings,
+            "spritesheet-invalid",
+            format!("spritesheet '{asset_key}' must declare at least one clip"),
+            eid,
+            Some(format!("{base}/clips")),
+        );
+    }
+    let mut seen_clips = BTreeSet::new();
+    for clip in &sheet.clips {
+        if clip.name.trim().is_empty() || !seen_clips.insert(clip.name.as_str()) {
+            push_finding(
+                findings,
+                "spritesheet-invalid",
+                format!(
+                    "spritesheet '{asset_key}' has empty or duplicate clip '{}'",
+                    clip.name
+                ),
+                eid,
+                Some(format!("{base}/clips")),
+            );
+        }
+        if clip.frames.is_empty() {
+            push_finding(
+                findings,
+                "spritesheet-invalid",
+                format!(
+                    "spritesheet '{asset_key}' clip '{}' has no frames",
+                    clip.name
+                ),
+                eid,
+                Some(format!("{base}/clips")),
+            );
+        }
+        if !clip.fps.is_finite() || clip.fps <= 0.0 {
+            push_finding(
+                findings,
+                "spritesheet-invalid",
+                format!(
+                    "spritesheet '{asset_key}' clip '{}' fps {} must be finite and > 0",
+                    clip.name, clip.fps
+                ),
+                eid,
+                Some(format!("{base}/clips")),
+            );
+        }
+        for &fi in &clip.frames {
+            if frame_count > 0 && fi >= frame_count {
+                push_finding(
+                    findings,
+                    "spritesheet-invalid",
+                    format!(
+                        "spritesheet '{asset_key}' clip '{}' references frame {fi} >= {frame_count}",
+                        clip.name
+                    ),
+                    eid,
+                    Some(format!("{base}/clips")),
+                );
+            }
+        }
+        for ev in &clip.events {
+            if ev.event.trim().is_empty() || (frame_count > 0 && ev.frame >= frame_count) {
+                push_finding(
+                    findings,
+                    "spritesheet-invalid",
+                    format!(
+                        "spritesheet '{asset_key}' clip '{}' has invalid event '{}' at frame {}",
+                        clip.name, ev.event, ev.frame
+                    ),
+                    eid,
+                    Some(format!("{base}/clips")),
+                );
+            }
+        }
+    }
+}
+
+fn check_ui_scene_load_refs(
+    findings: &mut Vec<Finding>,
+    node: &zulvox_contract::UiNode,
+    project_root: Option<&Path>,
+) {
+    if let Some(ref action) = node.action
+        && let Some(target) = action.strip_prefix("ui-scene-load:")
+    {
+        validate_scene_ref_path(
+            findings,
+            target,
+            project_root,
+            None,
+            format!("/ui/{}/action", node.id),
+            "ui-scene-load",
+        );
+    }
+    for child in &node.children {
+        check_ui_scene_load_refs(findings, child, project_root);
     }
 }
 

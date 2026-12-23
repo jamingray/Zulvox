@@ -396,8 +396,25 @@ async function prepareSceneMeshes(renderer, state, sim = null) {
       const sz = sc.size || [1, 1];
       const scale = [sz[0] * ent.scale[0], sz[1] * ent.scale[1], 1];
       const model = mat4TRS(ent.pos, ent.rot, scale);
-      const gpuMesh = renderer.uploadMesh("builtin:quad", buildBuiltinMesh("builtin:quad"));
-      const spriteTex = sc.asset ? await loadTexAsset(sc.asset) : null;
+      const sa = ent.spriteAnimState;
+      const sheet = sa && sim?.bundle?.spritesheets ? sim.bundle.spritesheets[sa.sheetId] : null;
+      const uvRect = sa?.uvRect || [0, 0, 1, 1];
+      const flipX = sa?.flipXOverride ?? Boolean(sc.flipX);
+      const flipY = Boolean(sc.flipY);
+      const meshKey = sheet
+        ? `sprite:${uvRect.join(",")}:${flipX ? 1 : 0}:${flipY ? 1 : 0}`
+        : "builtin:quad";
+      const baseQuad = buildBuiltinMesh("builtin:quad");
+      if (sheet) {
+        const u0 = flipX ? uvRect[2] : uvRect[0];
+        const u1 = flipX ? uvRect[0] : uvRect[2];
+        const v0 = flipY ? uvRect[1] : uvRect[3];
+        const v1 = flipY ? uvRect[3] : uvRect[1];
+        baseQuad.uvs = new Float32Array([u0, v0, u1, v0, u1, v1, u0, v1]);
+      }
+      const gpuMesh = renderer.uploadMesh(meshKey, baseQuad);
+      const texRef = sheet ? sheet.texture : sc.asset;
+      const spriteTex = texRef ? await loadTexAsset(texRef) : null;
       drawItems.push({
         ent,
         scale,
@@ -679,9 +696,22 @@ async function main() {
   }
   window.addEventListener("keydown", (e) => {
     if (e.code === "F10") { e.preventDefault(); toggleDrawer(); }
+    if (sim.pendingRebindAction) {
+      if (e.code === "Escape") sim.pendingRebindAction = null;
+      else {
+        sim.setInputBinding(sim.pendingRebindAction, [e.code]);
+        sim.pendingRebindAction = null;
+        try { localStorage.setItem("zulvox.inputBindings", JSON.stringify(sim.getInputBindings())); } catch (_) {}
+      }
+      return;
+    }
     keys.add(e.code);
   });
   window.addEventListener("keyup", (e) => keys.delete(e.code));
+  try {
+    const savedBinds = localStorage.getItem("zulvox.inputBindings");
+    if (savedBinds) sim.inputRebindOverrides = JSON.parse(savedBinds) || {};
+  } catch (_) {}
 
   // Modern Web Guidance: pause rendering when off-screen or tab is hidden.
   let paused = false;
@@ -711,6 +741,20 @@ async function main() {
     // Browser samplePlayerInput uses -1 for KeyW (up); Zulvox sim move axis uses +1 for forward/up.
     sim.setInput([inp.x, -inp.y], inp.jump);
     sim.stepTick();
+    if (sim.rumbleQueue && sim.rumbleQueue.length > 0) {
+      const rumbles = sim.drainRumbleCommands();
+      const gp = typeof navigator !== "undefined" && navigator.getGamepads ? navigator.getGamepads()[0] : null;
+      const act = gp && gp.vibrationActuator;
+      if (act && typeof act.playEffect === "function") {
+        const last = rumbles[rumbles.length - 1];
+        act.playEffect("dual-rumble", {
+          startDelay: 0,
+          duration: last.durationMs,
+          weakMagnitude: last.highFreq,
+          strongMagnitude: last.lowFreq,
+        }).catch(() => {});
+      }
+    }
     if (audioEnabled && busFilter) {
       const cam0 = resolveCameraForPlayer(state, 0, sim);
       const zone = sim.evaluateAudioZone(cam0.eye);

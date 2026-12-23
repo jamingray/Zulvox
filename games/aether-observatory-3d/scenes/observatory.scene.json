@@ -1030,7 +1030,11 @@
         },
         "navObstacle": {
           "shape": "box",
-          "extents": [2.0, 1.3, 0.3],
+          "extents": [
+            2.0,
+            1.3,
+            0.3
+          ],
           "carve": true,
           "enabled": true
         },
@@ -1141,7 +1145,8 @@
           "colorEnd": "#fbbf2400",
           "emitting": true
         }
-      }
+      },
+      "persistent": true
     },
     {
       "id": "sentinel_terrace",
@@ -3495,14 +3500,35 @@
         "nav"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "navLink": {
-          "start": [-4.0, 0.9, 1.5],
-          "end": [-1.5, 0.9, 1.5],
+          "start": [
+            -4.0,
+            0.9,
+            1.5
+          ],
+          "end": [
+            -1.5,
+            0.9,
+            1.5
+          ],
           "kind": "jump",
           "bidirectional": true,
           "cost": 1.0,
@@ -3517,9 +3543,22 @@
         "nav"
       ],
       "transform": {
-        "position": [0.0, 0.5, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "navCostZone": {
@@ -3537,9 +3576,22 @@
         "spline"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "spline": {
@@ -3548,10 +3600,26 @@
           "worldSpace": true,
           "samplesPerSegment": 16,
           "points": [
-            [-9.2, 3.6, 8.8],
-            [9.2, 3.6, 8.8],
-            [9.2, 3.6, -8.8],
-            [-9.2, 3.6, -8.8]
+            [
+              -9.2,
+              3.6,
+              8.8
+            ],
+            [
+              9.2,
+              3.6,
+              8.8
+            ],
+            [
+              9.2,
+              3.6,
+              -8.8
+            ],
+            [
+              -9.2,
+              3.6,
+              -8.8
+            ]
           ]
         }
       }
@@ -3564,9 +3632,22 @@
         "spline"
       ],
       "transform": {
-        "position": [-9.2, 3.6, 8.8],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [0.55, 0.55, 0.55]
+        "position": [
+          -9.2,
+          3.6,
+          8.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.55,
+          0.55,
+          0.55
+        ]
       },
       "components": {
         "mesh": {
@@ -3604,9 +3685,22 @@
         "decor"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "spline": {
@@ -3615,10 +3709,26 @@
           "worldSpace": true,
           "samplesPerSegment": 16,
           "points": [
-            [-9.8, 0.14, 9.8],
-            [9.8, 0.14, 9.8],
-            [9.8, 0.14, -9.8],
-            [-9.8, 0.14, -9.8]
+            [
+              -9.8,
+              0.14,
+              9.8
+            ],
+            [
+              9.8,
+              0.14,
+              9.8
+            ],
+            [
+              9.8,
+              0.14,
+              -9.8
+            ],
+            [
+              -9.8,
+              0.14,
+              -9.8
+            ]
           ]
         }
       }
@@ -3631,9 +3741,22 @@
         "foliage"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "foliage": {
@@ -3645,7 +3768,10 @@
           "splineWidth": 1.4,
           "count": 140,
           "minSpacing": 0.45,
-          "scaleRange": [0.18, 0.36],
+          "scaleRange": [
+            0.18,
+            0.36
+          ],
           "randomYaw": true,
           "castShadow": false,
           "seed": 27,
@@ -3660,9 +3786,22 @@
         "camera"
       ],
       "transform": {
-        "position": [0.0, 4.8, -2.8],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          4.8,
+          -2.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "virtualCamera": {
@@ -3670,8 +3809,16 @@
           "priority": 20,
           "mode": "follow",
           "target": "orrery_beacon",
-          "offset": [0.0, 3.6, 5.4],
-          "targetOffset": [0.0, 1.2, 0.0],
+          "offset": [
+            0.0,
+            3.6,
+            5.4
+          ],
+          "targetOffset": [
+            0.0,
+            1.2,
+            0.0
+          ],
           "blendCurve": "cubic",
           "blendDurationS": 0.6
         }
@@ -3684,9 +3831,22 @@
         "decor"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [0.22, 0.22, 0.22]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.22,
+          0.22,
+          0.22
+        ]
       },
       "components": {
         "mesh": {
@@ -3700,8 +3860,58 @@
         "boneSocket": {
           "targetEntity": "player",
           "bone": "hand_r",
-          "offset": [0.08, -0.38, -0.08],
-          "scale": [0.24, 0.24, 0.24],
+          "offset": [
+            0.08,
+            -0.38,
+            -0.08
+          ],
+          "scale": [
+            0.24,
+            0.24,
+            0.24
+          ],
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "vault_stream_zone",
+      "name": "Astral Vault Stream Zone",
+      "tags": [
+        "stream"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.0,
+          -12.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "streamVolume": {
+          "shape": "box",
+          "extents": [
+            4.0,
+            4.0,
+            4.0
+          ],
+          "radius": 4.0,
+          "subScene": "scenes/astral_vault.scene.json",
+          "prefix": "vault",
+          "loadRadius": 10.0,
+          "unloadRadius": 18.0,
+          "autoStream": false,
           "enabled": true
         }
       }

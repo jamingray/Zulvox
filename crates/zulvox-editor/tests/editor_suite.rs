@@ -1391,6 +1391,7 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         AssetCategory::Sequences,
         AssetCategory::Behaviors,
         AssetCategory::Dialogues,
+        AssetCategory::SpriteSheets,
         AssetCategory::Shaders,
         AssetCategory::Scripts,
         AssetCategory::Audio,
@@ -1411,10 +1412,113 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         "dialogue",
         "virtualCamera",
         "boneSocket",
+        "streamVolume",
+        "spriteAnimator",
     ] {
         assert!(
             zulvox_editor::inspector::ADDABLE_COMPONENTS.contains(&key),
-            "missing v2.7.0/v3.0.0 component '{key}' in ADDABLE_COMPONENTS"
+            "missing v2.7.0/v3.0.0/v3.1.0 component '{key}' in ADDABLE_COMPONENTS"
         );
     }
+}
+
+#[test]
+fn v31_stream_volume_sprite_animator_and_persistent_inspector() {
+    use zulvox_contract::{SpriteAnimatorComponent, StreamVolumeComponent};
+    let proj = TempEditorProject::create("v31-inspector");
+    std::fs::create_dir_all(proj.dir.join("scenes")).unwrap();
+    std::fs::write(
+        proj.dir.join("scenes/extra.scene.json"),
+        r#"{ "schemaVersion": 1, "meta": { "name": "Extra", "space": "3d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(proj.dir.join("assets/sprites")).unwrap();
+    std::fs::write(proj.dir.join("assets/hero.png"), [0u8; 4]).unwrap();
+    std::fs::write(
+        proj.dir.join("assets/sprites/hero.spritesheet.json"),
+        r#"{ "schemaVersion": 1, "id": "hero_sheet", "name": "Hero", "texture": "hero_tex", "sheetWidth": 32, "sheetHeight": 16, "frameWidth": 16, "frameHeight": 16, "columns": 2, "rows": 1, "clips": [ { "name": "idle", "frames": [0], "fps": 8.0, "loop": true } ] }"#,
+    )
+    .unwrap();
+    let manifest_raw = std::fs::read_to_string(proj.dir.join("zulvox.project.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let sc_rel = manifest["startupScene"].as_str().unwrap();
+    let sc_path = proj.dir.join(sc_rel);
+    let mut sc_doc = zulvox_contract::parse_scene_json(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    sc_doc.assets.insert(
+        "hero_tex".to_string(),
+        zulvox_contract::AssetDecl {
+            kind: zulvox_contract::AssetKind::Texture,
+            path: "assets/hero.png".to_string(),
+        },
+    );
+    sc_doc.assets.insert(
+        "hero_sheet".to_string(),
+        zulvox_contract::AssetDecl {
+            kind: zulvox_contract::AssetKind::SpriteSheet,
+            path: "assets/sprites/hero.spritesheet.json".to_string(),
+        },
+    );
+    std::fs::write(&sc_path, serde_json::to_string_pretty(&sc_doc).unwrap()).unwrap();
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+    let pid = app
+        .world
+        .entities
+        .keys()
+        .next()
+        .cloned()
+        .expect("has entity");
+    let sv = Component::StreamVolume(StreamVolumeComponent {
+        sub_scene: "scenes/extra.scene.json".to_string(),
+        prefix: "extra".to_string(),
+        ..StreamVolumeComponent::default()
+    });
+    app.commit_entity_component(&pid, "streamVolume", sv)
+        .expect("commit streamVolume");
+    let sa = Component::SpriteAnimator(SpriteAnimatorComponent {
+        sheet: "hero_sheet".to_string(),
+        clip: "idle".to_string(),
+        ..SpriteAnimatorComponent::default()
+    });
+    app.commit_entity_component(&pid, "spriteAnimator", sa)
+        .expect("commit spriteAnimator");
+    let ent = &app.world.entities[&pid];
+    assert!(ent.components.contains_key("streamVolume"));
+    assert!(ent.components.contains_key("spriteAnimator"));
+    assert_eq!(
+        zulvox_editor::theme::component_badge("streamVolume").0,
+        "STR"
+    );
+    assert_eq!(
+        zulvox_editor::theme::component_badge("spriteAnimator").0,
+        "SPA"
+    );
+}
+
+#[test]
+fn editor_viewport_renders_2d_scene_with_fog_volume() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let project_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("games")
+        .join("verdant-spire-2d");
+    let out_png = std::env::temp_dir().join(format!(
+        "zulvox_editor_2d_fog_{}.png",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut app = EditorApp::open(EditorConfig {
+        project_dir: Some(project_dir),
+        initial_selection: Some("player".to_string()),
+        width: 960,
+        height: 540,
+        initial_inspector_tab: None,
+        initial_supervisor_tab: None,
+        initial_code_file: None,
+    })
+    .expect("open verdant-spire-2d");
+    app.prefs.ui_scale = 1.0;
+    let png_bytes = capture_app_screenshot(&mut app, 960, 540, &out_png)
+        .expect("offscreen 2D editor screenshot with fogVolume should succeed without wgpu panic");
+    let _ = std::fs::remove_file(&out_png);
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }

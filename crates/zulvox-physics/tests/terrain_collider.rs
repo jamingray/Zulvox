@@ -186,6 +186,8 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
                         face_movement: None,
                         movement_space: None,
                         carry_on_moving_platforms: true,
+                        coyote_time_s: 0.0,
+                        jump_buffer_s: 0.0,
                     },
                 ))
                 .with_component(Component::Collider(ColliderComponent {

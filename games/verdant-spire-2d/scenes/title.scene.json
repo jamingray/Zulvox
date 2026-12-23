@@ -1,0 +1,433 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Verdant Spire \u2014 Title",
+    "space": "2d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -14.0,
+        -4.0,
+        -5.0
+      ],
+      "max": [
+        14.0,
+        12.0,
+        12.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#0c201b",
+      "ambientColor": "#6ee7b7",
+      "ambientIntensity": 0.65
+    },
+    "strings": {
+      "hud.title": "Verdant Spire 2D",
+      "title.subtitle": "Canopy Flipbook Edition \u2014 v3.1.0",
+      "title.play": "Play Spire",
+      "title.canopy": "Enter Upper Canopy",
+      "title.rebindJump": "Rebind Jump ({input.bind.jump})",
+      "title.resetKeys": "Reset Keybinds"
+    },
+    "input": {
+      "defaultContext": "gameplay",
+      "contexts": {
+        "gameplay": {
+          "move": {
+            "kind": "axis2",
+            "keys": [
+              "KeyW",
+              "KeyA",
+              "KeyS",
+              "KeyD"
+            ]
+          },
+          "jump": {
+            "kind": "button",
+            "keys": [
+              "Space"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "assets": {
+    "explorer_sheet_tex": {
+      "kind": "texture",
+      "path": "assets/explorer_sheet.png"
+    },
+    "explorer_sheet": {
+      "kind": "spritesheet",
+      "path": "assets/sprites/explorer.spritesheet.json"
+    },
+    "beetle_sheet_tex": {
+      "kind": "texture",
+      "path": "assets/beetle_sheet.png"
+    },
+    "beetle_sheet": {
+      "kind": "spritesheet",
+      "path": "assets/sprites/beetle.spritesheet.json"
+    },
+    "canopy_parallax_far": {
+      "kind": "texture",
+      "path": "assets/canopy_parallax_far.png"
+    }
+  },
+  "entities": [
+    {
+      "id": "title_cam",
+      "name": "Title Cam",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "kind": "ortho-2d",
+          "projection": "orthographic",
+          "orthoSize": 9.0,
+          "pixelsPerUnit": 16.0,
+          "pixelSnap": true,
+          "primary": true
+        }
+      }
+    },
+    {
+      "id": "backdrop",
+      "name": "Canopy Backdrop",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "sprite": {
+          "asset": "canopy_parallax_far",
+          "size": [
+            18.0,
+            10.5
+          ],
+          "anchor": [
+            0.5,
+            0.5
+          ],
+          "sortLayer": -2,
+          "order": 0
+        }
+      }
+    },
+    {
+      "id": "explorer_preview",
+      "name": "Explorer Preview",
+      "transform": {
+        "position": [
+          3.0,
+          -1.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "sprite": {
+          "asset": "explorer_sheet_tex",
+          "size": [
+            2.25,
+            3.0
+          ],
+          "anchor": [
+            0.5,
+            0.5
+          ],
+          "sortLayer": 1,
+          "order": 1
+        },
+        "spriteAnimator": {
+          "sheet": "explorer_sheet",
+          "clip": "idle",
+          "playing": true,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "beetle_preview",
+      "name": "Beetle Preview",
+      "transform": {
+        "position": [
+          4.8,
+          1.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "sprite": {
+          "asset": "beetle_sheet_tex",
+          "size": [
+            1.8,
+            1.2
+          ],
+          "anchor": [
+            0.5,
+            0.5
+          ],
+          "sortLayer": 1,
+          "order": 2
+        },
+        "spriteAnimator": {
+          "sheet": "beetle_sheet",
+          "clip": "hover",
+          "playing": true,
+          "loop": true
+        }
+      }
+    },
+    {
+      "id": "player_spawn",
+      "name": "Title Spawn Marker",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "spawn": {
+          "for": "player"
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "title2d_hud",
+    "name": "Verdant Spire Title UI",
+    "root": {
+      "id": "title2d_hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "title2d_card",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "left": 56.0,
+            "top": 170.0,
+            "width": 368.0,
+            "padding": [
+              20.0,
+              22.0,
+              20.0,
+              22.0
+            ],
+            "gap": 10.0,
+            "background": "#062018e6",
+            "borderColor": "#34d399aa",
+            "borderWidth": 1.5,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "t2_heading",
+              "kind": "text",
+              "visible": true,
+              "text": "Verdant Spire 2D",
+              "textKey": "hud.title",
+              "style": {
+                "color": "#ecfdf5",
+                "fontSize": 22.0
+              },
+              "children": []
+            },
+            {
+              "id": "t2_sub",
+              "kind": "text",
+              "visible": true,
+              "text": "Canopy Flipbook Edition \u2014 v3.1.0",
+              "textKey": "title.subtitle",
+              "style": {
+                "color": "#6ee7b7",
+                "fontSize": 13.0
+              },
+              "children": []
+            },
+            {
+              "id": "btn_play2",
+              "kind": "button",
+              "visible": true,
+              "text": "Play Spire",
+              "textKey": "title.play",
+              "action": "ui-scene-load:scenes/spire.scene.json",
+              "style": {
+                "alignItems": "center",
+                "justifyContent": "center",
+                "width": 324.0,
+                "height": 42.0,
+                "padding": [
+                  4.0,
+                  12.0,
+                  4.0,
+                  12.0
+                ],
+                "background": "#059669",
+                "color": "#ffffff",
+                "fontSize": 15.0,
+                "borderRadius": 7.0
+              },
+              "children": []
+            },
+            {
+              "id": "btn_canopy",
+              "kind": "button",
+              "visible": true,
+              "text": "Enter Upper Canopy",
+              "textKey": "title.canopy",
+              "action": "ui-scene-load:scenes/upper_canopy.scene.json",
+              "style": {
+                "alignItems": "center",
+                "justifyContent": "center",
+                "width": 324.0,
+                "height": 38.0,
+                "padding": [
+                  4.0,
+                  12.0,
+                  4.0,
+                  12.0
+                ],
+                "background": "#064e3b",
+                "color": "#ecfdf5",
+                "fontSize": 14.0,
+                "borderRadius": 7.0,
+                "borderColor": "#34d39988",
+                "borderWidth": 1.0
+              },
+              "children": []
+            },
+            {
+              "id": "btn_rebind2",
+              "kind": "button",
+              "visible": true,
+              "text": "Rebind Jump ({input.bind.jump})",
+              "textKey": "title.rebindJump",
+              "action": "ui-input-rebind:jump",
+              "style": {
+                "alignItems": "center",
+                "justifyContent": "center",
+                "width": 324.0,
+                "height": 34.0,
+                "padding": [
+                  4.0,
+                  12.0,
+                  4.0,
+                  12.0
+                ],
+                "background": "#064e3b",
+                "color": "#d1fae5",
+                "fontSize": 13.0,
+                "borderRadius": 7.0,
+                "borderColor": "#34d39966",
+                "borderWidth": 1.0
+              },
+              "children": []
+            },
+            {
+              "id": "btn_reset2",
+              "kind": "button",
+              "visible": true,
+              "text": "Reset Keybinds",
+              "textKey": "title.resetKeys",
+              "action": "ui-input-rebind-reset",
+              "style": {
+                "alignItems": "center",
+                "justifyContent": "center",
+                "width": 324.0,
+                "height": 32.0,
+                "padding": [
+                  4.0,
+                  12.0,
+                  4.0,
+                  12.0
+                ],
+                "background": "#022c22",
+                "color": "#a7f3d0",
+                "fontSize": 12.0,
+                "borderRadius": 7.0,
+                "borderColor": "#10b98166",
+                "borderWidth": 1.0
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

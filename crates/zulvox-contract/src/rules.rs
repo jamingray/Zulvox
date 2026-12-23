@@ -665,6 +665,34 @@ static RULES: &[RuleMeta] = &[
         remediation: "Point `targetEntity` to another existing entity ID, specify a non-empty `bone` name, and provide finite `offset`/`rotationEulerDeg` with finite positive `scale`.",
         since: "3.0.0",
     },
+    RuleMeta {
+        code: "scene-ref-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `ui-scene-load:` UI action or `streamVolume.subScene` references an unsafe, empty, or missing `.scene.json` path.",
+        remediation: "Use a clean project-relative POSIX path ending in `.scene.json` (no `..`, leading `/`, or `\\`) pointing to a valid scene file.",
+        since: "3.1.0",
+    },
+    RuleMeta {
+        code: "stream-volume-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `streamVolume` component specifies invalid extents/radius, `unloadRadius < loadRadius`, empty/unsafe `prefix`, or self-referencing `subScene`.",
+        remediation: "Set finite positive `extents`/`radius`, `loadRadius > 0`, `unloadRadius >= loadRadius`, and a unique ASCII alphanumeric/`_`/`-` `prefix`.",
+        since: "3.1.0",
+    },
+    RuleMeta {
+        code: "spritesheet-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `spriteAnimator` component or `*.spritesheet.json` asset is missing, malformed, has invalid dimensions/frame rects/clip indices, or references an unknown texture/clip.",
+        remediation: "Declare a valid `SpriteSheetDocument` (`kind: \"spritesheet\"`, positive sheet/frame dims, valid `texture` asset key, unique non-empty clips with valid frame indices) and reference valid clip names.",
+        since: "3.1.0",
+    },
+    RuleMeta {
+        code: "input-binding-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `controller` specifies invalid `coyoteTimeS`/`jumpBufferS` timers or `meta.input.actionTriggers` defines invalid `holdS`, `windowS`, or `chordWith` settings.",
+        remediation: "Keep `coyoteTimeS` and `jumpBufferS` finite within `0.0..=2.0`, set positive finite `holdS`/`windowS` for hold/double-tap triggers, and provide a non-empty `chordWith` action for chord triggers.",
+        since: "3.1.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

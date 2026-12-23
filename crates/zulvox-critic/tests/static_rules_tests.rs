@@ -307,6 +307,8 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
             face_movement: None,
             movement_space: None,
             carry_on_moving_platforms: true,
+            coyote_time_s: 0.0,
+            jump_buffer_s: 0.0,
         })),
     );
     s.entities.push(
@@ -356,6 +358,7 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
     s.meta.input = Some(InputMapConfig {
         default_context: "gameplay".to_string(),
         contexts,
+        action_triggers: BTreeMap::new(),
     });
 
     let rep = validate_scene(&s, Some(&std::env::temp_dir()), None);
@@ -2623,6 +2626,85 @@ fn v30_dialogue_vcam_bone_socket_rules_validate() {
         "dialogue-invalid",
         "virtual-camera-invalid",
         "bone-socket-invalid",
+    ] {
+        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v31_stream_spritesheet_input_rules_validate() {
+    use zulvox_contract::{
+        ControllerComponent, ControllerKind, InputActionTrigger, InputTriggerKind,
+        SpriteAnimatorComponent, StreamVolumeComponent,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zulvox-v31-critic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/sprites")).unwrap();
+    std::fs::write(
+        dir.join("assets/sprites/bad.spritesheet.json"),
+        r#"{ "schemaVersion": 1, "id": "bad", "name": "Bad", "texture": "missing_tex", "sheetWidth": 32, "sheetHeight": 16, "frameWidth": 16, "frameHeight": 16, "clips": [{ "name": "idle", "frames": [99], "fps": 0 }] }"#,
+    )
+    .unwrap();
+
+    let mut scene = base_2d();
+    scene.assets.insert(
+        "bad_sheet".to_string(),
+        AssetDecl {
+            kind: AssetKind::SpriteSheet,
+            path: "assets/sprites/bad.spritesheet.json".to_string(),
+        },
+    );
+    let mut imap = zulvox_contract::default_input_map_2d();
+    imap.action_triggers.insert(
+        "jump".to_string(),
+        InputActionTrigger {
+            kind: InputTriggerKind::Hold,
+            hold_s: Some(-0.5),
+            window_s: None,
+            chord_with: None,
+        },
+    );
+    scene.meta.input = Some(imap);
+    scene.entities.push(
+        EntityDoc::new("bad_stream", "BadStream").with_component(Component::StreamVolume(
+            StreamVolumeComponent {
+                sub_scene: "../escape.scene.json".to_string(),
+                prefix: "bad prefix!".to_string(),
+                load_radius: 10.0,
+                unload_radius: 4.0,
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_sa", "BadSA").with_component(Component::SpriteAnimator(
+            SpriteAnimatorComponent {
+                sheet: "missing_sheet".to_string(),
+                speed: -1.0,
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_ctrl", "BadCtrl").with_component(Component::Controller(
+            ControllerComponent {
+                kind: ControllerKind::Character2d,
+                coyote_time_s: 5.0,
+                jump_buffer_s: -1.0,
+                ..Default::default()
+            },
+        )),
+    );
+
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    for code in [
+        "scene-ref-invalid",
+        "stream-volume-invalid",
+        "spritesheet-invalid",
+        "input-binding-invalid",
     ] {
         assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
     }

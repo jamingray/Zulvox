@@ -1819,6 +1819,12 @@ async fn cmd_run(
         .any(|e| e.components.contains_key("script"));
 
     let mut world = World::from_scene(scene, manifest.as_ref(), seed);
+    let active_rel = project_root
+        .as_deref()
+        .and_then(|r| scene_path.strip_prefix(r).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| scene_path.to_string_lossy().replace('\\', "/"));
+    world.set_active_scene_path(active_rel);
     let autoload_saves = self_test.is_none() && save_replay.is_none();
     world.set_project_save_root(project_root.clone(), autoload_saves);
     if has_scripts || serve {
@@ -2155,6 +2161,12 @@ fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, Stri
         .iter()
         .any(|e| e.components.contains_key("script"));
     let mut world = World::from_scene(scene, manifest.as_ref(), replay.seed);
+    let replay_scene_rel = project_root
+        .as_deref()
+        .and_then(|r| scene_path.strip_prefix(r).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| scene_path.to_string_lossy().replace('\\', "/"));
+    world.set_active_scene_path(replay_scene_rel);
     world.set_project_save_root(project_root.clone(), false);
     if has_scripts {
         let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;

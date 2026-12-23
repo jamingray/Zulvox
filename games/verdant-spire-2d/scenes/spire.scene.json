@@ -22,7 +22,14 @@
       "ambientIntensity": 0.44
     },
     "strings": {
+      "dlg.shrine.awaken": "The Sunseed returns warm light to the high canopy.",
+      "dlg.shrine.blessed": "May the verdant spire guide your step.",
+      "dlg.shrine.choiceAccept": "Accept the Canopy Blessing.",
+      "dlg.shrine.speaker": "Canopy Shrine",
       "goal.shrine": "Awaken the Canopy Shrine",
+      "hud.controls": "Arrows Move | Space Jump | Tab UI Focus",
+      "hud.displayTitle": "Display, Audio & Lift",
+      "hud.masterAudio": "Master Audio",
       "hud.modeBorderless": "Borderless",
       "hud.modeWindowed": "Windowed",
       "hud.objective": "Gather the Sunseed Key on the spire ledge",
@@ -33,22 +40,47 @@
       "hud.res900": "900p",
       "hud.resAuto": "Auto",
       "hud.reset": "Reset",
-      "hud.title": "Verdant Spire 2D",
-      "hud.displayTitle": "Display, Audio & Lift",
-      "hud.windowMode": "Window: {graphics.windowMode} | {graphics.renderResolution}",
-      "hud.masterAudio": "Master Audio",
       "hud.stoneLift": "Stone Lift Active",
-      "hud.controls": "Arrows Move | Space Jump | Tab UI Focus",
-      "dlg.shrine.speaker": "Canopy Shrine",
-      "dlg.shrine.awaken": "The Sunseed returns warm light to the high canopy.",
-      "dlg.shrine.choiceAccept": "Accept the Canopy Blessing.",
-      "dlg.shrine.blessed": "May the verdant spire guide your step."
+      "hud.title": "Verdant Spire 2D",
+      "hud.windowMode": "Window: {graphics.windowMode} | {graphics.renderResolution}"
     }
   },
   "assets": {
+    "beetle_bt": {
+      "kind": "behavior",
+      "path": "assets/ai/beetle_patrol.bt.json"
+    },
+    "beetle_sheet": {
+      "kind": "spritesheet",
+      "path": "assets/sprites/beetle.spritesheet.json"
+    },
+    "beetle_sheet_tex": {
+      "kind": "texture",
+      "path": "assets/beetle_sheet.png"
+    },
     "beetle_tex": {
       "kind": "texture",
       "path": "assets/beetle_drone.png"
+    },
+    "canopy_parallax_far": {
+      "kind": "texture",
+      "path": "assets/canopy_parallax_far.png"
+    },
+    "canopy_parallax_mid": {
+      "kind": "texture",
+      "path": "assets/canopy_parallax_mid.png"
+    },
+    "explorer_normal": {
+      "kind": "texture",
+      "path": "assets/explorer_normal.png"
+    },
+    "explorer_sheet": {
+      "kind": "spritesheet",
+      "path": "assets/sprites/explorer.spritesheet.json"
+    },
+    "explorer_sheet_tex": {
+      "kind": "texture",
+      "path": "assets/explorer_sheet.png"
     },
     "explorer_tex": {
       "kind": "texture",
@@ -57,6 +89,10 @@
     "lantern_tex": {
       "kind": "texture",
       "path": "assets/lantern.png"
+    },
+    "ruin_emerald": {
+      "kind": "material",
+      "path": "assets/materials/ruin_emerald.mat.json"
     },
     "sfx_ambient_hum": {
       "kind": "audio",
@@ -78,45 +114,13 @@
       "kind": "audio",
       "path": "assets/sfx/unlock.wav"
     },
+    "shrine_dialogue": {
+      "kind": "dialogue",
+      "path": "assets/dialogue/shrine_whisper.dialogue.json"
+    },
     "shrine_tex": {
       "kind": "texture",
       "path": "assets/shrine_goal.png"
-    },
-    "sunseed_tex": {
-      "kind": "texture",
-      "path": "assets/sunseed_key.png"
-    },
-    "tiles": {
-      "kind": "tileset",
-      "path": "assets/tiles.png"
-    },
-    "vine_gate_tex": {
-      "kind": "texture",
-      "path": "assets/vine_gate.png"
-    },
-    "tiles_normal": {
-      "kind": "texture",
-      "path": "assets/tiles_normal.png"
-    },
-    "explorer_normal": {
-      "kind": "texture",
-      "path": "assets/explorer_normal.png"
-    },
-    "vine_gate_normal": {
-      "kind": "texture",
-      "path": "assets/vine_gate_normal.png"
-    },
-    "canopy_parallax_far": {
-      "kind": "texture",
-      "path": "assets/canopy_parallax_far.png"
-    },
-    "canopy_parallax_mid": {
-      "kind": "texture",
-      "path": "assets/canopy_parallax_mid.png"
-    },
-    "stone_lift_seq": {
-      "kind": "sequence",
-      "path": "assets/stone_lift.seq.json"
     },
     "spire_canopy": {
       "kind": "audio",
@@ -126,17 +130,29 @@
       "kind": "audio",
       "path": "assets/audio/spire_shrine.wav"
     },
-    "ruin_emerald": {
-      "kind": "material",
-      "path": "assets/materials/ruin_emerald.mat.json"
+    "stone_lift_seq": {
+      "kind": "sequence",
+      "path": "assets/stone_lift.seq.json"
     },
-    "beetle_bt": {
-      "kind": "behavior",
-      "path": "assets/ai/beetle_patrol.bt.json"
+    "sunseed_tex": {
+      "kind": "texture",
+      "path": "assets/sunseed_key.png"
     },
-    "shrine_dialogue": {
-      "kind": "dialogue",
-      "path": "assets/dialogue/shrine_whisper.dialogue.json"
+    "tiles": {
+      "kind": "tileset",
+      "path": "assets/tiles.png"
+    },
+    "tiles_normal": {
+      "kind": "texture",
+      "path": "assets/tiles_normal.png"
+    },
+    "vine_gate_normal": {
+      "kind": "texture",
+      "path": "assets/vine_gate_normal.png"
+    },
+    "vine_gate_tex": {
+      "kind": "texture",
+      "path": "assets/vine_gate.png"
     }
   },
   "entities": [
@@ -189,10 +205,10 @@
           -0.5
         ],
         "rotation": [
+          0.31895962,
           0.0,
           0.0,
-          0.0,
-          1.0
+          0.94776833
         ],
         "scale": [
           1.0,
@@ -209,14 +225,13 @@
           "layers": [
             {
               "name": "backdrop",
-              "sortLayer": -1,
               "rows": [
                 "                      ",
                 " .......   ... ...... ",
                 " .......   ... ...... ",
                 " .......   ... ...... ",
                 " ... ...*.. .. ..*... ",
-                " .......   ... ...... ",
+                " .......   ... .#.... ",
                 " .       .. .. ...... ",
                 " .....................",
                 "                      ",
@@ -224,11 +239,11 @@
                 " .....................",
                 "                      "
               ],
-              "solid": false
+              "solid": false,
+              "sortLayer": -1
             },
             {
               "name": "solid_walls",
-              "sortLayer": 0,
               "rows": [
                 "######################",
                 "#             #      #",
@@ -243,7 +258,8 @@
                 "#                    #",
                 "######################"
               ],
-              "solid": true
+              "solid": true,
+              "sortLayer": 0
             }
           ],
           "legend": {
@@ -252,10 +268,10 @@
             ".": 1,
             "=": 2
           },
-          "tileset": "tiles",
-          "normalTileset": "tiles_normal",
           "lit": true,
-          "occluders": true
+          "normalTileset": "tiles_normal",
+          "occluders": true,
+          "tileset": "tiles"
         }
       }
     },
@@ -579,16 +595,22 @@
             1.0
           ]
         },
+        "navObstacle": {
+          "carve": true,
+          "enabled": true,
+          "extents": [
+            0.5,
+            1.5,
+            0.5
+          ],
+          "height": 2.0,
+          "radius": 1.0,
+          "shape": "box"
+        },
         "rigidbody": {
           "ccd": false,
           "gravityScale": 1.0,
           "kind": "static"
-        },
-        "navObstacle": {
-          "shape": "box",
-          "extents": [0.5, 1.5, 0.5],
-          "carve": true,
-          "enabled": true
         },
         "script": {
           "module": "scripts/spire.ts",
@@ -606,6 +628,9 @@
           "asset": "vine_gate_tex",
           "flipX": false,
           "flipY": false,
+          "lit": true,
+          "normalMap": "vine_gate_normal",
+          "occluder": true,
           "opacity": 1.0,
           "order": 1,
           "size": [
@@ -613,10 +638,7 @@
             3.0
           ],
           "sortLayer": 1,
-          "visible": true,
-          "normalMap": "vine_gate_normal",
-          "lit": true,
-          "occluder": true
+          "visible": true
         }
       }
     },
@@ -626,6 +648,7 @@
       "tags": [
         "player"
       ],
+      "persistent": true,
       "transform": {
         "position": [
           -1.5,
@@ -672,9 +695,11 @@
             0.5,
             0.5
           ],
-          "asset": "explorer_tex",
+          "asset": "explorer_sheet_tex",
           "flipX": false,
           "flipY": false,
+          "lit": true,
+          "normalMap": "explorer_normal",
           "opacity": 1.0,
           "order": 0,
           "size": [
@@ -682,19 +707,29 @@
             1.600000023841858
           ],
           "sortLayer": 2,
-          "visible": true,
-          "normalMap": "explorer_normal",
-          "lit": true
+          "visible": true
+        },
+        "spriteAnimator": {
+          "autoLocomotion": true,
+          "clip": "idle",
+          "flipXFromVelocity": true,
+          "idleClip": "idle",
+          "jumpClip": "jump",
+          "loop": true,
+          "playing": true,
+          "sheet": "explorer_sheet",
+          "speed": 1.0,
+          "walkClip": "walk"
         },
         "trail": {
-          "widthStart": 0.24,
-          "widthEnd": 0.02,
-          "lifetimeS": 0.45,
-          "minVertexDistance": 0.06,
-          "maxPoints": 40,
-          "colorStart": "#34d399cc",
           "colorEnd": "#fbbf2400",
-          "emitting": true
+          "colorStart": "#34d399cc",
+          "emitting": true,
+          "lifetimeS": 0.44999998807907104,
+          "maxPoints": 40,
+          "minVertexDistance": 0.05999999865889549,
+          "widthEnd": 0.019999999552965164,
+          "widthStart": 0.23999999463558197
         }
       }
     },
@@ -788,6 +823,11 @@
         ]
       },
       "components": {
+        "behavior": {
+          "enabled": true,
+          "tickIntervalTicks": 1,
+          "tree": "beetle_bt"
+        },
         "navAgent": {
           "loopPatrol": true,
           "mode": "idle",
@@ -796,28 +836,23 @@
           "stopDistance": 0.25,
           "waypoints": [
             [
-              2.2,
-              0.45,
+              2.200000047683716,
+              0.44999998807907104,
               0.0
             ],
             [
-              0.2,
-              0.45,
+              0.20000000298023224,
+              0.44999998807907104,
               0.0
             ]
           ]
-        },
-        "behavior": {
-          "tree": "beetle_bt",
-          "enabled": true,
-          "tickIntervalTicks": 1
         },
         "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "asset": "beetle_tex",
+          "asset": "beetle_sheet_tex",
           "flipX": false,
           "flipY": false,
           "opacity": 1.0,
@@ -828,6 +863,15 @@
           ],
           "sortLayer": 1,
           "visible": true
+        },
+        "spriteAnimator": {
+          "autoLocomotion": false,
+          "clip": "hover",
+          "flipXFromVelocity": false,
+          "loop": true,
+          "playing": true,
+          "sheet": "beetle_sheet",
+          "speed": 1.0
         }
       }
     },
@@ -856,11 +900,6 @@
         ]
       },
       "components": {
-        "dialogue": {
-          "graph": "shrine_dialogue",
-          "enabled": true,
-          "autoStart": false
-        },
         "audio": {
           "asset": "sfx_ambient_hum",
           "attenuation": "linear",
@@ -886,6 +925,11 @@
             2.200000047683716,
             1.0
           ]
+        },
+        "dialogue": {
+          "autoStart": false,
+          "enabled": true,
+          "graph": "shrine_dialogue"
         },
         "goal": {
           "id": "canopy_shrine",
@@ -1132,53 +1176,53 @@
       ],
       "transform": {
         "position": [
-          0,
+          0.0,
           2.5,
           -1.6
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "asset": "canopy_parallax_far",
-          "size": [
-            20,
-            12.5
+        "parallax2d": {
+          "autoscroll": [
+            0.11999999731779099,
+            0.0
           ],
+          "repeatSize": [
+            20.0,
+            0.0
+          ],
+          "scrollScale": [
+            0.20000000298023224,
+            0.10000000149011612
+          ]
+        },
+        "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "sortLayer": -4,
-          "order": 0,
+          "asset": "canopy_parallax_far",
           "flipX": false,
           "flipY": false,
-          "opacity": 1,
+          "opacity": 1.0,
+          "order": 0,
+          "size": [
+            20.0,
+            12.5
+          ],
+          "sortLayer": -4,
           "visible": true
-        },
-        "parallax2d": {
-          "scrollScale": [
-            0.2,
-            0.1
-          ],
-          "repeatSize": [
-            20,
-            0
-          ],
-          "autoscroll": [
-            0.12,
-            0
-          ]
         }
       }
     },
@@ -1191,49 +1235,49 @@
       ],
       "transform": {
         "position": [
-          0,
+          0.0,
           2.5,
           -1.1
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "asset": "canopy_parallax_mid",
-          "size": [
-            16,
-            10
+        "parallax2d": {
+          "repeatSize": [
+            16.0,
+            0.0
           ],
+          "scrollScale": [
+            0.44999998807907104,
+            0.20000000298023224
+          ]
+        },
+        "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "sortLayer": -2,
-          "order": 0,
+          "asset": "canopy_parallax_mid",
           "flipX": false,
           "flipY": false,
-          "opacity": 1,
-          "visible": true
-        },
-        "parallax2d": {
-          "scrollScale": [
-            0.45,
-            0.2
+          "opacity": 1.0,
+          "order": 0,
+          "size": [
+            16.0,
+            10.0
           ],
-          "repeatSize": [
-            16,
-            0
-          ]
+          "sortLayer": -2,
+          "visible": true
         }
       }
     },
@@ -1247,29 +1291,29 @@
         "position": [
           -8.5,
           1.35,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
         "light2d": {
-          "kind": "point",
-          "color": "#ffb347",
-          "intensity": 2.4,
-          "radius": 11.5,
           "castShadows": true,
-          "shadowSoftness": 0.12,
-          "height": 1.35
+          "color": "#ffb347",
+          "height": 1.350000023841858,
+          "intensity": 2.4000000953674316,
+          "kind": "point",
+          "radius": 11.5,
+          "shadowSoftness": 0.11999999731779099
         }
       }
     },
@@ -1283,34 +1327,34 @@
         "position": [
           2.8,
           5.4,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
         "light2d": {
-          "kind": "spot",
+          "castShadows": true,
           "color": "#7dd3fc",
-          "intensity": 2.2,
-          "radius": 11,
+          "coneAngleDeg": 82.0,
           "direction": [
             -0.25,
-            -1
+            -1.0
           ],
-          "coneAngleDeg": 82,
-          "castShadows": true,
-          "shadowSoftness": 0.1,
-          "height": 1.2
+          "height": 1.2000000476837158,
+          "intensity": 2.200000047683716,
+          "kind": "spot",
+          "radius": 11.0,
+          "shadowSoftness": 0.10000000149011612
         }
       }
     },
@@ -1324,29 +1368,29 @@
         "position": [
           6.8,
           1.8,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
         "light2d": {
-          "kind": "point",
-          "color": "#fde047",
-          "intensity": 2.5,
-          "radius": 10,
           "castShadows": true,
-          "shadowSoftness": 0.14,
-          "height": 1.3
+          "color": "#fde047",
+          "height": 1.2999999523162842,
+          "intensity": 2.5,
+          "kind": "point",
+          "radius": 10.0,
+          "shadowSoftness": 0.14000000059604645
         }
       }
     },
@@ -1360,28 +1404,28 @@
         "position": [
           -5.5,
           2.75,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
         "light2d": {
-          "kind": "point",
-          "color": "#86efac",
-          "intensity": 1.9,
-          "radius": 8,
           "castShadows": false,
-          "height": 1.1
+          "color": "#86efac",
+          "height": 1.100000023841858,
+          "intensity": 1.899999976158142,
+          "kind": "point",
+          "radius": 8.0
         }
       }
     },
@@ -1393,33 +1437,34 @@
       ],
       "transform": {
         "position": [
-          0,
-          8,
-          0
+          0.0,
+          8.0,
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
         "light2d": {
-          "kind": "directional",
-          "color": "#a5f3fc",
-          "intensity": 0.45,
-          "direction": [
-            0.3,
-            -1
-          ],
           "castShadows": false,
-          "height": 1.8
+          "color": "#a5f3fc",
+          "direction": [
+            0.30000001192092896,
+            -1.0
+          ],
+          "height": 1.7999999523162842,
+          "intensity": 0.44999998807907104,
+          "kind": "directional",
+          "radius": 6.0
         }
       }
     },
@@ -1434,58 +1479,58 @@
         "position": [
           -1.2,
           5.55,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "color": "#d4a34a",
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "collisionLayer": 4,
+          "collisionMask": 4,
+          "isTrigger": false,
+          "shape": "rect2d",
           "size": [
             0.5,
-            0.35
-          ],
+            0.3499999940395355,
+            1.0
+          ]
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "static"
+        },
+        "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "sortLayer": 2,
-          "order": 0,
+          "color": "#d4a34a",
           "flipX": false,
           "flipY": false,
-          "opacity": 1,
-          "visible": true
-        },
-        "rigidbody": {
-          "kind": "static",
-          "ccd": false,
-          "gravityScale": 1
-        },
-        "collider": {
-          "shape": "rect2d",
+          "opacity": 1.0,
+          "order": 0,
           "size": [
             0.5,
-            0.35,
-            1
+            0.3499999940395355
           ],
-          "center": [
-            0,
-            0,
-            0
-          ],
-          "isTrigger": false,
-          "collisionLayer": 4,
-          "collisionMask": 4
+          "sortLayer": 2,
+          "visible": true
         }
       }
     },
@@ -1500,70 +1545,71 @@
         "position": [
           -1.2,
           4.85,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "color": "#94a3b8",
-          "size": [
-            0.22,
-            1.1
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
           ],
+          "collisionLayer": 4,
+          "collisionMask": 4,
+          "isTrigger": false,
+          "radius": 0.18000000715255737,
+          "shape": "circle2d"
+        },
+        "joint": {
+          "contactsEnabled": false,
+          "enabled": true,
+          "kind": "hinge",
+          "localAnchorA": [
+            0.0,
+            0.550000011920929,
+            0.0
+          ],
+          "localAnchorB": [
+            0.0,
+            -0.15000000596046448,
+            0.0
+          ],
+          "targetEntity": "rope_anchor"
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "mass": 0.800000011920929
+        },
+        "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "sortLayer": 2,
-          "order": 1,
+          "color": "#94a3b8",
           "flipX": false,
           "flipY": false,
-          "opacity": 1,
+          "opacity": 1.0,
+          "order": 1,
+          "size": [
+            0.2199999988079071,
+            1.100000023841858
+          ],
+          "sortLayer": 2,
           "visible": true
-        },
-        "rigidbody": {
-          "kind": "dynamic",
-          "mass": 0.8,
-          "ccd": false,
-          "gravityScale": 1
-        },
-        "collider": {
-          "shape": "circle2d",
-          "radius": 0.18,
-          "center": [
-            0,
-            0,
-            0
-          ],
-          "isTrigger": false,
-          "collisionLayer": 4,
-          "collisionMask": 4
-        },
-        "joint": {
-          "kind": "hinge",
-          "targetEntity": "rope_anchor",
-          "localAnchorA": [
-            0,
-            0.55,
-            0
-          ],
-          "localAnchorB": [
-            0,
-            -0.15,
-            0
-          ],
-          "enabled": true
         }
       }
     },
@@ -1578,76 +1624,82 @@
         "position": [
           -0.95,
           3.7,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "asset": "lantern_tex",
-          "size": [
-            0.8,
-            1.15
+        "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
           ],
+          "collisionLayer": 4,
+          "collisionMask": 4,
+          "isTrigger": false,
+          "radius": 0.3499999940395355,
+          "shape": "circle2d"
+        },
+        "joint": {
+          "contactsEnabled": false,
+          "damping": 8.0,
+          "enabled": true,
+          "kind": "spring",
+          "localAnchorA": [
+            0.0,
+            0.5400000214576721,
+            0.0
+          ],
+          "localAnchorB": [
+            0.0,
+            -0.5,
+            0.0
+          ],
+          "restLength": 0.05000000074505806,
+          "stiffness": 240.0,
+          "targetEntity": "rope_link_1"
+        },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "dynamic",
+          "lockAxes": {
+            "rotationX": false,
+            "rotationY": false,
+            "rotationZ": true,
+            "translationX": false,
+            "translationY": false,
+            "translationZ": false
+          },
+          "mass": 1.2000000476837158
+        },
+        "sprite": {
           "anchor": [
             0.5,
             0.5
           ],
-          "sortLayer": 2,
-          "order": 2,
+          "asset": "lantern_tex",
           "flipX": false,
           "flipY": false,
-          "opacity": 1,
+          "opacity": 1.0,
+          "order": 2,
+          "size": [
+            0.800000011920929,
+            1.149999976158142
+          ],
+          "sortLayer": 2,
           "visible": true
-        },
-        "rigidbody": {
-          "kind": "dynamic",
-          "mass": 1.2,
-          "ccd": false,
-          "gravityScale": 1,
-          "lockAxes": {
-            "rotationZ": true
-          }
-        },
-        "collider": {
-          "shape": "circle2d",
-          "radius": 0.35,
-          "center": [
-            0,
-            0,
-            0
-          ],
-          "isTrigger": false,
-          "collisionLayer": 4,
-          "collisionMask": 4
-        },
-        "joint": {
-          "kind": "spring",
-          "targetEntity": "rope_link_1",
-          "localAnchorA": [
-            0,
-            0.54,
-            0
-          ],
-          "localAnchorB": [
-            0,
-            -0.5,
-            0
-          ],
-          "restLength": 0.05,
-          "stiffness": 240,
-          "damping": 8,
-          "enabled": true
         }
       }
     },
@@ -1662,46 +1714,63 @@
         "position": [
           -8.4,
           2.6,
-          0
+          0.0
         ],
         "rotation": [
-          0,
-          0,
-          0,
-          1
+          0.0,
+          0.0,
+          0.0,
+          1.0
         ],
         "scale": [
-          1,
-          1,
-          1
+          1.0,
+          1.0,
+          1.0
         ]
       },
       "components": {
-        "sprite": {
-          "color": "#34d399",
-          "size": [
-            1.8,
-            0.36
-          ],
-          "sortLayer": 1,
-          "order": 2
-        },
-        "rigidbody": {
-          "kind": "kinematic"
-        },
         "collider": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "isTrigger": false,
           "shape": "rect2d",
           "size": [
-            1.8,
-            0.36,
-            0
+            1.7999999523162842,
+            0.36000001430511475,
+            0.0
           ]
         },
+        "rigidbody": {
+          "ccd": false,
+          "gravityScale": 1.0,
+          "kind": "kinematic"
+        },
         "sequencer": {
-          "sequence": "stone_lift_seq",
-          "playing": true,
           "loop": true,
-          "speed": 1
+          "playing": true,
+          "sequence": "stone_lift_seq",
+          "speed": 1.0,
+          "startTimeS": 0.0
+        },
+        "sprite": {
+          "anchor": [
+            0.5,
+            0.5
+          ],
+          "color": "#34d399",
+          "flipX": false,
+          "flipY": false,
+          "opacity": 1.0,
+          "order": 2,
+          "size": [
+            1.7999999523162842,
+            0.36000001430511475
+          ],
+          "sortLayer": 1,
+          "visible": true
         }
       }
     },
@@ -1731,19 +1800,19 @@
       },
       "components": {
         "audioZone": {
-          "shape": "sphere",
-          "radius": 8.5,
+          "blendDistance": 2.5,
+          "enabled": true,
           "extents": [
             7.0,
             4.0,
             2.0
           ],
-          "blendDistance": 2.5,
-          "priority": 1,
-          "reverbPreset": "cavern",
-          "reverbWet": 0.35,
           "lowPassHz": 5200.0,
-          "enabled": true
+          "priority": 1,
+          "radius": 8.5,
+          "reverbPreset": "cavern",
+          "reverbWet": 0.3499999940395355,
+          "shape": "sphere"
         }
       }
     },
@@ -1774,31 +1843,31 @@
       },
       "components": {
         "adaptiveMusic": {
-          "bus": "music",
-          "bpm": 104.0,
-          "beatsPerBar": 4,
-          "crossfadeBeats": 2.0,
           "activeState": "canopy",
+          "beatsPerBar": 4,
+          "bpm": 104.0,
+          "bus": "music",
+          "crossfadeBeats": 2.0,
           "playing": true,
-          "volume": 0.55,
           "stems": [
             {
-              "name": "canopy",
               "asset": "spire_canopy",
+              "name": "canopy",
               "states": {
                 "canopy": 1.0,
-                "shrine": 0.2
+                "shrine": 0.20000000298023224
               }
             },
             {
-              "name": "shrine",
               "asset": "spire_shrine",
+              "name": "shrine",
               "states": {
                 "canopy": 0.0,
                 "shrine": 1.0
               }
             }
-          ]
+          ],
+          "volume": 0.550000011920929
         }
       }
     },
@@ -1829,20 +1898,20 @@
       },
       "components": {
         "fogVolume": {
-          "shape": "box",
+          "color": "#14532d",
+          "density": 0.09000000357627869,
+          "emission": "#10b981",
+          "enabled": true,
           "extents": [
             9.5,
-            2.6,
+            2.5999999046325684,
             2.0
           ],
-          "radius": 6.0,
-          "density": 0.09,
-          "color": "#14532d",
-          "emission": "#10b981",
-          "falloff": 0.55,
-          "heightFade": 0.2,
+          "falloff": 0.550000011920929,
+          "heightFade": 0.20000000298023224,
           "priority": 0,
-          "enabled": true
+          "radius": 6.0,
+          "shape": "box"
         }
       }
     },
@@ -1853,18 +1922,39 @@
         "nav"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "navLink": {
-          "start": [-2.6, 0.5, 0.0],
-          "end": [-4.2, 2.2, 0.0],
-          "kind": "jump",
           "bidirectional": true,
           "cost": 1.0,
-          "enabled": true
+          "enabled": true,
+          "end": [
+            -4.199999809265137,
+            2.200000047683716,
+            0.0
+          ],
+          "kind": "jump",
+          "start": [
+            -2.5999999046325684,
+            0.5,
+            0.0
+          ]
         }
       }
     },
@@ -1876,21 +1966,46 @@
         "decor"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "spline": {
-          "kind": "catmull-rom",
           "closed": false,
-          "worldSpace": true,
-          "samplesPerSegment": 12,
+          "kind": "catmull-rom",
           "points": [
-            [-7.8, 2.05, 0.1],
-            [-5.5, 2.05, 0.1],
-            [-3.2, 2.05, 0.1]
-          ]
+            [
+              -7.800000190734863,
+              2.049999952316284,
+              0.10000000149011612
+            ],
+            [
+              -5.5,
+              2.049999952316284,
+              0.10000000149011612
+            ],
+            [
+              -3.200000047683716,
+              2.049999952316284,
+              0.10000000149011612
+            ]
+          ],
+          "samplesPerSegment": 12,
+          "worldSpace": true
         }
       }
     },
@@ -1902,24 +2017,49 @@
         "foliage"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "foliage": {
-          "asset": "builtin:quad",
-          "color": "#34d399",
           "areaShape": "spline",
-          "splineEntity": "ledge_moss_spline",
-          "splineWidth": 0.35,
-          "count": 36,
-          "minSpacing": 0.12,
-          "scaleRange": [0.16, 0.28],
-          "randomYaw": false,
+          "asset": "builtin:quad",
           "castShadow": false,
+          "color": "#34d399",
+          "count": 36,
+          "enabled": true,
+          "extents": [
+            8.0,
+            8.0
+          ],
+          "minSpacing": 0.11999999731779099,
+          "radius": 8.0,
+          "randomYaw": false,
+          "scaleRange": [
+            0.1599999964237213,
+            0.2800000011920929
+          ],
           "seed": 27,
-          "enabled": true
+          "slopeRangeDeg": [
+            0.0,
+            35.0
+          ],
+          "splineEntity": "ledge_moss_spline",
+          "splineWidth": 0.3499999940395355
         }
       }
     },
@@ -1930,21 +2070,49 @@
         "camera"
       ],
       "transform": {
-        "position": [6.8, 1.55, 10.0],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          6.8,
+          1.55,
+          10.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
         "virtualCamera": {
-          "enabled": false,
-          "priority": 20,
-          "mode": "follow",
-          "target": "canopy_shrine",
-          "offset": [0.0, 0.4, 10.0],
-          "targetOffset": [0.0, 0.4, 0.0],
-          "orthoSize": 8.5,
           "blendCurve": "cubic",
-          "blendDurationS": 0.5
+          "blendDurationS": 0.5,
+          "deadzone": [
+            0.0,
+            0.0
+          ],
+          "distance": 7.0,
+          "enabled": false,
+          "lookAhead": 0.0,
+          "mode": "follow",
+          "offset": [
+            0.0,
+            0.4000000059604645,
+            10.0
+          ],
+          "orthoSize": 8.5,
+          "priority": 20,
+          "railProgress": 0.0,
+          "target": "canopy_shrine",
+          "targetOffset": [
+            0.0,
+            0.4000000059604645,
+            0.0
+          ]
         }
       }
     },
@@ -1955,29 +2123,102 @@
         "decor"
       ],
       "transform": {
-        "position": [0.0, 0.0, 0.05],
-        "rotation": [0.0, 0.0, 0.0, 1.0],
-        "scale": [1.0, 1.0, 1.0]
+        "position": [
+          0.0,
+          0.0,
+          0.05
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
       },
       "components": {
+        "boneSocket": {
+          "bone": "hand_r",
+          "enabled": true,
+          "offset": [
+            0.46000000834465027,
+            0.14000000059604645,
+            0.05000000074505806
+          ],
+          "rotationEulerDeg": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "targetEntity": "player"
+        },
         "sprite": {
-          "anchor": [0.5, 0.5],
+          "anchor": [
+            0.5,
+            0.5
+          ],
           "asset": "sunseed_tex",
           "flipX": false,
           "flipY": false,
-          "opacity": 0.95,
+          "opacity": 0.949999988079071,
           "order": 1,
-          "size": [0.42, 0.42],
+          "size": [
+            0.41999998688697815,
+            0.41999998688697815
+          ],
           "sortLayer": 3,
-          "visible": true,
-          "lit": false
-        },
-        "boneSocket": {
-          "targetEntity": "player",
-          "bone": "hand_r",
-          "offset": [0.46, 0.14, 0.05],
-          "scale": [1.0, 1.0, 1.0],
-          "enabled": true
+          "visible": true
+        }
+      }
+    },
+    {
+      "id": "canopy_stream_zone",
+      "name": "Upper Canopy Stream Zone",
+      "tags": [
+        "stream"
+      ],
+      "transform": {
+        "position": [
+          8.0,
+          2.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "streamVolume": {
+          "autoStream": false,
+          "enabled": true,
+          "extents": [
+            2.0,
+            2.0,
+            2.0
+          ],
+          "loadRadius": 8.0,
+          "prefix": "canopy",
+          "radius": 2.0,
+          "shape": "sphere",
+          "subScene": "scenes/upper_canopy.scene.json",
+          "unloadRadius": 14.0
         }
       }
     }

@@ -100,6 +100,10 @@ declare module "@zulvox/api" {
     setMaterial(materialKey: string | null): boolean;
     setTrailEmitting(emitting: boolean): boolean;
     clearTrail(): boolean;
+    playSpriteAnim(clip: string, opts?: { loop?: boolean; restart?: boolean }): boolean;
+    stopSpriteAnim(): boolean;
+    readonly spriteAnimClip: string | null;
+    readonly spriteAnimFrame: number | null;
     despawn(): boolean;
   }
 
@@ -184,6 +188,11 @@ declare module "@zulvox/api" {
     sampleSpline(entity: string | EntityHandle, t: number): { position: Vec3; tangent: Vec3; length: number } | null;
     reachGoal(goalId: string, target?: string | EntityHandle): boolean;
     readonly goalsReached: readonly string[];
+    readonly activeScene: string | null;
+    readonly loadedSubScenes: Record<string, string>;
+    loadScene(path: string, fadeS?: number): boolean;
+    loadSubScene(path: string, prefix: string): number;
+    unloadSubScene(prefix: string): number;
     spawn(options: SpawnOptions): EntityHandle;
     despawn(entity: string | EntityHandle): boolean;
   }
@@ -194,6 +203,12 @@ declare module "@zulvox/api" {
     pressed(name: string, playerIndex?: number): boolean;
     held(name: string, playerIndex?: number): boolean;
     released(name: string, playerIndex?: number): boolean;
+    isTriggered(action: string, playerIndex?: number): boolean;
+    justTriggered(action: string, playerIndex?: number): boolean;
+    rumble(lowFreq: number, highFreq: number, durationMs: number, playerIndex?: number): void;
+    rebind(action: string, keys: string[]): boolean;
+    getBindings(): Record<string, string[]>;
+    resetBindings(): void;
     player(index: number): InputView;
   }
 
@@ -340,7 +355,16 @@ declare module "@zulvox/api" {
     readonly ai: AiView;
     readonly dialogue: DialogueView;
     readonly camera: CameraView;
+    readonly spriteAnim: SpriteAnimView;
     log(message: string, data?: unknown): void;
+  }
+
+  export interface SpriteAnimView {
+    play(entity: string | EntityHandle, clip: string, opts?: { loop?: boolean; restart?: boolean }): boolean;
+    stop(entity: string | EntityHandle): boolean;
+    setSpeed(entity: string | EntityHandle, speed: number): boolean;
+    currentClip(entity: string | EntityHandle): string | null;
+    currentFrame(entity: string | EntityHandle): number | null;
   }
 
   export interface DialogueView {

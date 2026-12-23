@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "explorer_sheet",
+  "name": "Botanical Explorer Flipbook",
+  "texture": "explorer_sheet_tex",
+  "sheetWidth": 96,
+  "sheetHeight": 32,
+  "frameWidth": 24,
+  "frameHeight": 32,
+  "columns": 4,
+  "rows": 1,
+  "clips": [
+    {
+      "name": "idle",
+      "frames": [0, 1],
+      "fps": 4.0,
+      "loop": true
+    },
+    {
+      "name": "walk",
+      "frames": [0, 2, 1, 2],
+      "fps": 8.0,
+      "loop": true,
+      "events": [
+        {
+          "frame": 1,
+          "event": "explorer-step"
+        }
+      ]
+    },
+    {
+      "name": "jump",
+      "frames": [3],
+      "fps": 6.0,
+      "loop": false
+    }
+  ]
+}

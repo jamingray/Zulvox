@@ -1,6 +1,6 @@
-# Zulvox (`v3.0.0`)
+# Zulvox (`v3.1.0`)
 
-**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v3.0.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
+**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v3.1.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
 
 ---
 
@@ -8,14 +8,15 @@
 
 - **Deterministic Simulation + Unlocked Rendering:** Fixed-tick simulation is configurable per game (`1..=240` Hz, default `60` Hz) with Rapier 3D/2D `enhanced-determinism`, `WorldSnapshot`, and SHA-256 `StateDigest` verification. GPU rendering runs independently with interpolated transforms and unlocked frame pacing (`vsync`, `mailbox`, `immediate`, or optional FPS cap).
 - **Agent-Native MCP + Human Supervision:** Coding agents work through the native `zulvox-mcp` server (MCP `2025-03-26`) over `stdio` or Streamable HTTP. Humans work in the native `zulvox-editor` GUI. Both share the loopback Workspace Service (`.zulvox/service.json`) so every edit is atomic, validated, visible live, and revertible.
-- **Canonical Contract & Cross-Platform Export:** A single project validates against 92 static rules, 37 components, and 11 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
+- **Canonical Contract & Cross-Platform Export:** A single project validates against 96 static rules, 39 components, and 12 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
 
 ---
 
-## Features (`v3.0.0`)
+## Features (`v3.1.0`)
 
 ### 3D & 2D Rendering, Display Modes, HD Tier & NVIDIA RTX / Streamline
 - Unified `wgpu` renderer (DX12 on Windows, Metal on macOS, Vulkan on Linux) covering **3D PBR meshes** and **2D sprites/tilemaps**.
+- **Multi-Scene Streaming, 2D Sprite Sheets & Enhanced Input (`v3.1.0`):** Tick-boundary multi-scene transitions (`ctx.world.loadScene`, `ui-scene-load:*`, `persistent: true` carryover, multi-scene WebGPU bundles); additive `streamVolume` sub-scene streaming (`<prefix>::<id>`, rules `#93`–`#94`); pure-JSON `*.spritesheet.json` flipbook atlases & `spriteAnimator` (`autoLocomotion`, `flipXFromVelocity`, frame events, `ctx.spriteAnim.*`, tag `0xA7`, rule `#95`); enhanced input triggers (`hold`/`double-tap`/`chord`, rule `#96`), persisted key rebinding (`settings.json`, `ui-input-rebind:*`), deterministic `coyoteTimeS`/`jumpBufferS` (tag `0xA8`), and non-digested `ctx.input.rumble`.
 - **Dialogue Graphs, Virtual Cameras, Bone Sockets & WebGPU v3.0 (`v3.0.0`):** Declarative localized `*.dialogue.json` dialogue & quest/flag graphs (`dialogue`, `ctx.dialogue.*`, `{dialogue.*}`/`{quest.*}`/`{counter.*}` bindings, `ui-dialogue-*`, rule `#90`); priority-ranked `virtualCamera` rigs (`follow`/`orbit`/`rail`/`dolly`, cubic/linear/ease-in-out blending, deadzone, look-ahead, rule `#91`) and trauma `cameraShake` (`ctx.camera.*`, outside `StateDigest`); skeletal `boneSocket` attachments (`hand_r`/`hand_l`/`back`/`foot_l`/`foot_r`, rule `#92`) + deterministic impulse `triggerHitReaction`; WebGPU `v3.0.0` export (`api_version() == 3000`, pure-JS KTX2/BC7 Mode-6/RGBA8 decoding, `material`/`dialogue`/`virtualCamera` parity, collapsible `[F10]` Graphics/Audio/Debug drawer).
 - **Behavior Trees, Dynamic Nav Obstacles, Off-Mesh Links, Splines & Foliage (`v2.7.0`):** Declarative deterministic `*.bt.json` behavior trees (`behavior`, 12 node kinds, snapshotted typed blackboard, `ctx.ai.*`, live `Running Node:` in Inspector, rule `#85`); dynamic carving `navObstacle` (rule `#86`), off-mesh `navLink` (`jump`/`drop`/`portal`) & weighted `navCostZone` (rule `#87`), plus `ctx.world.setNavObstacleEnabled`/`setNavLinkEnabled`; Catmull-Rom/Bezier `spline` paths (`splineProgress` sequencer track, `ctx.world.sampleSpline`, rule `#88`) and ChaCha8-seeded GPU-instanced `foliage` scattering (strictly outside `StateDigest`, batched into `draw_indexed_indirect`, rule `#89`).
 - **Reusable PBR Materials, Native FBX, Trails & Fog Volumes (`v2.6.0`):** Shared `*.mat.json` material assets (`"kind": "material"`, `MaterialDocument`, `MeshComponent.material` with inline overrides & merged `shaderParams`, `ctx.entity.setMaterial`, Material Browser/Inspector, rule `#82`); pure-Rust native `.fbx` importer (binary v7100–v7700 zlib via `flate2` + ASCII FBX → watertight `.glb`); deterministic ribbon/trail VFX (`trail`, 3D & 2D quad strips, `setTrailEmitting`/`clearTrail`, rule `#83`); and localized volumetric fog volumes (`fogVolume`, box/sphere analytical haze rendered outside `StateDigest`, rule `#84`).
@@ -52,12 +53,12 @@
 
 ### Cross-Platform Export & Signing
 - **6 export targets:** `windows`, `linux`, `macos`, `android`, `ios`, and `web`, all producing checksummed `.zpak` bundles and `SHA256SUMS.txt`.
-- **WebGPU / WebGL2 / Canvas2D Player:** Browser PBR player featuring `.glb` loading (`KHR_materials_emissive_strength`), pure-JS KTX2/BC7 Mode-6/RGBA8 decoding, transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, virtual camera & shake, `SceneDocument.ui` 9-slice HUD overlays & live widget dispatch, collapsible `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, shadows, split-screen layouts, mobile touch controls, W3C SHA-384 SRI, and an 8-export `zulvox_core.wasm` (`api_version() == 3000`).
+- **WebGPU / WebGL2 / Canvas2D Player:** Browser PBR player featuring `.glb` loading (`KHR_materials_emissive_strength`), pure-JS KTX2/BC7 Mode-6/RGBA8 decoding, transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, multi-scene transitions & `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbook animations, enhanced input triggers/rebinding/rumble, coyote/jump-buffer timers, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, virtual camera & shake, `SceneDocument.ui` 9-slice HUD overlays & live widget dispatch, collapsible `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, shadows, split-screen layouts, mobile touch controls, W3C SHA-384 SRI, and an 8-export `zulvox_core.wasm` (`api_version() == 3100`).
 - **Apple & Mobile Pipelines:** Native macOS Metal `.app` bundles with notarization scripts, Android Gradle Kotlin DSL projects with APK signing scripts, and iOS XcodeGen Metal projects with `ExportOptions.plist`.
 - **Signing Helpers:** `zulvox export-sign` probes host signing toolchains, generates dry-run signing/notarization plans by default (opt in with `--execute`), and verifies release checksums.
 
 ### Automated QA, Critics & Profiling
-- 92-rule static contract validator and UI layout auditor.
+- 96-rule static contract validator and UI layout auditor.
 - Headless deterministic playtesting (`zulvox playtest`), character-feel probes (`zulvox feel`), and `StateDigest` self-tests.
 - Offscreen GPU rendering with `R32Uint` entity ID + linearized `R32Float` depth inspection buffers for automated visual QA.
 - Deterministic tick profiler with spike diagnostics, baseline diffing, and Chrome Trace export.

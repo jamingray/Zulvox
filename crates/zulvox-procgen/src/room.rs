@@ -210,6 +210,8 @@ fn generate_room_3d(
                 face_movement: None,
                 movement_space: None,
                 carry_on_moving_platforms: true,
+                coyote_time_s: 0.0,
+                jump_buffer_s: 0.0,
             })),
     );
 
@@ -424,6 +426,8 @@ fn generate_room_2d(
                 face_movement: None,
                 movement_space: None,
                 carry_on_moving_platforms: true,
+                coyote_time_s: 0.0,
+                jump_buffer_s: 0.0,
             })),
     );
 

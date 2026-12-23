@@ -376,6 +376,8 @@ pub struct SettingsDocument {
     pub locale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphics: Option<GraphicsSettings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_bindings: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub custom: BTreeMap<String, serde_json::Value>,
 }
@@ -398,6 +400,7 @@ impl Default for SettingsDocument {
             height: 720,
             locale: "en".to_string(),
             graphics: None,
+            input_bindings: BTreeMap::new(),
             custom: BTreeMap::new(),
         }
     }

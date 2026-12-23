@@ -316,6 +316,21 @@ pub const BUILTIN_UI_ACTIONS: &[BuiltinUiActionMeta] = &[
         pattern: "ui-dialogue-close",
         summary: "Close the active dialogue graph immediately.",
     },
+    BuiltinUiActionMeta {
+        action: "ui-scene-load:*",
+        pattern: "ui-scene-load:<scenePath>",
+        summary: "Transition to a relative `.scene.json` scene at the next tick boundary (`v3.1.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-input-rebind:*",
+        pattern: "ui-input-rebind:<action>",
+        summary: "Enter key/button capture mode for `<action>` and persist to `settings.json` (`v3.1.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-input-rebind-reset",
+        pattern: "ui-input-rebind-reset",
+        summary: "Clear all runtime input rebinding overrides and restore manifest defaults (`v3.1.0`).",
+    },
 ];
 
 fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
@@ -348,6 +363,7 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
             | "ui-graphics-reset"
             | "ui-dialogue-advance"
             | "ui-dialogue-close"
+            | "ui-input-rebind-reset"
     ) {
         return true;
     }
@@ -355,6 +371,20 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
         return !idx_s.is_empty()
             && idx_s.bytes().all(|b| b.is_ascii_digit())
             && idx_s.parse::<usize>().is_ok_and(|i| i <= 63);
+    }
+    if let Some(scene_path) = action.strip_prefix("ui-scene-load:") {
+        return !scene_path.is_empty()
+            && scene_path.ends_with(".scene.json")
+            && !scene_path.starts_with('/')
+            && !scene_path.contains('\\')
+            && !scene_path.contains(':')
+            && !scene_path.split('/').any(|seg| seg.is_empty() || seg == "..");
+    }
+    if let Some(act) = action.strip_prefix("ui-input-rebind:") {
+        return !act.is_empty()
+            && act
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     }
     if let Some(p) = action.strip_prefix("ui-graphics-preset:") {
         return matches!(p, "low" | "medium" | "high" | "ultra");

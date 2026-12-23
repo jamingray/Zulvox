@@ -17,6 +17,7 @@ use crate::persistence::{SaveSlotDocument, SettingsDocument, StringsCatalog};
 use crate::prefab::PrefabDocument;
 use crate::rules::all_rules;
 use crate::scene::SceneDocument;
+use crate::spritesheet::SpriteSheetDocument;
 use crate::ui::UiDocument;
 
 /// Canonical frozen contract snapshot hashed for v1.0.0 compatibility checks.
@@ -54,6 +55,7 @@ pub fn build_contract_freeze_snapshot() -> ContractFreezeSnapshot {
     insert_schema::<DialogueDocument>(&mut schemas, "DialogueDocument");
     insert_schema::<MaterialDocument>(&mut schemas, "MaterialDocument");
     insert_schema::<SceneDocument>(&mut schemas, "SceneDocument");
+    insert_schema::<SpriteSheetDocument>(&mut schemas, "SpriteSheetDocument");
     insert_schema::<PrefabDocument>(&mut schemas, "PrefabDocument");
     insert_schema::<SaveSlotDocument>(&mut schemas, "SaveSlotDocument");
     insert_schema::<SettingsDocument>(&mut schemas, "SettingsDocument");

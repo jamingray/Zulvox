@@ -481,7 +481,7 @@ Every Wave 3 milestone preserves Zulvox's core invariants:
 
 ### 7.2 Detailed Milestones 9–12 (`v3.1.0` → `v3.4.0`)
 
-#### Milestone 9 (`v3.1.0`) — Multi-Scene Streaming, 2D Sprite Sheet Animation & Enhanced Input / Game Feel
+#### Milestone 9 (`v3.1.0`) — Multi-Scene Streaming, 2D Sprite Sheet Animation & Enhanced Input / Game Feel *(Complete — see [M28](milestones/M28-v3.1-multiscene-spritesheets-enhanced-input.md))*
 
 - **Target Version:** `3.1.0`
 - **Priority:** Importance `High` · Feasibility `High`

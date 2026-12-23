@@ -98,6 +98,18 @@ pub fn compute_digest_with_dialogue(
                 h_ph.update([0]);
             }
         }
+        let has_feel = ent.coyote_timer_s > 0.0
+            || ent.jump_buffer_timer_s > 0.0
+            || matches!(
+                ent.components.get("controller"),
+                Some(zulvox_contract::Component::Controller(c))
+                    if c.coyote_time_s > 0.0 || c.jump_buffer_s > 0.0
+            );
+        if has_feel {
+            h_ph.update([0xA8]);
+            hash_f32(&mut h_ph, ent.coyote_timer_s);
+            hash_f32(&mut h_ph, ent.jump_buffer_timer_s);
+        }
 
         h_sc.update((id.len() as u64).to_le_bytes());
         h_sc.update(id.as_bytes());
@@ -232,6 +244,22 @@ pub fn compute_digest_with_dialogue(
             }
             hash_f32(&mut h_sc, hr.elapsed_s);
             hash_f32(&mut h_sc, hr.duration_s);
+        }
+        if let Some(ref sa) = ent.sprite_anim_state {
+            h_sc.update([0xA7]);
+            h_sc.update((sa.sheet_id.len() as u64).to_le_bytes());
+            h_sc.update(sa.sheet_id.as_bytes());
+            h_sc.update((sa.clip.len() as u64).to_le_bytes());
+            h_sc.update(sa.clip.as_bytes());
+            h_sc.update(sa.frame_index.to_le_bytes());
+            h_sc.update(sa.sheet_frame.to_le_bytes());
+            hash_f32(&mut h_sc, sa.elapsed_s);
+            h_sc.update([u8::from(sa.playing), u8::from(sa.looped)]);
+            h_sc.update([match sa.flip_x_override {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            }]);
         }
     }
 

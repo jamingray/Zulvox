@@ -441,21 +441,31 @@ fn build_capsule(sectors: u32, rings: u32) -> CpuMesh {
 }
 
 pub fn build_sprite_quad(sprite: &SpriteComponent) -> CpuMesh {
+    build_sprite_quad_uv(sprite, [0.0, 0.0, 1.0, 1.0], None)
+}
+
+/// Builds a sprite quad sampling normalized UV sub-rect `[u0, v0, u1, v1]` with optional `flip_x` override.
+pub fn build_sprite_quad_uv(
+    sprite: &SpriteComponent,
+    uv_rect: [f32; 4],
+    flip_x_override: Option<bool>,
+) -> CpuMesh {
     let w = sprite.size[0];
     let h = sprite.size[1];
     let x0 = -sprite.anchor[0] * w;
     let x1 = x0 + w;
     let y0 = -sprite.anchor[1] * h;
     let y1 = y0 + h;
-    let (u0, u1) = if sprite.flip_x {
-        (1.0, 0.0)
+    let flip_x = flip_x_override.unwrap_or(sprite.flip_x);
+    let (u0, u1) = if flip_x {
+        (uv_rect[2], uv_rect[0])
     } else {
-        (0.0, 1.0)
+        (uv_rect[0], uv_rect[2])
     };
     let (v0, v1) = if sprite.flip_y {
-        (0.0, 1.0)
+        (uv_rect[1], uv_rect[3])
     } else {
-        (1.0, 0.0)
+        (uv_rect[3], uv_rect[1])
     };
     let mut color = sprite
         .color

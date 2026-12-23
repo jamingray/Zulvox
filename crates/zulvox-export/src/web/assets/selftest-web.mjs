@@ -32,6 +32,8 @@ let selftestResults = {};
 let glbAssetsVerified = 0;
 let glbEmissiveStrengthCount = 0;
 let ktx2VerifiedCount = 0;
+let scenesBundledCount = 0;
+let spritesheetsVerifiedCount = 0;
 let f10DrawerPresent = false;
 let entryCount = 0;
 let archiveSha256 = "";
@@ -64,7 +66,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 3000) errors.push(`api_version() expected 3000, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 3100) errors.push(`api_version() expected 3100, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);
@@ -198,6 +200,32 @@ try {
     }
   }
   bundleValid = errors.length === bundleErrorsStart;
+  scenesBundledCount = Object.keys(bundle.scenes || {}).length;
+  const seenSheets = new Set();
+  for (const [k, sheet] of Object.entries(bundle.spritesheets || {})) {
+    if (!sheet || typeof sheet !== "object" || seenSheets.has(sheet.id || k)) continue;
+    seenSheets.add(sheet.id || k);
+    const hasGrid = sheet.columns > 0 && sheet.rows > 0;
+    const hasRects = Array.isArray(sheet.frameRects) && sheet.frameRects.length > 0;
+    if (!hasGrid && !hasRects) {
+      errors.push(`spritesheet ${k} missing grid or frameRects`);
+      continue;
+    }
+    const texRef = sheet.texture;
+    let texPath = texRef;
+    const sceneAssets = bundle.startupSceneJson?.assets || {};
+    if (sceneAssets[texRef]?.path) texPath = sceneAssets[texRef].path;
+    else {
+      for (const sc of Object.values(bundle.scenes || {})) {
+        if (sc?.assets?.[texRef]?.path) { texPath = sc.assets[texRef].path; break; }
+      }
+    }
+    if (!texPath || !fs.existsSync(path.join(here, texPath))) {
+      errors.push(`spritesheet ${k} texture missing on disk: ${texPath}`);
+      continue;
+    }
+    spritesheetsVerifiedCount += 1;
+  }
 
   const uiCheck = validateUiDocument(bundle.startupSceneJson, {}, bundle.startupSceneJson?.meta?.strings || {});
   uiValid = uiCheck.ok;
@@ -254,6 +282,8 @@ console.log(JSON.stringify({
   glbAssetsVerified,
   glbEmissiveStrengthCount,
   ktx2VerifiedCount,
+  scenesBundledCount,
+  spritesheetsVerifiedCount,
   f10DrawerPresent,
   entryCount,
   archiveSha256,

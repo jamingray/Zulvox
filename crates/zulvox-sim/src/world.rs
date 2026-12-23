@@ -44,6 +44,51 @@ fn is_zero_vec2(v: &[f32; 2]) -> bool {
     v[0] == 0.0 && v[1] == 0.0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn normalize_scene_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+fn collect_scene_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_scene_files(root, &p, out);
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && name.ends_with(".scene.json")
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            out.push((norm, p));
+        }
+    }
+}
+
+fn aabb_point_distance(center: [f32; 3], half_extents: [f32; 3], p: [f32; 3]) -> f32 {
+    let dx = (p[0] - center[0]).abs() - half_extents[0].max(0.0);
+    let dy = (p[1] - center[1]).abs() - half_extents[1].max(0.0);
+    let dz = (p[2] - center[2]).abs() - half_extents[2].max(0.0);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    let oz = dz.max(0.0);
+    (ox * ox + oy * oy + oz * oz).sqrt()
+}
+
 #[derive(Debug, Error)]
 pub enum SimError {
     #[error("physics error: {0}")]
@@ -135,6 +180,41 @@ pub struct EntityState {
     pub behavior_state: Option<crate::behavior::BehaviorRuntimeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hit_reaction: Option<zulvox_anim::HitReactionState>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_anim_state: Option<crate::spritesheet::SpriteAnimRuntimeState>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub coyote_timer_s: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub jump_buffer_timer_s: f32,
+}
+
+/// Deterministic pending scene transition applied at tick boundary (`v3.1.0`, `GAP-W2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSceneTransition {
+    pub scene_path: String,
+    pub fade_s: f32,
+}
+
+/// Presentation-only fade overlay for scene transitions (`v3.1.0`, strictly outside `StateDigest`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SceneTransitionOverlay {
+    pub active: bool,
+    pub elapsed_s: f32,
+    pub duration_s: f32,
+    pub alpha: f32,
+    pub target_scene: Option<String>,
+}
+
+/// Presentation-only gamepad rumble request (`v3.1.0`, strictly outside `StateDigest`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RumbleCommand {
+    pub player_index: u8,
+    pub low_freq: f32,
+    pub high_freq: f32,
+    pub duration_ms: u32,
 }
 
 /// Presentation-only virtual camera rig state (`v3.0.0`, strictly outside `StateDigest`).
@@ -460,6 +540,22 @@ pub struct WorldSnapshot {
     pub prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
     #[serde(default)]
     pub dialogue_state: crate::dialogue::DialogueRuntimeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scene_path: Option<String>,
+    #[serde(default)]
+    pub scene_generation: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loaded_sub_scenes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_scene_transition: Option<PendingSceneTransition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_hold_ticks: BTreeMap<(u8, String), u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_last_press_tick: BTreeMap<(u8, String), u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub input_triggered: BTreeSet<(u8, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub input_just_triggered: BTreeSet<(u8, String)>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -577,6 +673,34 @@ pub struct World {
     pending_audio_bus_volumes: Vec<(AudioBus, f32)>,
     /// Pending audio DSP and adaptive music commands queued by scripts (outside `StateDigest`).
     pending_audio_dsp_commands: Vec<AudioDspCommand>,
+    /// Normalized relative path of the currently loaded scene (`v3.1.0`, `GAP-W2`).
+    pub active_scene_path: Option<String>,
+    /// Monotonic counter incremented on every scene transition (`v3.1.0`, `GAP-W2`).
+    pub scene_generation: u64,
+    /// Active additive sub-scenes mapped by prefix -> normalized scene path (`v3.1.0`, `GAP-W3`).
+    pub loaded_sub_scenes: BTreeMap<String, String>,
+    /// Cached project scenes mapped by normalized relative path (`v3.1.0`, `GAP-W2`).
+    pub scene_catalog: BTreeMap<String, SceneDocument>,
+    /// Loaded `*.spritesheet.json` flipbooks keyed by asset key (`v3.1.0`, `GAP-2D1`).
+    pub spritesheets: BTreeMap<String, zulvox_contract::SpriteSheetDocument>,
+    /// Pending tick-boundary scene transition (`v3.1.0`, `GAP-W2`).
+    pub pending_scene_transition: Option<PendingSceneTransition>,
+    /// Presentation-only fade overlay for scene transitions (outside `StateDigest`).
+    pub transition_overlay: SceneTransitionOverlay,
+    /// Presentation-only queued haptic rumble requests (outside `StateDigest`).
+    rumble_queue: Vec<RumbleCommand>,
+    /// Non-digested user key rebinding overrides (`action -> [keyCode, ...]`).
+    pub input_rebind_overrides: BTreeMap<String, Vec<String>>,
+    /// Non-digested action currently awaiting key press capture in the window runtime.
+    pub pending_rebind_action: Option<String>,
+    /// Snapshotted enhanced-input hold tick counters (`(player_index, action) -> ticks`).
+    input_hold_ticks: BTreeMap<(u8, String), u32>,
+    /// Snapshotted tick index of last press edge for double-tap evaluation.
+    input_last_press_tick: BTreeMap<(u8, String), u64>,
+    /// Snapshotted actions whose enhanced trigger condition is active this tick.
+    input_triggered: BTreeSet<(u8, String)>,
+    /// Snapshotted actions whose enhanced trigger fired on the rising edge this tick.
+    input_just_triggered: BTreeSet<(u8, String)>,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -703,6 +827,15 @@ impl World {
                         _ => None,
                     }),
                     hit_reaction: None,
+                    persistent: ent.persistent,
+                    sprite_anim_state: ent.components.get("spriteAnimator").and_then(|c| match c {
+                        Component::SpriteAnimator(sa) => {
+                            Some(crate::spritesheet::init_sprite_anim_state(sa, None))
+                        }
+                        _ => None,
+                    }),
+                    coyote_timer_s: 0.0,
+                    jump_buffer_timer_s: 0.0,
                 },
             );
         }
@@ -795,6 +928,20 @@ impl World {
             ui_overrides: UiRuntimeOverrides::default(),
             pending_audio_bus_volumes: Vec::new(),
             pending_audio_dsp_commands: Vec::new(),
+            active_scene_path: None,
+            scene_generation: 0,
+            loaded_sub_scenes: BTreeMap::new(),
+            scene_catalog: BTreeMap::new(),
+            spritesheets: BTreeMap::new(),
+            pending_scene_transition: None,
+            transition_overlay: SceneTransitionOverlay::default(),
+            rumble_queue: Vec::new(),
+            input_rebind_overrides: BTreeMap::new(),
+            pending_rebind_action: None,
+            input_hold_ticks: BTreeMap::new(),
+            input_last_press_tick: BTreeMap::new(),
+            input_triggered: BTreeSet::new(),
+            input_just_triggered: BTreeSet::new(),
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -947,9 +1094,802 @@ impl World {
             self.load_sequences_from_root(r);
             self.load_behavior_trees_from_root(r);
             self.load_dialogues_from_root(r);
+            self.load_spritesheets_from_root(r);
+            self.load_scene_catalog_from_root(r);
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
+    }
+
+    pub fn set_active_scene_path(&mut self, path: impl Into<String>) {
+        self.active_scene_path = Some(normalize_scene_path(&path.into()));
+    }
+
+    pub fn register_scene(&mut self, rel_path: impl Into<String>, doc: SceneDocument) {
+        self.scene_catalog
+            .insert(normalize_scene_path(&rel_path.into()), doc);
+    }
+
+    pub fn register_spritesheet(
+        &mut self,
+        key: String,
+        doc: zulvox_contract::SpriteSheetDocument,
+    ) {
+        for ent in self.entities.values_mut() {
+            if let Some(Component::SpriteAnimator(sa)) = ent.components.get("spriteAnimator")
+                && sa.sheet == key
+            {
+                ent.sprite_anim_state =
+                    Some(crate::spritesheet::init_sprite_anim_state(sa, Some(&doc)));
+            }
+        }
+        self.spritesheets.insert(key, doc);
+    }
+
+    /// Loads `spritesheet` (`*.spritesheet.json`) assets declared in `scene.assets` from `root`.
+    pub fn load_spritesheets_from_root(&mut self, root: &std::path::Path) {
+        let mut loaded = Vec::new();
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::SpriteSheet {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_spritesheet_json(&text)
+                {
+                    loaded.push((key.clone(), doc));
+                }
+            }
+        }
+        for (k, d) in loaded {
+            self.register_spritesheet(k, d);
+        }
+    }
+
+    /// Scans `root/scenes/**/*.scene.json` and registers parsed scenes in `self.scene_catalog`.
+    pub fn load_scene_catalog_from_root(&mut self, root: &std::path::Path) {
+        let mut files = Vec::new();
+        collect_scene_files(root, &root.join("scenes"), &mut files);
+        for (rel, full_path) in files {
+            if let Ok(text) = fs::read_to_string(&full_path)
+                && let Ok(doc) = zulvox_contract::parse_scene_json(&text)
+            {
+                self.scene_catalog.insert(rel, doc);
+            }
+        }
+    }
+
+    fn resolve_scene_doc(&mut self, scene_path: &str) -> Result<(String, SceneDocument), String> {
+        let norm = normalize_scene_path(scene_path);
+        if norm.is_empty() || norm.contains("..") || norm.starts_with('/') || norm.contains(':') {
+            return Err(format!("invalid scene path: {scene_path}"));
+        }
+        if let Some(doc) = self.scene_catalog.get(&norm) {
+            return Ok((norm, doc.clone()));
+        }
+        if let Some(ref root) = self.project_root {
+            let full = root.join(&norm);
+            let text = fs::read_to_string(&full)
+                .map_err(|e| format!("failed to read scene '{norm}': {e}"))?;
+            let doc = zulvox_contract::parse_scene_json(&text)
+                .map_err(|e| format!("failed to parse scene '{norm}': {e}"))?;
+            self.scene_catalog.insert(norm.clone(), doc.clone());
+            return Ok((norm, doc));
+        }
+        Err(format!("scene not found in catalog: {norm}"))
+    }
+
+    /// Queues a deterministic multi-scene transition executed at the next tick boundary (`v3.1.0`, `GAP-W2`).
+    pub fn queue_scene_transition(&mut self, scene_path: &str, fade_s: f32) -> bool {
+        let norm = normalize_scene_path(scene_path);
+        if norm.is_empty() || norm.contains("..") || norm.starts_with('/') || norm.contains(':') {
+            return false;
+        }
+        let exists = self.scene_catalog.contains_key(&norm)
+            || self
+                .project_root
+                .as_ref()
+                .is_some_and(|r| r.join(&norm).is_file());
+        if !exists {
+            return false;
+        }
+        let dur = if fade_s.is_finite() {
+            fade_s.max(0.0)
+        } else {
+            0.0
+        };
+        self.pending_scene_transition = Some(PendingSceneTransition {
+            scene_path: norm.clone(),
+            fade_s: dur,
+        });
+        if dur > 0.0 {
+            self.transition_overlay = SceneTransitionOverlay {
+                active: true,
+                elapsed_s: 0.0,
+                duration_s: dur,
+                alpha: 1.0,
+                target_scene: Some(norm),
+            };
+        }
+        true
+    }
+
+    /// Immediately executes a queued scene transition if one is pending.
+    pub fn flush_pending_scene_transition(&mut self) -> bool {
+        self.apply_pending_scene_transition()
+    }
+
+    fn apply_pending_scene_transition(&mut self) -> bool {
+        let Some(req) = self.pending_scene_transition.take() else {
+            return false;
+        };
+        let Ok((norm_path, target_doc)) = self.resolve_scene_doc(&req.scene_path) else {
+            return false;
+        };
+        let carried: BTreeMap<String, EntityState> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.alive && e.persistent)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let carried_ids: BTreeSet<String> = carried.keys().cloned().collect();
+
+        let gravity = target_doc.effective_gravity(None);
+        let mut next_physics = PhysicsWorld::build_from_scene(&target_doc, gravity);
+        let mut next_entities = BTreeMap::new();
+        let mut next_terrain_grids = BTreeMap::new();
+        let mut next_vfx = VfxSystem::new();
+        let mut next_camera_orbit = BTreeMap::new();
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
+
+        for ent in &target_doc.entities {
+            let mut local_transform = ent.transform;
+            let (anim_clip, anim_playing) = match ent.components.get("animator") {
+                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
+                _ => (None, false),
+            };
+            if let Some(Component::Camera(cam)) = ent.components.get("camera")
+                && (cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some())
+            {
+                let (min_p, max_p) = camera_pitch_limits(cam);
+                let default_p = if cam.kind == CameraKind::FirstPerson {
+                    0.0
+                } else {
+                    22.0
+                };
+                let yaw = canonical_zero_f32(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
+                let pitch = canonical_zero_f32(
+                    cam.orbit_pitch_deg
+                        .unwrap_or(default_p)
+                        .to_radians()
+                        .clamp(min_p, max_p),
+                );
+                next_camera_orbit.insert(ent.id.clone(), [yaw, pitch]);
+                if cam.kind == CameraKind::FirstPerson {
+                    local_transform.rotation = scrub_quat(quat_from_yxz(yaw, pitch)).0;
+                }
+            }
+            if target_doc.meta.space == SceneSpace::ThreeD
+                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+            {
+                next_terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
+            }
+            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
+                next_vfx.register_emitter(&ent.id, ent.transform.position, vc);
+            }
+            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
+                next_vfx.register_trail(&ent.id, ent.transform.position, tc);
+            }
+            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
+                has_nav_agent = true;
+                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                });
+            }
+            let (script_state, persistent) = if let Some(prev) = carried.get(&ent.id) {
+                (prev.script_state.clone(), true)
+            } else {
+                (BTreeMap::new(), ent.persistent)
+            };
+            let sa_state = ent.components.get("spriteAnimator").and_then(|c| match c {
+                Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
+                    sa,
+                    self.spritesheets.get(&sa.sheet),
+                )),
+                _ => None,
+            });
+            next_entities.insert(
+                ent.id.clone(),
+                EntityState {
+                    id: ent.id.clone(),
+                    name: ent.name.clone(),
+                    parent: ent.parent.clone(),
+                    tags: ent.tags.clone(),
+                    alive: true,
+                    visible: true,
+                    collider_enabled: true,
+                    prev_transform: local_transform,
+                    transform: local_transform,
+                    prev_world_transform: local_transform,
+                    world_transform: local_transform,
+                    linear_velocity: [0.0, 0.0, 0.0],
+                    grounded: false,
+                    components: ent.components.0.clone(),
+                    script_state,
+                    anim_clip,
+                    anim_time: 0.0,
+                    anim_playing,
+                    anim_prev_clip: None,
+                    anim_prev_time: 0.0,
+                    anim_blend_elapsed: 0.0,
+                    anim_blend_duration: 0.0,
+                    anim_loop_override: None,
+                    anim_auto_override: None,
+                    anim_speed_override: None,
+                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => Some(j.enabled),
+                        _ => None,
+                    }),
+                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
+                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
+                        _ => None,
+                    }),
+                    anim_graph_state: None,
+                    ik_overrides: BTreeMap::new(),
+                    ground_entity: None,
+                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
+                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
+                            sq.sequence.clone(),
+                            sq.start_time_s,
+                            sq.playing,
+                            sq.looped,
+                            sq.speed,
+                        )),
+                        _ => None,
+                    }),
+                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
+                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                            bh.tree.clone(),
+                            bh.enabled,
+                            bh.tick_interval_ticks,
+                            &bh.blackboard_overrides,
+                        )),
+                        _ => None,
+                    }),
+                    hit_reaction: None,
+                    persistent,
+                    sprite_anim_state: sa_state,
+                    coyote_timer_s: 0.0,
+                    jump_buffer_timer_s: 0.0,
+                },
+            );
+        }
+
+        // Carry over persistent entities that are absent from the target scene.
+        for (cid, mut cent) in carried {
+            if let std::collections::btree_map::Entry::Vacant(slot) = next_entities.entry(cid) {
+                cent.prev_transform = cent.transform;
+                cent.prev_world_transform = cent.world_transform;
+                cent.linear_velocity = [0.0, 0.0, 0.0];
+                cent.ground_entity = None;
+                let rb = cent.components.get("rigidbody").and_then(|c| match c {
+                    Component::RigidBody(r) => Some(r),
+                    _ => None,
+                });
+                let col = cent.components.get("collider").and_then(|c| match c {
+                    Component::Collider(c) => Some(c),
+                    _ => None,
+                });
+                let ctrl = cent.components.get("controller").and_then(|c| match c {
+                    Component::Controller(c) => Some(c),
+                    _ => None,
+                });
+                next_physics.upsert_entity(slot.key(), &cent.transform, rb, col, ctrl);
+                if let Some(Component::Joint(j)) = cent.components.get("joint") {
+                    next_physics.upsert_joint(slot.key(), j);
+                }
+                slot.insert(cent);
+            }
+        }
+
+        self.scene = target_doc;
+        self.physics = next_physics;
+        self.entities = next_entities;
+        self.terrain_grids = next_terrain_grids;
+        self.vfx = next_vfx;
+        self.camera_orbit = next_camera_orbit;
+        self.loaded_sub_scenes.clear();
+        self.fired_triggers.clear();
+        self.active_sensor_pairs.clear();
+        self.player_vertical_vel.clear();
+        self.player_fell_out.clear();
+        self.prev_nav_obstacle_pos.clear();
+        self.prev_kinematic_pos.clear();
+        self.script_rotated_entities.clear();
+        self.nav_agent_states.clear();
+        self.scene_generation = self.scene_generation.saturating_add(1);
+        self.active_scene_path = Some(norm_path.clone());
+        if let Some(root) = self.project_root.clone() {
+            self.load_anim_graphs_from_root(&root);
+            self.load_sequences_from_root(&root);
+            self.load_behavior_trees_from_root(&root);
+            self.load_dialogues_from_root(&root);
+            self.load_spritesheets_from_root(&root);
+        }
+        self.refresh_world_transforms_inner(true);
+        self.nav_grid = if has_nav_agent {
+            Some(build_nav_grid(
+                &self.scene,
+                &self.entities,
+                &self.terrain_grids,
+                if max_nav_radius > 0.0 {
+                    max_nav_radius
+                } else {
+                    0.45
+                },
+            ))
+        } else {
+            None
+        };
+        self.script_initialized.retain(|id| carried_ids.contains(id));
+        if let Some(mut engine) = self.script_engine.take() {
+            self.in_script_step = true;
+            let _ = engine.on_world_restored(self);
+            let _ = engine.init_world(self);
+            self.in_script_step = false;
+            self.script_engine = Some(engine);
+        }
+        let scene_gen = self.scene_generation;
+        self.emit_event(
+            "scene-loaded",
+            Some("world".to_string()),
+            None,
+            serde_json::json!({ "scene": norm_path, "generation": scene_gen }),
+        );
+        self.state_revision += 1;
+        true
+    }
+
+    /// Additively loads a sub-scene with deterministic `<prefix>::<id>` entity prefixing (`v3.1.0`, `GAP-W3`).
+    pub fn load_sub_scene(&mut self, sub_scene_path: &str, prefix: &str) -> Result<usize, String> {
+        let pfx = prefix.trim();
+        if pfx.is_empty() || pfx.contains("::") {
+            return Err(format!("invalid sub-scene prefix: '{prefix}'"));
+        }
+        if self.loaded_sub_scenes.contains_key(pfx) {
+            return Ok(0);
+        }
+        let (norm_path, sub_doc) = self.resolve_scene_doc(sub_scene_path)?;
+        for (k, v) in sub_doc.assets {
+            self.scene.assets.entry(k).or_insert(v);
+        }
+        if let Some(root) = self.project_root.clone() {
+            self.load_spritesheets_from_root(&root);
+        }
+        let local_ids: BTreeSet<String> = sub_doc.entities.iter().map(|e| e.id.clone()).collect();
+        let mut added = 0usize;
+        for mut ent in sub_doc.entities {
+            let new_id = format!("{pfx}::{}", ent.id);
+            ent.id = new_id.clone();
+            ent.parent = ent.parent.map(|par| {
+                if local_ids.contains(&par) {
+                    format!("{pfx}::{par}")
+                } else {
+                    par
+                }
+            });
+            if self.entities.contains_key(&new_id) {
+                continue;
+            }
+            let rb = ent.components.get("rigidbody").and_then(|c| match c {
+                Component::RigidBody(r) => Some(r),
+                _ => None,
+            });
+            let col = ent.components.get("collider").and_then(|c| match c {
+                Component::Collider(c) => Some(c),
+                _ => None,
+            });
+            let ctrl = ent.components.get("controller").and_then(|c| match c {
+                Component::Controller(c) => Some(c),
+                _ => None,
+            });
+            self.physics
+                .upsert_entity(&new_id, &ent.transform, rb, col, ctrl);
+            if let Some(Component::Joint(j)) = ent.components.get("joint") {
+                self.physics.upsert_joint(&new_id, j);
+            }
+            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
+                self.vfx.register_emitter(&new_id, ent.transform.position, vc);
+            }
+            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
+                self.vfx.register_trail(&new_id, ent.transform.position, tc);
+            }
+            if self.scene.meta.space == SceneSpace::ThreeD
+                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+            {
+                self.terrain_grids
+                    .insert(new_id.clone(), zulvox_terrain::evaluate_terrain(tc));
+            }
+            let (anim_clip, anim_playing) = match ent.components.get("animator") {
+                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
+                _ => (None, false),
+            };
+            let sa_state = ent.components.get("spriteAnimator").and_then(|c| match c {
+                Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
+                    sa,
+                    self.spritesheets.get(&sa.sheet),
+                )),
+                _ => None,
+            });
+            let behavior_state = ent.components.get("behavior").and_then(|c| match c {
+                Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                    bh.tree.clone(),
+                    bh.enabled,
+                    bh.tick_interval_ticks,
+                    &bh.blackboard_overrides,
+                )),
+                _ => None,
+            });
+            let sequence_state = ent.components.get("sequencer").and_then(|c| match c {
+                Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
+                    sq.sequence.clone(),
+                    sq.start_time_s,
+                    sq.playing,
+                    sq.looped,
+                    sq.speed,
+                )),
+                _ => None,
+            });
+            self.entities.insert(
+                new_id,
+                EntityState {
+                    id: ent.id,
+                    name: ent.name,
+                    parent: ent.parent,
+                    tags: ent.tags,
+                    alive: true,
+                    visible: true,
+                    collider_enabled: true,
+                    prev_transform: ent.transform,
+                    transform: ent.transform,
+                    prev_world_transform: ent.transform,
+                    world_transform: ent.transform,
+                    linear_velocity: [0.0, 0.0, 0.0],
+                    grounded: false,
+                    components: ent.components.0,
+                    script_state: BTreeMap::new(),
+                    anim_clip,
+                    anim_time: 0.0,
+                    anim_playing,
+                    anim_prev_clip: None,
+                    anim_prev_time: 0.0,
+                    anim_blend_elapsed: 0.0,
+                    anim_blend_duration: 0.0,
+                    anim_loop_override: None,
+                    anim_auto_override: None,
+                    anim_speed_override: None,
+                    joint_enabled: None,
+                    joint_motor_target: None,
+                    anim_graph_state: None,
+                    ik_overrides: BTreeMap::new(),
+                    ground_entity: None,
+                    sequence_state,
+                    behavior_state,
+                    hit_reaction: None,
+                    persistent: ent.persistent,
+                    sprite_anim_state: sa_state,
+                    coyote_timer_s: 0.0,
+                    jump_buffer_timer_s: 0.0,
+                },
+            );
+            added += 1;
+        }
+        self.loaded_sub_scenes
+            .insert(pfx.to_string(), norm_path.clone());
+        self.refresh_world_transforms_inner(true);
+        self.emit_event(
+            "subscene-loaded",
+            Some("world".to_string()),
+            None,
+            serde_json::json!({ "prefix": pfx, "scene": norm_path, "count": added }),
+        );
+        self.state_revision += 1;
+        Ok(added)
+    }
+
+    /// Removes all entities belonging to an additively loaded sub-scene prefix (`v3.1.0`, `GAP-W3`).
+    pub fn unload_sub_scene(&mut self, prefix: &str) -> usize {
+        let pfx = prefix.trim();
+        let needle = format!("{pfx}::");
+        let to_remove: Vec<String> = self
+            .entities
+            .keys()
+            .filter(|id| id.starts_with(&needle))
+            .cloned()
+            .collect();
+        for id in &to_remove {
+            self.entities.remove(id);
+            self.physics.remove_entity(id);
+            self.vfx.remove_emitter(id);
+            self.vfx.remove_trail(id);
+            self.terrain_grids.remove(id);
+            self.player_vertical_vel.remove(id);
+            self.script_initialized.remove(id);
+        }
+        let was_loaded = self.loaded_sub_scenes.remove(pfx).is_some();
+        if was_loaded || !to_remove.is_empty() {
+            self.emit_event(
+                "subscene-unloaded",
+                Some("world".to_string()),
+                None,
+                serde_json::json!({ "prefix": pfx, "count": to_remove.len() }),
+            );
+            self.state_revision += 1;
+        }
+        to_remove.len()
+    }
+
+    fn evaluate_stream_volumes(&mut self) {
+        let Some(player_pos) = self.entities.values().find_map(|e| {
+            (e.alive && (e.components.contains_key("controller") || e.tags.iter().any(|t| t == "player")))
+                .then_some(e.world_transform.position)
+        }) else {
+            return;
+        };
+        let volumes: Vec<(String, [f32; 3], zulvox_contract::StreamVolumeComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("streamVolume") {
+                    Some(Component::StreamVolume(sv)) if sv.enabled && sv.auto_stream => {
+                        Some((id.clone(), e.world_transform.position, sv.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for (_vid, vpos, sv) in volumes {
+            let d = match sv.shape {
+                zulvox_contract::StreamVolumeShape::Box => aabb_point_distance(
+                    vpos,
+                    [sv.extents[0] * 0.5, sv.extents[1] * 0.5, sv.extents[2] * 0.5],
+                    player_pos,
+                ),
+                zulvox_contract::StreamVolumeShape::Sphere => {
+                    let dx = player_pos[0] - vpos[0];
+                    let dy = player_pos[1] - vpos[1];
+                    let dz = player_pos[2] - vpos[2];
+                    ((dx * dx + dy * dy + dz * dz).sqrt() - sv.radius.max(0.0)).max(0.0)
+                }
+            };
+            let loaded = self.loaded_sub_scenes.contains_key(&sv.prefix);
+            if !loaded && d <= sv.load_radius {
+                let _ = self.load_sub_scene(&sv.sub_scene, &sv.prefix);
+            } else if loaded && d > sv.unload_radius {
+                self.unload_sub_scene(&sv.prefix);
+            }
+        }
+    }
+
+    pub fn sprite_anim_play(
+        &mut self,
+        id: &str,
+        clip: &str,
+        restart: bool,
+        looped: Option<bool>,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(Component::SpriteAnimator(comp)) = ent.components.get("spriteAnimator") else {
+            return false;
+        };
+        let sheet_key = comp.sheet.clone();
+        let Some(sheet) = self.spritesheets.get(&sheet_key) else {
+            return false;
+        };
+        let Some(clip_doc) = sheet.clips.iter().find(|c| c.name == clip) else {
+            return false;
+        };
+        let st = ent
+            .sprite_anim_state
+            .get_or_insert_with(|| crate::spritesheet::init_sprite_anim_state(comp, Some(sheet)));
+        if st.clip != clip || restart {
+            st.clip = clip.to_string();
+            st.frame_index = 0;
+            st.elapsed_s = 0.0;
+            if let Some(&sf) = clip_doc.frames.first() {
+                st.sheet_frame = sf;
+                if let Some(uv) = sheet.frame_uv_rect(sf) {
+                    st.uv_rect = uv;
+                }
+            }
+        }
+        if let Some(l) = looped {
+            st.looped = l;
+        }
+        st.playing = true;
+        true
+    }
+
+    pub fn sprite_anim_stop(&mut self, id: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.sprite_anim_state else {
+            return false;
+        };
+        st.playing = false;
+        true
+    }
+
+    pub fn sprite_anim_set_speed(&mut self, id: &str, speed: f32) -> bool {
+        if !speed.is_finite() {
+            return false;
+        }
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.sprite_anim_state else {
+            return false;
+        };
+        st.speed = canonical_zero_f32(speed.max(0.0));
+        true
+    }
+
+    pub fn sprite_anim_current_clip(&self, id: &str) -> Option<&str> {
+        self.entities
+            .get(id)
+            .and_then(|e| e.sprite_anim_state.as_ref())
+            .map(|s| s.clip.as_str())
+    }
+
+    pub fn sprite_anim_current_frame(&self, id: &str) -> Option<u32> {
+        self.entities
+            .get(id)
+            .and_then(|e| e.sprite_anim_state.as_ref())
+            .map(|s| s.frame_index)
+    }
+
+    fn evaluate_action_triggers(&mut self, dt: f32) {
+        self.input_just_triggered.clear();
+        let Some(ref input_cfg) = self.scene.meta.input else {
+            self.input_triggered.clear();
+            return;
+        };
+        if input_cfg.action_triggers.is_empty() {
+            self.input_triggered.clear();
+            return;
+        }
+        let triggers = input_cfg.action_triggers.clone();
+        let mut player_indices = vec![0u8];
+        for &p in self.player_inputs.keys() {
+            if p != 0 {
+                player_indices.push(p);
+            }
+        }
+        let cur_tick = self.clock.tick;
+        for pidx in player_indices {
+            for (action, trig) in &triggers {
+                let key = (pidx, action.clone());
+                let (pressed, held) = {
+                    let pin = self.player_input(pidx);
+                    (pin.pressed(action), pin.held(action))
+                };
+                let was_triggered = self.input_triggered.contains(&key);
+                let active = match trig.kind {
+                    zulvox_contract::InputTriggerKind::Press => pressed,
+                    zulvox_contract::InputTriggerKind::Hold => {
+                        let ticks = if held || pressed {
+                            let e = self.input_hold_ticks.entry(key.clone()).or_insert(0);
+                            *e = e.saturating_add(1);
+                            *e
+                        } else {
+                            self.input_hold_ticks.remove(&key);
+                            0
+                        };
+                        let need_s = trig.hold_s.unwrap_or(0.35).max(0.0);
+                        (ticks as f32) * dt + 1e-6 >= need_s && ticks > 0
+                    }
+                    zulvox_contract::InputTriggerKind::DoubleTap => {
+                        let win_s = trig.window_s.unwrap_or(0.3).max(0.0);
+                        let win_ticks = (win_s / dt.max(1e-4)).ceil() as u64;
+                        if pressed {
+                            if let Some(prev) = self.input_last_press_tick.insert(key.clone(), cur_tick)
+                                && cur_tick.saturating_sub(prev) <= win_ticks.max(1)
+                            {
+                                self.input_last_press_tick.remove(&key);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    zulvox_contract::InputTriggerKind::Chord => {
+                        let other_held = trig.chord_with.as_deref().is_some_and(|other| {
+                            let pin = self.player_input(pidx);
+                            pin.held(other) || pin.pressed(other)
+                        });
+                        (pressed || held) && other_held
+                    }
+                };
+                if active {
+                    self.input_triggered.insert(key.clone());
+                    if !was_triggered {
+                        self.input_just_triggered.insert(key);
+                    }
+                } else {
+                    self.input_triggered.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub fn input_is_triggered(&self, player_index: u8, action: &str) -> bool {
+        self.input_triggered
+            .contains(&(player_index, action.to_string()))
+    }
+
+    pub fn input_just_triggered(&self, player_index: u8, action: &str) -> bool {
+        self.input_just_triggered
+            .contains(&(player_index, action.to_string()))
+    }
+
+    /// Queues a non-digested controller rumble pulse (`v3.1.0`, `GAP-I1`).
+    pub fn queue_rumble(
+        &mut self,
+        player_index: u8,
+        low_freq: f32,
+        high_freq: f32,
+        duration_ms: u32,
+    ) {
+        let low = if low_freq.is_finite() {
+            low_freq.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let high = if high_freq.is_finite() {
+            high_freq.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if duration_ms == 0 || (low == 0.0 && high == 0.0) {
+            return;
+        }
+        self.rumble_queue.push(RumbleCommand {
+            player_index,
+            low_freq: low,
+            high_freq: high,
+            duration_ms,
+        });
+    }
+
+    pub fn drain_rumble_commands(&mut self) -> Vec<RumbleCommand> {
+        std::mem::take(&mut self.rumble_queue)
+    }
+
+    pub fn set_input_binding(&mut self, action: &str, keys: Vec<String>) -> bool {
+        let act = action.trim();
+        if act.is_empty() || keys.is_empty() || keys.iter().any(|k| k.trim().is_empty()) {
+            return false;
+        }
+        self.input_rebind_overrides
+            .insert(act.to_string(), keys.into_iter().map(|k| k.trim().to_string()).collect());
+        true
+    }
+
+    pub fn get_input_bindings(&self) -> BTreeMap<String, Vec<String>> {
+        self.input_rebind_overrides.clone()
+    }
+
+    pub fn reset_input_bindings(&mut self) {
+        self.input_rebind_overrides.clear();
     }
 
     /// Loads `sequence` (`*.seq.json`) assets declared in `scene.assets` from `root`.
@@ -2286,6 +3226,13 @@ impl World {
             )),
             _ => None,
         });
+        let sprite_anim_state = doc.components.get("spriteAnimator").and_then(|c| match c {
+            Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
+                sa,
+                self.spritesheets.get(&sa.sheet),
+            )),
+            _ => None,
+        });
         let id = doc.id.clone();
         self.entities.insert(
             id.clone(),
@@ -2323,6 +3270,10 @@ impl World {
                 sequence_state: None,
                 behavior_state,
                 hit_reaction: None,
+                persistent: doc.persistent,
+                sprite_anim_state,
+                coyote_timer_s: 0.0,
+                jump_buffer_timer_s: 0.0,
             },
         );
         self.refresh_world_transforms_inner(true);
@@ -2890,6 +3841,20 @@ impl World {
                     {
                         self.pending_audio_bus_volumes.push((bus, v.clamp(0.0, 1.0)));
                         builtin_handled = true;
+                    } else if let Some(scene_rel) = act.strip_prefix("ui-scene-load:") {
+                        if self.queue_scene_transition(scene_rel, 0.25) {
+                            builtin_handled = true;
+                        }
+                    } else if let Some(bind_act) = act.strip_prefix("ui-input-rebind:") {
+                        let trimmed = bind_act.trim();
+                        if !trimmed.is_empty() {
+                            self.pending_rebind_action = Some(trimmed.to_string());
+                            builtin_handled = true;
+                        }
+                    } else if act == "ui-input-rebind-reset" {
+                        self.reset_input_bindings();
+                        self.pending_rebind_action = None;
+                        builtin_handled = true;
                     }
                 }
             }
@@ -3306,6 +4271,28 @@ impl World {
         for (k, v) in &self.dialogue_state.counters {
             out.insert(format!("counter.{k}"), v.to_string());
         }
+        out.insert(
+            "scene.active".to_string(),
+            self.active_scene_path.clone().unwrap_or_default(),
+        );
+        out.insert(
+            "input.rebinding".to_string(),
+            self.pending_rebind_action.clone().unwrap_or_default(),
+        );
+        if let Some(ref icfg) = self.scene.meta.input {
+            for ctx_map in icfg.contexts.values() {
+                for (act, decl) in ctx_map {
+                    let keys = self
+                        .input_rebind_overrides
+                        .get(act)
+                        .unwrap_or(&decl.keys);
+                    out.insert(format!("input.bind.{act}"), keys.join(","));
+                }
+            }
+        }
+        for (act, keys) in &self.input_rebind_overrides {
+            out.insert(format!("input.bind.{act}"), keys.join(","));
+        }
         out
     }
 
@@ -3621,6 +4608,23 @@ impl World {
     pub fn step_tick(&mut self) {
         let tick_start = std::time::Instant::now();
 
+        // 0. Apply any queued tick-boundary scene transition before advancing physics/scripts.
+        if self.pending_scene_transition.is_some() {
+            self.apply_pending_scene_transition();
+        }
+        if self.transition_overlay.active {
+            let dt_ov = self.clock.fixed_dt as f32;
+            self.transition_overlay.elapsed_s += dt_ov;
+            let dur = self.transition_overlay.duration_s.max(1e-4);
+            let t = (self.transition_overlay.elapsed_s / dur).clamp(0.0, 1.0);
+            self.transition_overlay.alpha = 1.0 - t;
+            if t >= 1.0 {
+                self.transition_overlay.active = false;
+                self.transition_overlay.alpha = 0.0;
+                self.transition_overlay.target_scene = None;
+            }
+        }
+
         // 1. Preserve previous transforms for unlocked-FPS render interpolation (M3+).
         for ent in self.entities.values_mut() {
             ent.prev_transform = ent.transform;
@@ -3632,6 +4636,9 @@ impl World {
         self.clock.tick += 1;
         self.clock.sim_time = (self.clock.tick as f64) * self.clock.fixed_dt;
         let dt = self.clock.fixed_dt as f32;
+
+        // 2a. Evaluate enhanced input triggers (Hold / DoubleTap / Chord) deterministically.
+        self.evaluate_action_triggers(dt);
 
         // 2b. Step active FirstPerson / ThirdPerson / Orbit / Follow cameras from look input.
         self.step_cameras(dt);
@@ -3750,18 +4757,50 @@ impl World {
             let active_cam_kind = active_cam.as_ref().map(|(_, c)| c.kind);
             let pin = self.player_input(pidx);
             let move_axis = pin.axis("move");
-            let jump_pressed = pin.pressed("jump") || pin.held("jump");
+            let jump_edge = pin.pressed("jump");
+            let jump_pressed = jump_edge || pin.held("jump");
             let mut vy = *self.player_vertical_vel.get(&cid).unwrap_or(&0.0);
             let grounded_before = self.entities.get(&cid).is_some_and(|e| e.grounded);
             let grav = ctrl.gravity.unwrap_or(default_gravity);
             let max_fall = ctrl.max_fall_speed.unwrap_or(40.0);
             let step_h = ctrl.step_height.unwrap_or(0.3);
             let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
+            let use_feel = ctrl.coyote_time_s > 0.0 || ctrl.jump_buffer_s > 0.0;
+            let (mut coyote_t, mut buffer_t) = self
+                .entities
+                .get(&cid)
+                .map(|e| (e.coyote_timer_s, e.jump_buffer_timer_s))
+                .unwrap_or((0.0, 0.0));
+            let should_jump = if !use_feel {
+                coyote_t = 0.0;
+                buffer_t = 0.0;
+                grounded_before && jump_pressed && ctrl.jump > 0.0
+            } else {
+                if grounded_before {
+                    coyote_t = ctrl.coyote_time_s.max(0.0);
+                } else {
+                    coyote_t = (coyote_t - dt).max(0.0);
+                }
+                if jump_edge {
+                    buffer_t = ctrl.jump_buffer_s.max(0.0);
+                } else {
+                    buffer_t = (buffer_t - dt).max(0.0);
+                }
+                let can_coyote = grounded_before || coyote_t > 0.0;
+                let has_jump_req =
+                    buffer_t > 0.0 || (ctrl.jump_buffer_s <= 0.0 && jump_pressed);
+                let fire = ctrl.jump > 0.0 && can_coyote && has_jump_req;
+                if fire {
+                    coyote_t = 0.0;
+                    buffer_t = 0.0;
+                }
+                fire
+            };
 
             let mut facing_rot_to_apply: Option<[f32; 4]> = None;
             let mut desired_delta = match ctrl.kind {
                 ControllerKind::Character3d => {
-                    if grounded_before && jump_pressed && ctrl.jump > 0.0 {
+                    if should_jump {
                         vy = ctrl.jump;
                     } else if grounded_before && vy < 0.0 {
                         vy = -0.5;
@@ -3873,7 +4912,7 @@ impl World {
                     [dx, vy * dt, dz]
                 }
                 ControllerKind::Character2d => {
-                    if grounded_before && jump_pressed && ctrl.jump > 0.0 {
+                    if should_jump {
                         vy = ctrl.jump;
                     } else if grounded_before && vy < 0.0 {
                         vy = -0.5;
@@ -3924,6 +4963,8 @@ impl World {
                     ent.linear_velocity = clean_vel;
                     ent.grounded = res.grounded;
                     ent.ground_entity = res.ground_entity;
+                    ent.coyote_timer_s = canonical_zero_f32(coyote_t);
+                    ent.jump_buffer_timer_s = canonical_zero_f32(buffer_t);
                 }
                 if res.grounded && vy < 0.0 {
                     vy = 0.0;
@@ -4445,6 +5486,47 @@ impl World {
             }
             self.emit_event(&ev.name, Some(eid), None, payload);
         }
+        // Step deterministic 2D sprite sheet flipbooks (`v3.1.0`, `GAP-2D1`).
+        let mut pending_sprite_events = Vec::new();
+        let sprite_ids: Vec<String> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                (e.alive && e.components.contains_key("spriteAnimator")).then_some(id.clone())
+            })
+            .collect();
+        for sid in sprite_ids {
+            let Some(ent) = self.entities.get_mut(&sid) else {
+                continue;
+            };
+            let Some(Component::SpriteAnimator(comp)) = ent.components.get("spriteAnimator").cloned()
+            else {
+                continue;
+            };
+            let Some(sheet) = self.spritesheets.get(&comp.sheet) else {
+                continue;
+            };
+            let vel = ent.linear_velocity;
+            let grd = ent.grounded;
+            let st = ent
+                .sprite_anim_state
+                .get_or_insert_with(|| crate::spritesheet::init_sprite_anim_state(&comp, Some(sheet)));
+            let evs = crate::spritesheet::step_sprite_animator(st, &comp, sheet, dt, vel, grd);
+            for ev in evs {
+                pending_sprite_events.push((sid.clone(), ev));
+            }
+        }
+        for (sid, ev) in pending_sprite_events {
+            let mut payload = serde_json::json!({ "frame": ev.frame });
+            if let (Some(obj), Some(serde_json::Value::Object(extra))) =
+                (payload.as_object_mut(), ev.data)
+            {
+                for (k, v) in extra {
+                    obj.insert(k, v);
+                }
+            }
+            self.emit_event(&ev.event, Some(sid), None, payload);
+        }
         let anim_us = t_anim.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 5d. Sync alive VFX emitter poses, ribbon trail poses, and step particles.
@@ -4636,6 +5718,15 @@ impl World {
         }
         let events_us = t_events.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
+        // 7a. Evaluate automatic sub-scene streaming volumes (`v3.1.0`, `GAP-W3`).
+        if self
+            .entities
+            .values()
+            .any(|e| e.alive && e.components.contains_key("streamVolume"))
+        {
+            self.evaluate_stream_volumes();
+        }
+
         // 7b. Run deterministic gameplay scripts (M2 QuickJS engine) via take-and-restore.
         let t_scripts = std::time::Instant::now();
         let tick_events = self.events_since(self.last_script_event_seq, None, MAX_EVENT_HISTORY);
@@ -4795,6 +5886,14 @@ impl World {
             script_rotated_entities: self.script_rotated_entities.clone(),
             prev_kinematic_pos: self.prev_kinematic_pos.clone(),
             dialogue_state: self.dialogue_state.clone(),
+            active_scene_path: self.active_scene_path.clone(),
+            scene_generation: self.scene_generation,
+            loaded_sub_scenes: self.loaded_sub_scenes.clone(),
+            pending_scene_transition: self.pending_scene_transition.clone(),
+            input_hold_ticks: self.input_hold_ticks.clone(),
+            input_last_press_tick: self.input_last_press_tick.clone(),
+            input_triggered: self.input_triggered.clone(),
+            input_just_triggered: self.input_just_triggered.clone(),
             physics,
         })
     }
@@ -4829,6 +5928,14 @@ impl World {
         self.script_rotated_entities = snap.script_rotated_entities.clone();
         self.prev_kinematic_pos = snap.prev_kinematic_pos.clone();
         self.dialogue_state = snap.dialogue_state.clone();
+        self.active_scene_path = snap.active_scene_path.clone();
+        self.scene_generation = snap.scene_generation;
+        self.loaded_sub_scenes = snap.loaded_sub_scenes.clone();
+        self.pending_scene_transition = snap.pending_scene_transition.clone();
+        self.input_hold_ticks = snap.input_hold_ticks.clone();
+        self.input_last_press_tick = snap.input_last_press_tick.clone();
+        self.input_triggered = snap.input_triggered.clone();
+        self.input_just_triggered = snap.input_just_triggered.clone();
         self.nav_grid = None;
         self.refresh_world_transforms_inner(true);
         if let Some(mut engine) = self.script_engine.take() {
@@ -4953,6 +6060,22 @@ impl World {
                         _ => None,
                     }),
                     hit_reaction: old_ent.and_then(|o| o.hit_reaction),
+                    persistent: ent.persistent,
+                    sprite_anim_state: old_ent
+                        .and_then(|o| o.sprite_anim_state.clone())
+                        .or_else(|| {
+                            ent.components.get("spriteAnimator").and_then(|c| match c {
+                                Component::SpriteAnimator(sa) => Some(
+                                    crate::spritesheet::init_sprite_anim_state(
+                                        sa,
+                                        self.spritesheets.get(&sa.sheet),
+                                    ),
+                                ),
+                                _ => None,
+                            })
+                        }),
+                    coyote_timer_s: old_ent.map(|o| o.coyote_timer_s).unwrap_or(0.0),
+                    jump_buffer_timer_s: old_ent.map(|o| o.jump_buffer_timer_s).unwrap_or(0.0),
                 },
             );
         }

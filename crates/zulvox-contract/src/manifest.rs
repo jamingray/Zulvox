@@ -69,12 +69,39 @@ pub struct InputActionDecl {
     pub gamepad: Option<String>,
 }
 
+/// Trigger activation mode for an input action (`v3.1.0`, `GAP-I1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputTriggerKind {
+    #[default]
+    Press,
+    Hold,
+    DoubleTap,
+    Chord,
+}
+
+/// Optional enhanced trigger rule attached to a named input action (`v3.1.0`, `GAP-I1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputActionTrigger {
+    #[serde(default)]
+    pub kind: InputTriggerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chord_with: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputMapConfig {
     pub default_context: String,
     #[serde(default)]
     pub contexts: BTreeMap<String, BTreeMap<String, InputActionDecl>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_triggers: BTreeMap<String, InputActionTrigger>,
 }
 
 impl Default for InputMapConfig {
@@ -131,6 +158,7 @@ pub fn default_input_map_3d() -> InputMapConfig {
     InputMapConfig {
         default_context: "gameplay".to_string(),
         contexts,
+        action_triggers: BTreeMap::new(),
     }
 }
 
@@ -173,6 +201,7 @@ pub fn default_input_map_2d() -> InputMapConfig {
     InputMapConfig {
         default_context: "gameplay".to_string(),
         contexts,
+        action_triggers: BTreeMap::new(),
     }
 }
 

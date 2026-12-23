@@ -2156,3 +2156,114 @@ export function init(ctx: ScriptContext): void {
     assert!(w.entities["hero"].hit_reaction.is_some());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v31_multiscene_spritesheet_and_input_script_api() {
+    use zulvox_contract::{SpriteAnimatorComponent, parse_spritesheet_json};
+    let dir = temp_proj("v31-api");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("scripts/v31_test.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.subAdded = ctx.world.loadSubScene("scenes/chunk.scene.json", "sub1");
+  ctx.state.hasSub = "sub1" in ctx.world.loadedSubScenes;
+  ctx.state.subRemoved = ctx.world.unloadSubScene("sub1");
+  ctx.state.animOk = ctx.spriteAnim.play(ctx.entity, "walk", { loop: true, restart: true });
+  ctx.state.animSpeed = ctx.spriteAnim.setSpeed(ctx.entity, 1.5);
+  ctx.state.animClip = ctx.spriteAnim.currentClip(ctx.entity);
+  ctx.state.animFrame = ctx.spriteAnim.currentFrame(ctx.entity);
+  ctx.state.entClip = ctx.entity.spriteAnimClip;
+  ctx.state.rebindOk = ctx.input.rebind("jump", ["KeyK"]);
+  ctx.state.bindings = ctx.input.getBindings();
+  ctx.input.rumble(0.5, 0.25, 100);
+  ctx.state.trig = ctx.input.isTriggered("jump");
+  ctx.state.jtrig = ctx.input.justTriggered("jump");
+  ctx.state.queued = ctx.world.loadScene("scenes/next.scene.json", 0.2);
+}
+"#,
+    )
+    .unwrap();
+    let mut scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "V31", "space": "2d" },
+            "entities": [
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "persistent": true,
+                    "components": {
+                        "script": { "module": "scripts/v31_test.ts" }
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    if let Some(hero) = scene.entity_mut("hero") {
+        hero.components.insert(Component::SpriteAnimator(SpriteAnimatorComponent {
+            sheet: "hero_sheet".to_string(),
+            clip: "idle".to_string(),
+            ..Default::default()
+        }));
+    }
+    let sheet = parse_spritesheet_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "hero_sheet",
+            "name": "Hero",
+            "texture": "assets/h.png",
+            "sheetWidth": 32,
+            "sheetHeight": 16,
+            "frameWidth": 16,
+            "frameHeight": 16,
+            "columns": 2,
+            "rows": 1,
+            "clips": [
+                { "name": "idle", "frames": [0], "fps": 8.0, "loop": true },
+                { "name": "walk", "frames": [1], "fps": 8.0, "loop": true }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut chunk = parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Chunk", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    chunk.entities.push(EntityDoc::new("prop", "Prop"));
+    let mut next = parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Next", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    next.entities.push(EntityDoc::new("hero", "Hero"));
+
+    let mut w = World::from_scene(scene, None, 21);
+    w.set_active_scene_path("scenes/start.scene.json");
+    w.register_spritesheet("hero_sheet".to_string(), sheet);
+    w.register_scene("scenes/chunk.scene.json", chunk);
+    w.register_scene("scenes/next.scene.json", next);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
+    let st = &w.entities["hero"].script_state;
+    assert_eq!(st["subAdded"], json!(1));
+    assert_eq!(st["hasSub"], json!(true));
+    assert_eq!(st["subRemoved"], json!(1));
+    assert_eq!(st["animOk"], json!(true));
+    assert_eq!(st["animSpeed"], json!(true));
+    assert_eq!(st["animClip"], json!("walk"));
+    assert_eq!(st["animFrame"], json!(0));
+    assert_eq!(st["entClip"], json!("walk"));
+    assert_eq!(st["rebindOk"], json!(true));
+    assert_eq!(st["bindings"]["jump"], json!(["KeyK"]));
+    assert_eq!(st["trig"], json!(false));
+    assert_eq!(st["jtrig"], json!(false));
+    assert_eq!(st["queued"], json!(true));
+    assert_eq!(w.drain_rumble_commands().len(), 1);
+    w.step_n(1);
+    assert_eq!(w.scene_generation, 1);
+    assert_eq!(w.active_scene_path.as_deref(), Some("scenes/next.scene.json"));
+    let _ = fs::remove_dir_all(&dir);
+}

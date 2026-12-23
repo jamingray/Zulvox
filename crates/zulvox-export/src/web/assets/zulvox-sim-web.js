@@ -283,6 +283,17 @@ export class ZulvoxWebSim {
       shakeDecayPerS: 0,
       shakeTimeS: 0,
     };
+    this.activeScenePath = this.bundle.startupScene || null;
+    this.sceneGeneration = 0;
+    this.loadedSubScenes = {};
+    this.pendingSceneTransition = null;
+    this.rumbleQueue = [];
+    this.inputRebindOverrides = this.inputRebindOverrides || {};
+    this.pendingRebindAction = null;
+    this.inputHoldTicks = {};
+    this.inputLastPressTick = {};
+    this.inputTriggered = new Set();
+    this.inputJustTriggered = new Set();
 
     this.entities = [];
     this.entityMap = new Map();
@@ -308,6 +319,10 @@ export class ZulvoxWebSim {
         scriptState: {},
         animParams: {},
         animState: raw.components?.animator?.clip || "idle",
+        persistent: Boolean(raw.persistent),
+        spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        coyoteTimerS: 0,
+        jumpBufferTimerS: 0,
         ikTargets: {},
         sequenceTime: raw.components?.sequencer?.startTimeS ?? 0,
         sequencePlaying: Boolean(raw.components?.sequencer?.playing ?? false),
@@ -494,11 +509,29 @@ export class ZulvoxWebSim {
           }
           return best;
         },
+        get activeScene() { return sim.activeScenePath; },
+        get loadedSubScenes() { return { ...sim.loadedSubScenes }; },
+        loadScene(path, fadeS = 0.25) { return sim.queueSceneTransition(String(path), Number(fadeS)); },
+        loadSubScene(path, prefix) { return sim.loadSubScene(String(path), String(prefix)); },
+        unloadSubScene(prefix) { return sim.unloadSubScene(String(prefix)); },
       },
       input: {
         isPressed(action) { return sim.input.actions.has(String(action)); },
         justPressed(action) { return sim.input.actions.has(String(action)) && !sim.input.prevActions.has(String(action)); },
         axis(name) { return [...(sim.input.axes[String(name)] || [0, 0])]; },
+        isTriggered(action) { return sim.inputTriggered.has(String(action)); },
+        justTriggered(action) { return sim.inputJustTriggered.has(String(action)); },
+        rumble(low, high, durMs) { sim.queueRumble(Number(low), Number(high), Number(durMs) | 0); },
+        rebind(action, keys) { return sim.setInputBinding(String(action), keys); },
+        getBindings() { return sim.getInputBindings(); },
+        resetBindings() { sim.resetInputBindings(); },
+      },
+      spriteAnim: {
+        play(id, clip, opts = {}) { return sim.spriteAnimPlay(typeof id === "string" ? id : id?.id, String(clip), opts); },
+        stop(id) { return sim.spriteAnimStop(typeof id === "string" ? id : id?.id); },
+        setSpeed(id, speed) { return sim.spriteAnimSetSpeed(typeof id === "string" ? id : id?.id, Number(speed)); },
+        currentClip(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.spriteAnimState?.clip ?? null; },
+        currentFrame(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.spriteAnimState?.frameIndex ?? null; },
       },
       events: {
         emit(name, data = {}) { sim.emitEvent(String(name), ent.id, null, data); },
@@ -777,6 +810,325 @@ export class ZulvoxWebSim {
     this.dialogueState.activeNode = null;
   }
 
+  _sheetUvRect(sheet, frameIdx) {
+    if (!sheet) return [0, 0, 1, 1];
+    if (Array.isArray(sheet.frameRects) && sheet.frameRects.length > 0) {
+      const r = sheet.frameRects[frameIdx];
+      if (!r || !sheet.sheetWidth || !sheet.sheetHeight) return [0, 0, 1, 1];
+      return [r.x / sheet.sheetWidth, r.y / sheet.sheetHeight, (r.x + r.w) / sheet.sheetWidth, (r.y + r.h) / sheet.sheetHeight];
+    }
+    const cols = sheet.columns || (sheet.frameWidth && sheet.sheetWidth ? Math.floor(sheet.sheetWidth / sheet.frameWidth) : 0);
+    const rows = sheet.rows || (sheet.frameHeight && sheet.sheetHeight ? Math.floor(sheet.sheetHeight / sheet.frameHeight) : 0);
+    if (!cols || !rows || frameIdx >= cols * rows) return [0, 0, 1, 1];
+    const col = frameIdx % cols;
+    const row = Math.floor(frameIdx / cols);
+    return [col / cols, row / rows, (col + 1) / cols, (row + 1) / rows];
+  }
+
+  _initSpriteAnimState(comp) {
+    if (!comp) return null;
+    const sheet = (this.bundle.spritesheets || {})[comp.sheet] || null;
+    const clipDoc = sheet?.clips?.find((c) => c.name === comp.clip) || sheet?.clips?.[0] || null;
+    const sf = clipDoc?.frames?.[0] ?? 0;
+    return {
+      sheetId: comp.sheet,
+      clip: clipDoc?.name || comp.clip || "idle",
+      frameIndex: 0,
+      sheetFrame: sf,
+      elapsedS: 0,
+      speed: 1.0,
+      playing: comp.playing !== false,
+      looped: comp.loop !== false,
+      flipXOverride: null,
+      uvRect: this._sheetUvRect(sheet, sf),
+    };
+  }
+
+  spriteAnimPlay(id, clip, opts = {}) {
+    const ent = this.entityMap.get(id);
+    const comp = ent?.components?.spriteAnimator;
+    if (!ent || !comp) return false;
+    const sheet = (this.bundle.spritesheets || {})[comp.sheet];
+    const clipDoc = sheet?.clips?.find((c) => c.name === clip);
+    if (!sheet || !clipDoc) return false;
+    if (!ent.spriteAnimState) ent.spriteAnimState = this._initSpriteAnimState(comp);
+    const st = ent.spriteAnimState;
+    if (st.clip !== clip || opts.restart) {
+      st.clip = clip;
+      st.frameIndex = 0;
+      st.elapsedS = 0;
+      st.sheetFrame = clipDoc.frames[0] ?? 0;
+      st.uvRect = this._sheetUvRect(sheet, st.sheetFrame);
+    }
+    if (opts.loop !== undefined) st.looped = Boolean(opts.loop);
+    st.playing = true;
+    return true;
+  }
+
+  spriteAnimStop(id) {
+    const st = this.entityMap.get(id)?.spriteAnimState;
+    if (!st) return false;
+    st.playing = false;
+    return true;
+  }
+
+  spriteAnimSetSpeed(id, speed) {
+    const st = this.entityMap.get(id)?.spriteAnimState;
+    if (!st || !Number.isFinite(speed)) return false;
+    st.speed = Math.max(0, speed);
+    return true;
+  }
+
+  _stepSpriteAnimators(dt) {
+    const sheets = this.bundle.spritesheets || {};
+    for (const ent of this.entities) {
+      const comp = ent.components?.spriteAnimator;
+      if (!ent.alive || !comp) continue;
+      const sheet = sheets[comp.sheet];
+      if (!sheet) continue;
+      if (!ent.spriteAnimState) ent.spriteAnimState = this._initSpriteAnimState(comp);
+      const st = ent.spriteAnimState;
+      if (comp.flipXFromVelocity) {
+        if (ent.vel[0] > 0.05) st.flipXOverride = false;
+        else if (ent.vel[0] < -0.05) st.flipXOverride = true;
+      }
+      if (comp.autoLocomotion) {
+        const want = !ent.grounded ? comp.jumpClip : (Math.abs(ent.vel[0]) > 0.1 || Math.abs(ent.vel[1]) > 0.1 ? comp.walkClip : comp.idleClip);
+        if (want && want !== st.clip && sheet.clips?.some((c) => c.name === want)) {
+          st.clip = want;
+          st.frameIndex = 0;
+          st.elapsedS = 0;
+          st.playing = true;
+        }
+      }
+      const clip = sheet.clips?.find((c) => c.name === st.clip) || sheet.clips?.[0];
+      if (!clip || !clip.frames?.length) continue;
+      if (st.playing) {
+        const dur = 1 / Math.max(0.001, clip.fps || 8);
+        st.elapsedS += dt * Math.max(0, st.speed * (comp.speed ?? 1));
+        while (st.elapsedS + 1e-6 >= dur) {
+          st.elapsedS = Math.max(0, st.elapsedS - dur);
+          if (st.frameIndex + 1 < clip.frames.length) {
+            st.frameIndex += 1;
+          } else if (st.looped && clip.loop !== false) {
+            st.frameIndex = 0;
+          } else {
+            st.frameIndex = clip.frames.length - 1;
+            st.elapsedS = 0;
+            st.playing = false;
+            break;
+          }
+          for (const ev of clip.events || []) {
+            if (ev.frame === st.frameIndex) this.emitEvent(ev.event, ent.id, null, { frame: ev.frame, ...(ev.data || {}) });
+          }
+        }
+      }
+      st.sheetFrame = clip.frames[st.frameIndex] ?? 0;
+      st.uvRect = this._sheetUvRect(sheet, st.sheetFrame);
+    }
+  }
+
+  queueSceneTransition(scenePath, fadeS = 0.25) {
+    const norm = String(scenePath || "").trim().replace(/\\/g, "/");
+    if (!norm || norm.includes("..") || !(this.bundle.scenes || {})[norm]) return false;
+    this.pendingSceneTransition = { scenePath: norm, fadeS: Math.max(0, fadeS || 0) };
+    return true;
+  }
+
+  _applyPendingSceneTransition() {
+    if (!this.pendingSceneTransition) return false;
+    const { scenePath } = this.pendingSceneTransition;
+    this.pendingSceneTransition = null;
+    const nextScene = (this.bundle.scenes || {})[scenePath];
+    if (!nextScene) return false;
+    const carried = new Map();
+    for (const ent of this.entities) {
+      if (ent.alive && ent.persistent) carried.set(ent.id, ent);
+    }
+    this.scene = nextScene;
+    this.activeScenePath = scenePath;
+    this.is3d = (nextScene.meta?.space || "3d") === "3d";
+    this.sceneGeneration += 1;
+    this.loadedSubScenes = {};
+    this.entities = [];
+    this.entityMap = new Map();
+    this.tilemapSolids = [];
+    this.goalsTotal = 0;
+    for (const raw of nextScene.entities || []) {
+      const prev = carried.get(raw.id);
+      const ent = {
+        ...raw,
+        tags: [...(raw.tags || [])],
+        pos: [...(raw.transform?.position || [0, 0, 0])],
+        prevPos: [...(raw.transform?.position || [0, 0, 0])],
+        rot: [...(raw.transform?.rotation || [0, 0, 0, 1])],
+        scale: [...(raw.transform?.scale || [1, 1, 1])],
+        vel: [0, 0, 0],
+        grounded: false,
+        alive: true,
+        visible: true,
+        colliderEnabled: Boolean(raw.components?.collider),
+        isSensor: Boolean(raw.components?.collider?.isTrigger),
+        collisionLayer: (raw.components?.collider?.collisionLayer ?? 1) >>> 0,
+        collisionMask: (raw.components?.collider?.collisionMask ?? 0xffffffff) >>> 0,
+        scriptState: prev ? prev.scriptState : {},
+        persistent: Boolean(raw.persistent || prev?.persistent),
+        spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        coyoteTimerS: 0,
+        jumpBufferTimerS: 0,
+        animParams: {},
+        animState: raw.components?.animator?.clip || "idle",
+        ikTargets: {},
+      };
+      if (ent.components?.goal) this.goalsTotal += 1;
+      if (ent.components?.tilemap) this._buildTilemapSolids(ent);
+      this.entities.push(ent);
+      this.entityMap.set(ent.id, ent);
+    }
+    for (const [cid, cent] of carried) {
+      if (!this.entityMap.has(cid)) {
+        this.entities.push(cent);
+        this.entityMap.set(cid, cent);
+      }
+    }
+    this.controllers = this.entities.filter((e) => e.components?.controller);
+    this.emitEvent("scene-loaded", "world", null, { scene: scenePath, generation: this.sceneGeneration });
+    return true;
+  }
+
+  loadSubScene(subScenePath, prefix) {
+    const pfx = String(prefix || "").trim();
+    if (!pfx || pfx.includes("::")) return -1;
+    if (this.loadedSubScenes[pfx]) return 0;
+    const norm = String(subScenePath || "").trim().replace(/\\/g, "/");
+    const doc = (this.bundle.scenes || {})[norm];
+    if (!doc) return -1;
+    let added = 0;
+    for (const raw of doc.entities || []) {
+      const nid = `${pfx}::${raw.id}`;
+      if (this.entityMap.has(nid)) continue;
+      const ent = {
+        ...raw,
+        id: nid,
+        tags: [...(raw.tags || [])],
+        pos: [...(raw.transform?.position || [0, 0, 0])],
+        prevPos: [...(raw.transform?.position || [0, 0, 0])],
+        rot: [...(raw.transform?.rotation || [0, 0, 0, 1])],
+        scale: [...(raw.transform?.scale || [1, 1, 1])],
+        vel: [0, 0, 0],
+        grounded: false,
+        alive: true,
+        visible: true,
+        colliderEnabled: Boolean(raw.components?.collider),
+        isSensor: Boolean(raw.components?.collider?.isTrigger),
+        collisionLayer: (raw.components?.collider?.collisionLayer ?? 1) >>> 0,
+        collisionMask: (raw.components?.collider?.collisionMask ?? 0xffffffff) >>> 0,
+        scriptState: {},
+        persistent: Boolean(raw.persistent),
+        spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        coyoteTimerS: 0,
+        jumpBufferTimerS: 0,
+        animParams: {},
+        animState: raw.components?.animator?.clip || "idle",
+        ikTargets: {},
+      };
+      this.entities.push(ent);
+      this.entityMap.set(nid, ent);
+      added += 1;
+    }
+    this.loadedSubScenes[pfx] = norm;
+    this.emitEvent("subscene-loaded", "world", null, { prefix: pfx, scene: norm, count: added });
+    return added;
+  }
+
+  unloadSubScene(prefix) {
+    const needle = `${String(prefix || "").trim()}::`;
+    const before = this.entities.length;
+    this.entities = this.entities.filter((e) => {
+      if (e.id.startsWith(needle)) {
+        this.entityMap.delete(e.id);
+        return false;
+      }
+      return true;
+    });
+    delete this.loadedSubScenes[prefix];
+    const removed = before - this.entities.length;
+    if (removed > 0) this.emitEvent("subscene-unloaded", "world", null, { prefix, count: removed });
+    return removed;
+  }
+
+  _evaluateStreamVolumes() {
+    const player = this.controllers.find((e) => e.alive);
+    if (!player) return;
+    for (const ent of this.entities) {
+      const sv = ent.components?.streamVolume;
+      if (!ent.alive || !sv || !sv.enabled || !sv.autoStream) continue;
+      const dx = player.pos[0] - ent.pos[0];
+      const dy = player.pos[1] - ent.pos[1];
+      const dz = player.pos[2] - ent.pos[2];
+      const d = Math.hypot(dx, dy, dz);
+      const loaded = Boolean(this.loadedSubScenes[sv.prefix]);
+      if (!loaded && d <= (sv.loadRadius ?? 20)) this.loadSubScene(sv.subScene, sv.prefix);
+      else if (loaded && d > (sv.unloadRadius ?? 30)) this.unloadSubScene(sv.prefix);
+    }
+  }
+
+  _evaluateActionTriggers(dt) {
+    this.inputJustTriggered.clear();
+    const triggers = this.scene.meta?.input?.actionTriggers;
+    if (!triggers) { this.inputTriggered.clear(); return; }
+    for (const [action, trig] of Object.entries(triggers)) {
+      const held = this.input.actions.has(action);
+      const pressed = held && !this.input.prevActions.has(action);
+      const was = this.inputTriggered.has(action);
+      let active = false;
+      if (trig.kind === "press") active = pressed;
+      else if (trig.kind === "hold") {
+        const ticks = held ? (this.inputHoldTicks[action] || 0) + 1 : 0;
+        this.inputHoldTicks[action] = ticks;
+        active = ticks > 0 && ticks * dt + 1e-6 >= (trig.holdS ?? 0.35);
+      } else if (trig.kind === "double-tap" || trig.kind === "doubleTap") {
+        const winTicks = Math.ceil((trig.windowS ?? 0.3) / Math.max(1e-4, dt));
+        if (pressed) {
+          const prev = this.inputLastPressTick[action];
+          if (prev !== undefined && this.tick - prev <= winTicks) { delete this.inputLastPressTick[action]; active = true; }
+          else this.inputLastPressTick[action] = this.tick;
+        }
+      } else if (trig.kind === "chord") {
+        active = held && Boolean(trig.chordWith && this.input.actions.has(trig.chordWith));
+      }
+      if (active) {
+        this.inputTriggered.add(action);
+        if (!was) this.inputJustTriggered.add(action);
+      } else this.inputTriggered.delete(action);
+    }
+  }
+
+  queueRumble(lowFreq, highFreq, durationMs) {
+    if (durationMs > 0 && (lowFreq > 0 || highFreq > 0)) {
+      this.rumbleQueue.push({
+        lowFreq: Math.max(0, Math.min(1, lowFreq || 0)),
+        highFreq: Math.max(0, Math.min(1, highFreq || 0)),
+        durationMs: Math.max(0, durationMs | 0),
+      });
+    }
+  }
+
+  drainRumbleCommands() {
+    const out = this.rumbleQueue;
+    this.rumbleQueue = [];
+    return out;
+  }
+
+  setInputBinding(action, keys) {
+    if (!action || !Array.isArray(keys) || !keys.length) return false;
+    this.inputRebindOverrides[String(action)] = keys.map(String);
+    return true;
+  }
+
+  getInputBindings() { return { ...this.inputRebindOverrides }; }
+  resetInputBindings() { this.inputRebindOverrides = {}; }
+
   resolveEntityMaterial(ent) {
     const mc = ent?.components?.mesh;
     if (!mc) return null;
@@ -808,6 +1160,22 @@ export class ZulvoxWebSim {
     if (action && action.startsWith("ui-dialogue-choose:")) {
       const idx = Number(action.slice("ui-dialogue-choose:".length));
       if (Number.isInteger(idx) && idx >= 0) this.dialogueChoose(idx);
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action && action.startsWith("ui-scene-load:")) {
+      this.queueSceneTransition(action.slice("ui-scene-load:".length), 0.25);
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action && action.startsWith("ui-input-rebind:")) {
+      this.pendingRebindAction = action.slice("ui-input-rebind:".length).trim() || null;
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action === "ui-input-rebind-reset") {
+      this.resetInputBindings();
+      this.pendingRebindAction = null;
       this._flushEvents();
       return { handled: true };
     }
@@ -874,6 +1242,11 @@ export class ZulvoxWebSim {
     }
     for (const [k, v] of Object.entries(this.dialogueState.counters)) {
       out[`counter.${k}`] = String(v);
+    }
+    out["scene.active"] = this.activeScenePath || "";
+    out["input.rebinding"] = this.pendingRebindAction || "";
+    for (const [k, v] of Object.entries(this.inputRebindOverrides || {})) {
+      out[`input.bind.${k}`] = v.join(",");
     }
     for (const ent of this.entities) {
       for (const [k, v] of Object.entries(ent.scriptState || {})) {
@@ -1022,9 +1395,11 @@ export class ZulvoxWebSim {
 
   stepTick() {
     if (this.paused) return;
+    if (this.pendingSceneTransition) this._applyPendingSceneTransition();
     const dt = this.fixedDt;
     this.tick += 1;
     this.timeS = this.tick * dt;
+    this._evaluateActionTriggers(dt);
     this._stepSequences(dt);
     if (this.cameraRig.shakeTrauma > 0) {
       this.cameraRig.shakeTimeS += dt;
@@ -1034,6 +1409,7 @@ export class ZulvoxWebSim {
     const gravMag = Math.abs(this.gravityY);
     const moveAxis = this.input.axes.move || [0, 0];
     const jumpPressed = this.input.actions.has("jump");
+    const jumpEdge = jumpPressed && !this.input.prevActions.has("jump");
 
     for (const ent of this.controllers) {
       if (!ent.alive) continue;
@@ -1044,9 +1420,19 @@ export class ZulvoxWebSim {
       const jump = ctrl.jump ?? 7.0;
       const mx = Math.max(-1, Math.min(1, moveAxis[0] || 0));
       const my = Math.max(-1, Math.min(1, moveAxis[1] || 0));
+      const coyoteMax = ctrl.coyoteTimeS ?? 0;
+      const bufMax = ctrl.jumpBufferS ?? 0;
+      const useFeel = coyoteMax > 0 || bufMax > 0;
+      let shouldJump = ent.grounded && jumpPressed && jump > 0;
+      if (useFeel) {
+        ent.coyoteTimerS = ent.grounded ? coyoteMax : Math.max(0, (ent.coyoteTimerS || 0) - dt);
+        ent.jumpBufferTimerS = jumpEdge ? bufMax : Math.max(0, (ent.jumpBufferTimerS || 0) - dt);
+        shouldJump = jump > 0 && (ent.grounded || ent.coyoteTimerS > 0) && (ent.jumpBufferTimerS > 0 || (bufMax <= 0 && jumpPressed));
+        if (shouldJump) { ent.coyoteTimerS = 0; ent.jumpBufferTimerS = 0; }
+      }
 
       if (kind === "character3d") {
-        if (ent.grounded && jumpPressed && jump > 0) ent.vel[1] = jump;
+        if (shouldJump) ent.vel[1] = jump;
         else if (ent.grounded && ent.vel[1] < 0) ent.vel[1] = -0.5;
         else ent.vel[1] = Math.max(-45, ent.vel[1] - gravMag * dt);
         const dx = mx * speed * dt;
@@ -1057,7 +1443,7 @@ export class ZulvoxWebSim {
           ent.rot = [0, Math.sin(yaw * 0.5), 0, Math.cos(yaw * 0.5)];
         }
       } else if (kind === "character2d" || kind === "platformer2d") {
-        if (ent.grounded && jumpPressed && jump > 0) ent.vel[1] = jump;
+        if (shouldJump) ent.vel[1] = jump;
         else if (ent.grounded && ent.vel[1] < 0) ent.vel[1] = -0.5;
         else ent.vel[1] = Math.max(-45, ent.vel[1] - gravMag * dt);
         const dy = this.wasm && ent.vel[1] < 0 && !ent.grounded
@@ -1068,6 +1454,8 @@ export class ZulvoxWebSim {
         this._moveAndSlide(ent, mx * speed * dt, my * speed * dt, 0);
       }
     }
+    this._stepSpriteAnimators(dt);
+    this._evaluateStreamVolumes();
 
     // Script update hooks.
     for (const ent of this.entities) {

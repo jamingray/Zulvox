@@ -1141,3 +1141,341 @@ fn v30_dialogue_hit_reaction_and_vcam_digest_isolation() {
     assert_eq!(w1.digest(), digest_before, "camera rig must not alter StateDigest");
     assert_eq!(w1.active_virtual_camera_id(), Some("vcam_b"));
 }
+
+#[test]
+fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
+    use zulvox_contract::{
+        ColliderComponent, ColliderShape, Component, ControllerComponent, ControllerKind,
+        EntityDoc, InputActionDecl, InputActionKind, InputActionTrigger, InputMapConfig,
+        InputTriggerKind, SpriteAnimatorComponent, StreamVolumeComponent, StreamVolumeShape,
+        parse_spritesheet_json,
+    };
+    use zulvox_sim::InputCommand;
+
+    // 1. Multi-scene transition + persistent carryover + additive sub-scene + StreamVolume.
+    let mut s1 = zulvox_contract::parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Scene One", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    let mut input_cfg = InputMapConfig {
+        default_context: "gameplay".to_string(),
+        contexts: std::collections::BTreeMap::new(),
+        action_triggers: std::collections::BTreeMap::new(),
+    };
+    let mut gp = std::collections::BTreeMap::new();
+    gp.insert(
+        "jump".to_string(),
+        InputActionDecl {
+            kind: InputActionKind::Button,
+            keys: vec!["Space".to_string()],
+            gamepad: None,
+            mouse: None,
+        },
+    );
+    gp.insert(
+        "sprint".to_string(),
+        InputActionDecl {
+            kind: InputActionKind::Button,
+            keys: vec!["ShiftLeft".to_string()],
+            gamepad: None,
+            mouse: None,
+        },
+    );
+    input_cfg.contexts.insert("gameplay".to_string(), gp);
+    input_cfg.action_triggers.insert(
+        "hold_jump".to_string(),
+        InputActionTrigger {
+            kind: InputTriggerKind::Hold,
+            hold_s: Some(0.05),
+            window_s: None,
+            chord_with: None,
+        },
+    );
+    input_cfg.action_triggers.insert(
+        "dash_tap".to_string(),
+        InputActionTrigger {
+            kind: InputTriggerKind::DoubleTap,
+            hold_s: None,
+            window_s: Some(0.25),
+            chord_with: None,
+        },
+    );
+    input_cfg.action_triggers.insert(
+        "super_jump".to_string(),
+        InputActionTrigger {
+            kind: InputTriggerKind::Chord,
+            hold_s: None,
+            window_s: None,
+            chord_with: Some("sprint".to_string()),
+        },
+    );
+    s1.meta.input = Some(input_cfg);
+    // Remap triggers to existing actions for simple testing.
+    if let Some(ref mut ic) = s1.meta.input {
+        ic.action_triggers.clear();
+        ic.action_triggers.insert(
+            "jump".to_string(),
+            InputActionTrigger {
+                kind: InputTriggerKind::Hold,
+                hold_s: Some(0.05),
+                window_s: None,
+                chord_with: None,
+            },
+        );
+        ic.action_triggers.insert(
+            "sprint".to_string(),
+            InputActionTrigger {
+                kind: InputTriggerKind::DoubleTap,
+                hold_s: None,
+                window_s: Some(0.25),
+                chord_with: None,
+            },
+        );
+    }
+
+    let mut hero = EntityDoc::new("hero", "Hero")
+        .with_position([0.0, 0.15, 0.0])
+        .with_tag("player")
+        .with_component(Component::Collider(ColliderComponent {
+            shape: ColliderShape::Circle2d,
+            size: None,
+            radius: Some(0.4),
+            height: None,
+            center: [0.0; 3],
+            is_trigger: false,
+            friction: Some(0.0),
+            restitution: Some(0.0),
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+        }))
+        .with_component(Component::Controller(ControllerComponent {
+            kind: ControllerKind::Character2d,
+            speed: 5.0,
+            jump: 6.0,
+            coyote_time_s: 0.15,
+            jump_buffer_s: 0.15,
+            ..ControllerComponent::default()
+        }))
+        .with_component(Component::SpriteAnimator(SpriteAnimatorComponent {
+            sheet: "hero_sheet".to_string(),
+            clip: "idle".to_string(),
+            speed: 1.0,
+            playing: true,
+            looped: true,
+            auto_locomotion: true,
+            flip_x_from_velocity: true,
+            idle_clip: Some("idle".to_string()),
+            walk_clip: Some("walk".to_string()),
+            jump_clip: Some("jump".to_string()),
+        }));
+    hero.persistent = true;
+    s1.entities.push(hero);
+
+    s1.entities.push(
+        EntityDoc::new("floor", "Floor")
+            .with_position([0.0, -0.5, 0.0])
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Rect2d,
+                size: Some([4.0, 0.5, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: Some(0.0),
+                restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            })),
+    );
+    s1.entities.push(
+        EntityDoc::new("stream_zone", "Stream Zone")
+            .with_position([0.0, 0.5, 0.0])
+            .with_component(Component::StreamVolume(StreamVolumeComponent {
+                shape: StreamVolumeShape::Sphere,
+                extents: [2.0, 2.0, 2.0],
+                radius: 1.0,
+                sub_scene: "scenes/chunk.scene.json".to_string(),
+                prefix: "chunk".to_string(),
+                load_radius: 2.0,
+                unload_radius: 5.0,
+                auto_stream: true,
+                enabled: true,
+            })),
+    );
+
+    let mut chunk = zulvox_contract::parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Chunk", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    chunk
+        .entities
+        .push(EntityDoc::new("crate", "Crate").with_position([2.0, 0.0, 0.0]));
+
+    let mut s2 = zulvox_contract::parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Scene Two", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    s2.entities
+        .push(EntityDoc::new("hero", "Hero").with_position([1.0, 1.0, 0.0]));
+
+    let sheet = parse_spritesheet_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "hero_sheet",
+            "name": "Hero Sheet",
+            "texture": "assets/hero.png",
+            "sheetWidth": 64,
+            "sheetHeight": 16,
+            "frameWidth": 16,
+            "frameHeight": 16,
+            "columns": 4,
+            "rows": 1,
+            "clips": [
+                { "name": "idle", "frames": [0, 1], "fps": 10.0, "loop": true, "events": [ { "frame": 1, "event": "blink" } ] },
+                { "name": "walk", "frames": [2], "fps": 10.0, "loop": true },
+                { "name": "jump", "frames": [3], "fps": 10.0, "loop": false }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut w1 = World::from_scene(s1.clone(), None, 42);
+    let mut w2 = World::from_scene(s1, None, 42);
+    for w in [&mut w1, &mut w2] {
+        w.register_spritesheet("hero_sheet".to_string(), sheet.clone());
+        w.register_scene("scenes/chunk.scene.json", chunk.clone());
+        w.register_scene("scenes/two.scene.json", s2.clone());
+    }
+
+    w1.step_n(2);
+    assert!(w1.entities.contains_key("chunk::crate"), "streamVolume auto-loads chunk");
+    let snap = w1.snapshot().unwrap();
+
+    // Let hero settle and run idle clip for 10 ticks (10 fps -> frame 1 fires 'blink' at tick 6).
+    let d_before = w1.digest();
+    w1.step_n(10);
+    let d_after = w1.digest();
+    assert_ne!(d_before.scripts, d_after.scripts, "0xA7 spriteAnimator must mix into scripts digest");
+    let evs = w1.events_since(0, None, 100);
+    assert!(evs.iter().any(|e| e.name == "blink"), "expected sprite frame event 'blink'; got {evs:?}");
+
+    // Test Hold trigger for 6 ticks.
+    w1.apply_input(InputCommand {
+        action: "jump".to_string(),
+        pressed: Some(true),
+        axis: None,
+        frames: Some(6),
+    });
+    w1.step_n(6);
+    assert!(w1.input_is_triggered(0, "jump"), "Hold trigger should activate after 0.05s");
+
+    // Replay from snapshot deterministically.
+    w2.step_n(2);
+    w2.restore(&snap).unwrap();
+    w2.step_n(10);
+    w2.apply_input(InputCommand {
+        action: "jump".to_string(),
+        pressed: Some(true),
+        axis: None,
+        frames: Some(6),
+    });
+    w2.step_n(6);
+    assert_eq!(w1.digest(), w2.digest(), "v3.1.0 world must be bit-exact across snapshot/restore");
+
+    // Rumble is strictly presentation-only (outside StateDigest).
+    let pre_rumble = w1.digest();
+    w1.queue_rumble(0, 0.8, 0.4, 150);
+    assert_eq!(w1.digest(), pre_rumble);
+    assert_eq!(w1.drain_rumble_commands().len(), 1);
+    assert!(w1.drain_rumble_commands().is_empty());
+
+    // Multi-scene transition carries persistent script_state and increments scene_generation.
+    w1.entities
+        .get_mut("hero")
+        .unwrap()
+        .script_state
+        .insert("coins".to_string(), serde_json::json!(7));
+    assert!(w1.queue_scene_transition("scenes/two.scene.json", 0.2));
+    w1.step_n(1);
+    assert_eq!(w1.scene_generation, 1);
+    assert_eq!(w1.active_scene_path.as_deref(), Some("scenes/two.scene.json"));
+    assert_eq!(
+        w1.entities["hero"].script_state.get("coins"),
+        Some(&serde_json::json!(7)),
+        "persistent entity script_state must carry across scene transition"
+    );
+    assert!(w1.loaded_sub_scenes.is_empty());
+
+    // Manual sub-scene load & unload.
+    assert_eq!(w1.load_sub_scene("scenes/chunk.scene.json", "extra").unwrap(), 1);
+    assert!(w1.entities.contains_key("extra::crate"));
+    assert_eq!(w1.unload_sub_scene("extra"), 1);
+    assert!(!w1.entities.contains_key("extra::crate"));
+
+    // Coyote time & jump buffer check: walking off floor edge with coyote_time_s > 0 still jumps.
+    let mut feel_scene = zulvox_contract::parse_scene_json(
+        r#"{ "schemaVersion": 1, "meta": { "name": "Feel", "space": "2d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    feel_scene.entities.push(
+        EntityDoc::new("hero", "Hero")
+            .with_position([0.0, 0.4, 0.0])
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Circle2d,
+                size: None,
+                radius: Some(0.4),
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: Some(0.0),
+                restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Controller(ControllerComponent {
+                kind: ControllerKind::Character2d,
+                speed: 8.0,
+                jump: 7.0,
+                coyote_time_s: 0.2,
+                jump_buffer_s: 0.2,
+                ..ControllerComponent::default()
+            })),
+    );
+    feel_scene.entities.push(
+        EntityDoc::new("ledge", "Ledge")
+            .with_position([0.0, -0.25, 0.0])
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Rect2d,
+                size: Some([1.0, 0.5, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: Some(0.0),
+                restitution: Some(0.0),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            })),
+    );
+    let mut wf = World::from_scene(feel_scene, None, 3);
+    wf.step_n(5);
+    assert!(wf.entities["hero"].grounded);
+    // Run right off the ledge.
+    wf.apply_input(InputCommand {
+        action: "move".to_string(),
+        pressed: None,
+        axis: Some([1.0, 0.0]),
+        frames: Some(12),
+    });
+    wf.step_n(8);
+    assert!(!wf.entities["hero"].grounded);
+    assert!(wf.entities["hero"].coyote_timer_s > 0.0, "coyote timer should stay active after leaving ledge");
+    wf.apply_input(InputCommand {
+        action: "jump".to_string(),
+        pressed: Some(true),
+        axis: None,
+        frames: Some(1),
+    });
+    wf.step_n(1);
+    assert!(wf.entities["hero"].linear_velocity[1] > 3.0, "coyote jump must launch player upward");
+}

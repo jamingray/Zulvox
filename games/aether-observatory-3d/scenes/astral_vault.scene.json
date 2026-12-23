@@ -1,0 +1,345 @@
+{
+  "schemaVersion": 1,
+  "meta": {
+    "name": "Astral Vault 3D",
+    "space": "3d",
+    "tickRate": 60,
+    "bounds": {
+      "min": [
+        -20.0,
+        -12.0,
+        -20.0
+      ],
+      "max": [
+        20.0,
+        20.0,
+        20.0
+      ]
+    },
+    "environment": {
+      "skyColor": "#172554",
+      "ambientColor": "#93c5fd",
+      "ambientIntensity": 0.55,
+      "fog": {
+        "color": "#1e3a8a",
+        "density": 0.004
+      }
+    },
+    "strings": {
+      "vault.title": "Astral Vault Chamber",
+      "vault.return": "Return to Observatory",
+      "vault.goal": "Reach the Vault Beacon"
+    }
+  },
+  "assets": {
+    "hero_mesh": {
+      "kind": "mesh",
+      "path": "assets/hero.glb"
+    },
+    "pedestal_mesh": {
+      "kind": "mesh",
+      "path": "assets/pedestal.glb"
+    },
+    "prism_mesh": {
+      "kind": "mesh",
+      "path": "assets/prism.glb"
+    }
+  },
+  "entities": [
+    {
+      "id": "vault_camera",
+      "name": "Vault Camera",
+      "transform": {
+        "position": [
+          0.0,
+          4.0,
+          9.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "camera": {
+          "kind": "third-person",
+          "target": "player",
+          "distance": 6.5,
+          "fov": 58.0,
+          "primary": true
+        }
+      }
+    },
+    {
+      "id": "vault_sun",
+      "name": "Vault Key Light",
+      "transform": {
+        "position": [
+          5.0,
+          9.0,
+          6.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "light": {
+          "kind": "directional",
+          "color": "#e0f2fe",
+          "intensity": 2.2,
+          "castShadow": true
+        }
+      }
+    },
+    {
+      "id": "vault_floor",
+      "name": "Vault Platform",
+      "transform": {
+        "position": [
+          0.0,
+          -0.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          14.0,
+          1.0,
+          14.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#1e293b",
+          "roughness": 0.45,
+          "metallic": 0.35
+        },
+        "collider": {
+          "shape": "box",
+          "size": [
+            14.0,
+            1.0,
+            14.0
+          ],
+          "isTrigger": false
+        }
+      }
+    },
+    {
+      "id": "player",
+      "name": "Astral Explorer",
+      "persistent": true,
+      "tags": [
+        "player"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.0,
+          4.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "hero_mesh"
+        },
+        "collider": {
+          "shape": "capsule",
+          "radius": 0.42,
+          "height": 1.8,
+          "isTrigger": false
+        },
+        "controller": {
+          "kind": "character3d",
+          "speed": 6.5,
+          "jump": 7.5,
+          "coyoteTimeS": 0.12,
+          "jumpBufferS": 0.12,
+          "carryOnMovingPlatforms": true
+        },
+        "spawn": {
+          "for": "player"
+        }
+      }
+    },
+    {
+      "id": "vault_pedestal",
+      "name": "Vault Pedestal",
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "pedestal_mesh"
+        }
+      }
+    },
+    {
+      "id": "vault_beacon",
+      "name": "Vault Beacon",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.6,
+          -3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "mesh": {
+          "asset": "prism_mesh",
+          "emissive": "#a78bfa",
+          "emissiveStrength": 2.0
+        },
+        "collider": {
+          "shape": "sphere",
+          "radius": 1.0,
+          "isTrigger": true
+        },
+        "goal": {
+          "id": "vault_beacon",
+          "labelKey": "vault.goal"
+        }
+      }
+    }
+  ],
+  "ui": {
+    "schemaVersion": 1,
+    "id": "vault_hud",
+    "name": "Astral Vault UI",
+    "root": {
+      "id": "vault_hud_root",
+      "kind": "container",
+      "visible": true,
+      "style": {
+        "position": "relative",
+        "widthPct": 100.0,
+        "heightPct": 100.0
+      },
+      "children": [
+        {
+          "id": "vault_card",
+          "kind": "panel",
+          "visible": true,
+          "style": {
+            "direction": "column",
+            "position": "absolute",
+            "left": 20.0,
+            "top": 20.0,
+            "width": 368.0,
+            "padding": [
+              20.0,
+              22.0,
+              20.0,
+              22.0
+            ],
+            "gap": 10.0,
+            "background": "#0f172ae0",
+            "borderColor": "#a78bfaaa",
+            "borderWidth": 1.5,
+            "borderRadius": 10.0
+          },
+          "children": [
+            {
+              "id": "vault_heading",
+              "kind": "text",
+              "visible": true,
+              "text": "Astral Vault Chamber",
+              "textKey": "vault.title",
+              "style": {
+                "color": "#f8fafc",
+                "fontSize": 18.0
+              },
+              "children": []
+            },
+            {
+              "id": "btn_return_obs",
+              "kind": "button",
+              "visible": true,
+              "text": "Return to Observatory",
+              "textKey": "vault.return",
+              "action": "ui-scene-load:scenes/observatory.scene.json",
+              "style": {
+                "alignItems": "center",
+                "justifyContent": "center",
+                "width": 324.0,
+                "height": 38.0,
+                "padding": [
+                  4.0,
+                  12.0,
+                  4.0,
+                  12.0
+                ],
+                "background": "#0284c7",
+                "color": "#ffffff",
+                "fontSize": 14.0,
+                "borderRadius": 7.0
+              },
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

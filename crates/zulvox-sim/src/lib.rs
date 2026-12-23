@@ -11,6 +11,7 @@ pub mod replay;
 pub mod rng;
 pub mod script_api;
 pub mod sequence;
+pub mod spritesheet;
 pub mod world;
 
 pub use behavior::{
@@ -30,10 +31,15 @@ pub use sequence::{
     FiredSequenceEvent, SequenceRuntimeState, SequenceSample, evaluate_sequence_track,
     sample_sequence_at, step_sequence,
 };
+pub use spritesheet::{
+    FiredSpriteAnimEvent, SpriteAnimRuntimeState, init_sprite_anim_state,
+    resolve_sprite_uv_and_flip, step_sprite_animator,
+};
 pub use world::{
     AudioCue, AudioDspCommand, CameraRigState, EntityState, GraphicsCommand, InputCommand,
-    InputState, NetUiStatus, ResolvedAudioZone, SimClock, SimError, SimEvent, UiClickOutcome,
-    UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
+    InputState, NetUiStatus, PendingSceneTransition, ResolvedAudioZone, RumbleCommand,
+    SceneTransitionOverlay, SimClock, SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides,
+    World, WorldSnapshot, WorldSummary,
 };
 pub use zulvox_anim::{
     AnimGraphState, AnimParamValue, FiredAnimEvent, HitReactionState, IkTargetOverride,

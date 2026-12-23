@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "beetle_sheet",
+  "name": "Scarab Patrol Drone Flipbook",
+  "texture": "beetle_sheet_tex",
+  "sheetWidth": 48,
+  "sheetHeight": 16,
+  "frameWidth": 24,
+  "frameHeight": 16,
+  "columns": 2,
+  "rows": 1,
+  "clips": [
+    {
+      "name": "hover",
+      "frames": [0, 1],
+      "fps": 8.0,
+      "loop": true
+    }
+  ]
+}

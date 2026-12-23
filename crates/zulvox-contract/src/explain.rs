@@ -2006,6 +2006,41 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r##"{"targetEntity":"player","bone":"hand_r","offset":[0,-0.34,-0.2],"scale":[0.22,0.22,0.22]}"##,
     },
+    ComponentMeta {
+        name: "streamVolume",
+        space: "both",
+        summary: "Additive sub-scene/chunk streaming volume loaded and unloaded deterministically at tick boundaries (`v3.1.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "box|sphere", required: false, default: "\"box\"", description: "Proximity volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[6,4,6]", description: "Box half-extents (m)." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "6.0", description: "Sphere radius (m)." },
+            ComponentFieldMeta { name: "subScene", field_type: "string", required: true, default: "—", description: "Relative `.scene.json` path to stream additively." },
+            ComponentFieldMeta { name: "prefix", field_type: "string", required: true, default: "—", description: "Deterministic ID prefix (`<prefix>::<id>`)." },
+            ComponentFieldMeta { name: "loadRadius", field_type: "number", required: false, default: "8.0", description: "Distance from player to trigger additive load." },
+            ComponentFieldMeta { name: "unloadRadius", field_type: "number", required: false, default: "14.0", description: "Distance (`>= loadRadius`) to unload the streamed sub-scene." },
+            ComponentFieldMeta { name: "autoStream", field_type: "boolean", required: false, default: "true", description: "Stream automatically when player enters `loadRadius`." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Enable/disable streaming evaluation." },
+        ],
+        example_json: r#"{"shape":"box","extents":[6,4,6],"subScene":"scenes/astral_vault.scene.json","prefix":"vault","loadRadius":5.0,"unloadRadius":9.0,"autoStream":false,"enabled":true}"#,
+    },
+    ComponentMeta {
+        name: "spriteAnimator",
+        space: "2d",
+        summary: "Deterministic 2D sprite sheet flipbook animator referencing a `*.spritesheet.json` asset (`v3.1.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "sheet", field_type: "string", required: true, default: "—", description: "Asset key referencing a `SpriteSheetDocument` (`kind: \"spritesheet\"`)." },
+            ComponentFieldMeta { name: "clip", field_type: "string", required: false, default: "\"idle\"", description: "Initial clip name." },
+            ComponentFieldMeta { name: "speed", field_type: "number", required: false, default: "1.0", description: "Playback speed multiplier." },
+            ComponentFieldMeta { name: "playing", field_type: "boolean", required: false, default: "true", description: "Start playing automatically." },
+            ComponentFieldMeta { name: "loop", field_type: "boolean", required: false, default: "true", description: "Loop clip playback." },
+            ComponentFieldMeta { name: "autoLocomotion", field_type: "boolean", required: false, default: "false", description: "Switch idle/walk/jump clips from velocity and grounding." },
+            ComponentFieldMeta { name: "flipXFromVelocity", field_type: "boolean", required: false, default: "false", description: "Flip sprite horizontally when moving along `-X`." },
+            ComponentFieldMeta { name: "idleClip", field_type: "string", required: false, default: "null", description: "Optional override clip name for idle." },
+            ComponentFieldMeta { name: "walkClip", field_type: "string", required: false, default: "null", description: "Optional override clip name for walk/run." },
+            ComponentFieldMeta { name: "jumpClip", field_type: "string", required: false, default: "null", description: "Optional override clip name for jump." },
+        ],
+        example_json: r#"{"sheet":"explorer_sheet","clip":"idle","speed":1.0,"playing":true,"loop":true,"autoLocomotion":true,"flipXFromVelocity":true}"#,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2806,6 +2841,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Virtual Camera Rig & Trauma Shake (`virtualCamera`):** Priority-ranked `follow`/`orbit`/`rail`/`dolly` cameras with cubic/linear/ease-in-out blending, deadzone, look-ahead, and trauma-based `cameraShake` (rule #91 `virtual-camera-invalid`, `@zulvox/api` `ctx.camera.*`, strictly outside `StateDigest`).\n\
 - **Skeletal `boneSocket` Attachments & Impulse Hit-Reactions (`boneSocket`):** Attaches props/lights/trails to live glTF joint transforms (`hand_r`, `head`, `back`, etc., rule #92 `bone-socket-invalid`) and supports damped deterministic impulse hit-reactions via `triggerHitReaction` (`StateDigest` tag `0xA6` only when active).\n\
 - **WebGPU `v3.0.0` Export Polish:** Pure-JS KTX2/BC7 Mode-6/RGBA8 decoding in `zulvox-gpu.js`, Web parity for `material`/`trail`/`spline`/`dialogue`/`virtualCamera`/`hitReaction`, and collapsible in-browser `[F10]` Graphics/Audio/Debug drawer.\n\n",
+    );
+
+    out.push_str("## v3.1.0 Multi-Scene Streaming, 2D Sprite Sheet Animation & Enhanced Input\n\n");
+    out.push_str(
+        "Zulvox `v3.1.0` kicks off Wave 3 (`schemaVersion: 1` additive, `api_version() == 3100`):\n\n\
+- **Multi-Scene Worlds & Additive Streaming (`EntityDoc.persistent`, `streamVolume`):** Deterministic tick-boundary scene transitions (`ctx.world.loadScene`, `ui-scene-load:<scenePath>`) carrying `persistent: true` entities and dialogue flags/counters across scenes, plus `streamVolume` proximity chunks (`ctx.world.loadSubScene`/`unloadSubScene` with deterministic `<prefix>::<id>` prefixing; rules #93 `scene-ref-invalid`, #94 `stream-volume-invalid`).\n\
+- **2D Sprite Sheet Flipbooks (`*.spritesheet.json`, `spriteAnimator`):** `SpriteSheetDocument` (`kind: \"spritesheet\"`, schema #12) defines grid or pixel-rect atlases, clips (`fps`, `loop`), and deterministic frame events. `spriteAnimator` adds auto-locomotion, `flipXFromVelocity`, and `@zulvox/api` `ctx.spriteAnim.*` (rule #95 `spritesheet-invalid`, `StateDigest` tag `0xA7` only when present).\n\
+- **Enhanced Input, Rebinding & Game Feel:** Runtime key/button rebinding persisted to `SettingsDocument.inputBindings` (`ui-input-rebind:<action>`, `ui-input-rebind-reset`), hold/chord/double-tap `InputMapConfig.actionTriggers`, deterministic `ControllerComponent.{coyoteTimeS, jumpBufferS}` (`StateDigest` tag `0xA8` only when active), and non-digested `ctx.input.rumble` (rule #96 `input-binding-invalid`).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

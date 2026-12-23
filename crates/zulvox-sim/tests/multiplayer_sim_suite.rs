@@ -95,6 +95,8 @@ fn make_mp_scene(player_count: u8) -> SceneDocument {
                     face_movement: None,
                     movement_space: None,
                     carry_on_moving_platforms: true,
+                    coyote_time_s: 0.0,
+                    jump_buffer_s: 0.0,
                 })),
         );
     }

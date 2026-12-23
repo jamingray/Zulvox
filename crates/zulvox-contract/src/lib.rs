@@ -21,6 +21,7 @@ pub mod scene;
 pub mod sequence;
 pub mod shader;
 pub mod spline;
+pub mod spritesheet;
 pub mod templates;
 pub mod ui;
 
@@ -48,7 +49,8 @@ pub use components::{
     NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape,
     Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset,
     RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent,
-    SplineComponent, SpriteComponent, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
+    SplineComponent, SpriteAnimatorComponent, SpriteComponent, StreamVolumeComponent,
+    StreamVolumeShape, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
     TrailComponent, TriggerComponent, VfxEmitterComponent, VirtualCameraComponent,
     VirtualCameraMode, is_builtin_asset,
 };
@@ -63,7 +65,8 @@ pub use explain::{
 pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
 pub use manifest::{
     ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, DistributionConfig,
-    InputActionDecl, InputActionKind, InputMapConfig, MAX_TICK_RATE, MIN_TICK_RATE,
+    InputActionDecl, InputActionKind, InputActionTrigger, InputMapConfig, InputTriggerKind,
+    MAX_TICK_RATE, MIN_TICK_RATE,
     MobileOrientation, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
     ProjectRenderConfig, ProjectUiConfig, ProjectWindowConfig, UiScaleMode, WebBackendPreference,
     WindowMode, default_input_map_2d, default_input_map_3d,
@@ -93,6 +96,9 @@ pub use shader::{
     pack_shader_params, render_shader_wgsl_docs, shader_template_source,
 };
 pub use spline::{SplineKind, SplineSample, evaluate_spline_local, sample_spline_world};
+pub use spritesheet::{
+    SpriteAnimClip, SpriteClipEvent, SpriteFrameRect, SpriteSheetDocument, parse_spritesheet_json,
+};
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
 pub use ui::{
     BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, BuiltinUiActionMeta, RuntimeEventMeta, UiDocument,
@@ -109,7 +115,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "3.0.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "3.1.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

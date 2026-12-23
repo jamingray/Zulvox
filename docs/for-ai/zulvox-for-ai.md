@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v3.0.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v3.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -81,6 +81,9 @@ Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`
 | `ui-dialogue-advance` | Advance the active dialogue node along its `next` edge or end it when `end: true`. |
 | `ui-dialogue-choose:<index>` | Select an available dialogue choice by zero-based index (`0..=63`). |
 | `ui-dialogue-close` | Close the active dialogue graph immediately. |
+| `ui-scene-load:<scenePath>` | Transition to a relative `.scene.json` scene at the next tick boundary (`v3.1.0`). |
+| `ui-input-rebind:<action>` | Enter key/button capture mode for `<action>` and persist to `settings.json` (`v3.1.0`). |
+| `ui-input-rebind-reset` | Clear all runtime input rebinding overrides and restore manifest defaults (`v3.1.0`). |
 
 Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
 
@@ -308,6 +311,14 @@ Zulvox `v3.0.0` completes Wave 2 Modern Engine Parity (`schemaVersion: 1` additi
 - **Virtual Camera Rig & Trauma Shake (`virtualCamera`):** Priority-ranked `follow`/`orbit`/`rail`/`dolly` cameras with cubic/linear/ease-in-out blending, deadzone, look-ahead, and trauma-based `cameraShake` (rule #91 `virtual-camera-invalid`, `@zulvox/api` `ctx.camera.*`, strictly outside `StateDigest`).
 - **Skeletal `boneSocket` Attachments & Impulse Hit-Reactions (`boneSocket`):** Attaches props/lights/trails to live glTF joint transforms (`hand_r`, `head`, `back`, etc., rule #92 `bone-socket-invalid`) and supports damped deterministic impulse hit-reactions via `triggerHitReaction` (`StateDigest` tag `0xA6` only when active).
 - **WebGPU `v3.0.0` Export Polish:** Pure-JS KTX2/BC7 Mode-6/RGBA8 decoding in `zulvox-gpu.js`, Web parity for `material`/`trail`/`spline`/`dialogue`/`virtualCamera`/`hitReaction`, and collapsible in-browser `[F10]` Graphics/Audio/Debug drawer.
+
+## v3.1.0 Multi-Scene Streaming, 2D Sprite Sheet Animation & Enhanced Input
+
+Zulvox `v3.1.0` kicks off Wave 3 (`schemaVersion: 1` additive, `api_version() == 3100`):
+
+- **Multi-Scene Worlds & Additive Streaming (`EntityDoc.persistent`, `streamVolume`):** Deterministic tick-boundary scene transitions (`ctx.world.loadScene`, `ui-scene-load:<scenePath>`) carrying `persistent: true` entities and dialogue flags/counters across scenes, plus `streamVolume` proximity chunks (`ctx.world.loadSubScene`/`unloadSubScene` with deterministic `<prefix>::<id>` prefixing; rules #93 `scene-ref-invalid`, #94 `stream-volume-invalid`).
+- **2D Sprite Sheet Flipbooks (`*.spritesheet.json`, `spriteAnimator`):** `SpriteSheetDocument` (`kind: "spritesheet"`, schema #12) defines grid or pixel-rect atlases, clips (`fps`, `loop`), and deterministic frame events. `spriteAnimator` adds auto-locomotion, `flipXFromVelocity`, and `@zulvox/api` `ctx.spriteAnim.*` (rule #95 `spritesheet-invalid`, `StateDigest` tag `0xA7` only when present).
+- **Enhanced Input, Rebinding & Game Feel:** Runtime key/button rebinding persisted to `SettingsDocument.inputBindings` (`ui-input-rebind:<action>`, `ui-input-rebind-reset`), hold/chord/double-tap `InputMapConfig.actionTriggers`, deterministic `ControllerComponent.{coyoteTimeS, jumpBufferS}` (`StateDigest` tag `0xA8` only when active), and non-digested `ctx.input.rumble` (rule #96 `input-binding-invalid`).
 
 ## Scene Components
 
@@ -982,9 +993,48 @@ Example:
 {"targetEntity":"player","bone":"hand_r","offset":[0,-0.34,-0.2],"scale":[0.22,0.22,0.22]}
 ```
 
+### `streamVolume` (both)
+
+Additive sub-scene/chunk streaming volume loaded and unloaded deterministically at tick boundaries (`v3.1.0`).
+
+- `shape`: `box|sphere` (default `"box"`) — Proximity volume shape.
+- `extents`: `[number, number, number]` (default `[6,4,6]`) — Box half-extents (m).
+- `radius`: `number` (default `6.0`) — Sphere radius (m).
+- `subScene*`: `string` (default `—`) — Relative `.scene.json` path to stream additively.
+- `prefix*`: `string` (default `—`) — Deterministic ID prefix (`<prefix>::<id>`).
+- `loadRadius`: `number` (default `8.0`) — Distance from player to trigger additive load.
+- `unloadRadius`: `number` (default `14.0`) — Distance (`>= loadRadius`) to unload the streamed sub-scene.
+- `autoStream`: `boolean` (default `true`) — Stream automatically when player enters `loadRadius`.
+- `enabled`: `boolean` (default `true`) — Enable/disable streaming evaluation.
+
+Example:
+```json
+{"shape":"box","extents":[6,4,6],"subScene":"scenes/astral_vault.scene.json","prefix":"vault","loadRadius":5.0,"unloadRadius":9.0,"autoStream":false,"enabled":true}
+```
+
+### `spriteAnimator` (2d)
+
+Deterministic 2D sprite sheet flipbook animator referencing a `*.spritesheet.json` asset (`v3.1.0`).
+
+- `sheet*`: `string` (default `—`) — Asset key referencing a `SpriteSheetDocument` (`kind: "spritesheet"`).
+- `clip`: `string` (default `"idle"`) — Initial clip name.
+- `speed`: `number` (default `1.0`) — Playback speed multiplier.
+- `playing`: `boolean` (default `true`) — Start playing automatically.
+- `loop`: `boolean` (default `true`) — Loop clip playback.
+- `autoLocomotion`: `boolean` (default `false`) — Switch idle/walk/jump clips from velocity and grounding.
+- `flipXFromVelocity`: `boolean` (default `false`) — Flip sprite horizontally when moving along `-X`.
+- `idleClip`: `string` (default `null`) — Optional override clip name for idle.
+- `walkClip`: `string` (default `null`) — Optional override clip name for walk/run.
+- `jumpClip`: `string` (default `null`) — Optional override clip name for jump.
+
+Example:
+```json
+{"sheet":"explorer_sheet","clip":"idle","speed":1.0,"playing":true,"loop":true,"autoLocomotion":true,"flipXFromVelocity":true}
+```
+
 ## Validation Rule Codes
 
-### Error (83)
+### Error (87)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -1069,6 +1119,10 @@ Example:
 - `dialogue-invalid`: A `dialogue` component or `*.dialogue.json` graph asset is missing, malformed, has duplicate/unreachable/dead-end nodes, or references missing localization string keys. Fix: Declare a valid `DialogueDocument` (`kind: "dialogue"`, `schemaVersion: 1`, valid `entryNode`, unique node IDs, reachable graph, no dead-end non-ending nodes) and define all referenced keys in `meta.strings`.
 - `virtual-camera-invalid`: A `virtualCamera` component specifies invalid distance, FOV, ortho size, blend duration, missing target/rail spline, or non-finite parameters. Fix: Set finite positive `distance`/`orthoSize`, `fov` in `(1, 179)`, `blendDurationS >= 0`, valid `target` entity ID, and a `railSpline` entity carrying a `spline` component when `mode == "rail"`.
 - `bone-socket-invalid`: A `boneSocket` component references a missing/self target entity, empty bone name, non-finite offset/rotation, or non-positive scale. Fix: Point `targetEntity` to another existing entity ID, specify a non-empty `bone` name, and provide finite `offset`/`rotationEulerDeg` with finite positive `scale`.
+- `scene-ref-invalid`: A `ui-scene-load:` UI action or `streamVolume.subScene` references an unsafe, empty, or missing `.scene.json` path. Fix: Use a clean project-relative POSIX path ending in `.scene.json` (no `..`, leading `/`, or `\`) pointing to a valid scene file.
+- `stream-volume-invalid`: A `streamVolume` component specifies invalid extents/radius, `unloadRadius < loadRadius`, empty/unsafe `prefix`, or self-referencing `subScene`. Fix: Set finite positive `extents`/`radius`, `loadRadius > 0`, `unloadRadius >= loadRadius`, and a unique ASCII alphanumeric/`_`/`-` `prefix`.
+- `spritesheet-invalid`: A `spriteAnimator` component or `*.spritesheet.json` asset is missing, malformed, has invalid dimensions/frame rects/clip indices, or references an unknown texture/clip. Fix: Declare a valid `SpriteSheetDocument` (`kind: "spritesheet"`, positive sheet/frame dims, valid `texture` asset key, unique non-empty clips with valid frame indices) and reference valid clip names.
+- `input-binding-invalid`: A `controller` specifies invalid `coyoteTimeS`/`jumpBufferS` timers or `meta.input.actionTriggers` defines invalid `holdS`, `windowS`, or `chordWith` settings. Fix: Keep `coyoteTimeS` and `jumpBufferS` finite within `0.0..=2.0`, set positive finite `holdS`/`windowS` for hold/double-tap triggers, and provide a non-empty `chordWith` action for chord triggers.
 
 ### Warning (9)
 

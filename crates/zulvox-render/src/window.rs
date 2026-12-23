@@ -584,6 +584,7 @@ struct PlayApp {
     opts: WindowRunOptions,
     gpu: Option<WindowGpu>,
     pressed_keys: BTreeSet<String>,
+    input_rebind_overrides: BTreeMap<String, Vec<String>>,
     cursor_pos: (f32, f32),
     hovered_ui: Option<String>,
     active_ui: Option<String>,
@@ -1459,6 +1460,11 @@ impl PlayApp {
         for (bus, vol) in audio_vols {
             self.audio.set_bus_volume(bus, vol);
         }
+        if action.as_deref() == Some("ui-input-rebind-reset") {
+            self.input_rebind_overrides.clear();
+            self.settings_doc.input_bindings.clear();
+            let _ = save_project_settings(self.project_root.as_deref(), &self.settings_doc);
+        }
         if action.as_deref() == Some("ui-open-graphics-settings") {
             self.set_mouse_look_captured(false);
             self.rmb_held = false;
@@ -1605,12 +1611,20 @@ impl PlayApp {
     }
 
     fn map_button_action(&self, key_name: &str) -> Option<String> {
+        for (action_name, keys) in &self.input_rebind_overrides {
+            if action_name != "move" && keys.iter().any(|k| k == key_name) {
+                return Some(action_name.clone());
+            }
+        }
         let ctx = self
             .input_map
             .contexts
             .get(&self.input_map.default_context)?;
         for (action_name, decl) in ctx {
-            if action_name != "move" && decl.keys.iter().any(|k| k == key_name) {
+            if action_name != "move"
+                && !self.input_rebind_overrides.contains_key(action_name)
+                && decl.keys.iter().any(|k| k == key_name)
+            {
                 return Some(action_name.clone());
             }
         }
@@ -1638,6 +1652,7 @@ impl PlayApp {
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
             let audio_dsp_cmds = w.drain_audio_dsp_commands();
+            let _rumble_cmds = w.drain_rumble_commands();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
                 let mut applied_look = false;
@@ -2816,6 +2831,30 @@ impl ApplicationHandler for PlayApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if event.state == ElementState::Pressed {
+                        let pending_rebind = {
+                            let w = self.world.blocking_lock();
+                            w.pending_rebind_action.clone()
+                        };
+                        if let Some(action) = pending_rebind {
+                            if code == KeyCode::Escape {
+                                let mut w = self.world.blocking_lock();
+                                w.pending_rebind_action = None;
+                            } else if let Some(key_name) = key_code_name(code) {
+                                let map = {
+                                    let mut w = self.world.blocking_lock();
+                                    w.set_input_binding(&action, vec![key_name.to_string()]);
+                                    w.pending_rebind_action = None;
+                                    w.get_input_bindings()
+                                };
+                                self.input_rebind_overrides = map.clone();
+                                self.settings_doc.input_bindings = map;
+                                let _ = save_project_settings(
+                                    self.project_root.as_deref(),
+                                    &self.settings_doc,
+                                );
+                            }
+                            return;
+                        }
                         if code == KeyCode::Tab
                             && (self.mouse_policy.capture_on_click
                                 || self.mouse_policy.auto_capture_on_start)
@@ -3434,11 +3473,13 @@ pub fn run_play_window(
         );
         w.sync_display_presentation(state.window_mode, state.window_width, state.window_height);
         w.sync_graphics_presentation(state.settings.clone(), None);
+        w.input_rebind_overrides = settings_doc.input_bindings.clone();
         (state, resizable)
     };
     let effective_mode = overlay_state.window_mode;
     let effective_w = overlay_state.window_width;
     let effective_h = overlay_state.window_height;
+    let initial_rebinds = settings_doc.input_bindings.clone();
     let mut app = PlayApp {
         world,
         project_root,
@@ -3446,6 +3487,7 @@ pub fn run_play_window(
         opts,
         gpu: None,
         pressed_keys: BTreeSet::new(),
+        input_rebind_overrides: initial_rebinds,
         cursor_pos: (-1.0, -1.0),
         hovered_ui: None,
         active_ui: None,
