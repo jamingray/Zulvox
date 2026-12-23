@@ -12,6 +12,10 @@ fn base_terrain(width: u32, depth: u32, size: [f32; 2], ops: Vec<TerrainOp>) -> 
         low_color: None,
         mid_color: None,
         high_color: None,
+        splat_layers: vec![],
+        triplanar_enabled: false,
+        triplanar_slope_threshold_deg: 32.0,
+        splat_ops: vec![],
     }
 }
 
@@ -365,4 +369,84 @@ fn mesh_winding_normals_uvs_and_linear_vertex_colors() {
     assert!(saw_low, "expected low grass color sample");
     assert!(saw_steep_rock, "expected steep rock color sample");
     assert!(saw_high, "expected high stone/snow color sample");
+}
+
+#[test]
+fn splat_layers_and_brush_ops_produce_normalized_weights() {
+    use zulvox_contract::{TerrainSplatBrushOp, TerrainSplatLayer};
+    let mut comp = base_terrain(
+        17,
+        17,
+        [16.0, 16.0],
+        vec![TerrainOp::RaiseLower {
+            x: 0.0,
+            z: 0.0,
+            radius: 6.0,
+            delta: 4.0,
+            falloff: 1.5,
+        }],
+    );
+    comp.splat_layers = vec![
+        TerrainSplatLayer {
+            name: "grass".to_string(),
+            albedo_map: None,
+            normal_map: None,
+            color: "#3f6212".to_string(),
+            roughness: 0.85,
+            metallic: 0.02,
+            uv_scale: 8.0,
+            min_height: None,
+            max_height: None,
+            min_slope_deg: None,
+            max_slope_deg: Some(25.0),
+        },
+        TerrainSplatLayer {
+            name: "rock".to_string(),
+            albedo_map: None,
+            normal_map: None,
+            color: "#64748b".to_string(),
+            roughness: 0.9,
+            metallic: 0.04,
+            uv_scale: 6.0,
+            min_height: None,
+            max_height: None,
+            min_slope_deg: Some(20.0),
+            max_slope_deg: None,
+        },
+        TerrainSplatLayer {
+            name: "marble".to_string(),
+            albedo_map: None,
+            normal_map: None,
+            color: "#e2e8f0".to_string(),
+            roughness: 0.4,
+            metallic: 0.1,
+            uv_scale: 6.0,
+            min_height: Some(3.0),
+            max_height: None,
+            min_slope_deg: None,
+            max_slope_deg: None,
+        },
+    ];
+    comp.triplanar_enabled = true;
+    comp.splat_ops = vec![TerrainSplatBrushOp {
+        x: 0.0,
+        z: 0.0,
+        radius: 4.0,
+        layer: 2,
+        strength: 0.95,
+        falloff: 1.2,
+    }];
+    let grid = evaluate_terrain(&comp);
+    let mesh = build_terrain_mesh(&grid, &comp);
+    assert_eq!(mesh.splat_weights.len(), mesh.positions.len());
+    for w in &mesh.splat_weights {
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "weights must sum to 1, got {sum}");
+    }
+    let center = (8 * 17 + 8) as usize;
+    assert!(
+        mesh.splat_weights[center][2] > 0.8,
+        "brush stroke should dominate layer 2 at center: {:?}",
+        mesh.splat_weights[center]
+    );
 }

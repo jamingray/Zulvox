@@ -45,18 +45,19 @@ pub use components::{
     CameraProjection, ColliderComponent, ColliderShape, CombatBoxShape, Component,
     ControllerComponent, ControllerKind, DecalComponent, DestructibleComponent, DialogueComponent,
     FogVolumeComponent, FogVolumeShape, FoliageAreaShape, FoliageScatterComponent,
-    ForceVolumeComponent, ForceVolumeKind, ForceVolumeShape, GoalComponent, HitboxComponent,
-    HudComponent, HurtboxComponent, IkChainSpec, InventoryComponent, InventoryStack,
-    JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LockAxes,
-    MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode, NavCostZoneComponent,
-    NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape,
-    Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset,
-    RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent,
-    SplineComponent, SpriteAnimatorComponent, SpriteComponent, StatsComponent, StatusEffectOp,
-    StatusEffectSpec, StreamVolumeComponent, StreamVolumeShape, TerrainComponent, TerrainOp,
-    TilemapComponent, TilemapLayer, TrailComponent, TriggerComponent, VehicleComponent,
-    VehicleWheelSpec, VfxEmitterComponent, VirtualCameraComponent, VirtualCameraMode,
-    is_builtin_asset,
+    ForceVolumeComponent, ForceVolumeKind, ForceVolumeShape, GoalComponent, GpuParticlePreset,
+    GpuParticlesComponent, HitboxComponent, HudComponent, HurtboxComponent, IkChainSpec,
+    InventoryComponent, InventoryStack, JointComponent, JointKind, Light2dComponent, Light2dKind,
+    LightComponent, LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent,
+    NavAgentMode, NavCostZoneComponent, NavCostZoneShape, NavLinkComponent, NavLinkKind,
+    NavObstacleComponent, NavObstacleShape, OutlineConfig, Parallax2dComponent,
+    PostFxVolumeComponent, PostFxVolumeShape, ReflectionProbeComponent, ReflectionProbeShape,
+    ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent,
+    SpawnComponent, SplineComponent, SpriteAnimatorComponent, SpriteComponent, StatsComponent,
+    StatusEffectOp, StatusEffectSpec, StreamVolumeComponent, StreamVolumeShape, TerrainComponent,
+    TerrainOp, TerrainSplatBrushOp, TerrainSplatLayer, TilemapComponent, TilemapLayer,
+    TrailComponent, TriggerComponent, VehicleComponent, VehicleWheelSpec, VfxEmitterComponent,
+    VirtualCameraComponent, VirtualCameraMode, is_builtin_asset,
 };
 pub use dialogue::{
     DialogueChoice, DialogueCompareOp, DialogueCondition, DialogueDocument, DialogueEffect,
@@ -120,7 +121,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "3.2.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "3.3.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

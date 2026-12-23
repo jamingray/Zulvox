@@ -169,6 +169,61 @@ pub struct MeshComponent {
     pub ior: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub double_sided: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<OutlineConfig>,
+}
+
+impl Default for MeshComponent {
+    fn default() -> Self {
+        Self {
+            asset: "builtin:box".to_string(),
+            material: None,
+            color: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            shader: None,
+            shader_params: BTreeMap::new(),
+            albedo_map: None,
+            normal_map: None,
+            metallic_roughness_map: None,
+            emissive_map: None,
+            ao_map: None,
+            metallic: None,
+            roughness: None,
+            normal_scale: None,
+            emissive: None,
+            emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
+            outline: None,
+        }
+    }
+}
+
+/// Optional exterior silhouette outline drawn strictly outside `StateDigest` (`v3.3.0`, `GAP-R7`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutlineConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_outline_color")]
+    pub color: String,
+    #[serde(default = "default_outline_width_px")]
+    pub width_px: f32,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            color: default_outline_color(),
+            width_px: default_outline_width_px(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -202,6 +257,30 @@ pub struct SpriteComponent {
     pub lit: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub occluder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<OutlineConfig>,
+}
+
+impl Default for SpriteComponent {
+    fn default() -> Self {
+        Self {
+            asset: None,
+            color: None,
+            size: default_sprite_size(),
+            pixels_per_unit: None,
+            anchor: default_anchor(),
+            sort_layer: 0,
+            order: 0,
+            flip_x: false,
+            flip_y: false,
+            opacity: 1.0,
+            visible: true,
+            normal_map: None,
+            lit: false,
+            occluder: false,
+            outline: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -695,6 +774,199 @@ pub enum Component {
     ForceVolume(ForceVolumeComponent),
     Vehicle(VehicleComponent),
     Destructible(DestructibleComponent),
+    GpuParticles(GpuParticlesComponent),
+    PostFxVolume(PostFxVolumeComponent),
+}
+
+/// Built-in preset for [`GpuParticlesComponent`] (`v3.3.0`, `GAP-V2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuParticlePreset {
+    Custom,
+    Rain,
+    Snow,
+    #[default]
+    Embers,
+    Spores,
+    Dust,
+}
+
+/// Compute-simulated GPU particle system (1k–65k particles, strictly outside `StateDigest`, `v3.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GpuParticlesComponent {
+    #[serde(default)]
+    pub preset: GpuParticlePreset,
+    #[serde(default = "default_gpu_particle_count")]
+    pub count: u32,
+    #[serde(default = "default_gpu_particle_bounds")]
+    pub bounds_extents: [f32; 3],
+    #[serde(default = "default_gpu_particle_velocity")]
+    pub velocity: [f32; 3],
+    #[serde(default = "default_gpu_particle_gravity")]
+    pub gravity: f32,
+    #[serde(default = "default_gpu_particle_turb_strength")]
+    pub turbulence_strength: f32,
+    #[serde(default = "default_gpu_particle_turb_freq")]
+    pub turbulence_frequency: f32,
+    #[serde(default = "default_gpu_particle_size_range")]
+    pub size_range: [f32; 2],
+    #[serde(default = "default_gpu_particle_lifetime_range")]
+    pub lifetime_range: [f32; 2],
+    #[serde(default = "default_gpu_particle_color_start")]
+    pub color_start: String,
+    #[serde(default = "default_gpu_particle_color_end")]
+    pub color_end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flipbook_grid: Option<[u32; 2]>,
+    #[serde(default = "default_gpu_particle_soft_fade")]
+    pub soft_depth_fade: f32,
+    #[serde(default)]
+    pub depth_collision: bool,
+    #[serde(default = "default_gpu_particle_bounce")]
+    pub collision_bounce: f32,
+    #[serde(default = "default_foliage_seed")]
+    pub seed: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for GpuParticlesComponent {
+    fn default() -> Self {
+        Self {
+            preset: GpuParticlePreset::Embers,
+            count: default_gpu_particle_count(),
+            bounds_extents: default_gpu_particle_bounds(),
+            velocity: default_gpu_particle_velocity(),
+            gravity: default_gpu_particle_gravity(),
+            turbulence_strength: default_gpu_particle_turb_strength(),
+            turbulence_frequency: default_gpu_particle_turb_freq(),
+            size_range: default_gpu_particle_size_range(),
+            lifetime_range: default_gpu_particle_lifetime_range(),
+            color_start: default_gpu_particle_color_start(),
+            color_end: default_gpu_particle_color_end(),
+            texture: None,
+            flipbook_grid: None,
+            soft_depth_fade: default_gpu_particle_soft_fade(),
+            depth_collision: false,
+            collision_bounce: default_gpu_particle_bounce(),
+            seed: 1,
+            enabled: true,
+        }
+    }
+}
+
+/// Shape of a [`PostFxVolumeComponent`] (`v3.3.0`, `GAP-R7`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PostFxVolumeShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Localized priority-ranked post-FX & `.cube` 3D LUT grading volume (strictly outside `StateDigest`, `v3.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PostFxVolumeComponent {
+    #[serde(default)]
+    pub shape: PostFxVolumeShape,
+    #[serde(default = "default_postfx_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_postfx_radius")]
+    pub radius: f32,
+    #[serde(default = "default_postfx_blend")]
+    pub blend_distance: f32,
+    #[serde(default = "default_vcam_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_intensity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vignette: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_asset: Option<String>,
+    #[serde(default = "default_one")]
+    pub lut_intensity: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PostFxVolumeComponent {
+    fn default() -> Self {
+        Self {
+            shape: PostFxVolumeShape::Box,
+            extents: default_postfx_extents(),
+            radius: default_postfx_radius(),
+            blend_distance: default_postfx_blend(),
+            priority: default_vcam_priority(),
+            global: false,
+            exposure: None,
+            bloom_intensity: None,
+            vignette: None,
+            saturation: None,
+            contrast: None,
+            temperature: None,
+            tint: None,
+            lut_asset: None,
+            lut_intensity: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// PBR splat layer definition on [`TerrainComponent`] (`v3.3.0`, `GAP-R6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerrainSplatLayer {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<String>,
+    #[serde(default = "default_splat_color")]
+    pub color: String,
+    #[serde(default = "default_splat_roughness")]
+    pub roughness: f32,
+    #[serde(default = "default_splat_metallic")]
+    pub metallic: f32,
+    #[serde(default = "default_splat_uv_scale")]
+    pub uv_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_slope_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_slope_deg: Option<f32>,
+}
+
+/// Atomic radial brush stroke painting one splat layer (`0..=3`) onto [`TerrainComponent`] (`v3.3.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TerrainSplatBrushOp {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub layer: u32,
+    #[serde(default = "default_one")]
+    pub strength: f32,
+    #[serde(default = "default_splat_falloff")]
+    pub falloff: f32,
 }
 
 /// How a timed [`StatusEffectSpec`] modifies a stat (`v3.2.0`, `GAP-RPG1`).
@@ -1982,6 +2254,37 @@ pub struct TerrainComponent {
     pub mid_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splat_layers: Vec<TerrainSplatLayer>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub triplanar_enabled: bool,
+    #[serde(
+        default = "default_triplanar_slope_deg",
+        skip_serializing_if = "is_default_triplanar_slope_deg"
+    )]
+    pub triplanar_slope_threshold_deg: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splat_ops: Vec<TerrainSplatBrushOp>,
+}
+
+impl Default for TerrainComponent {
+    fn default() -> Self {
+        Self {
+            width: 17,
+            depth: 17,
+            size: [16.0, 16.0],
+            height_scale: 1.0,
+            seed: 0,
+            ops: Vec::new(),
+            low_color: None,
+            mid_color: None,
+            high_color: None,
+            splat_layers: Vec::new(),
+            triplanar_enabled: false,
+            triplanar_slope_threshold_deg: default_triplanar_slope_deg(),
+            splat_ops: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2067,6 +2370,8 @@ impl Component {
             Self::ForceVolume(_) => "forceVolume",
             Self::Vehicle(_) => "vehicle",
             Self::Destructible(_) => "destructible",
+            Self::GpuParticles(_) => "gpuParticles",
+            Self::PostFxVolume(_) => "postFxVolume",
         }
     }
 
@@ -2126,6 +2431,8 @@ impl Component {
             Self::ForceVolume(c) => serde_json::to_value(c),
             Self::Vehicle(c) => serde_json::to_value(c),
             Self::Destructible(c) => serde_json::to_value(c),
+            Self::GpuParticles(c) => serde_json::to_value(c),
+            Self::PostFxVolume(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -2273,6 +2580,102 @@ fn default_shard_impulse() -> f32 {
 
 fn default_shard_lifetime_s() -> f32 {
     3.0
+}
+
+fn default_outline_color() -> String {
+    "#38bdf8".to_string()
+}
+
+fn default_outline_width_px() -> f32 {
+    2.5
+}
+
+fn default_gpu_particle_count() -> u32 {
+    16384
+}
+
+fn default_gpu_particle_bounds() -> [f32; 3] {
+    [12.0, 8.0, 12.0]
+}
+
+fn default_gpu_particle_velocity() -> [f32; 3] {
+    [0.0, 0.8, 0.0]
+}
+
+fn default_gpu_particle_gravity() -> f32 {
+    -0.25
+}
+
+fn default_gpu_particle_turb_strength() -> f32 {
+    1.2
+}
+
+fn default_gpu_particle_turb_freq() -> f32 {
+    0.35
+}
+
+fn default_gpu_particle_size_range() -> [f32; 2] {
+    [0.06, 0.16]
+}
+
+fn default_gpu_particle_lifetime_range() -> [f32; 2] {
+    [2.0, 5.0]
+}
+
+fn default_gpu_particle_color_start() -> String {
+    "#fde047cc".to_string()
+}
+
+fn default_gpu_particle_color_end() -> String {
+    "#f9731600".to_string()
+}
+
+fn default_gpu_particle_soft_fade() -> f32 {
+    0.5
+}
+
+fn default_gpu_particle_bounce() -> f32 {
+    0.35
+}
+
+fn default_postfx_extents() -> [f32; 3] {
+    [8.0, 5.0, 8.0]
+}
+
+fn default_postfx_radius() -> f32 {
+    8.0
+}
+
+fn default_postfx_blend() -> f32 {
+    2.5
+}
+
+fn default_splat_color() -> String {
+    "#64748b".to_string()
+}
+
+fn default_splat_roughness() -> f32 {
+    0.82
+}
+
+fn default_splat_metallic() -> f32 {
+    0.04
+}
+
+fn default_splat_uv_scale() -> f32 {
+    6.0
+}
+
+fn default_splat_falloff() -> f32 {
+    1.5
+}
+
+fn default_triplanar_slope_deg() -> f32 {
+    32.0
+}
+
+fn is_default_triplanar_slope_deg(v: &f32) -> bool {
+    (*v - 32.0).abs() < 1e-5
 }
 
 fn default_collision_layer() -> u32 {

@@ -27,7 +27,7 @@
     },
     "strings": {
       "hud.title": "Aether Observatory 3D",
-      "title.subtitle": "Astral Sanctum Edition \u2014 v3.2.0",
+      "title.subtitle": "Astral Sanctum Edition \u2014 v3.3.0",
       "title.play": "Play Observatory",
       "title.vault": "Enter Astral Vault",
       "title.rebindJump": "Rebind Jump ({input.bind.jump})",

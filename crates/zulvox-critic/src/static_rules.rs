@@ -4,7 +4,7 @@ use std::path::Path;
 use zulvox_contract::{
     AssetKind, BehaviorTreeDocument, BtNode, Component, DialogueDocument, FoliageAreaShape,
     GraphicsSettings, IblPreset, InputTriggerKind, ItemDatabaseDocument, MAX_TICK_RATE,
-    MIN_TICK_RATE, PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument,
+    MIN_TICK_RATE, OutlineConfig, PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument,
     SceneSpace, SplineKind, SpriteSheetDocument, StatusEffectSpec, StreamVolumeShape,
     StringsCatalog, VirtualCameraMode, find_rule, is_builtin_asset, parse_behavior_tree_json,
     parse_dialogue_json, parse_items_json, parse_material_json, parse_prefab_json,
@@ -87,6 +87,85 @@ fn check_asset_ref(
             Some(field_path.to_string()),
         );
     }
+}
+
+fn validate_outline_config(
+    findings: &mut Vec<Finding>,
+    outline: &OutlineConfig,
+    eid: &str,
+    path: &str,
+) {
+    if !is_valid_hex_color(&outline.color) {
+        push_finding(
+            findings,
+            "postfx-volume-invalid",
+            format!("outline.color '{}' is not a valid hex color", outline.color),
+            Some(eid),
+            Some(format!("{path}/color")),
+        );
+    }
+    if !outline.width_px.is_finite() || !(0.5..=16.0).contains(&outline.width_px) {
+        push_finding(
+            findings,
+            "postfx-volume-invalid",
+            format!(
+                "outline.widthPx ({}) must be finite and within 0.5..=16.0",
+                outline.width_px
+            ),
+            Some(eid),
+            Some(format!("{path}/widthPx")),
+        );
+    }
+}
+
+fn validate_cube_lut_text(text: &str) -> Result<usize, String> {
+    let mut size: Option<usize> = None;
+    let mut entries = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("LUT_3D_SIZE") {
+            let n = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid LUT_3D_SIZE '{rest}'"))?;
+            if !(2..=65).contains(&n) {
+                return Err(format!("LUT_3D_SIZE {n} out of range 2..=65"));
+            }
+            size = Some(n);
+            continue;
+        }
+        if trimmed.starts_with("TITLE")
+            || trimmed.starts_with("DOMAIN_MIN")
+            || trimmed.starts_with("DOMAIN_MAX")
+            || trimmed.starts_with("LUT_1D_SIZE")
+        {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err(format!("expected 3 RGB floats per entry, got '{trimmed}'"));
+        }
+        for p in parts {
+            let v = p
+                .parse::<f32>()
+                .map_err(|_| format!("invalid float '{p}' in LUT entry"))?;
+            if !v.is_finite() {
+                return Err("non-finite float in LUT entry".to_string());
+            }
+        }
+        entries += 1;
+    }
+    let n = size.ok_or_else(|| "missing LUT_3D_SIZE header".to_string())?;
+    let expected = n * n * n;
+    if entries != expected {
+        return Err(format!(
+            "LUT_3D_SIZE {n} expects {expected} RGB entries, found {entries}"
+        ));
+    }
+    Ok(n)
 }
 
 /// Runs all deterministic M0 static contract rules against a parsed `SceneDocument`.
@@ -1376,6 +1455,27 @@ pub fn validate_scene(
                         Some(format!("/assets/{key}/path")),
                     ),
                 }
+            } else if decl.kind == AssetKind::Lut {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => {
+                        if let Err(err) = validate_cube_lut_text(&raw) {
+                            push_finding(
+                                &mut findings,
+                                "postfx-volume-invalid",
+                                format!("invalid .cube 3D LUT '{}': {err}", decl.path),
+                                None,
+                                Some(format!("/assets/{key}/path")),
+                            );
+                        }
+                    }
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "postfx-volume-invalid",
+                        format!("failed to read .cube LUT '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
+                }
             } else if decl.kind == AssetKind::Items {
                 match std::fs::read_to_string(&full) {
                     Ok(raw) => match parse_items_json(&raw) {
@@ -1706,6 +1806,14 @@ pub fn validate_scene(
                         Some(eid),
                         &format!("/entities/{idx}/components/mesh/asset"),
                     );
+                    if let Some(ref outline) = mesh.outline {
+                        validate_outline_config(
+                            &mut findings,
+                            outline,
+                            eid,
+                            &format!("/entities/{idx}/components/mesh/outline"),
+                        );
+                    }
                     if let Some(ref mat) = mesh.material {
                         match doc.assets.get(mat) {
                             Some(decl) if decl.kind != AssetKind::Material => push_finding(
@@ -1885,6 +1993,14 @@ pub fn validate_scene(
                             nm,
                             Some(eid),
                             &format!("/entities/{idx}/components/sprite/normalMap"),
+                        );
+                    }
+                    if let Some(ref outline) = sprite.outline {
+                        validate_outline_config(
+                            &mut findings,
+                            outline,
+                            eid,
+                            &format!("/entities/{idx}/components/sprite/outline"),
                         );
                     }
                 }
@@ -2552,6 +2668,141 @@ pub fn validate_scene(
                                 format!("terrain {color_field} '{c}' is not a valid hex color"),
                                 Some(eid),
                                 Some(format!("/entities/{idx}/components/terrain/{color_field}")),
+                            );
+                        }
+                    }
+                    if !terrain.triplanar_slope_threshold_deg.is_finite()
+                        || !(0.0..=90.0).contains(&terrain.triplanar_slope_threshold_deg)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "terrain-splat-invalid",
+                            format!(
+                                "terrain.triplanarSlopeThresholdDeg ({}) must be finite and within 0..=90",
+                                terrain.triplanar_slope_threshold_deg
+                            ),
+                            Some(eid),
+                            Some(format!(
+                                "/entities/{idx}/components/terrain/triplanarSlopeThresholdDeg"
+                            )),
+                        );
+                    }
+                    if terrain.splat_layers.len() > 4 {
+                        push_finding(
+                            &mut findings,
+                            "terrain-splat-invalid",
+                            format!(
+                                "terrain.splatLayers has {} layers (maximum is 4)",
+                                terrain.splat_layers.len()
+                            ),
+                            Some(eid),
+                            Some(format!("/entities/{idx}/components/terrain/splatLayers")),
+                        );
+                    }
+                    for (li, layer) in terrain.splat_layers.iter().enumerate() {
+                        let lp = format!("/entities/{idx}/components/terrain/splatLayers/{li}");
+                        if layer.name.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!("terrain.splatLayers[{li}].name must be non-empty"),
+                                Some(eid),
+                                Some(format!("{lp}/name")),
+                            );
+                        }
+                        if !is_valid_hex_color(&layer.color) {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!("terrain.splatLayers[{li}].color '{}' invalid", layer.color),
+                                Some(eid),
+                                Some(format!("{lp}/color")),
+                            );
+                        }
+                        if !layer.roughness.is_finite()
+                            || !(0.0..=1.0).contains(&layer.roughness)
+                            || !layer.metallic.is_finite()
+                            || !(0.0..=1.0).contains(&layer.metallic)
+                            || !layer.uv_scale.is_finite()
+                            || layer.uv_scale <= 0.0
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!(
+                                    "terrain.splatLayers[{li}] requires roughness/metallic in 0..=1 and uvScale > 0"
+                                ),
+                                Some(eid),
+                                Some(lp.clone()),
+                            );
+                        }
+                        if let Some(ref am) = layer.albedo_map
+                            && !doc.assets.contains_key(am)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!(
+                                    "terrain.splatLayers[{li}].albedoMap '{am}' not found in scene.assets"
+                                ),
+                                Some(eid),
+                                Some(format!("{lp}/albedoMap")),
+                            );
+                        }
+                        if let Some(ref nm) = layer.normal_map
+                            && !doc.assets.contains_key(nm)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!(
+                                    "terrain.splatLayers[{li}].normalMap '{nm}' not found in scene.assets"
+                                ),
+                                Some(eid),
+                                Some(format!("{lp}/normalMap")),
+                            );
+                        }
+                        if let (Some(mn), Some(mx)) = (layer.min_slope_deg, layer.max_slope_deg)
+                            && (!mn.is_finite() || !mx.is_finite() || mn > mx)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!("terrain.splatLayers[{li}] slope range invalid"),
+                                Some(eid),
+                                Some(lp.clone()),
+                            );
+                        }
+                        if let (Some(mn), Some(mx)) = (layer.min_height, layer.max_height)
+                            && (!mn.is_finite() || !mx.is_finite() || mn > mx)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!("terrain.splatLayers[{li}] height range invalid"),
+                                Some(eid),
+                                Some(lp.clone()),
+                            );
+                        }
+                    }
+                    for (oi, op) in terrain.splat_ops.iter().enumerate() {
+                        let op_p = format!("/entities/{idx}/components/terrain/splatOps/{oi}");
+                        if op.layer > 3
+                            || !op.x.is_finite()
+                            || !op.z.is_finite()
+                            || !op.radius.is_finite()
+                            || op.radius <= 0.0
+                            || !op.strength.is_finite()
+                            || !(0.0..=1.0).contains(&op.strength)
+                            || !op.falloff.is_finite()
+                            || op.falloff <= 0.0
+                        {
+                            push_finding(
+                                &mut findings,
+                                "terrain-splat-invalid",
+                                format!("terrain.splatOps[{oi}] has invalid layer/radius/strength/falloff"),
+                                Some(eid),
+                                Some(op_p),
                             );
                         }
                     }
@@ -4754,6 +5005,163 @@ pub fn validate_scene(
                             Some(eid),
                             Some(format!("{base}/lootTable")),
                         );
+                    }
+                }
+                Component::GpuParticles(gp) => {
+                    let base = format!("/entities/{idx}/components/gpuParticles");
+                    if !(1..=65_536).contains(&gp.count) {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            format!("gpuParticles.count ({}) must be within 1..=65536", gp.count),
+                            Some(eid),
+                            Some(format!("{base}/count")),
+                        );
+                    }
+                    if gp.bounds_extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles.boundsExtents must be finite and > 0",
+                            Some(eid),
+                            Some(format!("{base}/boundsExtents")),
+                        );
+                    }
+                    if gp.velocity.iter().any(|v| !v.is_finite())
+                        || !gp.gravity.is_finite()
+                        || !gp.turbulence_strength.is_finite()
+                        || gp.turbulence_strength < 0.0
+                        || !gp.turbulence_frequency.is_finite()
+                        || gp.turbulence_frequency <= 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles velocity/gravity/turbulence parameters invalid",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if gp.size_range.iter().any(|v| !v.is_finite() || *v <= 0.0)
+                        || gp.size_range[0] > gp.size_range[1]
+                        || gp.lifetime_range.iter().any(|v| !v.is_finite() || *v <= 0.0)
+                        || gp.lifetime_range[0] > gp.lifetime_range[1]
+                    {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles sizeRange/lifetimeRange must be positive and ordered",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if !is_valid_hex_color(&gp.color_start) || !is_valid_hex_color(&gp.color_end) {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles colorStart/colorEnd must be valid hex colors",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if let Some(ref tex) = gp.texture
+                        && !doc.assets.contains_key(tex)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            format!("gpuParticles.texture '{tex}' not found in scene.assets"),
+                            Some(eid),
+                            Some(format!("{base}/texture")),
+                        );
+                    }
+                    if let Some([cols, rows]) = gp.flipbook_grid
+                        && (cols == 0 || rows == 0)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles.flipbookGrid entries must be >= 1",
+                            Some(eid),
+                            Some(format!("{base}/flipbookGrid")),
+                        );
+                    }
+                    if !gp.soft_depth_fade.is_finite()
+                        || gp.soft_depth_fade < 0.0
+                        || !gp.collision_bounce.is_finite()
+                        || !(0.0..=1.0).contains(&gp.collision_bounce)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "gpu-particles-invalid",
+                            "gpuParticles softDepthFade must be >= 0 and collisionBounce in 0..=1",
+                            Some(eid),
+                            Some(base),
+                        );
+                    }
+                }
+                Component::PostFxVolume(pv) => {
+                    let base = format!("/entities/{idx}/components/postFxVolume");
+                    if pv.extents.iter().any(|v| !v.is_finite() || *v <= 0.0)
+                        || !pv.radius.is_finite()
+                        || pv.radius <= 0.0
+                        || !pv.blend_distance.is_finite()
+                        || pv.blend_distance < 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "postfx-volume-invalid",
+                            "postFxVolume extents/radius must be > 0 and blendDistance >= 0",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if !pv.lut_intensity.is_finite() || !(0.0..=1.0).contains(&pv.lut_intensity) {
+                        push_finding(
+                            &mut findings,
+                            "postfx-volume-invalid",
+                            format!(
+                                "postFxVolume.lutIntensity ({}) must be finite and within 0..=1",
+                                pv.lut_intensity
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/lutIntensity")),
+                        );
+                    }
+                    for (name, opt) in [
+                        ("exposure", pv.exposure),
+                        ("bloomIntensity", pv.bloom_intensity),
+                        ("vignette", pv.vignette),
+                        ("saturation", pv.saturation),
+                        ("contrast", pv.contrast),
+                        ("temperature", pv.temperature),
+                        ("tint", pv.tint),
+                    ] {
+                        if let Some(v) = opt
+                            && !v.is_finite()
+                        {
+                            push_finding(
+                                &mut findings,
+                                "postfx-volume-invalid",
+                                format!("postFxVolume.{name} must be finite"),
+                                Some(eid),
+                                Some(format!("{base}/{name}")),
+                            );
+                        }
+                    }
+                    if let Some(ref lut) = pv.lut_asset {
+                        match doc.assets.get(lut) {
+                            Some(decl) if decl.kind == AssetKind::Lut => {}
+                            _ => push_finding(
+                                &mut findings,
+                                "postfx-volume-invalid",
+                                format!(
+                                    "postFxVolume.lutAsset '{lut}' missing or not kind 'lut'"
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/lutAsset")),
+                            ),
+                        }
                     }
                 }
             }

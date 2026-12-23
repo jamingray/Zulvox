@@ -51,6 +51,8 @@ pub enum AssetKind {
     SpriteSheet,
     #[serde(rename = "items", alias = "item_database")]
     Items,
+    #[serde(rename = "lut", alias = "lut3d")]
+    Lut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

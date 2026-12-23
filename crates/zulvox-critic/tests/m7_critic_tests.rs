@@ -251,6 +251,7 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         })),
     );
     let rep_ok = validate_scene(&ok_scene, Some(&dir), None);
@@ -303,6 +304,7 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         })),
     );
     ref_err_scene.entities.push(
@@ -330,6 +332,7 @@ fn scene_validates_shader_refs_and_asset_files_on_disk() {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         })),
     );
     let rep_ref = validate_scene(&ref_err_scene, Some(&dir), None);

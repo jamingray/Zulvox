@@ -370,6 +370,7 @@ fn component_editors_commit_mesh_light_and_environment_with_revert() {
         transmission: None,
         ior: None,
         double_sided: None,
+        outline: None,
     });
     app.commit_entity_component(&light_id, "mesh", mesh)
         .expect("commit mesh");
@@ -1299,6 +1300,10 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
         low_color: None,
         mid_color: None,
         high_color: None,
+        splat_layers: vec![],
+        triplanar_enabled: false,
+        triplanar_slope_threshold_deg: 32.0,
+        splat_ops: vec![],
     };
     let mut pstate = PainterState {
         tool_mode: ViewportToolMode::TerrainBrush,
@@ -1368,6 +1373,7 @@ fn v24_tabs_prefab_stage_painter_undo_redo_and_thumbnails() {
                     transmission: None,
                     ior: None,
                     double_sided: None,
+                    outline: None,
                 })
             }),
     )
@@ -1590,4 +1596,50 @@ fn v32_combat_inventory_and_physics_inspector_badges() {
     ] {
         assert!(ent.components.contains_key(k), "missing {k}");
     }
+}
+
+#[test]
+fn v33_gpu_particles_splat_postfx_and_outline_editor() {
+    use zulvox_contract::{
+        GpuParticlesComponent, PostFxVolumeComponent, TerrainComponent,
+    };
+    use zulvox_editor::browser::AssetCategory;
+    use zulvox_editor::painter::{PainterState, TerrainBrushKind, apply_terrain_brush_op};
+
+    let proj = TempEditorProject::create("v33-editor");
+    std::fs::create_dir_all(proj.dir.join("assets/luts")).unwrap();
+    std::fs::write(
+        proj.dir.join("assets/luts/grade.cube"),
+        "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+    )
+    .unwrap();
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+    let pid = app
+        .world
+        .entities
+        .keys()
+        .next()
+        .cloned()
+        .expect("has entity");
+    app.commit_entity_component(&pid, "gpuParticles", Component::GpuParticles(GpuParticlesComponent::default()))
+        .expect("gpuParticles");
+    app.commit_entity_component(&pid, "postFxVolume", Component::PostFxVolume(PostFxVolumeComponent::default()))
+        .expect("postFxVolume");
+    assert_eq!(zulvox_editor::theme::component_badge("gpuParticles").0, "GPT");
+    assert_eq!(zulvox_editor::theme::component_badge("postFxVolume").0, "PFX");
+
+    let mut tc = TerrainComponent::default();
+    let mut pstate = PainterState::default();
+    pstate.terrain_brush = TerrainBrushKind::Splat2;
+    assert!(apply_terrain_brush_op(&mut tc, [1.5, -2.0], &pstate));
+    assert_eq!(tc.splat_ops.len(), 1);
+    assert_eq!(tc.splat_ops[0].layer, 2);
+
+    app.refresh_asset_browser();
+    assert!(
+        app.asset_catalog
+            .iter()
+            .any(|e| e.kind == AssetCategory::Luts && e.rel_path.ends_with("grade.cube")),
+        "browser catalog should discover .cube LUT files"
+    );
 }

@@ -43,6 +43,7 @@ use crate::gpu_cull::{
     DrawIndexedIndirectArgsPod, GpuClusterInput, GpuCullInstance, GpuCullPass,
     INDIRECT_ARGS_STRIDE, RenderBatchStats,
 };
+use crate::gpu_particles::GpuParticlesPass;
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
 use crate::ktx2::{
     Ktx2Format, Ktx2Image, decode_ktx2_level0_to_rgba, is_ktx2_bytes, is_ktx2_path, parse_ktx2,
@@ -51,9 +52,14 @@ use crate::light2d::{
     GpuLight2d, GpuOccluder2d, Light2dPass, MAX_LIGHTS_2D, MAX_OCCLUDERS_2D,
     extract_tilemap_occluders,
 };
+use crate::lut3d::{
+    PostFx2dGradePass, ResolvedPostFxGrade, evaluate_postfx_volumes, identity_lut_3d,
+    parse_cube_lut, upload_lut_texture,
+};
 use crate::streaming::{AssetStreamQueue, DecodedTexturePayload, StreamingStats};
 use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities_with_bridge};
 use crate::ocean::OceanPass;
+use crate::outline::{OutlineDrawUniform, OutlinePass};
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
 use crate::probes::{ActiveProbeInput, ReflectionProbeManager};
 use crate::rtgi::{RtGiPass, VoxelMeshInput};
@@ -71,6 +77,7 @@ use crate::streamline::{
     SlCameraFrameParams, SlDlssOptions, SlDlssRrInputs, SlDlssSrInputs, SlDlssdOptions,
     SlReflexOptions, StreamlineBridge, StreamlineBridgeStatus,
 };
+use crate::terrain_splat::{TerrainSplatPass, TerrainSplatUniforms, TerrainSplatVertex};
 use crate::ui_pass::UiPass;
 use crate::upscaler::{TemporalUpscaler, halton_jitter_ndc};
 use crate::virtual_geo::{
@@ -818,6 +825,15 @@ pub struct WgpuRenderer {
     gpu_cull: GpuCullPass,
     decal: DecalPass,
     fog_volume: FogVolumePass,
+    gpu_particles: GpuParticlesPass,
+    terrain_splat: TerrainSplatPass,
+    outline_pass: OutlinePass,
+    grade_2d: PostFx2dGradePass,
+    default_lut: (wgpu::Texture, wgpu::TextureView),
+    lut_cache: HashMap<String, (wgpu::Texture, wgpu::TextureView, u32)>,
+    last_postfx_grade: ResolvedPostFxGrade,
+    last_lut_key: Option<String>,
+    pub selected_entity_id: Option<String>,
     material_docs: HashMap<String, Option<MaterialDocument>>,
     foliage_cache: HashMap<String, (u64, Vec<FoliageInstance>)>,
     probes: ReflectionProbeManager,
@@ -1115,6 +1131,16 @@ impl WgpuRenderer {
         let gpu_cull = GpuCullPass::new(&device, &draws_bgl);
         let decal = DecalPass::new(&device);
         let fog_volume = FogVolumePass::new(&device);
+        let gpu_particles = GpuParticlesPass::new(&device);
+        let terrain_splat = TerrainSplatPass::new(&device);
+        let outline_pass = OutlinePass::new(&device);
+        let grade_2d = PostFx2dGradePass::new(&device);
+        let default_lut = upload_lut_texture(
+            &device,
+            &queue,
+            "zulvox-default-lut3d",
+            &identity_lut_3d(2),
+        );
         let probes = ReflectionProbeManager::new(&device);
         let upscaler = TemporalUpscaler::new(&device);
         let streamline =
@@ -1309,6 +1335,15 @@ impl WgpuRenderer {
             gpu_cull,
             decal,
             fog_volume,
+            gpu_particles,
+            terrain_splat,
+            outline_pass,
+            grade_2d,
+            default_lut,
+            lut_cache: HashMap::new(),
+            last_postfx_grade: ResolvedPostFxGrade::default(),
+            last_lut_key: None,
+            selected_entity_id: None,
             material_docs: HashMap::new(),
             foliage_cache: HashMap::new(),
             probes,
@@ -1647,6 +1682,8 @@ impl WgpuRenderer {
     /// textures alive while dropping project-scoped caches.
     pub fn set_project_root(&mut self, project_root: Option<PathBuf>) {
         self.project_root = project_root;
+        self.lut_cache.clear();
+        self.last_lut_key = None;
         self.custom_pipelines.clear();
         self.custom_blend_pipelines.clear();
         self.meshes
@@ -6624,6 +6661,342 @@ impl WgpuRenderer {
         (inputs, slots)
     }
 
+    pub fn set_selected_entity(&mut self, id: Option<String>) {
+        self.selected_entity_id = id;
+    }
+
+    fn resolve_lut_key(&mut self, world: &World, lut_asset: Option<&str>) -> Option<String> {
+        let raw = lut_asset?;
+        let rel_path = world
+            .scene
+            .assets
+            .get(raw)
+            .map(|a| a.path.as_str())
+            .unwrap_or(raw);
+        let key = format!("lut:{rel_path}");
+        if self.lut_cache.contains_key(&key) {
+            return Some(key);
+        }
+        let root = self.project_root.as_ref()?;
+        let full = root.join(rel_path);
+        let text = std::fs::read_to_string(&full).ok()?;
+        let cube = parse_cube_lut(&text).ok()?;
+        let size = cube.size;
+        let (tex, view) = upload_lut_texture(&self.device, &self.queue, &key, &cube);
+        self.lut_cache.insert(key.clone(), (tex, view, size));
+        Some(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_splat_terrains(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &World,
+        setup: &FrameSetup,
+        color_view: &wgpu::TextureView,
+        normal_rough_view: Option<&wgpu::TextureView>,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        self.terrain_splat.clear_for_scene_gen(world.scene_generation);
+        let mut draw_specs: Vec<(String, TerrainSplatUniforms, [String; 4])> = Vec::new();
+        for (eid, ent) in &world.entities {
+            if !ent.alive || !ent.visible {
+                continue;
+            }
+            let Some(Component::Terrain(tc)) = ent.components.get("terrain") else {
+                continue;
+            };
+            if tc.splat_layers.is_empty() && !tc.triplanar_enabled {
+                continue;
+            }
+            let mut hasher = DefaultHasher::new();
+            eid.hash(&mut hasher);
+            if let Ok(serialized) = serde_json::to_string(tc) {
+                serialized.hash(&mut hasher);
+            }
+            let cached_grid = world.terrain_grids.get(eid);
+            if let Some(g) = cached_grid {
+                g.width.hash(&mut hasher);
+                g.depth.hash(&mut hasher);
+                g.size[0].to_bits().hash(&mut hasher);
+                g.size[1].to_bits().hash(&mut hasher);
+                for h in &g.heights {
+                    h.to_bits().hash(&mut hasher);
+                }
+            }
+            let key = format!("tsplat:{eid}:{:016x}", hasher.finish());
+            if !self.terrain_splat.has_mesh(&key) {
+                let owned_grid;
+                let grid = if let Some(g) = cached_grid {
+                    g
+                } else {
+                    owned_grid = zulvox_terrain::evaluate_terrain(tc);
+                    &owned_grid
+                };
+                let tmesh = zulvox_terrain::build_terrain_mesh(grid, tc);
+                if tmesh.positions.is_empty() || tmesh.indices.is_empty() {
+                    continue;
+                }
+                let verts: Vec<TerrainSplatVertex> = (0..tmesh.positions.len())
+                    .map(|i| TerrainSplatVertex {
+                        pos: tmesh.positions[i],
+                        normal: tmesh.normals[i],
+                        uv: tmesh.uvs[i],
+                        splat_weights: tmesh
+                            .splat_weights
+                            .get(i)
+                            .copied()
+                            .unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                        color: tmesh.colors[i],
+                    })
+                    .collect();
+                self.terrain_splat
+                    .insert_mesh(&self.device, key.clone(), &verts, &tmesh.indices);
+            }
+            let mut has_tex = [false; 4];
+            let tex_keys: [String; 4] = std::array::from_fn(|i| {
+                if let Some(layer) = tc.splat_layers.get(i)
+                    && let Some(k) = self.resolve_mesh_map(world, layer.albedo_map.as_deref(), true)
+                {
+                    has_tex[i] = true;
+                    k
+                } else {
+                    "__white".to_string()
+                }
+            });
+            let pos = Vec3::from_array(ent.world_transform.position);
+            let rot = Quat::from_xyzw(
+                ent.world_transform.rotation[0],
+                ent.world_transform.rotation[1],
+                ent.world_transform.rotation[2],
+                ent.world_transform.rotation[3],
+            )
+            .normalize();
+            let scale = Vec3::from_array(ent.world_transform.scale);
+            let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+            let sun_dir = if setup.has_sun {
+                (-setup.sun_dir_to_sun).to_array()
+            } else {
+                [-0.4, -0.8, -0.3]
+            };
+            let sun_color = [
+                setup.sun_color_intensity[0],
+                setup.sun_color_intensity[1],
+                setup.sun_color_intensity[2],
+            ];
+            let fog_color = [
+                setup.fog_color_density[0],
+                setup.fog_color_density[1],
+                setup.fog_color_density[2],
+            ];
+            let uniforms = TerrainSplatPass::build_uniforms(
+                setup.view_proj,
+                model,
+                setup.camera_pos,
+                sun_dir,
+                sun_color,
+                setup.sun_color_intensity[3],
+                setup.ambient_color,
+                setup.ambient_intensity,
+                fog_color,
+                setup.fog_color_density[3],
+                tc,
+                has_tex,
+            );
+            draw_specs.push((key, uniforms, tex_keys));
+        }
+        if draw_specs.is_empty() {
+            return;
+        }
+        let fallback_view = &self.textures["__white"].view;
+        let draws: Vec<(String, TerrainSplatUniforms, [&wgpu::TextureView; 4])> = draw_specs
+            .into_iter()
+            .map(|(k, u, tks)| {
+                let views = std::array::from_fn(|i| {
+                    self.textures
+                        .get(&tks[i])
+                        .map(|t| &t.view)
+                        .unwrap_or(fallback_view)
+                });
+                (k, u, views)
+            })
+            .collect();
+        self.terrain_splat.encode_all(
+            &self.device,
+            encoder,
+            color_view,
+            normal_rough_view,
+            depth_view,
+            format,
+            &draws,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gpu_particles(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &World,
+        setup: &FrameSetup,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.gpu_particles
+            .clear_for_scene_gen(world.scene_generation);
+        let mut specs: Vec<(String, [f32; 3], zulvox_contract::GpuParticlesComponent, String)> =
+            Vec::new();
+        for (eid, ent) in &world.entities {
+            if !ent.alive || !ent.visible {
+                continue;
+            }
+            if let Some(Component::GpuParticles(gp)) = ent.components.get("gpuParticles")
+                && gp.enabled
+                && gp.count > 0
+            {
+                let tk = self
+                    .resolve_mesh_map(world, gp.texture.as_deref(), true)
+                    .unwrap_or_else(|| "__white".to_string());
+                specs.push((eid.clone(), ent.world_transform.position, gp.clone(), tk));
+            }
+        }
+        if specs.is_empty() {
+            return;
+        }
+        let fallback_view = &self.textures["__white"].view;
+        let items: Vec<(
+            String,
+            [f32; 3],
+            zulvox_contract::GpuParticlesComponent,
+            &wgpu::TextureView,
+        )> = specs
+            .into_iter()
+            .map(|(eid, pos, cfg, tk)| {
+                let tv = self
+                    .textures
+                    .get(&tk)
+                    .map(|t| &t.view)
+                    .unwrap_or(fallback_view);
+                (eid, pos, cfg, tv)
+            })
+            .collect();
+        self.gpu_particles.encode_all(
+            &self.device,
+            &self.queue,
+            encoder,
+            color_view,
+            depth_view,
+            format,
+            width,
+            height,
+            setup.view_proj,
+            setup.camera_right,
+            setup.camera_up,
+            setup.camera_near,
+            setup.camera_far,
+            setup.camera_ortho,
+            setup.time_s,
+            &items,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_outlines(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &World,
+        setup: &FrameSetup,
+        items: &[DrawItem],
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let mut specs: Vec<(OutlineDrawUniform, String, String)> = Vec::new();
+        for item in items {
+            let eid = &item.sort_key.2;
+            let Some(ent) = world.entities.get(eid) else {
+                continue;
+            };
+            if !ent.alive || !ent.visible {
+                continue;
+            }
+            let explicit = ent
+                .components
+                .get("mesh")
+                .and_then(|c| match c {
+                    Component::Mesh(mc) => mc.outline.as_ref(),
+                    _ => None,
+                })
+                .or_else(|| {
+                    ent.components.get("sprite").and_then(|c| match c {
+                        Component::Sprite(sc) => sc.outline.as_ref(),
+                        _ => None,
+                    })
+                })
+                .filter(|o| o.enabled);
+            let is_selected = self.selected_entity_id.as_deref() == Some(eid.as_str());
+            let (col_hex, width_px) = if let Some(o) = explicit {
+                (o.color.as_str(), o.width_px)
+            } else if is_selected {
+                ("#f5b841", 2.5)
+            } else {
+                continue;
+            };
+            let DrawBuffer::Static(ref mesh_key) = item.buffer else {
+                continue;
+            };
+            if !self.meshes.contains_key(mesh_key) {
+                continue;
+            }
+            let col = parse_hex_color_linear(col_hex);
+            let mvp = setup.view_proj * Mat4::from_cols_array_2d(&item.uniform.model);
+            let tex_key = if ent.components.contains_key("sprite") {
+                item.material_key.albedo.clone()
+            } else {
+                "__white".to_string()
+            };
+            specs.push((
+                OutlineDrawUniform {
+                    mvp: mvp.to_cols_array_2d(),
+                    color_width: [col[0], col[1], col[2], (width_px.clamp(0.5, 16.0)) / 16.0],
+                },
+                mesh_key.clone(),
+                tex_key,
+            ));
+        }
+        if specs.is_empty() {
+            return;
+        }
+        let fallback_view = &self.textures["__white"].view;
+        let draws: Vec<(OutlineDrawUniform, &wgpu::Buffer, &wgpu::Buffer, u32, &wgpu::TextureView)> =
+            specs
+                .iter()
+                .filter_map(|(u, mk, tk)| {
+                    let tv = self
+                        .textures
+                        .get(tk)
+                        .map(|t| &t.view)
+                        .unwrap_or(fallback_view);
+                    self.meshes
+                        .get(mk)
+                        .map(|gm| (*u, &gm.vb, &gm.ib, gm.index_count, tv))
+                })
+                .collect();
+        self.outline_pass.encode(
+            &self.device,
+            encoder,
+            color_view,
+            format,
+            width,
+            height,
+            &draws,
+        );
+    }
+
     fn collect_fog_volumes(
         &self,
         world: &World,
@@ -6871,11 +7244,26 @@ impl WgpuRenderer {
             || setup.clouds_cfg.is_some()
             || setup.ocean_cfg.is_some();
         let clear = Self::clear_color(world);
+        let grade = evaluate_postfx_volumes(world, setup.camera_pos);
+        let lut_key = if grade.active {
+            self.resolve_lut_key(world, grade.lut_asset.as_deref())
+        } else {
+            None
+        };
+        self.last_postfx_grade = grade.clone();
+        self.last_lut_key = lut_key.clone();
 
         if !setup.postfx_active {
+            let sdr_target = if grade.active {
+                self.grade_2d
+                    .ensure_offscreen_target(&self.device, width, height, format)
+                    .clone()
+            } else {
+                color_view.clone()
+            };
             self.encode_color_pass(
                 encoder,
-                color_view,
+                &sdr_target,
                 None,
                 depth_view,
                 format,
@@ -6888,6 +7276,15 @@ impl WgpuRenderer {
                 &mut batch_stats,
             );
             if is_3d {
+                self.encode_splat_terrains(
+                    encoder,
+                    world,
+                    setup,
+                    &sdr_target,
+                    None,
+                    depth_view,
+                    format,
+                );
                 self.decal.ensure_forward_pipeline(&self.device, format);
                 let decals = self.collect_decal_draws(world, setup, format);
                 batch_stats.decals_drawn = decals.len() as u32;
@@ -6895,7 +7292,7 @@ impl WgpuRenderer {
                     &self.device,
                     &self.queue,
                     encoder,
-                    color_view,
+                    &sdr_target,
                     depth_view,
                     format,
                     &decals,
@@ -6911,12 +7308,42 @@ impl WgpuRenderer {
                     &self.device,
                     &self.queue,
                     encoder,
-                    color_view,
+                    &sdr_target,
                     depth_view,
                     format,
                     &fog_u,
                 );
             }
+            self.encode_gpu_particles(
+                encoder,
+                world,
+                setup,
+                &sdr_target,
+                depth_view,
+                format,
+                width,
+                height,
+            );
+            if grade.active {
+                let (lut_view, lut_size) = lut_key
+                    .as_deref()
+                    .and_then(|k| self.lut_cache.get(k))
+                    .map(|(_, v, s)| (v, *s))
+                    .unwrap_or((&self.default_lut.1, 2));
+                self.grade_2d.blit_graded(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    color_view,
+                    format,
+                    &grade,
+                    lut_view,
+                    lut_size,
+                );
+            }
+            self.encode_outlines(
+                encoder, world, setup, items, color_view, format, width, height,
+            );
             self.last_batch_stats = batch_stats;
             return;
         }
@@ -6936,12 +7363,19 @@ impl WgpuRenderer {
         }
         if !hd_any_active {
             {
-                let targets = self.postfx.targets();
+                let (hdr_color_view, g_normal_rough_view, hdr_depth_view) = {
+                    let targets = self.postfx.targets();
+                    (
+                        targets.hdr_color_view.clone(),
+                        targets.g_normal_rough_view.clone(),
+                        targets.hdr_depth_view.clone(),
+                    )
+                };
                 self.encode_color_pass(
                     encoder,
-                    &targets.hdr_color_view,
-                    Some(&targets.g_normal_rough_view),
-                    &targets.hdr_depth_view,
+                    &hdr_color_view,
+                    Some(&g_normal_rough_view),
+                    &hdr_depth_view,
                     HDR_COLOR_FORMAT,
                     clear,
                     setup.draw_skybox,
@@ -6952,6 +7386,15 @@ impl WgpuRenderer {
                     &mut batch_stats,
                 );
                 if is_3d {
+                    self.encode_splat_terrains(
+                        encoder,
+                        world,
+                        setup,
+                        &hdr_color_view,
+                        Some(&g_normal_rough_view),
+                        &hdr_depth_view,
+                        HDR_COLOR_FORMAT,
+                    );
                     self.decal
                         .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
                     let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
@@ -6960,8 +7403,8 @@ impl WgpuRenderer {
                         &self.device,
                         &self.queue,
                         encoder,
-                        &targets.hdr_color_view,
-                        &targets.hdr_depth_view,
+                        &hdr_color_view,
+                        &hdr_depth_view,
                         HDR_COLOR_FORMAT,
                         &decals,
                     );
@@ -6969,7 +7412,7 @@ impl WgpuRenderer {
                         self.gpu_cull.encode_hiz_build(
                             &self.device,
                             encoder,
-                            &targets.hdr_depth_view,
+                            &hdr_depth_view,
                             width,
                             height,
                         );
@@ -6982,12 +7425,22 @@ impl WgpuRenderer {
                         &self.device,
                         &self.queue,
                         encoder,
-                        &targets.hdr_color_view,
-                        &targets.hdr_depth_view,
+                        &hdr_color_view,
+                        &hdr_depth_view,
                         HDR_COLOR_FORMAT,
                         &fog_u,
                     );
                 }
+                self.encode_gpu_particles(
+                    encoder,
+                    world,
+                    setup,
+                    &hdr_color_view,
+                    &hdr_depth_view,
+                    HDR_COLOR_FORMAT,
+                    width,
+                    height,
+                );
             }
             self.last_batch_stats = batch_stats;
             if let Some(ref dxr_cfg) = setup.dxr_cfg
@@ -7019,6 +7472,11 @@ impl WgpuRenderer {
             if defer_postfx {
                 return;
             }
+            let (lut_view, lut_size) = lut_key
+                .as_deref()
+                .and_then(|k| self.lut_cache.get(k))
+                .map(|(_, v, s)| (v, *s))
+                .unwrap_or((&self.default_lut.1, 2));
             if setup.upscaler_active {
                 self.postfx.encode(
                     &self.device,
@@ -7031,6 +7489,9 @@ impl WgpuRenderer {
                     prev_view_proj,
                     setup.camera_pos,
                     false,
+                    &grade,
+                    lut_view,
+                    lut_size,
                 );
                 self.upscaler.encode_resolve_and_present(
                     &self.device,
@@ -7054,8 +7515,14 @@ impl WgpuRenderer {
                     prev_view_proj,
                     setup.camera_pos,
                     setup.fxaa_enabled,
+                    &grade,
+                    lut_view,
+                    lut_size,
                 );
             }
+            self.encode_outlines(
+                encoder, world, setup, items, color_view, format, width, height,
+            );
             return;
         }
 
@@ -7534,18 +8001,48 @@ impl WgpuRenderer {
                 None,
             );
         }
-        if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
-            self.fog_volume
-                .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
-            let pfx_t = self.postfx.targets();
-            self.fog_volume.encode(
-                &self.device,
-                &self.queue,
+        {
+            let (hdr_color_view, g_normal_rough_view, hdr_depth_view) = {
+                let pfx_t = self.postfx.targets();
+                (
+                    pfx_t.hdr_color_view.clone(),
+                    pfx_t.g_normal_rough_view.clone(),
+                    pfx_t.hdr_depth_view.clone(),
+                )
+            };
+            if is_3d {
+                self.encode_splat_terrains(
+                    encoder,
+                    world,
+                    setup,
+                    &hdr_color_view,
+                    Some(&g_normal_rough_view),
+                    &hdr_depth_view,
+                    HDR_COLOR_FORMAT,
+                );
+            }
+            if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+                self.fog_volume
+                    .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
+                self.fog_volume.encode(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    &hdr_color_view,
+                    &hdr_depth_view,
+                    HDR_COLOR_FORMAT,
+                    &fog_u,
+                );
+            }
+            self.encode_gpu_particles(
                 encoder,
-                &pfx_t.hdr_color_view,
-                &pfx_t.hdr_depth_view,
+                world,
+                setup,
+                &hdr_color_view,
+                &hdr_depth_view,
                 HDR_COLOR_FORMAT,
-                &fog_u,
+                width,
+                height,
             );
         }
 
@@ -7565,6 +8062,11 @@ impl WgpuRenderer {
             return;
         }
 
+        let (lut_view, lut_size) = lut_key
+            .as_deref()
+            .and_then(|k| self.lut_cache.get(k))
+            .map(|(_, v, s)| (v, *s))
+            .unwrap_or((&self.default_lut.1, 2));
         if setup.upscaler_active {
             self.postfx.encode(
                 &self.device,
@@ -7577,6 +8079,9 @@ impl WgpuRenderer {
                 prev_view_proj,
                 setup.camera_pos,
                 false,
+                &grade,
+                lut_view,
+                lut_size,
             );
             self.upscaler.encode_resolve_and_present(
                 &self.device,
@@ -7600,8 +8105,14 @@ impl WgpuRenderer {
                 prev_view_proj,
                 setup.camera_pos,
                 setup.fxaa_enabled,
+                &grade,
+                lut_view,
+                lut_size,
             );
         }
+        self.encode_outlines(
+            encoder, world, setup, items, color_view, format, width, height,
+        );
     }
 
     fn ensure_dlss_out_initialized(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -7763,6 +8274,12 @@ impl WgpuRenderer {
             full_cfg.ssr = None;
             full_cfg.dof = None;
             full_cfg.motion_blur = None;
+            let (lut_view, lut_size) = self
+                .last_lut_key
+                .as_deref()
+                .and_then(|k| self.lut_cache.get(k))
+                .map(|(_, v, s)| (v, *s))
+                .unwrap_or((&self.default_lut.1, 2));
             self.dlss_postfx.encode(
                 &self.device,
                 &self.queue,
@@ -7774,11 +8291,20 @@ impl WgpuRenderer {
                 prev_view_proj,
                 setup.camera_pos,
                 false,
+                &self.last_postfx_grade,
+                lut_view,
+                lut_size,
             );
             self.upscaler.mark_dlss_out_sampled();
             self.upscaler.mark_dlss_frame_done(setup.view_proj);
             return;
         }
+        let (lut_view, lut_size) = self
+            .last_lut_key
+            .as_deref()
+            .and_then(|k| self.lut_cache.get(k))
+            .map(|(_, v, s)| (v, *s))
+            .unwrap_or((&self.default_lut.1, 2));
         if setup.upscaler_active {
             self.postfx.encode(
                 &self.device,
@@ -7791,6 +8317,9 @@ impl WgpuRenderer {
                 prev_view_proj,
                 setup.camera_pos,
                 false,
+                &self.last_postfx_grade,
+                lut_view,
+                lut_size,
             );
             self.upscaler.encode_resolve_and_present(
                 &self.device,
@@ -7814,6 +8343,9 @@ impl WgpuRenderer {
                 prev_view_proj,
                 setup.camera_pos,
                 setup.fxaa_enabled,
+                &self.last_postfx_grade,
+                lut_view,
+                lut_size,
             );
         }
     }

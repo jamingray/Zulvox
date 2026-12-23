@@ -11,16 +11,19 @@ use zulvox_contract::{
     ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DestructibleComponent,
     DialogueComponent, DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape,
     FoliageAreaShape, FoliageScatterComponent, ForceVolumeComponent, ForceVolumeKind,
-    ForceVolumeShape, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    ForceVolumeShape, GpuParticlePreset, GpuParticlesComponent, GraphicsCapabilities,
+    GraphicsQualityPreset, GraphicsSettings,
     HitboxComponent, HurtboxComponent, IblConfig, IblPreset, InventoryComponent, JointComponent,
     JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LowLatencyMode,
     MeshComponent, MotionBlurConfig, MovementSpace, NavCostZoneComponent, NavCostZoneShape,
     NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape, OceanConfig,
-    Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
+    OutlineConfig, Parallax2dComponent, PostFxConfig, PostFxVolumeComponent, PostFxVolumeShape,
+    PresentMode, RayTracingMode, ReflectionProbeComponent,
     ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
     ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SplineComponent, SplineKind,
     SpriteAnimatorComponent, SpriteComponent, SsaoConfig, SsrConfig, StatsComponent,
-    StreamVolumeComponent, StreamVolumeShape, TrailComponent, TransformDoc, UpscalerMode,
+    StreamVolumeComponent, StreamVolumeShape, TerrainComponent, TrailComponent, TransformDoc,
+    UpscalerMode,
     UpscalerQuality, VehicleComponent, VfxEmitterComponent, VirtualCameraComponent,
     VirtualCameraMode, VirtualGeometryConfig, VolumetricCloudsConfig,
 };
@@ -41,6 +44,7 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "script",
     "audio",
     "vfx",
+    "gpuParticles",
     "light2d",
     "parallax2d",
     "joint",
@@ -51,6 +55,7 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "adaptiveMusic",
     "trail",
     "fogVolume",
+    "postFxVolume",
     "behavior",
     "navObstacle",
     "navLink",
@@ -101,6 +106,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         }),
         "light" => Component::Light(LightComponent {
             kind: LightKind::Point,
@@ -311,6 +317,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "forceVolume" => Component::ForceVolume(ForceVolumeComponent::default()),
         "vehicle" => Component::Vehicle(VehicleComponent::default()),
         "destructible" => Component::Destructible(DestructibleComponent::default()),
+        "gpuParticles" => Component::GpuParticles(GpuParticlesComponent::default()),
+        "postFxVolume" => Component::PostFxVolume(PostFxVolumeComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -326,6 +334,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             normal_map: None,
             lit: false,
             occluder: false,
+            outline: None,
         }),
     }
 }
@@ -808,6 +817,15 @@ impl EditorApp {
                                 }
                                 Component::Destructible(dest) => {
                                     live_changed |= draw_destructible_editor(ui, dest);
+                                }
+                                Component::GpuParticles(gp) => {
+                                    live_changed |= draw_gpu_particles_editor(ui, &sel_id, gp);
+                                }
+                                Component::PostFxVolume(pv) => {
+                                    live_changed |= draw_postfx_volume_editor(ui, &sel_id, pv);
+                                }
+                                Component::Terrain(tc) => {
+                                    live_changed |= draw_terrain_editor(ui, tc);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1798,6 +1816,9 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::ForceVolume(_)
             | Component::Vehicle(_)
             | Component::Destructible(_)
+            | Component::GpuParticles(_)
+            | Component::PostFxVolume(_)
+            | Component::Terrain(_)
     )
 }
 
@@ -1858,6 +1879,7 @@ fn draw_mesh_editor(
         changed |= ui.checkbox(&mut m.cast_shadow, "Cast Shad.").changed();
         changed |= ui.checkbox(&mut m.receive_shadow, "Recv Shad.").changed();
     });
+    changed |= draw_outline_editor(ui, ("mesh_outline", sel_id), &mut m.outline);
 
     egui::CollapsingHeader::new(RichText::new("PBR Maps").color(TEXT_MUTED).size(FONT_XS))
         .id_salt(("mesh_pbr_maps", sel_id))
@@ -2477,6 +2499,7 @@ fn draw_sprite_editor(ui: &mut Ui, s: &mut SpriteComponent, tex_assets: &[String
         changed |= ui.checkbox(&mut s.lit, "Lit 2D").changed();
         changed |= ui.checkbox(&mut s.occluder, "Occluder").changed();
     });
+    changed |= draw_outline_editor(ui, ("sprite_outline", "sel"), &mut s.outline);
     changed
 }
 
@@ -3630,6 +3653,152 @@ fn draw_destructible_editor(ui: &mut Ui, dest: &mut DestructibleComponent) -> bo
     changed |= slider_u32_row(ui, "Shards", &mut dest.shard_count, 1..=32);
     changed |= slider_f32_row(ui, "Impulse", &mut dest.shard_impulse, 0.0..=25.0);
     changed |= ui.checkbox(&mut dest.broken, "Broken").changed();
+    changed
+}
+
+fn draw_outline_editor(
+    ui: &mut Ui,
+    salt: (&str, &str),
+    outline: &mut Option<OutlineConfig>,
+) -> bool {
+    let mut changed = false;
+    let mut enabled = outline.as_ref().is_some_and(|o| o.enabled);
+    if ui.checkbox(&mut enabled, "Outline").changed() {
+        if enabled {
+            let mut cfg = outline.clone().unwrap_or_default();
+            cfg.enabled = true;
+            *outline = Some(cfg);
+        } else if let Some(ref mut cfg) = *outline {
+            cfg.enabled = false;
+        }
+        changed = true;
+    }
+    if let Some(ref mut cfg) = *outline
+        && cfg.enabled
+    {
+        ui.push_id(salt, |ui| {
+            changed |= hex_color_row(ui, "Color", &mut cfg.color);
+            changed |= slider_f32_row(ui, "Width px", &mut cfg.width_px, 0.5..=16.0);
+        });
+    }
+    changed
+}
+
+fn draw_gpu_particles_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    gp: &mut GpuParticlesComponent,
+) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut gp.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Preset").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("gp_preset", sel_id))
+            .selected_text(format!("{:?}", gp.preset))
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                for p in [
+                    GpuParticlePreset::Embers,
+                    GpuParticlePreset::Rain,
+                    GpuParticlePreset::Snow,
+                    GpuParticlePreset::Spores,
+                    GpuParticlePreset::Dust,
+                    GpuParticlePreset::Custom,
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut gp.preset, p, format!("{p:?}"))
+                        .changed();
+                }
+            });
+    });
+    changed |= slider_u32_row(ui, "Count", &mut gp.count, 1..=65_536);
+    changed |= slider_f32_row(ui, "Gravity", &mut gp.gravity, -20.0..=10.0);
+    changed |= slider_f32_row(ui, "Turbulence", &mut gp.turbulence_strength, 0.0..=8.0);
+    changed |= slider_f32_row(ui, "Soft Fade", &mut gp.soft_depth_fade, 0.0..=4.0);
+    changed |= hex_color_row(ui, "Start Col", &mut gp.color_start);
+    changed |= hex_color_row(ui, "End Col", &mut gp.color_end);
+    changed
+}
+
+fn draw_postfx_volume_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    pv: &mut PostFxVolumeComponent,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut pv.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut pv.global, "Global").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        egui::ComboBox::from_id_salt(("pfx_shape", sel_id))
+            .selected_text(format!("{:?}", pv.shape))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for s in [PostFxVolumeShape::Box, PostFxVolumeShape::Sphere] {
+                    changed |= ui
+                        .selectable_value(&mut pv.shape, s, format!("{s:?}"))
+                        .changed();
+                }
+            });
+    });
+    changed |= slider_f32_row(ui, "Blend Dist", &mut pv.blend_distance, 0.0..=32.0);
+    changed |= opt_slider_f32_row(ui, "Exposure", &mut pv.exposure, 1.0, 0.1..=4.0);
+    changed |= opt_slider_f32_row(ui, "Temperature", &mut pv.temperature, 0.0, -1.0..=1.0);
+    changed |= opt_slider_f32_row(ui, "Tint", &mut pv.tint, 0.0, -1.0..=1.0);
+    changed |= slider_f32_row(ui, "LUT Blend", &mut pv.lut_intensity, 0.0..=1.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("LUT Asset").color(TEXT_MUTED).size(FONT_XS));
+        let mut s = pv.lut_asset.clone().unwrap_or_default();
+        if ui
+            .add(TextEdit::singleline(&mut s).desired_width(120.0))
+            .changed()
+        {
+            pv.lut_asset = if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.trim().to_string())
+            };
+            changed = true;
+        }
+    });
+    changed
+}
+
+fn draw_terrain_editor(ui: &mut Ui, tc: &mut TerrainComponent) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new(format!(
+            "Grid {}x{}  size [{:.1}, {:.1}]",
+            tc.width, tc.depth, tc.size[0], tc.size[1]
+        ))
+        .monospace()
+        .color(TEXT_MUTED)
+        .size(FONT_XS),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Ops: {}  Splat layers: {}  Brush ops: {}",
+            tc.ops.len(),
+            tc.splat_layers.len(),
+            tc.splat_ops.len()
+        ))
+        .monospace()
+        .color(TEXT_DIM)
+        .size(FONT_XS),
+    );
+    changed |= ui
+        .checkbox(&mut tc.triplanar_enabled, "Triplanar Cliffs")
+        .changed();
+    if tc.triplanar_enabled {
+        changed |= slider_f32_row(
+            ui,
+            "Slope Deg",
+            &mut tc.triplanar_slope_threshold_deg,
+            5.0..=85.0,
+        );
+    }
     changed
 }
 

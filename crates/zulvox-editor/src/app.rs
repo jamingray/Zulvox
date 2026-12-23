@@ -1360,6 +1360,7 @@ impl EditorApp {
                 transmission: None,
                 ior: None,
                 double_sided: None,
+                outline: None,
             })
         };
 
@@ -2053,6 +2054,7 @@ impl EditorApp {
 
         let cam_override = self.active_camera_override();
         if let Some(ref target) = self.viewport_target {
+            renderer.set_selected_entity(self.selected_entity.clone());
             renderer.render_to_view_with_camera(
                 &self.world,
                 &target.color_view,

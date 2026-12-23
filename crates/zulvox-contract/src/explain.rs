@@ -2164,6 +2164,56 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r#"{"hp":20,"maxHp":20,"shardCount":6,"shardImpulse":5.0,"lootDatabase":"observatory_items","lootTable":"urn_loot","seed":7}"#,
     },
+    ComponentMeta {
+        name: "gpuParticles",
+        space: "both",
+        summary: "GPU compute particle system (1k–65k particles) with 3D curl-noise turbulence, weather presets, flipbooks, soft depth fade, and depth collision (`v3.3.0`, strictly outside `StateDigest`).",
+        fields: &[
+            ComponentFieldMeta { name: "preset", field_type: "custom|rain|snow|embers|spores|dust", required: false, default: "\"embers\"", description: "Built-in particle motion/weather preset." },
+            ComponentFieldMeta { name: "count", field_type: "u32", required: false, default: "16384", description: "Active GPU particle count (`1..=65536`)." },
+            ComponentFieldMeta { name: "boundsExtents", field_type: "[number, number, number]", required: false, default: "[12,8,12]", description: "Simulation/wrap volume half-extents (m)." },
+            ComponentFieldMeta { name: "velocity", field_type: "[number, number, number]", required: false, default: "[0,0.8,0]", description: "Base drift velocity." },
+            ComponentFieldMeta { name: "gravity", field_type: "number", required: false, default: "-0.25", description: "Vertical acceleration (m/s²)." },
+            ComponentFieldMeta { name: "turbulenceStrength", field_type: "number", required: false, default: "1.2", description: "3D curl-noise turbulence force." },
+            ComponentFieldMeta { name: "turbulenceFrequency", field_type: "number", required: false, default: "0.35", description: "Spatial noise frequency." },
+            ComponentFieldMeta { name: "sizeRange", field_type: "[number, number]", required: false, default: "[0.06,0.16]", description: "Min/max billboard size." },
+            ComponentFieldMeta { name: "lifetimeRange", field_type: "[number, number]", required: false, default: "[2.0,5.0]", description: "Min/max particle lifetime (s)." },
+            ComponentFieldMeta { name: "colorStart", field_type: "hex", required: false, default: "\"#fde047cc\"", description: "Birth color (sRGB hex)." },
+            ComponentFieldMeta { name: "colorEnd", field_type: "hex", required: false, default: "\"#f9731600\"", description: "Death color (sRGB hex)." },
+            ComponentFieldMeta { name: "texture", field_type: "string", required: false, default: "null", description: "Optional texture/flipbook asset key." },
+            ComponentFieldMeta { name: "flipbookGrid", field_type: "[u32, u32]", required: false, default: "null", description: "Optional `[cols, rows]` flipbook subdivision." },
+            ComponentFieldMeta { name: "softDepthFade", field_type: "number", required: false, default: "0.5", description: "Depth soft-intersection fade distance (m)." },
+            ComponentFieldMeta { name: "depthCollision", field_type: "boolean", required: false, default: "false", description: "Bounce particles off scene depth buffer." },
+            ComponentFieldMeta { name: "collisionBounce", field_type: "number", required: false, default: "0.35", description: "Restitution when depth collision triggers." },
+            ComponentFieldMeta { name: "seed", field_type: "u64", required: false, default: "1", description: "Deterministic visual spawn seed." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle particle simulation and draw." },
+        ],
+        example_json: r#"{"preset":"embers","count":16384,"boundsExtents":[16,8,16],"turbulenceStrength":1.2,"softDepthFade":0.5,"enabled":true}"#,
+    },
+    ComponentMeta {
+        name: "postFxVolume",
+        space: "both",
+        summary: "Localized priority-ranked post-processing & `.cube` 3D LUT color grading volume (`v3.3.0`, strictly outside `StateDigest`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "box|sphere", required: false, default: "\"box\"", description: "Volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[8,5,8]", description: "Box half-extents (m)." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "8.0", description: "Sphere radius (m)." },
+            ComponentFieldMeta { name: "blendDistance", field_type: "number", required: false, default: "2.5", description: "Smooth falloff distance outside the volume." },
+            ComponentFieldMeta { name: "priority", field_type: "i32", required: false, default: "10", description: "Higher priority overrides lower overlapping volumes." },
+            ComponentFieldMeta { name: "global", field_type: "boolean", required: false, default: "false", description: "Apply globally regardless of camera position." },
+            ComponentFieldMeta { name: "exposure", field_type: "number", required: false, default: "null", description: "Exposure multiplier override." },
+            ComponentFieldMeta { name: "bloomIntensity", field_type: "number", required: false, default: "null", description: "Bloom strength override." },
+            ComponentFieldMeta { name: "vignette", field_type: "number", required: false, default: "null", description: "Vignette override (`0..=1`)." },
+            ComponentFieldMeta { name: "saturation", field_type: "number", required: false, default: "null", description: "Saturation multiplier override." },
+            ComponentFieldMeta { name: "contrast", field_type: "number", required: false, default: "null", description: "Contrast multiplier override." },
+            ComponentFieldMeta { name: "temperature", field_type: "number", required: false, default: "null", description: "Warm/cool balance shift (`-1..=1`)." },
+            ComponentFieldMeta { name: "tint", field_type: "number", required: false, default: "null", description: "Green/magenta tint shift (`-1..=1`)." },
+            ComponentFieldMeta { name: "lutAsset", field_type: "string", required: false, default: "null", description: "Asset key referencing an Adobe `.cube` 3D LUT (`kind: \"lut\"`)." },
+            ComponentFieldMeta { name: "lutIntensity", field_type: "number", required: false, default: "1.0", description: "3D LUT blend strength (`0..=1`)." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Enable/disable grading volume." },
+        ],
+        example_json: r#"{"shape":"box","extents":[12,8,12],"blendDistance":3.0,"priority":10,"global":true,"exposure":1.08,"temperature":0.1,"lutAsset":"astral_lut","lutIntensity":0.65}"#,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2980,6 +3030,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Stats, Status Effects & Combat (`stats`, `hitbox`, `hurtbox`):** Declarative HP/stamina/mana/attributes with timed `add`/`multiply`/`dot`/`regen` status effects, team & layer/mask combat hitboxes with hit-ID deduplication, invulnerability frames, knockback impulses, damped `hitReaction` (`0xA6`), non-digested `cameraShake`, `@zulvox/api` `ctx.combat.*`, and `{stats.*}` UI bindings (rules #97 `stats-invalid`, #98 `combat-box-invalid`, `StateDigest` tag `0xA9` only when present).\n\
 - **Items, Inventory & Loot (`*.items.json`, `inventory`):** `ItemDatabaseDocument` (`kind: \"items\"`, schema #13) with stacking, equip slots auto-attached to matching `boneSocket`s, deterministic ChaCha8 loot tables, dialogue `has-item`/`give-item`/`take-item` conditions & effects, `@zulvox/api` `ctx.inventory.*`, and `{inventory.*}` UI bindings (rule #99 `items-inventory-invalid`, `StateDigest` tag `0xAA` only when present).\n\
 - **Force Volumes, Raycast Vehicles & Destructibles (`forceVolume`, `vehicle`, `destructible`):** Buoyancy/wind/gravity/jump-pad volumes (rule #100 `force-volume-invalid`), deterministic raycast suspension `vehicle` rigs (`ctx.vehicle.*`), and fracture-swap `destructible` props spawning ChaCha8-scattered shards and loot drops (rule #101 `vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present).\n\n",
+    );
+
+    out.push_str("## v3.3.0 GPU Compute Particles, Terrain Splatting, Post-FX Volumes & Outlines\n\n");
+    out.push_str(
+        "Zulvox `v3.3.0` delivers high-impact visual presentation upgrades kept strictly outside `StateDigest` (`schemaVersion: 1` additive, `api_version() == 3300`):\n\n\
+- **GPU Compute Particles (`gpuParticles`):** `@compute @workgroup_size(64)` emitter/integrator supporting up to 65,536 particles with 3D curl-noise turbulence, weather presets (`rain`/`snow`/`embers`/`spores`/`dust`/`custom`), optional flipbook grid UVs, soft depth fade, and depth-buffer collision bounce (rule #102 `gpu-particles-invalid`).\n\
+- **4-Layer PBR Terrain Splatting & Triplanar Cliffs (`TerrainComponent.{splatLayers, triplanarEnabled, triplanarSlopeThresholdDeg, splatOps}`):** Height/slope auto-weight generation + editable radial splat-brush layers blended across 4 PBR albedo/normal channels with triplanar projection on steep slopes (rule #103 `terrain-splat-invalid`).\n\
+- **Localized `postFxVolume`, `.cube` 3D LUTs & Silhouette Outlines (`postFxVolume`, `AssetKind::Lut`, `outline`):** Priority-ranked box/sphere post-FX grading volumes with pure-Rust Adobe `.cube` 3D LUT loading (HDR 3D & SDR 2D paths), plus entity/selection exterior silhouette outlines driven by `MeshComponent.outline` / `SpriteComponent.outline` (rule #104 `postfx-volume-invalid`).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

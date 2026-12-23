@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.4.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 In Progress (`v3.1.0`–`v3.2.0` Complete, Milestones 9–10; M11–M12 Planned)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 In Progress (`v3.1.0`–`v3.3.0` Complete, Milestones 9–11; M12 Planned)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -533,7 +533,7 @@ Every Wave 3 milestone preserves Zulvox's core invariants:
 
 ---
 
-#### Milestone 11 (`v3.3.0`) — GPU Compute Particles, PBR Terrain Splatting & Post-FX Volumes / Outlines
+#### Milestone 11 (`v3.3.0`) — GPU Compute Particles, PBR Terrain Splatting & Post-FX Volumes / Outlines *(Complete — see [M30](milestones/M30-v3.3-gpu-particles-terrain-splat-postfx-outlines.md))*
 
 - **Target Version:** `3.3.0`
 - **Priority:** Importance `High` (VFX/Terrain) / `Medium` (Post-FX/Outlines) · Feasibility `Medium`–`High`

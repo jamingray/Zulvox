@@ -59,6 +59,26 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
                     out.insert(shader.clone());
                 }
             }
+            Component::Terrain(tc) => {
+                for layer in &tc.splat_layers {
+                    if let Some(ref a) = layer.albedo_map {
+                        out.insert(a.clone());
+                    }
+                    if let Some(ref n) = layer.normal_map {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+            Component::GpuParticles(gp) => {
+                if let Some(ref tex) = gp.texture {
+                    out.insert(tex.clone());
+                }
+            }
+            Component::PostFxVolume(pv) => {
+                if let Some(ref lut) = pv.lut_asset {
+                    out.insert(lut.clone());
+                }
+            }
             Component::Sprite(sprite) => {
                 if let Some(ref asset) = sprite.asset {
                     out.insert(asset.clone());
@@ -143,7 +163,6 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             | Component::Script(_)
             | Component::Hud(_)
             | Component::NavAgent(_)
-            | Component::Terrain(_)
             | Component::Light2d(_)
             | Component::Parallax2d(_)
             | Component::Joint(_)

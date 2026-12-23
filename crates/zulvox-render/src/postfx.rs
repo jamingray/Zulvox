@@ -38,9 +38,11 @@ pub struct PostFxUniforms {
     pub dof_params: [f32; 4],
     /// `intensity, samples, max_velocity, enabled_flag`
     pub mb_params: [f32; 4],
+    /// `temperature, tint, lut_intensity, lut_size` (`v3.3.0`)
+    pub lut_color_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<PostFxUniforms>() == 352);
+const _: () = assert!(std::mem::size_of::<PostFxUniforms>() == 368);
 
 const FULLSCREEN_COMMON_WGSL: &str = r#"
 struct PostFxUniforms {
@@ -57,6 +59,7 @@ struct PostFxUniforms {
     prev_view_proj: mat4x4<f32>,
     dof_params: vec4<f32>,
     mb_params: vec4<f32>,
+    lut_color_params: vec4<f32>,
 }
 
 struct FullscreenOut {
@@ -573,6 +576,8 @@ var t_ssao: texture_2d<f32>;
 var t_ssr: texture_2d<f32>;
 @group(1) @binding(4)
 var s_linear: sampler;
+@group(1) @binding(5)
+var t_lut3d: texture_3d<f32>;
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {{
     let a = 2.51;
@@ -615,6 +620,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     hdr = hdr + bloom * bloom_strength;
 
     hdr = hdr * max(pfx.grade_params.x, 0.0);
+    let temp = pfx.lut_color_params.x;
+    let tint = pfx.lut_color_params.y;
+    hdr = max(hdr * vec3<f32>(1.0 + temp * 0.16, 1.0 - tint * 0.10, 1.0 - temp * 0.16), vec3<f32>(0.0));
     var col = aces_tonemap(hdr);
 
     let contrast = max(pfx.grade_params.z, 0.0);
@@ -623,6 +631,16 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
     let sat = max(pfx.grade_params.w, 0.0);
     col = max(mix(vec3<f32>(luma), col, sat), vec3<f32>(0.0));
+
+    let lut_w = clamp(pfx.lut_color_params.z, 0.0, 1.0);
+    if (lut_w > 0.001) {{
+        let sz = max(pfx.lut_color_params.w, 2.0);
+        let scale = (sz - 1.0) / sz;
+        let offset = 0.5 / sz;
+        let lut_uv = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * scale + vec3<f32>(offset);
+        let graded = textureSampleLevel(t_lut3d, s_linear, lut_uv, 0.0).rgb;
+        col = mix(col, graded, lut_w);
+    }}
 
     let vignette = clamp(pfx.grade_params.y, 0.0, 1.0);
     let dist = length(centered * 2.0);
@@ -756,6 +774,8 @@ var t_color: texture_2d<f32>;
 var t_depth: texture_depth_2d;
 @group(1) @binding(2)
 var s_linear: sampler;
+@group(1) @binding(3)
+var t_lut3d: texture_3d<f32>;
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {{
     let a = 2.51;
@@ -826,6 +846,9 @@ fn fs_cinematic_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     }}
 
     hdr = hdr * max(pfx.grade_params.x, 0.0);
+    let temp = pfx.lut_color_params.x;
+    let tint = pfx.lut_color_params.y;
+    hdr = max(hdr * vec3<f32>(1.0 + temp * 0.16, 1.0 - tint * 0.10, 1.0 - temp * 0.16), vec3<f32>(0.0));
     var col = aces_tonemap(hdr);
 
     let contrast = max(pfx.grade_params.z, 0.0);
@@ -834,6 +857,16 @@ fn fs_cinematic_composite(in: FullscreenOut) -> @location(0) vec4<f32> {{
     let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
     let sat = max(pfx.grade_params.w, 0.0);
     col = max(mix(vec3<f32>(luma), col, sat), vec3<f32>(0.0));
+
+    let lut_w = clamp(pfx.lut_color_params.z, 0.0, 1.0);
+    if (lut_w > 0.001) {{
+        let sz = max(pfx.lut_color_params.w, 2.0);
+        let scale = (sz - 1.0) / sz;
+        let offset = 0.5 / sz;
+        let lut_uv = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * scale + vec3<f32>(offset);
+        let graded = textureSampleLevel(t_lut3d, s_linear, lut_uv, 0.0).rgb;
+        col = mix(col, graded, lut_w);
+    }}
 
     let vignette = clamp(pfx.grade_params.y, 0.0, 1.0);
     let dist = length(centered * 2.0);
@@ -1019,10 +1052,7 @@ pub struct PostFxTargets {
     down_bg: wgpu::BindGroup,
     blur_h_bg: wgpu::BindGroup,
     blur_v_bg: wgpu::BindGroup,
-    composite_bg: wgpu::BindGroup,
     dof_bg: wgpu::BindGroup,
-    cinematic_post_bg: wgpu::BindGroup,
-    cinematic_dof_bg: wgpu::BindGroup,
     ssao_initialized: bool,
     ssr_initialized: bool,
     bloom_initialized: bool,
@@ -1036,9 +1066,7 @@ impl PostFxTargets {
         ssao_bgl: &wgpu::BindGroupLayout,
         ssao_blur_bgl: &wgpu::BindGroupLayout,
         ssr_bgl: &wgpu::BindGroupLayout,
-        comp_bgl: &wgpu::BindGroupLayout,
         dof_bgl: &wgpu::BindGroupLayout,
-        cinematic_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
@@ -1266,32 +1294,6 @@ impl PostFxTargets {
         let down_bg = make_single("zulvox-pfx-down-bg", &bloom_a_view);
         let blur_h_bg = make_single("zulvox-pfx-blur-h-bg", &bloom_b_view);
         let blur_v_bg = make_single("zulvox-pfx-blur-v-bg", &bloom_tmp_view);
-        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("zulvox-pfx-composite-bg"),
-            layout: comp_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&hdr_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&bloom_b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ssao_blur_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&ssr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
 
         let make_color_depth_bg =
             |label: &str, layout: &wgpu::BindGroupLayout, color_view: &wgpu::TextureView| {
@@ -1315,10 +1317,6 @@ impl PostFxTargets {
                 })
             };
         let dof_bg = make_color_depth_bg("zulvox-pfx-dof-bg", dof_bgl, &post_hdr_view);
-        let cinematic_post_bg =
-            make_color_depth_bg("zulvox-pfx-cin-post-bg", cinematic_bgl, &post_hdr_view);
-        let cinematic_dof_bg =
-            make_color_depth_bg("zulvox-pfx-cin-dof-bg", cinematic_bgl, &dof_view);
 
         Self {
             width,
@@ -1359,10 +1357,7 @@ impl PostFxTargets {
             down_bg,
             blur_h_bg,
             blur_v_bg,
-            composite_bg,
             dof_bg,
-            cinematic_post_bg,
-            cinematic_dof_bg,
             ssao_initialized: false,
             ssr_initialized: false,
             bloom_initialized: false,
@@ -1481,6 +1476,16 @@ impl PostFxPass {
                 sampler_entry(3),
             ],
         });
+        let tex_3d_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
         let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("zulvox-pfx-comp-bgl"),
             entries: &[
@@ -1489,6 +1494,7 @@ impl PostFxPass {
                 tex_float_entry(2),
                 tex_float_entry(3),
                 sampler_entry(4),
+                tex_3d_entry(5),
             ],
         });
         let color_depth_bgl = |label: &str| {
@@ -1498,7 +1504,15 @@ impl PostFxPass {
             })
         };
         let dof_bgl = color_depth_bgl("zulvox-pfx-dof-bgl");
-        let cinematic_bgl = color_depth_bgl("zulvox-pfx-cinematic-bgl");
+        let cinematic_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("zulvox-pfx-cinematic-bgl"),
+            entries: &[
+                tex_float_entry(0),
+                tex_depth_entry(1),
+                sampler_entry(2),
+                tex_3d_entry(3),
+            ],
+        });
 
         let init_u = PostFxUniforms::zeroed();
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1710,9 +1724,7 @@ impl PostFxPass {
                 &self.ssao_bgl,
                 &self.ssao_blur_bgl,
                 &self.ssr_bgl,
-                &self.comp_bgl,
                 &self.dof_bgl,
-                &self.cinematic_bgl,
                 &self.sampler,
                 w,
                 h,
@@ -1839,6 +1851,9 @@ impl PostFxPass {
         prev_view_proj: Mat4,
         camera_pos: [f32; 3],
         fxaa_enabled: bool,
+        grade: &crate::lut3d::ResolvedPostFxGrade,
+        lut_view: &wgpu::TextureView,
+        lut_size: u32,
     ) {
         self.ensure_composite_pipeline(device, target_format);
         let targets = self
@@ -1846,7 +1861,11 @@ impl PostFxPass {
             .as_mut()
             .expect("ensure_targets must be called before encode");
 
-        let bloom = config.bloom.clone().unwrap_or_default();
+        let mut bloom = config.bloom.clone().unwrap_or_default();
+        if let Some(bi) = grade.bloom_intensity {
+            bloom.intensity = bi;
+            bloom.enabled = bi > 0.0;
+        }
         let bloom_enabled = bloom.enabled && bloom.intensity > 0.0;
         let ssao = config.ssao.clone().unwrap_or_default();
         let ssao_enabled = ssao.enabled && ssao.intensity > 0.0;
@@ -1874,10 +1893,10 @@ impl PostFxPass {
                 bloom.radius.max(0.25),
             ],
             grade_params: [
-                config.exposure.max(0.0),
-                config.vignette.clamp(0.0, 1.0),
-                config.contrast.max(0.0),
-                config.saturation.max(0.0),
+                grade.exposure.unwrap_or(config.exposure).max(0.0),
+                grade.vignette.unwrap_or(config.vignette).clamp(0.0, 1.0),
+                grade.contrast.unwrap_or(config.contrast).max(0.0),
+                grade.saturation.unwrap_or(config.saturation).max(0.0),
             ],
             texel_params: [
                 1.0 / targets.width as f32,
@@ -1921,6 +1940,16 @@ impl PostFxPass {
                 mb.samples.clamp(4, 16) as f32,
                 mb.max_velocity.clamp(0.0, 0.25),
                 if mb_enabled { 1.0 } else { 0.0 },
+            ],
+            lut_color_params: [
+                grade.temperature,
+                grade.tint,
+                if grade.lut_asset.is_some() {
+                    grade.lut_intensity
+                } else {
+                    0.0
+                },
+                lut_size.max(2) as f32,
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2088,6 +2117,37 @@ impl PostFxPass {
             target_view
         };
 
+        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-pfx-composite-bg"),
+            layout: &self.comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&targets.hdr_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&targets.bloom_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&targets.ssao_blur_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&targets.ssr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(lut_view),
+                },
+            ],
+        });
+
         if dof_enabled || mb_enabled {
             run_fullscreen_pass(
                 encoder,
@@ -2095,9 +2155,9 @@ impl PostFxPass {
                 &targets.post_hdr_view,
                 &self.combine_hdr_pipeline,
                 &self.uniform_bg,
-                &targets.composite_bg,
+                &composite_bg,
             );
-            let cin_src_bg = if dof_enabled {
+            let cin_color_view = if dof_enabled {
                 run_fullscreen_pass(
                     encoder,
                     "zulvox-pfx-dof-pass",
@@ -2106,10 +2166,32 @@ impl PostFxPass {
                     &self.uniform_bg,
                     &targets.dof_bg,
                 );
-                &targets.cinematic_dof_bg
+                &targets.dof_view
             } else {
-                &targets.cinematic_post_bg
+                &targets.post_hdr_view
             };
+            let cin_src_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zulvox-pfx-cin-bg"),
+                layout: &self.cinematic_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(cin_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&targets.hdr_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(lut_view),
+                    },
+                ],
+            });
             let cin_pipe = &self.cinematic_pipelines[&target_format];
             run_fullscreen_pass(
                 encoder,
@@ -2117,7 +2199,7 @@ impl PostFxPass {
                 comp_target,
                 cin_pipe,
                 &self.uniform_bg,
-                cin_src_bg,
+                &cin_src_bg,
             );
         } else {
             let comp_pipe = &self.composite_pipelines[&target_format];
@@ -2127,7 +2209,7 @@ impl PostFxPass {
                 comp_target,
                 comp_pipe,
                 &self.uniform_bg,
-                &targets.composite_bg,
+                &composite_bg,
             );
         }
         if use_fxaa {

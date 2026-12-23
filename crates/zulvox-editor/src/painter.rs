@@ -1,7 +1,7 @@
 //! Interactive 3D Terrain sculpt & 2D TileMap brush painters committing atomic revisions (`v2.4.0`).
 
 use egui::{Align, Layout, RichText, Slider, Ui};
-use zulvox_contract::{TerrainComponent, TerrainOp, TilemapComponent};
+use zulvox_contract::{TerrainComponent, TerrainOp, TerrainSplatBrushOp, TilemapComponent};
 
 use crate::theme::{ACCENT, AMBER, FONT_SM, FONT_XS, GREEN, TEXT_MUTED, toolbar_toggle};
 
@@ -18,6 +18,10 @@ pub enum TerrainBrushKind {
     Lower,
     Flatten,
     Smooth,
+    Splat0,
+    Splat1,
+    Splat2,
+    Splat3,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +64,30 @@ pub fn apply_terrain_brush_op(
     if local_xz[0].abs() > half_x + radius || local_xz[1].abs() > half_z + radius {
         return false;
     }
+    match state.terrain_brush {
+        TerrainBrushKind::Splat0
+        | TerrainBrushKind::Splat1
+        | TerrainBrushKind::Splat2
+        | TerrainBrushKind::Splat3 => {
+            let layer = match state.terrain_brush {
+                TerrainBrushKind::Splat0 => 0,
+                TerrainBrushKind::Splat1 => 1,
+                TerrainBrushKind::Splat2 => 2,
+                TerrainBrushKind::Splat3 => 3,
+                _ => 0,
+            };
+            terrain.splat_ops.push(TerrainSplatBrushOp {
+                x: local_xz[0],
+                z: local_xz[1],
+                radius,
+                layer,
+                strength: (strength / 4.0).clamp(0.05, 1.0),
+                falloff: 1.5,
+            });
+            return true;
+        }
+        _ => {}
+    }
     let op = match state.terrain_brush {
         TerrainBrushKind::Raise => TerrainOp::RaiseLower {
             x: local_xz[0],
@@ -88,6 +116,10 @@ pub fn apply_terrain_brush_op(
             z: local_xz[1],
             radius,
         },
+        TerrainBrushKind::Splat0
+        | TerrainBrushKind::Splat1
+        | TerrainBrushKind::Splat2
+        | TerrainBrushKind::Splat3 => unreachable!(),
     };
     terrain.ops.push(op);
     true
@@ -179,6 +211,10 @@ pub fn draw_painter_toolbar(ui: &mut Ui, state: &mut PainterState) {
                     (TerrainBrushKind::Lower, "Lower"),
                     (TerrainBrushKind::Flatten, "Flatten"),
                     (TerrainBrushKind::Smooth, "Smooth"),
+                    (TerrainBrushKind::Splat0, "Splat 0"),
+                    (TerrainBrushKind::Splat1, "Splat 1"),
+                    (TerrainBrushKind::Splat2, "Splat 2"),
+                    (TerrainBrushKind::Splat3, "Splat 3"),
                 ] {
                     if toolbar_toggle(ui, label, state.terrain_brush == kind, GREEN) {
                         state.terrain_brush = kind;

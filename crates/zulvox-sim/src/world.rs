@@ -1358,6 +1358,7 @@ impl World {
                         transmission: None,
                         ior: None,
                         double_sided: None,
+                    outline: None,
                     }));
                 } else if let Some(ref spr) = def.sprite_asset {
                     doc = doc.with_component(Component::Sprite(zulvox_contract::SpriteComponent {
@@ -1375,6 +1376,7 @@ impl World {
                         normal_map: None,
                         lit: false,
                         occluder: false,
+                    outline: None,
                     }));
                 }
                 desired.insert(eq_id, doc);
@@ -1818,6 +1820,7 @@ impl World {
                     normal_map: None,
                     lit: false,
                     occluder: false,
+                    outline: None,
                 }));
             } else {
                 sdoc = sdoc.with_component(Component::Mesh(zulvox_contract::MeshComponent {
@@ -1844,6 +1847,7 @@ impl World {
                     transmission: None,
                     ior: None,
                     double_sided: None,
+                    outline: None,
                 }));
             }
             if self.spawn_entity(sdoc).is_ok()

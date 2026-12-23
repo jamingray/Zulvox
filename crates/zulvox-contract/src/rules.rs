@@ -728,6 +728,27 @@ static RULES: &[RuleMeta] = &[
         remediation: "Provide at least one wheel with positive `restLength`/`radius`, finite positive stiffness/speed/health, and valid optional `shardMesh`/`lootDatabase`/`lootTable` references.",
         since: "3.2.0",
     },
+    RuleMeta {
+        code: "gpu-particles-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `gpuParticles` component defines an out-of-range particle count, invalid bounds/size/lifetime/turbulence/color values, or missing texture asset.",
+        remediation: "Keep `count` within `1..=65536`, `boundsExtents` positive finite, `sizeRange`/`lifetimeRange` ordered and positive, `flipbookGrid` positive when set, valid hex colors, and declare `texture` in `scene.assets`.",
+        since: "3.3.0",
+    },
+    RuleMeta {
+        code: "terrain-splat-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `terrain` component defines more than 4 splat layers, invalid UV scale/roughness/metallic/slope/height ranges, missing splat texture assets, or invalid `splatOps`/`triplanarSlopeThresholdDeg`.",
+        remediation: "Limit `splatLayers` to `<= 4`, keep `uvScale > 0`, `roughness`/`metallic` in `0..=1`, `triplanarSlopeThresholdDeg` in `0..=90`, `splatOps[].layer` in `0..=3`, and declare texture asset keys in `scene.assets`.",
+        since: "3.3.0",
+    },
+    RuleMeta {
+        code: "postfx-volume-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `postFxVolume`, `.cube` 3D LUT asset, or entity `outline` config specifies invalid dimensions, non-finite grading parameters, malformed `.cube` data, or invalid outline color/width.",
+        remediation: "Set finite positive `extents`/`radius`, `blendDistance >= 0`, `lutIntensity` in `0..=1`, valid Adobe `.cube` LUT (`LUT_3D_SIZE` `2..=65` with `N^3` finite RGB entries), and outline `widthPx` in `0.5..=16.0` with valid hex color.",
+        since: "3.3.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

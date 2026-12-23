@@ -49,6 +49,10 @@
     "prism_mesh": {
       "kind": "mesh",
       "path": "assets/prism.glb"
+    },
+    "lut_astral": {
+      "kind": "lut",
+      "path": "assets/luts/astral_sanctum.cube"
     }
   },
   "entities": [
@@ -418,7 +422,12 @@
         "mesh": {
           "asset": "prism_mesh",
           "emissive": "#a78bfa",
-          "emissiveStrength": 2.0
+          "emissiveStrength": 2.0,
+          "outline": {
+            "enabled": true,
+            "color": "#c084fc",
+            "widthPx": 3.0
+          }
         },
         "collider": {
           "shape": "sphere",
@@ -428,6 +437,211 @@
         "goal": {
           "id": "vault_beacon",
           "labelKey": "vault.goal"
+        }
+      }
+    },
+    {
+      "id": "vault_outcrop",
+      "name": "Vault Triplanar Outcrop",
+      "tags": [
+        "terrain",
+        "decor"
+      ],
+      "transform": {
+        "position": [
+          -4.4,
+          0.01,
+          -4.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "terrain": {
+          "width": 24,
+          "depth": 24,
+          "size": [
+            4.8,
+            4.6
+          ],
+          "heightScale": 1.0,
+          "seed": 19,
+          "ops": [
+            {
+              "op": "fbm",
+              "octaves": 3,
+              "frequency": 0.4,
+              "amplitude": 0.16,
+              "lacunarity": 2.0,
+              "gain": 0.5
+            },
+            {
+              "op": "raise-lower",
+              "x": 0.0,
+              "z": 0.0,
+              "radius": 2.1,
+              "delta": 2.5,
+              "falloff": 1.6
+            }
+          ],
+          "splatLayers": [
+            {
+              "name": "moss",
+              "color": "#2f6f4e",
+              "roughness": 0.9,
+              "metallic": 0.02,
+              "uvScale": 5.0,
+              "maxHeight": 1.2,
+              "maxSlopeDeg": 32.0
+            },
+            {
+              "name": "slate_cliff",
+              "color": "#475569",
+              "roughness": 0.78,
+              "metallic": 0.08,
+              "uvScale": 4.0,
+              "minSlopeDeg": 26.0
+            },
+            {
+              "name": "frost_cap",
+              "color": "#dbeafe",
+              "roughness": 0.62,
+              "metallic": 0.0,
+              "uvScale": 5.0,
+              "minHeight": 2.2
+            },
+            {
+              "name": "amber_vein",
+              "color": "#d97706",
+              "roughness": 0.52,
+              "metallic": 0.35,
+              "uvScale": 6.0
+            }
+          ],
+          "triplanarEnabled": true,
+          "triplanarSlopeThresholdDeg": 32.0,
+          "splatOps": [
+            {
+              "x": 0.8,
+              "z": 0.4,
+              "radius": 2.1,
+              "layer": 3,
+              "strength": 0.85,
+              "falloff": 1.5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "vault_embers",
+      "name": "Vault Astral Embers",
+      "tags": [
+        "vfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.6,
+          -1.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "gpuParticles": {
+          "preset": "embers",
+          "count": 8192,
+          "boundsExtents": [
+            16.0,
+            7.0,
+            16.0
+          ],
+          "velocity": [
+            0.05,
+            0.45,
+            0.0
+          ],
+          "gravity": 0.1,
+          "turbulenceStrength": 0.9,
+          "turbulenceFrequency": 0.4,
+          "sizeRange": [
+            0.02,
+            0.042
+          ],
+          "lifetimeRange": [
+            2.0,
+            5.5
+          ],
+          "colorStart": "#c4b5fd",
+          "colorEnd": "#38bdf8",
+          "softDepthFade": 0.55,
+          "seed": 57,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "vault_grade",
+      "name": "Vault PostFX Volume",
+      "tags": [
+        "postfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.5,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "postFxVolume": {
+          "shape": "box",
+          "extents": [
+            20.0,
+            16.0,
+            20.0
+          ],
+          "blendDistance": 2.0,
+          "priority": 10,
+          "global": true,
+          "exposure": 1.06,
+          "saturation": 1.1,
+          "contrast": 1.04,
+          "temperature": -0.05,
+          "tint": 0.04,
+          "lutAsset": "lut_astral",
+          "lutIntensity": 0.5,
+          "enabled": true
         }
       }
     }

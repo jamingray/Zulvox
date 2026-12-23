@@ -379,6 +379,7 @@ fn floor_3d() -> EntityDoc {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -435,6 +436,7 @@ fn player_3d(pos: [f32; 3]) -> EntityDoc {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule,
@@ -496,6 +498,7 @@ fn crate_3d(id: &str, pos: [f32; 3]) -> EntityDoc {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -548,6 +551,7 @@ fn goal_3d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Cylinder,
@@ -591,6 +595,7 @@ fn floor_2d() -> EntityDoc {
             normal_map: None,
             lit: false,
             occluder: false,
+            outline: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -638,6 +643,7 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             normal_map: None,
             lit: false,
             occluder: false,
+            outline: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule2d,
@@ -690,6 +696,7 @@ fn crate_2d(id: &str, pos: [f32; 3]) -> EntityDoc {
             normal_map: None,
             lit: false,
             occluder: false,
+            outline: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -733,6 +740,7 @@ fn goal_2d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             normal_map: None,
             lit: false,
             occluder: false,
+            outline: None,
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Rect2d,

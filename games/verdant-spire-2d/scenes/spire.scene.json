@@ -153,6 +153,10 @@
     "vine_gate_tex": {
       "kind": "texture",
       "path": "assets/vine_gate.png"
+    },
+    "lut_canopy": {
+      "kind": "lut",
+      "path": "assets/luts/canopy_emerald.cube"
     }
   },
   "entities": [
@@ -793,7 +797,12 @@
             0.949999988079071
           ],
           "sortLayer": 1,
-          "visible": true
+          "visible": true,
+          "outline": {
+            "enabled": true,
+            "color": "#ffe566",
+            "widthPx": 2.5
+          }
         }
       }
     },
@@ -959,7 +968,12 @@
             2.25
           ],
           "sortLayer": 1,
-          "visible": true
+          "visible": true,
+          "outline": {
+            "enabled": true,
+            "color": "#5ef2b8",
+            "widthPx": 2.5
+          }
         },
         "trigger": {
           "event": "goal-reached",
@@ -2219,6 +2233,109 @@
           "shape": "sphere",
           "subScene": "scenes/upper_canopy.scene.json",
           "unloadRadius": 14.0
+        }
+      }
+    },
+    {
+      "id": "canopy_spores",
+      "name": "Canopy Glowing Spores",
+      "tags": [
+        "vfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.2,
+          0.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "gpuParticles": {
+          "preset": "spores",
+          "count": 256,
+          "boundsExtents": [
+            14.0,
+            7.0,
+            0.5
+          ],
+          "velocity": [
+            0.12,
+            0.28,
+            0.0
+          ],
+          "gravity": 0.0,
+          "turbulenceStrength": 0.75,
+          "turbulenceFrequency": 0.45,
+          "sizeRange": [
+            0.035,
+            0.075
+          ],
+          "lifetimeRange": [
+            2.5,
+            6.0
+          ],
+          "colorStart": "#d9ff9e",
+          "colorEnd": "#2dd4bf",
+          "softDepthFade": 0.0,
+          "seed": 19,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "canopy_grade",
+      "name": "Canopy PostFX Volume",
+      "tags": [
+        "postfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "postFxVolume": {
+          "shape": "box",
+          "extents": [
+            20.0,
+            16.0,
+            16.0
+          ],
+          "blendDistance": 2.0,
+          "priority": 10,
+          "global": true,
+          "exposure": 1.03,
+          "saturation": 1.08,
+          "contrast": 1.03,
+          "temperature": 0.04,
+          "tint": -0.02,
+          "lutAsset": "lut_canopy",
+          "lutIntensity": 0.4,
+          "enabled": true
         }
       }
     }

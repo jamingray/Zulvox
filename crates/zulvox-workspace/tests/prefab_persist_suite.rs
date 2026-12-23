@@ -77,6 +77,7 @@ fn prefab_create_list_read_instantiate_and_revert() {
         transmission: None,
         ior: None,
         double_sided: None,
+            outline: None,
     }));
     proj.ws
         .entity_add("tester", None, root, Some("add crate root"))
@@ -108,6 +109,7 @@ fn prefab_create_list_read_instantiate_and_revert() {
         transmission: None,
         ior: None,
         double_sided: None,
+            outline: None,
     }));
     proj.ws
         .entity_add("tester", None, child, Some("add crate lid"))

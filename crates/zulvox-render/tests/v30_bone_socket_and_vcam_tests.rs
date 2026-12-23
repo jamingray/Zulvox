@@ -108,6 +108,7 @@ fn v30_bone_socket_tracks_rig_and_vcam_shake_stay_outside_digest() {
                 transmission: None,
                 ior: None,
                 double_sided: None,
+            outline: None,
             }))
             .with_component(Component::Animator(AnimatorComponent {
                 clip: "walk".to_string(),
@@ -147,6 +148,7 @@ fn v30_bone_socket_tracks_rig_and_vcam_shake_stay_outside_digest() {
                 transmission: None,
                 ior: None,
                 double_sided: None,
+            outline: None,
             }))
             .with_component(Component::BoneSocket(BoneSocketComponent {
                 target_entity: "hero".to_string(),

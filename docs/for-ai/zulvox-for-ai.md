@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v3.2.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v3.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -327,6 +327,14 @@ Zulvox `v3.2.0` adds deterministic RPG gameplay and advanced physics (`schemaVer
 - **Stats, Status Effects & Combat (`stats`, `hitbox`, `hurtbox`):** Declarative HP/stamina/mana/attributes with timed `add`/`multiply`/`dot`/`regen` status effects, team & layer/mask combat hitboxes with hit-ID deduplication, invulnerability frames, knockback impulses, damped `hitReaction` (`0xA6`), non-digested `cameraShake`, `@zulvox/api` `ctx.combat.*`, and `{stats.*}` UI bindings (rules #97 `stats-invalid`, #98 `combat-box-invalid`, `StateDigest` tag `0xA9` only when present).
 - **Items, Inventory & Loot (`*.items.json`, `inventory`):** `ItemDatabaseDocument` (`kind: "items"`, schema #13) with stacking, equip slots auto-attached to matching `boneSocket`s, deterministic ChaCha8 loot tables, dialogue `has-item`/`give-item`/`take-item` conditions & effects, `@zulvox/api` `ctx.inventory.*`, and `{inventory.*}` UI bindings (rule #99 `items-inventory-invalid`, `StateDigest` tag `0xAA` only when present).
 - **Force Volumes, Raycast Vehicles & Destructibles (`forceVolume`, `vehicle`, `destructible`):** Buoyancy/wind/gravity/jump-pad volumes (rule #100 `force-volume-invalid`), deterministic raycast suspension `vehicle` rigs (`ctx.vehicle.*`), and fracture-swap `destructible` props spawning ChaCha8-scattered shards and loot drops (rule #101 `vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present).
+
+## v3.3.0 GPU Compute Particles, Terrain Splatting, Post-FX Volumes & Outlines
+
+Zulvox `v3.3.0` delivers high-impact visual presentation upgrades kept strictly outside `StateDigest` (`schemaVersion: 1` additive, `api_version() == 3300`):
+
+- **GPU Compute Particles (`gpuParticles`):** `@compute @workgroup_size(64)` emitter/integrator supporting up to 65,536 particles with 3D curl-noise turbulence, weather presets (`rain`/`snow`/`embers`/`spores`/`dust`/`custom`), optional flipbook grid UVs, soft depth fade, and depth-buffer collision bounce (rule #102 `gpu-particles-invalid`).
+- **4-Layer PBR Terrain Splatting & Triplanar Cliffs (`TerrainComponent.{splatLayers, triplanarEnabled, triplanarSlopeThresholdDeg, splatOps}`):** Height/slope auto-weight generation + editable radial splat-brush layers blended across 4 PBR albedo/normal channels with triplanar projection on steep slopes (rule #103 `terrain-splat-invalid`).
+- **Localized `postFxVolume`, `.cube` 3D LUTs & Silhouette Outlines (`postFxVolume`, `AssetKind::Lut`, `outline`):** Priority-ranked box/sphere post-FX grading volumes with pure-Rust Adobe `.cube` 3D LUT loading (HDR 3D & SDR 2D paths), plus entity/selection exterior silhouette outlines driven by `MeshComponent.outline` / `SpriteComponent.outline` (rule #104 `postfx-volume-invalid`).
 
 ## Scene Components
 
@@ -1177,9 +1185,63 @@ Example:
 {"hp":20,"maxHp":20,"shardCount":6,"shardImpulse":5.0,"lootDatabase":"observatory_items","lootTable":"urn_loot","seed":7}
 ```
 
+### `gpuParticles` (both)
+
+GPU compute particle system (1k–65k particles) with 3D curl-noise turbulence, weather presets, flipbooks, soft depth fade, and depth collision (`v3.3.0`, strictly outside `StateDigest`).
+
+- `preset`: `custom|rain|snow|embers|spores|dust` (default `"embers"`) — Built-in particle motion/weather preset.
+- `count`: `u32` (default `16384`) — Active GPU particle count (`1..=65536`).
+- `boundsExtents`: `[number, number, number]` (default `[12,8,12]`) — Simulation/wrap volume half-extents (m).
+- `velocity`: `[number, number, number]` (default `[0,0.8,0]`) — Base drift velocity.
+- `gravity`: `number` (default `-0.25`) — Vertical acceleration (m/s²).
+- `turbulenceStrength`: `number` (default `1.2`) — 3D curl-noise turbulence force.
+- `turbulenceFrequency`: `number` (default `0.35`) — Spatial noise frequency.
+- `sizeRange`: `[number, number]` (default `[0.06,0.16]`) — Min/max billboard size.
+- `lifetimeRange`: `[number, number]` (default `[2.0,5.0]`) — Min/max particle lifetime (s).
+- `colorStart`: `hex` (default `"#fde047cc"`) — Birth color (sRGB hex).
+- `colorEnd`: `hex` (default `"#f9731600"`) — Death color (sRGB hex).
+- `texture`: `string` (default `null`) — Optional texture/flipbook asset key.
+- `flipbookGrid`: `[u32, u32]` (default `null`) — Optional `[cols, rows]` flipbook subdivision.
+- `softDepthFade`: `number` (default `0.5`) — Depth soft-intersection fade distance (m).
+- `depthCollision`: `boolean` (default `false`) — Bounce particles off scene depth buffer.
+- `collisionBounce`: `number` (default `0.35`) — Restitution when depth collision triggers.
+- `seed`: `u64` (default `1`) — Deterministic visual spawn seed.
+- `enabled`: `boolean` (default `true`) — Toggle particle simulation and draw.
+
+Example:
+```json
+{"preset":"embers","count":16384,"boundsExtents":[16,8,16],"turbulenceStrength":1.2,"softDepthFade":0.5,"enabled":true}
+```
+
+### `postFxVolume` (both)
+
+Localized priority-ranked post-processing & `.cube` 3D LUT color grading volume (`v3.3.0`, strictly outside `StateDigest`).
+
+- `shape`: `box|sphere` (default `"box"`) — Volume shape.
+- `extents`: `[number, number, number]` (default `[8,5,8]`) — Box half-extents (m).
+- `radius`: `number` (default `8.0`) — Sphere radius (m).
+- `blendDistance`: `number` (default `2.5`) — Smooth falloff distance outside the volume.
+- `priority`: `i32` (default `10`) — Higher priority overrides lower overlapping volumes.
+- `global`: `boolean` (default `false`) — Apply globally regardless of camera position.
+- `exposure`: `number` (default `null`) — Exposure multiplier override.
+- `bloomIntensity`: `number` (default `null`) — Bloom strength override.
+- `vignette`: `number` (default `null`) — Vignette override (`0..=1`).
+- `saturation`: `number` (default `null`) — Saturation multiplier override.
+- `contrast`: `number` (default `null`) — Contrast multiplier override.
+- `temperature`: `number` (default `null`) — Warm/cool balance shift (`-1..=1`).
+- `tint`: `number` (default `null`) — Green/magenta tint shift (`-1..=1`).
+- `lutAsset`: `string` (default `null`) — Asset key referencing an Adobe `.cube` 3D LUT (`kind: "lut"`).
+- `lutIntensity`: `number` (default `1.0`) — 3D LUT blend strength (`0..=1`).
+- `enabled`: `boolean` (default `true`) — Enable/disable grading volume.
+
+Example:
+```json
+{"shape":"box","extents":[12,8,12],"blendDistance":3.0,"priority":10,"global":true,"exposure":1.08,"temperature":0.1,"lutAsset":"astral_lut","lutIntensity":0.65}
+```
+
 ## Validation Rule Codes
 
-### Error (92)
+### Error (95)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -1273,6 +1335,9 @@ Example:
 - `items-inventory-invalid`: An `*.items.json` database, `inventory` component, or dialogue `has-item`/`give-item`/`take-item` entry is missing, malformed, or references an unknown item/table. Fix: Declare a valid `ItemDatabaseDocument` (`kind: "items"`) with unique non-empty item IDs, valid loot weights/counts, and reference valid item keys.
 - `force-volume-invalid`: A `forceVolume` specifies invalid shape dimensions, non-finite force vector, or negative fluid density/drag. Fix: Set finite positive `extents`/`radius`, finite `force`, `fluidDensity >= 0`, and `drag >= 0`.
 - `vehicle-destructible-invalid`: A `vehicle` or `destructible` specifies missing/invalid wheels, non-positive suspension/health values, or missing loot/mesh references. Fix: Provide at least one wheel with positive `restLength`/`radius`, finite positive stiffness/speed/health, and valid optional `shardMesh`/`lootDatabase`/`lootTable` references.
+- `gpu-particles-invalid`: A `gpuParticles` component defines an out-of-range particle count, invalid bounds/size/lifetime/turbulence/color values, or missing texture asset. Fix: Keep `count` within `1..=65536`, `boundsExtents` positive finite, `sizeRange`/`lifetimeRange` ordered and positive, `flipbookGrid` positive when set, valid hex colors, and declare `texture` in `scene.assets`.
+- `terrain-splat-invalid`: A `terrain` component defines more than 4 splat layers, invalid UV scale/roughness/metallic/slope/height ranges, missing splat texture assets, or invalid `splatOps`/`triplanarSlopeThresholdDeg`. Fix: Limit `splatLayers` to `<= 4`, keep `uvScale > 0`, `roughness`/`metallic` in `0..=1`, `triplanarSlopeThresholdDeg` in `0..=90`, `splatOps[].layer` in `0..=3`, and declare texture asset keys in `scene.assets`.
+- `postfx-volume-invalid`: A `postFxVolume`, `.cube` 3D LUT asset, or entity `outline` config specifies invalid dimensions, non-finite grading parameters, malformed `.cube` data, or invalid outline color/width. Fix: Set finite positive `extents`/`radius`, `blendDistance >= 0`, `lutIntensity` in `0..=1`, valid Adobe `.cube` LUT (`LUT_3D_SIZE` `2..=65` with `N^3` finite RGB entries), and outline `widthPx` in `0.5..=16.0` with valid hex color.
 
 ### Warning (9)
 

@@ -96,6 +96,7 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 transmission: None,
                 ior: None,
                 double_sided: None,
+                outline: None,
             },
         )));
     assert!(validate_scene(&s, None, None).has_code("dangling-asset"));
@@ -127,6 +128,7 @@ fn asset_rules_cover_dangling_relative_builtin_and_missing() {
                 transmission: None,
                 ior: None,
                 double_sided: None,
+                outline: None,
             },
         )));
     assert!(validate_scene(&s2, None, None).has_code("asset-builtin-unknown"));
@@ -601,6 +603,10 @@ fn m5_terrain_rules_positive_and_negative() {
         low_color: Some("#4d7c4f".to_string()),
         mid_color: Some("#64748b".to_string()),
         high_color: Some("#cbd5e1".to_string()),
+        splat_layers: vec![],
+        triplanar_enabled: false,
+        triplanar_slope_threshold_deg: 32.0,
+        splat_ops: vec![],
     };
 
     let mut ok_scene = base_3d();
@@ -933,6 +939,7 @@ fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         })),
     );
     let rep_ok = validate_scene(&ok_scene, None, None);
@@ -1029,6 +1036,7 @@ fn v12_csm_ssao_ssr_and_pbr_material_rules_positive_and_negative() {
             transmission: None,
             ior: None,
             double_sided: None,
+            outline: None,
         })),
     );
     let rep_pbr = validate_scene(&bad_pbr, None, None);
@@ -2809,6 +2817,82 @@ fn v32_combat_inventory_and_physics_rules_validate() {
         "items-inventory-invalid",
         "force-volume-invalid",
         "vehicle-destructible-invalid",
+    ] {
+        assert!(
+            rep.has_code(code),
+            "missing rule code {code}: {:?}",
+            rep.findings
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v33_gpu_particles_splat_postfx_outline_rules_validate() {
+    use zulvox_contract::{
+        GpuParticlesComponent, MeshComponent, OutlineConfig, PostFxVolumeComponent,
+        TerrainComponent, TerrainSplatBrushOp,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zulvox-v33-critic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/luts")).unwrap();
+    std::fs::write(dir.join("assets/luts/bad.cube"), "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+
+    let mut scene = base_3d();
+    scene.assets.insert(
+        "bad_lut".to_string(),
+        AssetDecl {
+            kind: AssetKind::Lut,
+            path: "assets/luts/bad.cube".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_gp", "BadGP").with_component(Component::GpuParticles(
+            GpuParticlesComponent {
+                count: 100_000,
+                texture: Some("missing_tex".to_string()),
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_ter", "BadTer").with_component(Component::Terrain(TerrainComponent {
+            triplanar_slope_threshold_deg: 120.0,
+            splat_ops: vec![TerrainSplatBrushOp {
+                x: 0.0,
+                z: 0.0,
+                radius: -1.0,
+                layer: 9,
+                strength: 2.0,
+                falloff: 0.0,
+            }],
+            ..Default::default()
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_pfx", "BadPfx")
+            .with_component(Component::PostFxVolume(PostFxVolumeComponent {
+                lut_intensity: 2.5,
+                lut_asset: Some("missing_lut".to_string()),
+                ..Default::default()
+            }))
+            .with_component(Component::Mesh(MeshComponent {
+                outline: Some(OutlineConfig {
+                    enabled: true,
+                    color: "not-hex".to_string(),
+                    width_px: 30.0,
+                }),
+                ..Default::default()
+            })),
+    );
+
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    for code in [
+        "gpu-particles-invalid",
+        "terrain-splat-invalid",
+        "postfx-volume-invalid",
     ] {
         assert!(
             rep.has_code(code),

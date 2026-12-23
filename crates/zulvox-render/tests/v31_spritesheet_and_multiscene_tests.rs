@@ -101,6 +101,7 @@ fn v31_spritesheet_uv_frames_and_multiscene_cache_reset() {
                 normal_map: None,
                 lit: false,
                 occluder: false,
+            outline: None,
             }))
             .with_component(Component::SpriteAnimator(SpriteAnimatorComponent {
                 sheet: "two_frame_sheet".to_string(),

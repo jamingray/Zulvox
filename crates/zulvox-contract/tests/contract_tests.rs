@@ -554,7 +554,7 @@ fn m9_contract_freeze_snapshot_is_deterministic_and_complete() {
     let snap_b = build_contract_freeze_snapshot();
     assert_eq!(snap_a, snap_b);
     assert_eq!(snap_a.contract_version, CONTRACT_FROZEN_VERSION);
-    assert_eq!(snap_a.contract_version, "3.2.0");
+    assert_eq!(snap_a.contract_version, "3.3.0");
     assert_eq!(snap_a.mcp_protocol_version, MCP_PROTOCOL_VERSION);
     assert_eq!(snap_a.mcp_protocol_version, "2025-03-26");
     assert_eq!(snap_a.contract_sha256.len(), 64);
@@ -867,7 +867,7 @@ fn v12_csm_ssao_ssr_pbr_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("pbr-material-invalid").expect("pbr-material-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.2.0");
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.2.0"));
@@ -1018,7 +1018,7 @@ fn v13_ibl_dof_motion_blur_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("ibl-config-invalid").expect("ibl-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.3.0");
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
 
     let docs = render_for_ai_markdown();
     assert!(docs.contains("v1.3.0"));
@@ -1179,7 +1179,7 @@ fn v14_hd_renderer_configs_defaults_roundtrip_and_backwards_compat() {
     let rule = find_rule("hd-render-config-invalid").expect("hd-render-config-invalid registered");
     assert_eq!(rule.severity, RuleSeverity::Error);
     assert_eq!(rule.since, "1.4.0");
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
 
     let docs = render_for_ai_markdown();
     for needle in [
@@ -1386,7 +1386,7 @@ fn v15_graphics_settings_dxr_config_and_rules() {
     assert!(parse_scene_json(bad_dxr).is_err());
 
     // 71-rule freeze check with v2.2.0 rules.
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
     for code in ["dxr-config-invalid", "graphics-settings-invalid"] {
         let meta = find_rule(code).expect(code);
         assert_eq!(meta.severity, RuleSeverity::Error);
@@ -1567,9 +1567,9 @@ fn v16_svgf_streamline_and_custom_ui_contract() {
     assert!(caps_rt.streamline_bridge_compiled);
 
     // Freeze metadata invariants: version bumped to 2.2.0, schemaVersion stays 1, 71 rules.
-    assert_eq!(CONTRACT_FROZEN_VERSION, "3.2.0");
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
 }
 
 #[test]
@@ -1615,7 +1615,7 @@ fn v19_multiplayer_contract_and_freeze() {
     assert!(s_rt.meta.multiplayer.is_none());
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "3.2.0");
+    assert_eq!(snap.contract_version, "3.3.0");
     assert_eq!(snap.schema_version, 1);
     assert!(
         snap.rule_codes
@@ -1657,7 +1657,7 @@ fn v20_distribution_contract_and_freeze() {
     assert_eq!(rule.since, "2.0.0");
 
     let snap = zulvox_contract::build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "3.2.0");
+    assert_eq!(snap.contract_version, "3.3.0");
     assert!(
         snap.rule_codes
             .contains(&"distribution-config-invalid".to_string())
@@ -1785,7 +1785,7 @@ fn v21_window_modes_render_resolution_and_audio_contract() {
     };
 
     assert_eq!(SCHEMA_VERSION, 1);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(all_rules().len(), 104);
 
     // 1. WindowMode serde + aliases.
     assert_eq!(WindowMode::default(), WindowMode::Windowed);
@@ -2054,7 +2054,7 @@ fn v21_window_modes_render_resolution_and_audio_contract() {
         assert_eq!(r.since, "2.1.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "3.2.0");
+    assert_eq!(snap.contract_version, "3.3.0");
     assert!(
         snap.rule_codes
             .contains(&"window-config-invalid".to_string())
@@ -2187,7 +2187,7 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_contract_roundtrip() {
     }
 
     // 3. Components, rules #68..#71, freeze, docs.
-    assert_eq!(list_components().len(), 46);
+    assert_eq!(list_components().len(), 48);
     for code in [
         "light2d-config-invalid",
         "parallax2d-config-invalid",
@@ -2199,9 +2199,9 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_contract_roundtrip() {
         assert_eq!(r.since, "2.2.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "3.2.0");
-    assert_eq!(snap.component_kinds.len(), 46);
-    assert_eq!(snap.rule_codes.len(), 101);
+    assert_eq!(snap.contract_version, "3.3.0");
+    assert_eq!(snap.component_kinds.len(), 48);
+    assert_eq!(snap.rule_codes.len(), 104);
     let md = render_for_ai_markdown();
     for needle in ["v2.2.0", "light2d", "parallax2d", "joint", "collisionLayer"] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
@@ -2401,7 +2401,7 @@ fn v23_anim_graph_ik_decal_and_reflection_probe_contract_roundtrip() {
     }
 
     // 4. Components, rules #72..#75, freeze, docs.
-    assert_eq!(list_components().len(), 46);
+    assert_eq!(list_components().len(), 48);
     for code in [
         "anim-graph-invalid",
         "ik-chain-invalid",
@@ -2413,9 +2413,9 @@ fn v23_anim_graph_ik_decal_and_reflection_probe_contract_roundtrip() {
         assert_eq!(r.since, "2.3.0");
     }
     let snap = build_contract_freeze_snapshot();
-    assert_eq!(snap.contract_version, "3.2.0");
-    assert_eq!(snap.component_kinds.len(), 46);
-    assert_eq!(snap.rule_codes.len(), 101);
+    assert_eq!(snap.contract_version, "3.3.0");
+    assert_eq!(snap.component_kinds.len(), 48);
+    assert_eq!(snap.rule_codes.len(), 104);
     let md = render_for_ai_markdown();
     for needle in ["v2.3.0", "decal", "reflectionProbe", "ikChains", "gpuCull"] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
@@ -2521,7 +2521,7 @@ fn v24_ui_widgets_focus_moving_platforms_and_sequencer_roundtrip() {
         other => panic!("unexpected: {other:?}"),
     }
 
-    assert_eq!(list_components().len(), 46);
+    assert_eq!(list_components().len(), 48);
     for code in ["ui-widget-invalid", "ui-focus-neighbor-invalid", "sequence-invalid"] {
         let r = find_rule(code).expect(code);
         assert_eq!(r.severity, RuleSeverity::Error);
@@ -2664,9 +2664,9 @@ fn v27_behavior_nav_spline_foliage_contracts() {
         sample_spline_world,
     };
 
-    assert_eq!(CONTRACT_FROZEN_VERSION, "3.2.0");
-    assert_eq!(list_components().len(), 46);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
+    assert_eq!(list_components().len(), 48);
+    assert_eq!(all_rules().len(), 104);
     let snap = build_contract_freeze_snapshot();
     assert_eq!(snap.schemas.len(), 13);
     assert!(snap.schemas.contains_key("BehaviorTreeDocument"));
@@ -2749,9 +2749,9 @@ fn v30_dialogue_vcam_bone_socket_contracts() {
         parse_dialogue_json, render_for_ai_markdown,
     };
 
-    assert_eq!(CONTRACT_FROZEN_VERSION, "3.2.0");
-    assert_eq!(list_components().len(), 46);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
+    assert_eq!(list_components().len(), 48);
+    assert_eq!(all_rules().len(), 104);
     let snap = build_contract_freeze_snapshot();
     assert_eq!(snap.schemas.len(), 13);
     assert!(snap.schemas.contains_key("DialogueDocument"));
@@ -2839,9 +2839,9 @@ fn v31_stream_spritesheet_input_contracts() {
         is_builtin_ui_action, list_components, parse_spritesheet_json, render_for_ai_markdown,
     };
 
-    assert_eq!(CONTRACT_FROZEN_VERSION, "3.2.0");
-    assert_eq!(list_components().len(), 46);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
+    assert_eq!(list_components().len(), 48);
+    assert_eq!(all_rules().len(), 104);
     let snap = build_contract_freeze_snapshot();
     assert_eq!(snap.schemas.len(), 13);
     assert!(snap.schemas.contains_key("SpriteSheetDocument"));
@@ -2938,9 +2938,9 @@ fn v32_combat_inventory_and_physics_contracts() {
         parse_dialogue_json, parse_items_json, render_for_ai_markdown,
     };
 
-    assert_eq!(CONTRACT_FROZEN_VERSION, "3.2.0");
-    assert_eq!(list_components().len(), 46);
-    assert_eq!(all_rules().len(), 101);
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
+    assert_eq!(list_components().len(), 48);
+    assert_eq!(all_rules().len(), 104);
     let snap = build_contract_freeze_snapshot();
     assert_eq!(snap.schemas.len(), 13);
     assert!(snap.schemas.contains_key("ItemDatabaseDocument"));
@@ -3029,6 +3029,83 @@ fn v32_combat_inventory_and_physics_contracts() {
         "vehicle",
         "destructible",
     ] {
+        assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
+    }
+}
+
+#[test]
+fn v33_gpu_particles_splat_postfx_outline_contracts() {
+    use zulvox_contract::{
+        AssetKind, CONTRACT_FROZEN_VERSION, Component, GpuParticlePreset, GpuParticlesComponent,
+        MeshComponent, OutlineConfig, PostFxVolumeComponent, RuleSeverity, SpriteComponent,
+        TerrainComponent, TerrainSplatBrushOp, TerrainSplatLayer, all_rules,
+        build_contract_freeze_snapshot, find_rule, list_components, render_for_ai_markdown,
+    };
+
+    assert_eq!(CONTRACT_FROZEN_VERSION, "3.3.0");
+    assert_eq!(list_components().len(), 48);
+    assert_eq!(all_rules().len(), 104);
+    assert_eq!(build_contract_freeze_snapshot().schemas.len(), 13);
+
+    let gp = GpuParticlesComponent {
+        preset: GpuParticlePreset::Spores,
+        count: 8192,
+        ..Default::default()
+    };
+    assert_eq!(Component::GpuParticles(gp).kind_name(), "gpuParticles");
+    assert_eq!(
+        Component::PostFxVolume(PostFxVolumeComponent::default()).kind_name(),
+        "postFxVolume"
+    );
+
+    let mut mesh = MeshComponent::default();
+    mesh.outline = Some(OutlineConfig::default());
+    assert_eq!(mesh.outline.as_ref().unwrap().width_px, 2.5);
+    let mut spr = SpriteComponent::default();
+    spr.outline = Some(OutlineConfig::default());
+    assert!(spr.outline.unwrap().enabled);
+
+    let tc = TerrainComponent {
+        splat_layers: vec![TerrainSplatLayer {
+            name: "grass".to_string(),
+            albedo_map: None,
+            normal_map: None,
+            color: "#3f6212".to_string(),
+            roughness: 0.85,
+            metallic: 0.02,
+            uv_scale: 8.0,
+            min_height: None,
+            max_height: None,
+            min_slope_deg: None,
+            max_slope_deg: Some(28.0),
+        }],
+        triplanar_enabled: true,
+        triplanar_slope_threshold_deg: 30.0,
+        splat_ops: vec![TerrainSplatBrushOp {
+            x: 0.0,
+            z: 0.0,
+            radius: 3.0,
+            layer: 0,
+            strength: 0.8,
+            falloff: 1.5,
+        }],
+        ..Default::default()
+    };
+    assert!(tc.triplanar_enabled);
+    assert_eq!(serde_json::to_string(&AssetKind::Lut).unwrap(), "\"lut\"");
+
+    for code in [
+        "gpu-particles-invalid",
+        "terrain-splat-invalid",
+        "postfx-volume-invalid",
+    ] {
+        let r = find_rule(code).expect(code);
+        assert_eq!(r.severity, RuleSeverity::Error);
+        assert_eq!(r.since, "3.3.0");
+    }
+
+    let md = render_for_ai_markdown();
+    for needle in ["v3.3.0", "gpuParticles", "postFxVolume", "splatLayers", "outline"] {
         assert!(md.contains(needle), "missing '{needle}' in for-ai docs");
     }
 }

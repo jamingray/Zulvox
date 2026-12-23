@@ -33,6 +33,7 @@ pub enum AssetCategory {
     Dialogues,
     SpriteSheets,
     Items,
+    Luts,
     Shaders,
     Scripts,
     Audio,
@@ -174,6 +175,16 @@ impl ThumbnailCache {
                         let box_body = fx > 0.24 && fx < 0.76 && fy > 0.32 && fy < 0.78;
                         let clasp = fx > 0.44 && fx < 0.56 && fy > 0.44 && fy < 0.58;
                         if box_body && !clasp { Some(0.92) } else if clasp { Some(0.55) } else { None }
+                    }
+                    AssetCategory::Luts => {
+                        if dx.abs() < 0.32 && dy.abs() < 0.32 {
+                            r = 40.0 + fx * 200.0;
+                            g = 40.0 + fy * 190.0;
+                            b = 210.0 - fx * 150.0;
+                            None
+                        } else {
+                            None
+                        }
                     }
                     AssetCategory::Audio => {
                         let wave = (fx * 18.0).sin().abs() * 0.32;
@@ -405,6 +416,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Dialogues => ("DLG", AMBER),
         AssetCategory::SpriteSheets => ("SPR", GREEN),
         AssetCategory::Items => ("ITM", AMBER),
+        AssetCategory::Luts => ("LUT", Color32::from_rgb(0xe8, 0x79, 0xf9)),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         AssetCategory::Audio => ("AUD", GREEN),
@@ -629,6 +641,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: "items".to_string(),
+                    });
+                } else if lower.ends_with(".cube") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Luts,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "lut".to_string(),
                     });
                 }
             }
@@ -984,6 +1010,7 @@ impl EditorApp {
                     transmission: None,
                     ior: None,
                     double_sided: None,
+                outline: None,
                 }));
                 let outcome = self
                     .workspace
@@ -1147,6 +1174,7 @@ impl EditorApp {
                 (AssetCategory::Dialogues, "Dialogues"),
                 (AssetCategory::SpriteSheets, "Sprites"),
                 (AssetCategory::Items, "Items"),
+                (AssetCategory::Luts, "LUTs"),
                 (AssetCategory::Shaders, "Shaders"),
                 (AssetCategory::Scripts, "Scripts"),
                 (AssetCategory::Audio, "Audio"),
@@ -1406,6 +1434,7 @@ impl EditorApp {
                                             | AssetCategory::Sequences
                                             | AssetCategory::SpriteSheets
                                             | AssetCategory::Items
+                                            | AssetCategory::Luts
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };
@@ -1512,6 +1541,7 @@ impl EditorApp {
                                             | AssetCategory::Sequences
                                             | AssetCategory::SpriteSheets
                                             | AssetCategory::Items
+                                            | AssetCategory::Luts
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };

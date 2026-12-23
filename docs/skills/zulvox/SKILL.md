@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v3.2.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v3.3.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v3.2.0`)
+# Zulvox Game Development Workflow (`v3.3.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **101** static rules, **46** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **104** static rules, **48** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -44,7 +44,7 @@ Follow this loop in order so context stays lean and every change is validated an
 8. **Performance diagnosis:**
    - After profiling ticks, inspect hotspots and root causes with `profile_summary`, `profile_why`, `profile_diff`, and `profile_trace`.
 9. **Standalone export & integrity verification (pure MCP or CLI):**
-   - Call `export_targets` (inspect each target's `featureParity` — as of `v3.2.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, multi-scene transitions & additive `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbook animations, enhanced input triggers/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox` combat, `*.items.json` `inventory` & loot tables, `forceVolume`/`vehicle`/`destructible` parity, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera & shake, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, Web Audio DSP zone filtering, and a collapsible `[F10]` Graphics/Audio/Debug drawer), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
+   - Call `export_targets` (inspect each target's `featureParity` — as of `v3.3.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, multi-scene transitions & additive `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbook animations, enhanced input triggers/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox` combat, `*.items.json` `inventory` & loot tables, `forceVolume`/`vehicle`/`destructible` parity, bundled `*.cube` 3D LUT assets, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera & shake, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, Web Audio DSP zone filtering, and a collapsible `[F10]` Graphics/Audio/Debug drawer), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
 
 ## MCP Resources
 
@@ -87,7 +87,7 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 
 ## Cross-Platform Export, WebGPU/WebGL2 & Signing (`v2.0.0`)
 
-- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, multi-scene transitions & `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbooks, enhanced input/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox`/`inventory`/`forceVolume`/`vehicle`/`destructible` parity, bundled `*.mat.json` materials & `*.items.json` databases, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera/shake, `SceneDocument.ui` 9-slice HUD overlays & live clicks, `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 3200`).
+- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, multi-scene transitions & `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbooks, enhanced input/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox`/`inventory`/`forceVolume`/`vehicle`/`destructible` parity, bundled `*.mat.json` materials, `*.items.json` databases & `*.cube` 3D LUTs, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera/shake, `SceneDocument.ui` 9-slice HUD overlays & live clicks, `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 3300`).
 - **Distribution manifest:** Optional `distribution` block on `zulvox.project.json` (`version`, `bundleId`, `androidPackage`, `appleTeamId`, `macosMinVersion`, `iosMinVersion`, `androidMinSdk`, `orientation`, public `signingIdentity`, `timestampUrl`, `webBackend`, `webSri`).
 - **MCP & CLI equivalents:**
   - `export_targets` — inspect available targets, player binaries, and `featureParity`
@@ -226,3 +226,17 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
   - `destructible` (`hp`/`maxHp`, `shardCount`, `shardMesh`/`shardColor`, `lootDatabase`/`lootTable`, `seed`; rule `#101 vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present) shatters into ChaCha8-scattered shard entities and rolls loot drops on fracture.
 - **WebGPU `v3.2.0` Export Upgrades:**
   - `zulvox_core.wasm` exports `api_version() == 3200`; `game.bundle.json` bundles `items` databases across startup and secondary scenes; `selftest-web.mjs` reports `itemDatabasesVerifiedCount`.
+
+## GPU Compute Particles, PBR Terrain Splatting, Post-FX Volumes & Outlines (`v3.3.0`)
+
+All `v3.3.0` visual systems are strictly presentation-only (**outside `StateDigest`**):
+
+- **GPU Compute Particles (`gpuParticles`, rule `#102 gpu-particles-invalid`):**
+  - `@compute @workgroup_size(64)` curl-noise particle simulation (`1..=65,536` particles) with presets (`rain`, `snow`, `embers`, `spores`, `dust`, `custom`), flipbook sheet UVs, and perspective soft depth fade (`camera_ortho` disables perspective linearization on 2D scenes).
+- **4-Layer PBR Terrain Splatting & Triplanar Cliffs (`terrain`, rule `#103 terrain-splat-invalid`):**
+  - Up to 4 `splatLayers` (height/slope auto-blending + optional albedo maps), `triplanarEnabled`/`triplanarSlopeThresholdDeg` cliff projection with procedural strata, and atomic `splatOps` brushes (`Splat 0`–`Splat 3` in `zulvox-editor`).
+- **Localized `postFxVolume`, `.cube` 3D LUTs & Silhouette Outlines (`postFxVolume`, rule `#104 postfx-volume-invalid`):**
+  - Priority-ranked `box`/`sphere` `postFxVolume` blending exposure, bloom, vignette, saturation, contrast, temperature, tint, and Adobe `.cube` 3D LUTs (`"kind": "lut"`, `2³..=65³`) across both 3D HDR (`PostFxPass`) and 2D SDR (`PostFx2dGradePass`, swapchain-safe).
+  - Optional `outline` (`enabled`, `color`, `widthPx`) on `mesh` and `sprite` entities plus automatic live selection outlines in `zulvox-editor`. Alpha-tested mask pass ensures pixel-accurate silhouettes on 2D sprites.
+- **WebGPU `v3.3.0` Export Upgrades:**
+  - `zulvox_core.wasm` exports `api_version() == 3300`; `game.bundle.json` bundles `.cube` LUT files under `luts`; `selftest-web.mjs` reports `lutsVerifiedCount`.

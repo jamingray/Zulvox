@@ -35,6 +35,7 @@ fn simple_mesh(asset: &str, color: &str) -> Component {
         transmission: None,
         ior: None,
         double_sided: None,
+            outline: None,
     })
 }
 

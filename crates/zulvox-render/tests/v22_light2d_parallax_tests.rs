@@ -151,6 +151,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: None,
                 lit: true,
                 occluder: true,
+            outline: None,
             })),
     );
     // Lit floor-plane panel spanning left (lit) and right (shadowed behind blocker).
@@ -172,6 +173,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: None,
                 lit: true,
                 occluder: false,
+            outline: None,
             })),
     );
     scene.entities.push(
@@ -192,6 +194,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: None,
                 lit: true,
                 occluder: false,
+            outline: None,
             })),
     );
 
@@ -214,6 +217,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: Some("n_left".to_string()),
                 lit: true,
                 occluder: false,
+            outline: None,
             })),
     );
     scene.entities.push(
@@ -234,6 +238,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: Some("n_right".to_string()),
                 lit: true,
                 occluder: false,
+            outline: None,
             })),
     );
 
@@ -346,6 +351,7 @@ fn light2d_illumination_shadows_normal_maps_parallax_and_resample() {
                 normal_map: None,
                 lit: false,
                 occluder: false,
+            outline: None,
             })),
     );
     // Keep a dummy collider entity so scene isn't degenerate.

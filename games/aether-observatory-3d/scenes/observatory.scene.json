@@ -243,6 +243,10 @@
     "sentinel_dialogue": {
       "kind": "dialogue",
       "path": "assets/dialogue/sentinel_briefing.dialogue.json"
+    },
+    "lut_astral": {
+      "kind": "lut",
+      "path": "assets/luts/astral_sanctum.cube"
     }
   },
   "entities": [
@@ -1296,6 +1300,11 @@
           "castShadow": true,
           "receiveShadow": false,
           "shader": "aether_crystal_shader",
+          "outline": {
+            "enabled": true,
+            "color": "#ffd966",
+            "widthPx": 2.5
+          },
           "shaderParams": {
             "p0": [
               1.0,
@@ -1412,6 +1421,11 @@
           "castShadow": false,
           "receiveShadow": false,
           "shader": "aether_crystal_shader",
+          "outline": {
+            "enabled": true,
+            "color": "#64e8ff",
+            "widthPx": 2.5
+          },
           "shaderParams": {
             "p0": [
               1.0,
@@ -3912,6 +3926,109 @@
           "loadRadius": 10.0,
           "unloadRadius": 18.0,
           "autoStream": false,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "sky_embers",
+      "name": "Astral Sky Embers",
+      "tags": [
+        "vfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          4.2,
+          -2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "gpuParticles": {
+          "preset": "embers",
+          "count": 16384,
+          "boundsExtents": [
+            24.0,
+            10.0,
+            24.0
+          ],
+          "velocity": [
+            0.15,
+            0.55,
+            0.05
+          ],
+          "gravity": 0.12,
+          "turbulenceStrength": 0.85,
+          "turbulenceFrequency": 0.35,
+          "sizeRange": [
+            0.02,
+            0.048
+          ],
+          "lifetimeRange": [
+            2.5,
+            6.5
+          ],
+          "colorStart": "#f6c453",
+          "colorEnd": "#38bdf8",
+          "softDepthFade": 0.65,
+          "seed": 33,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "sanctum_grade",
+      "name": "Sanctum PostFX Volume",
+      "tags": [
+        "postfx"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          2.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "postFxVolume": {
+          "shape": "box",
+          "extents": [
+            30.0,
+            20.0,
+            30.0
+          ],
+          "blendDistance": 4.0,
+          "priority": 10,
+          "global": true,
+          "exposure": 1.04,
+          "saturation": 1.08,
+          "contrast": 1.04,
+          "temperature": 0.06,
+          "tint": 0.0,
+          "lutAsset": "lut_astral",
+          "lutIntensity": 0.45,
           "enabled": true
         }
       }

@@ -42,6 +42,10 @@ fn asymmetric_terrain() -> TerrainComponent {
         low_color: None,
         mid_color: None,
         high_color: None,
+        splat_layers: vec![],
+        triplanar_enabled: false,
+        triplanar_slope_threshold_deg: 32.0,
+        splat_ops: vec![],
     }
 }
 
