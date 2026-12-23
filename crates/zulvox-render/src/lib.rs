@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod gpu_cull;
 pub mod graphics_ui;
 pub mod ibl;
+pub mod ktx2;
 pub mod light2d;
 pub mod nvidia;
 pub mod ocean;
@@ -23,6 +24,7 @@ pub mod rtgi;
 pub mod shaders;
 pub mod shadow;
 pub mod splitscreen;
+pub mod streaming;
 pub mod streamline;
 pub mod ui_pass;
 pub mod upscaler;
@@ -44,6 +46,12 @@ pub use graphics_ui::{
     load_project_settings_with_presence, save_project_settings,
 };
 pub use nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
+pub use ktx2::{
+    KTX2_MAGIC, Ktx2Format, Ktx2Image, Ktx2Level, Ktx2PackReport, decode_bc7_mode6_to_rgba,
+    decode_ktx2_level0_to_rgba, encode_ktx2_bc7_mipmapped, encode_ktx2_rgba_mipmapped,
+    is_ktx2_bytes, is_ktx2_path, pack_ktx2_file, parse_ktx2,
+};
+pub use streaming::{AssetStreamQueue, CompletedTexture, DecodedTexturePayload, StreamingStats};
 pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer, create_wgpu_instance};
 pub use splitscreen::{ViewportRect, build_player_badges_doc, compute_split_viewports};
 pub use upscaler::halton_jitter_ndc;

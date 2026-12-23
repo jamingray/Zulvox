@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    AudioAttenuation, AudioBus, Bounds3, CameraComponent, CameraKind, ColliderShape, Component,
-    ControllerKind, EntityDoc, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
-    LowLatencyMode, MovementSpace, NavAgentMode, PresentMode, ProjectManifest, ProjectUiConfig,
-    RayTracingMode, RigidBodyKind, SCHEMA_VERSION, SaveSlotDocument, SceneDocument, SceneSpace,
-    ShadowQuality, TransformDoc, UpscalerMode, UpscalerQuality, WindowMode, apply_scene_patch,
-    canonical_zero_f32, scrub_quat, scrub_vec3,
+    AudioAttenuation, AudioBus, AudioZoneShape, Bounds3, CameraComponent, CameraKind,
+    ColliderShape, Component, ControllerKind, EntityDoc, GraphicsCapabilities,
+    GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, MovementSpace, NavAgentMode,
+    PresentMode, ProjectManifest, ProjectUiConfig, RayTracingMode, ReverbPreset, RigidBodyKind,
+    SCHEMA_VERSION, SaveSlotDocument, SceneDocument, SceneSpace, ShadowQuality, TransformDoc,
+    UpscalerMode, UpscalerQuality, WindowMode, apply_scene_patch, canonical_zero_f32, scrub_quat,
+    scrub_vec3,
 };
 use zulvox_critic::ValidationReport;
 use zulvox_nav::agent::compute_agent_steering_with_id;
@@ -200,6 +201,43 @@ pub enum GraphicsCommand {
     Reset,
     OpenOverlay,
     CloseOverlay,
+}
+
+/// Non-digested audio DSP or adaptive music command queued by scripts (`v2.5.0`, outside `StateDigest`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioDspCommand {
+    SetMusicState {
+        state: String,
+    },
+    SetBusFilter {
+        bus: AudioBus,
+        low_pass_hz: Option<f32>,
+        high_pass_hz: Option<f32>,
+    },
+    SetBusReverb {
+        bus: AudioBus,
+        preset: ReverbPreset,
+        wet: f32,
+    },
+    SetBusDucking {
+        source_bus: AudioBus,
+        target_bus: AudioBus,
+        duck_gain: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        threshold: f32,
+    },
+}
+
+/// Effective blended audio zone DSP parameters resolved at a listener position (`v2.5.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ResolvedAudioZone {
+    pub reverb_preset: ReverbPreset,
+    pub reverb_wet: f32,
+    pub low_pass_hz: Option<f32>,
+    pub high_pass_hz: Option<f32>,
+    pub bus_ducking_db: Option<f32>,
+    pub weight: f32,
 }
 
 /// Summary returned after dispatching a UI node click through `World::dispatch_ui_click`.
@@ -505,6 +543,8 @@ pub struct World {
     pub ui_overrides: UiRuntimeOverrides,
     /// Pending audio bus volume updates queued by `ui-audio-bus:*` widgets (outside `StateDigest`).
     pending_audio_bus_volumes: Vec<(AudioBus, f32)>,
+    /// Pending audio DSP and adaptive music commands queued by scripts (outside `StateDigest`).
+    pending_audio_dsp_commands: Vec<AudioDspCommand>,
     script_engine: Option<Box<dyn ScriptEngine>>,
     recording: bool,
     recorded_inputs: Vec<ReplayInputEvent>,
@@ -704,6 +744,7 @@ impl World {
             prev_kinematic_pos: BTreeMap::new(),
             ui_overrides: UiRuntimeOverrides::default(),
             pending_audio_bus_volumes: Vec::new(),
+            pending_audio_dsp_commands: Vec::new(),
             script_engine: None,
             recording: false,
             recorded_inputs: Vec::new(),
@@ -2386,6 +2427,85 @@ impl World {
 
     pub fn drain_audio_bus_volumes(&mut self) -> Vec<(AudioBus, f32)> {
         std::mem::take(&mut self.pending_audio_bus_volumes)
+    }
+
+    /// Queues a non-digested audio DSP or adaptive music command for the active audio backend.
+    pub fn enqueue_audio_dsp_command(&mut self, cmd: AudioDspCommand) {
+        self.pending_audio_dsp_commands.push(cmd);
+    }
+
+    /// Drains all pending audio DSP and adaptive music commands.
+    pub fn drain_audio_dsp_commands(&mut self) -> Vec<AudioDspCommand> {
+        std::mem::take(&mut self.pending_audio_dsp_commands)
+    }
+
+    /// Evaluates active spatial `audioZone` components at `listener_pos` without affecting `StateDigest`.
+    /// Picks the enabled zone with the highest `(priority, weight)` after smooth falloff blending.
+    pub fn evaluate_audio_zone(&self, listener_pos: [f32; 3]) -> ResolvedAudioZone {
+        let mut best: Option<(i32, f32, ResolvedAudioZone)> = None;
+        for ent in self.entities.values() {
+            if !ent.alive {
+                continue;
+            }
+            let Some(Component::AudioZone(z)) = ent.components.get("audioZone") else {
+                continue;
+            };
+            if !z.enabled {
+                continue;
+            }
+            let p = ent.transform.position;
+            let dx = listener_pos[0] - p[0];
+            let dy = listener_pos[1] - p[1];
+            let dz = listener_pos[2] - p[2];
+            let signed_dist = match z.shape {
+                AudioZoneShape::Sphere => (dx * dx + dy * dy + dz * dz).sqrt() - z.radius.max(0.0),
+                AudioZoneShape::Box => {
+                    let qx = dx.abs() - z.extents[0].max(0.0);
+                    let qy = dy.abs() - z.extents[1].max(0.0);
+                    let qz = dz.abs() - z.extents[2].max(0.0);
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let oz = qz.max(0.0);
+                    let outside = (ox * ox + oy * oy + oz * oz).sqrt();
+                    let inside = qx.max(qy.max(qz)).min(0.0);
+                    outside + inside
+                }
+            };
+            let blend = z.blend_distance.max(0.0);
+            let weight = if signed_dist <= 0.0 {
+                1.0
+            } else if blend <= 1e-4 || signed_dist >= blend {
+                0.0
+            } else {
+                let t = (1.0 - signed_dist / blend).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            if weight <= 0.0 {
+                continue;
+            }
+            let resolved = ResolvedAudioZone {
+                reverb_preset: z.reverb_preset,
+                reverb_wet: (z.reverb_wet.clamp(0.0, 1.0)) * weight,
+                low_pass_hz: z.low_pass_hz.map(|hz| {
+                    let hz = hz.clamp(20.0, 20_000.0);
+                    hz + (20_000.0 - hz) * (1.0 - weight)
+                }),
+                high_pass_hz: z.high_pass_hz.map(|hz| {
+                    let hz = hz.clamp(20.0, 20_000.0);
+                    20.0 + (hz - 20.0) * weight
+                }),
+                bus_ducking_db: z.bus_ducking_db.map(|db| db * weight),
+                weight,
+            };
+            let replace = match best {
+                None => true,
+                Some((bp, bw, _)) => z.priority > bp || (z.priority == bp && weight > bw),
+            };
+            if replace {
+                best = Some((z.priority, weight, resolved));
+            }
+        }
+        best.map(|(_, _, r)| r).unwrap_or_default()
     }
 
     /// Clones `doc` with live non-digested widget value overrides applied for layout and rendering.

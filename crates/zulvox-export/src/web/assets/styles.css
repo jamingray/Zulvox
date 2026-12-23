@@ -173,6 +173,18 @@ canvas#viewport {
   pointer-events: none;
 }
 
+.ui-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.zv-ui-node {
+  user-select: none;
+}
+
 .split-badge {
   position: absolute;
   padding: 2px 8px;

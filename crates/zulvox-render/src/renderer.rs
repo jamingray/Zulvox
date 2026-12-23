@@ -40,10 +40,14 @@ use crate::gpu_cull::{
     INDIRECT_ARGS_STRIDE, RenderBatchStats,
 };
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
+use crate::ktx2::{
+    Ktx2Format, Ktx2Image, decode_ktx2_level0_to_rgba, is_ktx2_bytes, is_ktx2_path, parse_ktx2,
+};
 use crate::light2d::{
     GpuLight2d, GpuOccluder2d, Light2dPass, MAX_LIGHTS_2D, MAX_OCCLUDERS_2D,
     extract_tilemap_occluders,
 };
+use crate::streaming::{AssetStreamQueue, DecodedTexturePayload, StreamingStats};
 use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities_with_bridge};
 use crate::ocean::OceanPass;
 use crate::postfx::{HDR_COLOR_FORMAT, PostFxPass};
@@ -758,6 +762,8 @@ pub struct WgpuRenderer {
     backend_name: String,
     dxr_supported: bool,
     indirect_first_instance: bool,
+    supports_bc: bool,
+    supports_astc: bool,
     nvidia_probe: NvidiaProbeReport,
     project_root: Option<PathBuf>,
     frame_bgl: wgpu::BindGroupLayout,
@@ -788,6 +794,8 @@ pub struct WgpuRenderer {
     skinned_meshes: BTreeMap<String, GpuSkinnedMesh>,
     vfx_mesh: Option<GpuDynamicMesh>,
     textures: BTreeMap<String, GpuTexture>,
+    stream_queue: AssetStreamQueue,
+    async_streaming: bool,
     material_bgs: HashMap<MaterialKey, wgpu::BindGroup>,
     shadow_resources: ShadowResources,
     ibl: IblResources,
@@ -860,6 +868,12 @@ impl WgpuRenderer {
         let adapter_has_ifi = adapter
             .features()
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        let adapter_has_bc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let adapter_has_astc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
         let (device, queue, dxr_supported, indirect_first_instance) = if adapter_has_rq {
             let mut required_limits =
                 wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
@@ -873,6 +887,12 @@ impl WgpuRenderer {
             let mut req_features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
             if adapter_has_ifi {
                 req_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+            }
+            if adapter_has_bc {
+                req_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+            }
+            if adapter_has_astc {
+                req_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
             }
             let desc = wgpu::DeviceDescriptor {
                 label: Some("zulvox-dxr-device"),
@@ -902,6 +922,12 @@ impl WgpuRenderer {
                     if adapter_has_ifi {
                         fb_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
                     }
+                    if adapter_has_bc {
+                        fb_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+                    }
+                    if adapter_has_astc {
+                        fb_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+                    }
                     let (d, q) = pollster::block_on(adapter.request_device(
                         &wgpu::DeviceDescriptor {
                             required_features: fb_features,
@@ -919,6 +945,12 @@ impl WgpuRenderer {
             let mut req_features = wgpu::Features::empty();
             if adapter_has_ifi {
                 req_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+            }
+            if adapter_has_bc {
+                req_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+            }
+            if adapter_has_astc {
+                req_features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
             }
             let (d, q) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: req_features,
@@ -1201,7 +1233,14 @@ impl WgpuRenderer {
         let splitscreen_blit = SplitScreenBlitPass::new(&device);
         let resample_blit = ResampleBlitPass::new(&device);
         let light2d = Light2dPass::new(&device);
-        let ui_pass = UiPass::new(&device, &queue);
+        let mut ui_pass = UiPass::new(&device, &queue);
+        ui_pass.set_project_root(project_root.clone());
+        let supports_bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let supports_astc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
         let mut this = Self {
             device,
             queue,
@@ -1209,6 +1248,8 @@ impl WgpuRenderer {
             backend_name,
             dxr_supported,
             indirect_first_instance,
+            supports_bc,
+            supports_astc,
             nvidia_probe,
             project_root,
             frame_bgl,
@@ -1239,6 +1280,8 @@ impl WgpuRenderer {
             skinned_meshes: BTreeMap::new(),
             vfx_mesh: None,
             textures: BTreeMap::new(),
+            stream_queue: AssetStreamQueue::default(),
+            async_streaming: false,
             material_bgs: HashMap::new(),
             shadow_resources,
             ibl,
@@ -1287,6 +1330,7 @@ impl WgpuRenderer {
         this.upload_texture_rgba("__flat_normal", 1, 1, &[128, 128, 255, 255], false);
         this.upload_texture_rgba("__white_linear", 1, 1, &[255, 255, 255, 255], false);
         this.upload_texture_rgba("__black", 1, 1, &[0, 0, 0, 255], true);
+        this.upload_texture_rgba("__streaming_placeholder", 1, 1, &[160, 168, 184, 255], true);
         for name in BUILTIN_ASSETS {
             let cpu = build_builtin_mesh(name);
             let gpu = this.upload_cpu_mesh(name, &cpu, None);
@@ -2176,6 +2220,158 @@ impl WgpuRenderer {
         );
     }
 
+    /// Enables or disables non-blocking background texture streaming.
+    pub fn set_async_streaming(&mut self, enabled: bool) {
+        self.async_streaming = enabled;
+    }
+
+    pub fn supports_bc(&self) -> bool {
+        self.supports_bc
+    }
+
+    pub fn supports_astc(&self) -> bool {
+        self.supports_astc
+    }
+
+    pub fn streaming_stats(&self) -> StreamingStats {
+        self.stream_queue.stats()
+    }
+
+    /// Uploads a parsed [`Ktx2Image`], using native BC7/ASTC compressed texture uploads when
+    /// supported by the GPU device and falling back to CPU RGBA8 decode otherwise.
+    pub fn upload_texture_ktx2(&mut self, key: &str, img: &Ktx2Image) -> Result<(), RenderError> {
+        let can_native = match img.format {
+            Ktx2Format::Rgba8Srgb | Ktx2Format::Rgba8Unorm => true,
+            Ktx2Format::Bc7Srgb | Ktx2Format::Bc7Unorm => self.supports_bc,
+            Ktx2Format::Astc4x4Srgb | Ktx2Format::Astc4x4Unorm => self.supports_astc,
+        };
+        if !can_native {
+            let (w, h, rgba) =
+                decode_ktx2_level0_to_rgba(img).map_err(RenderError::InvalidRequest)?;
+            self.upload_texture_rgba(key, w, h, &rgba, img.format.is_srgb());
+            return Ok(());
+        }
+        let is_compressed = img.format.is_bc7() || img.format.is_astc();
+        let valid_levels: Vec<_> = if is_compressed {
+            img.levels
+                .iter()
+                .filter(|l| l.width.is_multiple_of(4) && l.height.is_multiple_of(4))
+                .collect()
+        } else {
+            img.levels.iter().collect()
+        };
+        if valid_levels.is_empty() || (is_compressed && (!img.width.is_multiple_of(4) || !img.height.is_multiple_of(4))) {
+            let (w, h, rgba) =
+                decode_ktx2_level0_to_rgba(img).map_err(RenderError::InvalidRequest)?;
+            self.upload_texture_rgba(key, w, h, &rgba, img.format.is_srgb());
+            return Ok(());
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(key),
+            size: wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: valid_levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: img.format.to_wgpu_format(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        for (mip, lvl) in valid_levels.iter().enumerate() {
+            let (bpr, rpi) = if is_compressed {
+                (lvl.width.div_ceil(4) * 16, lvl.height.div_ceil(4))
+            } else {
+                (lvl.width * 4, lvl.height)
+            };
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &lvl.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(rpi),
+                },
+                wgpu::Extent3d {
+                    width: lvl.width,
+                    height: lvl.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (mean_linear_rgb, active_luma_fraction, rgba_512) =
+            if let Ok((dw, dh, rgba)) = decode_ktx2_level0_to_rgba(img) {
+                compute_tex_stats_and_512(dw, dh, &rgba, img.format.is_srgb())
+            } else {
+                ([0.5, 0.5, 0.5], 0.0, Vec::new())
+            };
+        self.textures.insert(
+            key.to_string(),
+            GpuTexture {
+                _tex: tex,
+                view,
+                width: img.width,
+                height: img.height,
+                mean_linear_rgb,
+                active_luma_fraction,
+                rgba_512,
+            },
+        );
+        self.material_bgs.clear();
+        Ok(())
+    }
+
+    fn apply_streamed_texture(&mut self, key: String, payload: Result<DecodedTexturePayload, String>) {
+        match payload {
+            Ok(DecodedTexturePayload::Rgba8 {
+                width,
+                height,
+                rgba,
+                srgb,
+            }) => {
+                self.upload_texture_rgba(&key, width, height, &rgba, srgb);
+                self.material_bgs.clear();
+            }
+            Ok(DecodedTexturePayload::Ktx2(img)) => {
+                if let Err(err) = self.upload_texture_ktx2(&key, &img) {
+                    tracing::warn!(%key, %err, "KTX2 upload failed during streaming");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%key, %err, "async texture stream failed");
+            }
+        }
+    }
+
+    /// Uploads up to `budget` completed background texture decodes into GPU memory.
+    pub fn pump_streaming(&mut self, budget: usize) -> usize {
+        let ready = self.stream_queue.poll_ready(budget);
+        let n = ready.len();
+        for item in ready {
+            self.apply_streamed_texture(item.key, item.payload);
+        }
+        n
+    }
+
+    /// Blocks until all in-flight streamed textures finish decoding and uploads them.
+    pub fn drain_streaming_sync(&mut self) -> usize {
+        let ready = self.stream_queue.drain_blocking();
+        let n = ready.len();
+        for item in ready {
+            self.apply_streamed_texture(item.key, item.payload);
+        }
+        n
+    }
+
     fn load_image_texture(&mut self, rel_path: &str, srgb: bool) -> Option<(String, u32, u32)> {
         let key = format!("tex:{}:{rel_path}", if srgb { "srgb" } else { "lin" });
         if let Some(t) = self.textures.get(&key) {
@@ -2183,7 +2379,18 @@ impl WgpuRenderer {
         }
         let root = self.project_root.as_ref()?;
         let full = root.join(rel_path);
+        if self.async_streaming {
+            self.stream_queue.request_texture(key, full, srgb);
+            let p = self.textures.get("__streaming_placeholder")?;
+            return Some(("__streaming_placeholder".to_string(), p.width, p.height));
+        }
         let bytes = std::fs::read(&full).ok()?;
+        if is_ktx2_path(&full) || is_ktx2_bytes(&bytes) {
+            let img = parse_ktx2(&bytes).ok()?;
+            let (w, h) = (img.width, img.height);
+            self.upload_texture_ktx2(&key, &img).ok()?;
+            return Some((key, w, h));
+        }
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
         self.upload_texture_rgba(&key, w, h, img.as_raw(), srgb);
@@ -7872,6 +8079,7 @@ impl WgpuRenderer {
         req: &RenderFrameRequest,
         frame_count: u32,
     ) -> Result<RenderedFrame, RenderError> {
+        self.drain_streaming_sync();
         let req_render_res = match (req.render_width, req.render_height) {
             (Some(rw), Some(rh)) => Some((rw, rh)),
             (None, None) => None,

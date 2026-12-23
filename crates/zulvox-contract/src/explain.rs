@@ -1575,6 +1575,155 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r#"{"sequence":"skylift_patrol","playing":true,"loop":true,"speed":1.0}"#,
     },
+    ComponentMeta {
+        name: "audioZone",
+        space: "both",
+        summary: "Spatial audio DSP zone blending reverb presets, low/high-pass filters, and bus ducking from listener position (`v2.5.0`, outside `StateDigest`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "shape",
+                field_type: "\"sphere\" | \"box\"",
+                required: false,
+                default: "\"sphere\"",
+                description: "Influence volume shape.",
+            },
+            ComponentFieldMeta {
+                name: "radius",
+                field_type: "number",
+                required: false,
+                default: "8.0",
+                description: "Sphere radius in metres (`> 0`).",
+            },
+            ComponentFieldMeta {
+                name: "extents",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "[6,6,6]",
+                description: "Box half-extents in metres.",
+            },
+            ComponentFieldMeta {
+                name: "blendDistance",
+                field_type: "number",
+                required: false,
+                default: "1.5",
+                description: "Outer falloff feather distance in metres (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "priority",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Higher priority wins when overlapping zones compete.",
+            },
+            ComponentFieldMeta {
+                name: "reverbPreset",
+                field_type: "\"off\" | \"room\" | \"hall\" | \"cavern\" | \"sanctum\" | \"cathedral\"",
+                required: false,
+                default: "\"off\"",
+                description: "Schroeder/comb-allpass reverb preset.",
+            },
+            ComponentFieldMeta {
+                name: "reverbWet",
+                field_type: "number",
+                required: false,
+                default: "0.0",
+                description: "Wet reverb mix in `[0, 1]`.",
+            },
+            ComponentFieldMeta {
+                name: "lowPassHz",
+                field_type: "number | null",
+                required: false,
+                default: "null",
+                description: "Optional low-pass filter cutoff (`20..=22000` Hz).",
+            },
+            ComponentFieldMeta {
+                name: "highPassHz",
+                field_type: "number | null",
+                required: false,
+                default: "null",
+                description: "Optional high-pass filter cutoff (`20..=22000` Hz).",
+            },
+            ComponentFieldMeta {
+                name: "busDuckingDb",
+                field_type: "number | null",
+                required: false,
+                default: "null",
+                description: "Optional attenuation applied to `music` when active.",
+            },
+            ComponentFieldMeta {
+                name: "enabled",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Toggle zone participation.",
+            },
+        ],
+        example_json: r#"{"shape":"sphere","radius":7.5,"reverbPreset":"sanctum","reverbWet":0.35,"lowPassHz":4200}"#,
+    },
+    ComponentMeta {
+        name: "adaptiveMusic",
+        space: "both",
+        summary: "Beat-quantized adaptive music controller crossfading synchronized audio stems by state (`v2.5.0`, outside `StateDigest`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "bus",
+                field_type: "AudioBus",
+                required: false,
+                default: "\"music\"",
+                description: "Mixer bus routing the adaptive music stems.",
+            },
+            ComponentFieldMeta {
+                name: "bpm",
+                field_type: "number",
+                required: false,
+                default: "120.0",
+                description: "Tempo in beats per minute (`20..=300`).",
+            },
+            ComponentFieldMeta {
+                name: "beatsPerBar",
+                field_type: "integer",
+                required: false,
+                default: "4",
+                description: "Beats per measure (`1..=16`).",
+            },
+            ComponentFieldMeta {
+                name: "crossfadeBeats",
+                field_type: "number",
+                required: false,
+                default: "2.0",
+                description: "Crossfade duration measured in beats (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "activeState",
+                field_type: "string",
+                required: false,
+                default: "\"explore\"",
+                description: "Initial active music state label.",
+            },
+            ComponentFieldMeta {
+                name: "playing",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Whether stems start playing automatically.",
+            },
+            ComponentFieldMeta {
+                name: "volume",
+                field_type: "number",
+                required: false,
+                default: "1.0",
+                description: "Master multiplier for this music controller.",
+            },
+            ComponentFieldMeta {
+                name: "stems",
+                field_type: "AdaptiveMusicStem[]",
+                required: true,
+                default: "[]",
+                description: "Synchronized stems mapping state names to target gains (`[0, 1]`).",
+            },
+        ],
+        example_json: r#"{"bpm":96,"beatsPerBar":4,"crossfadeBeats":2,"activeState":"explore","stems":[{"name":"explore","asset":"music_explore","states":{"explore":1.0,"sanctum":0.0}}]}"#,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2341,6 +2490,15 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Rich UI Widgets & Focus (`UiNodeKind`, `UiFocusNeighbors`, `UiTransitionSpec`):** Added `slider`, `toggle`, `scroll-view`, `dropdown`, and `text-input` widgets with `{ui.<nodeId>.value|checked|option|text}` bindings, built-in `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` actions, `ui-change`/`ui-focus` events, `focusNeighbors` navigation, and render-time CSS `transition` interpolation (rules #76 `ui-widget-invalid` and #77 `ui-focus-neighbor-invalid`).\n\
 - **Moving-Platform Carry (`controller.carryOnMovingPlatforms`):** Grounded `character3d`/`character2d` controllers inherit per-tick kinematic displacement from their supporting `groundEntity` automatically (default `true`).\n\
 - **Deterministic Sequencer (`*.seq.json`, `sequencer`):** `SequenceDocument` (`kind: \"sequence\"`) animates `position`, `rotation`, `scale`, `visible`, and `fov` tracks with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out` easing and fires deterministic `EventBus` markers (rule #78 `sequence-invalid`). Controlled via `@zulvox/api` `ctx.sequence.{play, pause, stop, seek, time, isPlaying}`.\n\n",
+    );
+
+    out.push_str("## v2.5.0 Audio DSP, Adaptive Music, KTX2/BC7 Compression, Async Streaming, 9-Slice/Unicode UI & WebGPU Parity\n\n");
+    out.push_str(
+        "Zulvox `v2.5.0` completes the 5-milestone Modern Engine Parity Roadmap while keeping `schemaVersion: 1` and golden `StateDigest` parity intact:\n\n\
+- **Audio DSP & Adaptive Music (`audioZone`, `adaptiveMusic`):** Per-bus stereo biquad `LowPass`/`HighPass` filters, Schroeder/comb-allpass `StereoReverb` presets (`off`/`room`/`hall`/`cavern`/`sanctum`/`cathedral`), sidechain bus ducking, chunked WAV streaming, and beat-quantized stem crossfading (rules #79 `audio-zone-invalid`, #80 `adaptive-music-invalid`). Controlled via `@zulvox/api` `ctx.audio.{setMusicState, setBusFilter, setBusReverb, setBusDucking}`.\n\
+- **KTX2 / BC7 / ASTC Textures & Async Streaming:** Pure-Rust KTX2 parser/encoder (`zulvox assets pack-ktx2 --bc7`) with native `TEXTURE_COMPRESSION_BC`/`ASTC` uploads, Mode-6 CPU fallback decode, and non-blocking `AssetStreamQueue` background loading (rule #81 `texture-ktx2-invalid`).\n\
+- **UI Polish (`UiStyle.slice`, Unicode Font Paging):** 9-slice `Image`/`Panel` borders and dynamic `ab_glyph` Unicode font atlas paging in `UiPass`.\n\
+- **WebGPU Gameplay & UI Parity (`zulvox export --target web`):** Transpiles TypeScript scripts and bundles `zulvox-sim-web.js` + `zulvox-ui-web.js` so exported web builds execute gameplay scripts, triggers, goals, `SceneDocument.ui` overlays, and `selftest/solve.json` verification in both browser and Node.\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

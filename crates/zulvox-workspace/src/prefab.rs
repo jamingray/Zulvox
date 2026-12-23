@@ -94,7 +94,13 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             Component::Sequencer(seq) => {
                 out.insert(seq.sequence.clone());
             }
-            Component::Camera(_)
+            Component::AdaptiveMusic(music) => {
+                for stem in &music.stems {
+                    out.insert(stem.asset.clone());
+                }
+            }
+            Component::AudioZone(_)
+            | Component::Camera(_)
             | Component::Collider(_)
             | Component::RigidBody(_)
             | Component::Controller(_)

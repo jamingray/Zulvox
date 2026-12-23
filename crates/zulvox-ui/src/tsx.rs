@@ -1006,6 +1006,7 @@ fn convert_element(
     let mut focusable: Option<bool> = None;
     let mut focus_neighbors = zulvox_contract::UiFocusNeighbors::default();
     let mut has_focus_neighbors = false;
+    let mut image_asset: Option<String> = None;
     let mut visible = true;
 
     for attr_item in &elem.opening_element.attributes {
@@ -1084,6 +1085,37 @@ fn convert_element(
                 focus_neighbors.prev = Some(attr_string(&tag, prop_name, prop_val)?);
                 has_focus_neighbors = true;
             }
+            "imageAsset" | "src" => {
+                image_asset = Some(attr_string(&tag, prop_name, prop_val)?);
+            }
+            "slice" => {
+                if let Some(JSXAttributeValue::ExpressionContainer(ec)) = prop_val
+                    && let Some(expr) = ec.expression.as_expression().map(unwrap_expr)
+                {
+                    if let Expression::ArrayExpression(arr) = expr {
+                        let vals: Vec<f32> = arr
+                            .elements
+                            .iter()
+                            .filter_map(|el| el.as_expression())
+                            .filter_map(|ex| match unwrap_expr(ex) {
+                                Expression::NumericLiteral(n) => Some(n.value as f32),
+                                _ => None,
+                            })
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .collect();
+                        if vals.len() == 4 {
+                            inline_style.slice = Some([vals[0], vals[1], vals[2], vals[3]]);
+                        } else if vals.len() == 1 {
+                            inline_style.slice = Some([vals[0]; 4]);
+                        }
+                    } else if let Expression::NumericLiteral(n) = expr
+                        && n.value.is_finite()
+                        && n.value >= 0.0
+                    {
+                        inline_style.slice = Some([n.value as f32; 4]);
+                    }
+                }
+            }
             "visible" => visible = attr_bool(&tag, prop_name, prop_val)?,
             _ => {}
         }
@@ -1139,6 +1171,7 @@ fn convert_element(
         scroll_y,
         focusable,
         focus_neighbors: has_focus_neighbors.then_some(focus_neighbors),
+        image_asset,
         style,
         children,
     })

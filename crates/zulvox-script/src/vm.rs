@@ -12,11 +12,12 @@ use rquickjs::{
 };
 use serde_json::{Value as JsonValue, json};
 use zulvox_contract::{
-    Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, TransformDoc, WindowMode,
+    AudioBus, Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, ReverbPreset,
+    TransformDoc, WindowMode,
 };
 use zulvox_sim::{
-    GraphicsCommand, ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
-    ScriptStats, SimEvent, World,
+    AudioDspCommand, GraphicsCommand, ScriptEngine, ScriptLogEntry, ScriptReloadResult,
+    ScriptRuntimeError, ScriptStats, SimEvent, World,
 };
 
 use crate::transpile::transpile_ts;
@@ -227,6 +228,29 @@ fn read_f32_arg(val: &Value<'_>) -> Vec<f32> {
 
 fn parse_json_arg(s: &str) -> JsonValue {
     serde_json::from_str(s).unwrap_or(JsonValue::Null)
+}
+
+fn parse_audio_bus(name: &str) -> Option<AudioBus> {
+    match name.to_ascii_lowercase().as_str() {
+        "master" => Some(AudioBus::Master),
+        "music" => Some(AudioBus::Music),
+        "sfx" => Some(AudioBus::Sfx),
+        "ambient" => Some(AudioBus::Ambient),
+        "ui" => Some(AudioBus::Ui),
+        _ => None,
+    }
+}
+
+fn parse_reverb_preset(name: &str) -> Option<ReverbPreset> {
+    match name.to_ascii_lowercase().as_str() {
+        "off" => Some(ReverbPreset::Off),
+        "room" => Some(ReverbPreset::Room),
+        "hall" => Some(ReverbPreset::Hall),
+        "cavern" => Some(ReverbPreset::Cavern),
+        "sanctum" => Some(ReverbPreset::Sanctum),
+        "cathedral" => Some(ReverbPreset::Cathedral),
+        _ => None,
+    }
 }
 
 fn format_js_exception<'js>(ctx: &Ctx<'js>, err: JsError) -> String {
@@ -1291,6 +1315,107 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "audioSetMusicState",
+        Function::new(ctx.clone(), |state: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                w.enqueue_audio_dsp_command(AudioDspCommand::SetMusicState { state });
+                true
+            })
+        })?,
+    )?;
+    host.set(
+        "audioSetBusFilter",
+        Function::new(
+            ctx.clone(),
+            |bus_name: String, low_pass_hz: f32, high_pass_hz: f32| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let Some(bus) = parse_audio_bus(&bus_name) else {
+                        return false;
+                    };
+                    w.enqueue_audio_dsp_command(AudioDspCommand::SetBusFilter {
+                        bus,
+                        low_pass_hz: (low_pass_hz >= 20.0 && low_pass_hz.is_finite())
+                            .then_some(low_pass_hz),
+                        high_pass_hz: (high_pass_hz >= 20.0 && high_pass_hz.is_finite())
+                            .then_some(high_pass_hz),
+                    });
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "audioSetBusReverb",
+        Function::new(
+            ctx.clone(),
+            |bus_name: String, preset_name: String, wet: f32| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let (Some(bus), Some(preset)) =
+                        (parse_audio_bus(&bus_name), parse_reverb_preset(&preset_name))
+                    else {
+                        return false;
+                    };
+                    w.enqueue_audio_dsp_command(AudioDspCommand::SetBusReverb {
+                        bus,
+                        preset,
+                        wet: if wet.is_finite() {
+                            wet.clamp(0.0, 1.0)
+                        } else {
+                            0.25
+                        },
+                    });
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "audioSetBusDucking",
+        Function::new(
+            ctx.clone(),
+            |src_name: String,
+             dst_name: String,
+             duck_gain: f32,
+             attack_ms: f32,
+             release_ms: f32,
+             threshold: f32|
+             -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let (Some(source_bus), Some(target_bus)) =
+                        (parse_audio_bus(&src_name), parse_audio_bus(&dst_name))
+                    else {
+                        return false;
+                    };
+                    w.enqueue_audio_dsp_command(AudioDspCommand::SetBusDucking {
+                        source_bus,
+                        target_bus,
+                        duck_gain: if duck_gain.is_finite() {
+                            duck_gain.clamp(0.0, 1.0)
+                        } else {
+                            0.35
+                        },
+                        attack_ms: if attack_ms.is_finite() {
+                            attack_ms.max(0.5)
+                        } else {
+                            15.0
+                        },
+                        release_ms: if release_ms.is_finite() {
+                            release_ms.max(5.0)
+                        } else {
+                            250.0
+                        },
+                        threshold: if threshold.is_finite() {
+                            threshold.clamp(0.001, 1.0)
+                        } else {
+                            0.05
+                        },
+                    });
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
         "saveListJson",
         Function::new(ctx.clone(), || -> rquickjs::Result<String> {
             with_host(|_, w| {
@@ -1780,6 +1905,30 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     isPlaying(entity) { const p = host.sequenceIsPlaying(unwrapId(entity)); return p === undefined ? null : p; },
   };
 
+  const audio = {
+    setMusicState(state) { return host.audioSetMusicState(String(state)); },
+    setBusFilter(bus, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const lp = typeof o.lowPassHz === "number" ? o.lowPassHz : -1;
+      const hp = typeof o.highPassHz === "number" ? o.highPassHz : -1;
+      return host.audioSetBusFilter(String(bus), lp, hp);
+    },
+    setBusReverb(bus, preset, wet) {
+      return host.audioSetBusReverb(String(bus), String(preset), wet === undefined ? 0.25 : Number(wet));
+    },
+    setBusDucking(sourceBus, targetBus, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      return host.audioSetBusDucking(
+        String(sourceBus),
+        String(targetBus),
+        typeof o.duckGain === "number" ? o.duckGain : 0.35,
+        typeof o.attackMs === "number" ? o.attackMs : 15,
+        typeof o.releaseMs === "number" ? o.releaseMs : 250,
+        typeof o.threshold === "number" ? o.threshold : 0.05
+      );
+    },
+  };
+
   const rng = {
     next() { return host.random(); },
   };
@@ -1803,6 +1952,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       save,
       anim,
       sequence,
+      audio,
       time,
       rng,
       get state() { return ensureState(id); },

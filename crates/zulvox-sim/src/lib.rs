@@ -25,8 +25,9 @@ pub use sequence::{
     sample_sequence_at, step_sequence,
 };
 pub use world::{
-    AudioCue, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus, SimClock,
-    SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
+    AudioCue, AudioDspCommand, EntityState, GraphicsCommand, InputCommand, InputState, NetUiStatus,
+    ResolvedAudioZone, SimClock, SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides, World,
+    WorldSnapshot, WorldSummary,
 };
 pub use zulvox_anim::{AnimGraphState, AnimParamValue, FiredAnimEvent, IkTargetOverride};
 pub use zulvox_profiler::{

@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v2.5.0`)
 
-**Status:** Active Engineering Roadmap (Current: Zulvox `v2.4.0` — Milestones 1–4 Complete → Next Wave: `v2.5.0` Milestone 5)  
+**Status:** Complete — All 5 Modern Engine Parity Milestones Shipped (Current: Zulvox `v2.5.0`)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -310,7 +310,7 @@ Modern engines decouple **display presentation** (window mode and output swapcha
 
 ---
 
-### Milestone 5 (`v2.5.0`) — Audio DSP & Adaptive Music + KTX2/BC7 Compression, Asset Streaming & WebGPU Gameplay Parity
+### Milestone 5 (`v2.5.0`) — Audio DSP & Adaptive Music + KTX2/BC7 Compression, Asset Streaming & WebGPU Gameplay Parity *(Complete — see [M24](milestones/M24-v2.5-audio-dsp-ktx2-streaming-webgpu-parity.md))*
 
 **Target Version:** `2.5.0`  
 **Priority:** Importance `High` (Web Parity) / `Medium` (DSP/Compression/Streaming) · Feasibility `Medium`  

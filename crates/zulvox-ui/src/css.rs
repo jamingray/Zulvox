@@ -741,6 +741,20 @@ fn apply_declaration(
                 style.offset_y = Some(oy);
             }
         }
+        "slice" | "border-image-slice" => {
+            let nums: Vec<f32> = val
+                .split_ascii_whitespace()
+                .filter_map(|t| t.trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .collect();
+            style.slice = match nums.as_slice() {
+                [a] => Some([*a, *a, *a, *a]),
+                [v, h] => Some([*v, *h, *v, *h]),
+                [t, h, b] => Some([*t, *h, *b, *h]),
+                [t, r, b, l, ..] => Some([*t, *r, *b, *l]),
+                _ => None,
+            };
+        }
         _ => {}
     }
 }
@@ -899,6 +913,9 @@ fn merge_inline_style(target: &mut UiStyle, inline: &UiStyle) {
     }
     if inline.offset_y.is_some() {
         target.offset_y = inline.offset_y;
+    }
+    if inline.slice.is_some() {
+        target.slice = inline.slice;
     }
 }
 

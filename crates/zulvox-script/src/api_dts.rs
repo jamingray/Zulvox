@@ -287,6 +287,28 @@ declare module "@zulvox/api" {
     closeBuiltinOverlay(): void;
   }
 
+  export type AudioBusName = "master" | "music" | "sfx" | "ambient" | "ui";
+  export type ReverbPresetName = "off" | "room" | "hall" | "cavern" | "sanctum" | "cathedral";
+
+  export interface AudioFilterOptions {
+    lowPassHz?: number | null;
+    highPassHz?: number | null;
+  }
+
+  export interface AudioDuckingOptions {
+    duckGain?: number;
+    attackMs?: number;
+    releaseMs?: number;
+    threshold?: number;
+  }
+
+  export interface AudioView {
+    setMusicState(state: string): boolean;
+    setBusFilter(bus: AudioBusName, opts: AudioFilterOptions): boolean;
+    setBusReverb(bus: AudioBusName, preset: ReverbPresetName, wet?: number): boolean;
+    setBusDucking(sourceBus: AudioBusName, targetBus: AudioBusName, opts?: AudioDuckingOptions): boolean;
+  }
+
   export interface RngHandle {
     next(): number;
   }
@@ -307,6 +329,7 @@ declare module "@zulvox/api" {
     readonly props: P;
     readonly anim: AnimView;
     readonly sequence: SequenceView;
+    readonly audio: AudioView;
     log(message: string, data?: unknown): void;
   }
 

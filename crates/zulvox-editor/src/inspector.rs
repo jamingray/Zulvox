@@ -4,18 +4,18 @@ use std::collections::BTreeMap;
 
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use zulvox_contract::{
-    AnimatorComponent, AssetKind, AudioAttenuation, AudioBus, AudioComponent, BUILTIN_ASSETS,
-    BloomConfig, CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape,
-    Component, ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig,
-    DxrConfig, FogConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig,
+    AdaptiveMusicComponent, AnimatorComponent, AssetKind, AudioAttenuation, AudioBus,
+    AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BloomConfig,
+    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
+    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig, DxrConfig,
+    FogConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig,
     IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind,
     LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, OceanConfig,
     Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
-    ReflectionProbeShape, RigidBodyComponent, RigidBodyKind, RtGiConfig, ScriptComponent,
-    SequencerComponent, ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig, SsrConfig,
-    TransformDoc,
-    UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig,
-    VolumetricCloudsConfig,
+    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
+    ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig,
+    SsrConfig, TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent,
+    VirtualGeometryConfig, VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
 
@@ -40,6 +40,8 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "decal",
     "reflectionProbe",
     "sequencer",
+    "audioZone",
+    "adaptiveMusic",
     "collider",
     "rigidbody",
     "controller",
@@ -258,6 +260,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             speed: 1.0,
             start_time_s: 0.0,
         }),
+        "audioZone" => Component::AudioZone(AudioZoneComponent::default()),
+        "adaptiveMusic" => Component::AdaptiveMusic(AdaptiveMusicComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -628,6 +632,12 @@ impl EditorApp {
                                 }
                                 Component::Animator(a) => {
                                     live_changed |= draw_animator_editor(ui, &sel_id, a);
+                                }
+                                Component::AudioZone(az) => {
+                                    live_changed |= draw_audio_zone_editor(ui, &sel_id, az);
+                                }
+                                Component::AdaptiveMusic(am) => {
+                                    live_changed |= draw_adaptive_music_editor(ui, &sel_id, am);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1596,6 +1606,8 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::ReflectionProbe(_)
             | Component::Sequencer(_)
             | Component::Animator(_)
+            | Component::AudioZone(_)
+            | Component::AdaptiveMusic(_)
     )
 }
 
@@ -2485,6 +2497,118 @@ fn draw_decal_editor(ui: &mut Ui, d: &mut DecalComponent, tex_assets: &[String])
         ui.label(RichText::new("Sort Order").color(TEXT_MUTED).size(FONT_XS));
         changed |= ui.add(egui::DragValue::new(&mut d.sort_order).speed(1)).changed();
     });
+    changed
+}
+
+fn draw_audio_zone_editor(ui: &mut Ui, sel_id: &str, az: &mut AudioZoneComponent) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut az.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("az_shape", sel_id))
+                .selected_text(format!("{:?}", az.shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [AudioZoneShape::Sphere, AudioZoneShape::Box] {
+                        changed |= ui
+                            .selectable_value(&mut az.shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    if az.shape == AudioZoneShape::Box {
+        changed |= vec3_grid_row(ui, "Extents", &mut az.extents, 0.1);
+    } else {
+        changed |= slider_f32_row(ui, "Radius", &mut az.radius, 0.5..=64.0);
+    }
+    changed |= slider_f32_row(ui, "Blend Dist", &mut az.blend_distance, 0.0..=16.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut az.priority).speed(1)).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Reverb").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("az_reverb", sel_id))
+                .selected_text(format!("{:?}", az.reverb_preset))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for p in [
+                        ReverbPreset::Off,
+                        ReverbPreset::Room,
+                        ReverbPreset::Hall,
+                        ReverbPreset::Cavern,
+                        ReverbPreset::Sanctum,
+                        ReverbPreset::Cathedral,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut az.reverb_preset, p, format!("{p:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    changed |= slider_f32_row(ui, "Reverb Wet", &mut az.reverb_wet, 0.0..=1.0);
+    changed |= opt_slider_f32_row(ui, "Low-Pass Hz", &mut az.low_pass_hz, 6500.0, 80.0..=20000.0);
+    changed |= opt_slider_f32_row(ui, "High-Pass Hz", &mut az.high_pass_hz, 120.0, 20.0..=4000.0);
+    changed |= opt_slider_f32_row(ui, "Ducking dB", &mut az.bus_ducking_db, -6.0, -24.0..=0.0);
+    changed
+}
+
+fn draw_adaptive_music_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    am: &mut AdaptiveMusicComponent,
+) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut am.playing, "Playing").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Bus").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("am_bus", sel_id))
+                .selected_text(format!("{:?}", am.bus))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for b in [
+                        AudioBus::Music,
+                        AudioBus::Ambient,
+                        AudioBus::Sfx,
+                        AudioBus::Ui,
+                        AudioBus::Master,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut am.bus, b, format!("{b:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    changed |= slider_f32_row(ui, "BPM", &mut am.bpm, 40.0..=240.0);
+    changed |= slider_u32_row(ui, "Beats / Bar", &mut am.beats_per_bar, 1..=12);
+    changed |= slider_f32_row(ui, "Fade Beats", &mut am.crossfade_beats, 0.0..=16.0);
+    changed |= slider_f32_row(ui, "Volume", &mut am.volume, 0.0..=1.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("State").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut am.active_state).desired_width(120.0))
+            .changed();
+    });
+    ui.label(
+        RichText::new(format!("Stems ({})", am.stems.len()))
+            .color(ACCENT)
+            .size(FONT_XS),
+    );
+    for (idx, stem) in am.stems.iter_mut().enumerate() {
+        ui.push_id((sel_id, "am_stem", idx), |ui| {
+            ui.label(
+                RichText::new(format!("{} -> {}", stem.name, stem.asset))
+                    .color(TEXT_MUTED)
+                    .size(FONT_XS),
+            );
+        });
+    }
     changed
 }
 

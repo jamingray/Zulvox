@@ -322,7 +322,7 @@ console.log(JSON.stringify(results));
     );
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["version"], 800);
-    assert_eq!(val["apiVersion"], 2400);
+    assert_eq!(val["apiVersion"], 2500);
     assert_eq!(val["s1"], 2);
     assert_eq!(val["s2"], 8);
     assert_eq!(val["s3"], 0);
@@ -369,7 +369,9 @@ fn export_web_bundle_passes_selftest_web_mjs() {
     let verify = verify_export_target(&out_dir).unwrap();
     assert_eq!(verify["ok"], true, "verify={verify}");
     assert_eq!(verify["wasmValid"], true);
-    assert_eq!(verify["wasmExports"]["apiVersion"], 2400);
+    assert_eq!(verify["wasmExports"]["apiVersion"], 2500);
+    assert_eq!(verify["gameplayValid"], true, "verify={verify}");
+    assert_eq!(verify["uiValid"], true, "verify={verify}");
     assert_eq!(verify["pakValid"], true);
     assert_eq!(verify["bundleValid"], true);
     assert_eq!(verify["archiveSha256"], report.archive_sha256);
@@ -377,9 +379,9 @@ fn export_web_bundle_passes_selftest_web_mjs() {
     let bundle_json: Value =
         serde_json::from_str(&fs::read_to_string(out_dir.join("game.bundle.json")).unwrap())
             .unwrap();
-    assert_eq!(bundle_json["webParityVersion"], "2.4.0");
+    assert_eq!(bundle_json["webParityVersion"], "2.5.0");
     let index_html = fs::read_to_string(out_dir.join("index.html")).unwrap();
-    assert!(index_html.contains("<span>Zulvox v2.4.0 WebGPU / WebGL2</span>"));
+    assert!(index_html.contains("<span>Zulvox v2.5.0 WebGPU / WebGL2</span>"));
 
     // Tampering game.zpak causes selftest-web.mjs to report pakValid: false.
     let mut pak_bytes = fs::read(out_dir.join("game.zpak")).unwrap();
@@ -809,14 +811,14 @@ fn export_manifest_includes_feature_parity_for_web_and_native() {
     })
     .expect("web export succeeds");
     assert!(web_rep.ok);
-    assert!(!web_rep.feature_parity.quickjs_scripts);
-    assert!(!web_rep.feature_parity.scene_ui_overlay);
+    assert!(web_rep.feature_parity.quickjs_scripts);
+    assert!(web_rep.feature_parity.scene_ui_overlay);
 
     let web_manifest: Value =
         serde_json::from_str(&fs::read_to_string(web_out.join("export-manifest.json")).unwrap())
             .unwrap();
-    assert_eq!(web_manifest["featureParity"]["quickjsScripts"], false);
-    assert_eq!(web_manifest["featureParity"]["sceneUiOverlay"], false);
+    assert_eq!(web_manifest["featureParity"]["quickjsScripts"], true);
+    assert_eq!(web_manifest["featureParity"]["sceneUiOverlay"], true);
 
     let linux_out = tmp.path().join("linux-out");
     let linux_rep = export_project(&ExportConfig {

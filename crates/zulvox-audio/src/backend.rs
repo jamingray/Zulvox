@@ -6,9 +6,12 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use zulvox_contract::AudioBus;
 
 use crate::AudioError;
+use crate::adaptive::AdaptiveMusicController;
+use crate::dsp::{BusDspConfig, SidechainDuckConfig};
 use crate::mixer::{
     AudioEngine, AudioPlayOptions, AudioStatus, Listener, PlayRequest, SAMPLE_RATE,
 };
+use crate::stream::AudioStreamSource;
 
 const CALLBACK_CHUNK_FRAMES: usize = 256;
 
@@ -22,6 +25,12 @@ pub trait AudioBackend: Send + Sync {
     fn set_muted(&self, muted: bool);
     fn set_bus_volume(&self, bus: AudioBus, volume: f32);
     fn set_bus_muted(&self, bus: AudioBus, muted: bool);
+    fn set_bus_dsp(&self, bus: AudioBus, cfg: BusDspConfig);
+    fn set_sidechain_duck(&self, cfg: SidechainDuckConfig);
+    fn clear_sidechain_duck(&self, target_bus: AudioBus);
+    fn set_adaptive_music(&self, ctrl: Option<AdaptiveMusicController>);
+    fn set_adaptive_music_state(&self, state: &str);
+    fn play_stream(&self, source: AudioStreamSource, label: &str, volume: f32, bus: AudioBus) -> u64;
     fn status(&self) -> AudioStatus;
 }
 
@@ -81,6 +90,36 @@ impl AudioBackend for NullAudioBackend {
 
     fn set_bus_muted(&self, bus: AudioBus, muted: bool) {
         lock_unpoisoned(&self.engine).set_bus_muted(bus, muted);
+    }
+
+    fn set_bus_dsp(&self, bus: AudioBus, cfg: BusDspConfig) {
+        lock_unpoisoned(&self.engine).set_bus_dsp(bus, cfg);
+    }
+
+    fn set_sidechain_duck(&self, cfg: SidechainDuckConfig) {
+        lock_unpoisoned(&self.engine).set_sidechain_duck(cfg);
+    }
+
+    fn clear_sidechain_duck(&self, target_bus: AudioBus) {
+        lock_unpoisoned(&self.engine).clear_sidechain_duck(target_bus);
+    }
+
+    fn set_adaptive_music(&self, ctrl: Option<AdaptiveMusicController>) {
+        lock_unpoisoned(&self.engine).set_adaptive_music(ctrl);
+    }
+
+    fn set_adaptive_music_state(&self, state: &str) {
+        lock_unpoisoned(&self.engine).set_adaptive_music_state(state);
+    }
+
+    fn play_stream(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+    ) -> u64 {
+        lock_unpoisoned(&self.engine).play_stream(source, label, volume, bus)
     }
 
     fn status(&self) -> AudioStatus {
@@ -185,6 +224,36 @@ impl AudioBackend for CpalAudioBackend {
 
     fn set_bus_muted(&self, bus: AudioBus, muted: bool) {
         lock_unpoisoned(&self.engine).set_bus_muted(bus, muted);
+    }
+
+    fn set_bus_dsp(&self, bus: AudioBus, cfg: BusDspConfig) {
+        lock_unpoisoned(&self.engine).set_bus_dsp(bus, cfg);
+    }
+
+    fn set_sidechain_duck(&self, cfg: SidechainDuckConfig) {
+        lock_unpoisoned(&self.engine).set_sidechain_duck(cfg);
+    }
+
+    fn clear_sidechain_duck(&self, target_bus: AudioBus) {
+        lock_unpoisoned(&self.engine).clear_sidechain_duck(target_bus);
+    }
+
+    fn set_adaptive_music(&self, ctrl: Option<AdaptiveMusicController>) {
+        lock_unpoisoned(&self.engine).set_adaptive_music(ctrl);
+    }
+
+    fn set_adaptive_music_state(&self, state: &str) {
+        lock_unpoisoned(&self.engine).set_adaptive_music_state(state);
+    }
+
+    fn play_stream(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+    ) -> u64 {
+        lock_unpoisoned(&self.engine).play_stream(source, label, volume, bus)
     }
 
     fn status(&self) -> AudioStatus {

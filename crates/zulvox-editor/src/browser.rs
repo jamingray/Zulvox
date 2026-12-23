@@ -431,6 +431,7 @@ impl EditorApp {
                     || lower.ends_with(".jpg")
                     || lower.ends_with(".jpeg")
                     || lower.ends_with(".hdr")
+                    || lower.ends_with(".ktx2")
                 {
                     let key = self
                         .scene_doc

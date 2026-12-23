@@ -12,6 +12,8 @@ import {
 } from "./zulvox-meshes.js";
 import { computeSplitViewports, createBestRenderer } from "./zulvox-gpu.js";
 import { PBR_WGSL, SHADOW_WGSL, SKY_WGSL } from "./zulvox-shaders.js";
+import { ZulvoxWebSim } from "./zulvox-sim-web.js";
+import { ZulvoxWebUi } from "./zulvox-ui-web.js";
 
 const ZPAK_MAGIC = new Uint8Array([0x5a, 0x50, 0x41, 0x4b, 0x00, 0x01, 0x00, 0x00]);
 const ZPAK_FOOTER_MAGIC = new TextEncoder().encode("ZULVOXPK");
@@ -335,6 +337,7 @@ async function prepareSceneMeshes(renderer, state) {
 
 function updateDrawTransforms(drawItems) {
   for (const item of drawItems) {
+    item.visible = item.ent.visible !== false;
     item.model = mat4TRS(item.ent.pos, item.ent.rot, item.scale);
     item.normalMat = mat4NormalMat4(item.model);
     item.worldPos = item.ent.pos;
@@ -374,7 +377,19 @@ async function main() {
   entriesEl.textContent = String(pakManifest.entryCount);
   shaEl.textContent = pakManifest.archiveSha256.slice(0, 12);
 
-  let state = createState(bundle);
+  let sim = new ZulvoxWebSim(bundle, core, 1);
+  let state = {
+    scene: sim.scene,
+    is3d: sim.is3d,
+    entities: sim.entities,
+    controllers: sim.controllers,
+    mp: sim.scene.meta?.multiplayer || bundle.project?.multiplayer || null,
+    get tick() { return sim.tick; },
+    accumMs: 0,
+    fixedMs: sim.fixedMs,
+    gravity: sim.gravityY,
+    get timeS() { return sim.timeS; },
+  };
   document.getElementById("space-badge").textContent = state.is3d ? "3D PBR" : "2D";
   document.getElementById("stat-entities").textContent = String(state.entities.length);
 
@@ -386,11 +401,22 @@ async function main() {
     opt.textContent = loc;
     localeSelect.appendChild(opt);
   }
+  const activeStrings = (loc) => {
+    const cat = Object.entries(bundle.strings || {}).find(([k, v]) => v?.locale === loc || k.endsWith(`/${loc}.strings.json`))?.[1];
+    return { ...(state.scene.meta?.strings || {}), ...(cat?.entries || {}) };
+  };
+  const webUi = new ZulvoxWebUi(document.getElementById("ui-overlay"), sim, activeStrings(localeSelect.value));
+  webUi.mount();
   renderStrings(bundle, state.scene, localeSelect.value);
-  localeSelect.addEventListener("change", () => renderStrings(bundle, state.scene, localeSelect.value));
+  localeSelect.addEventListener("change", () => {
+    renderStrings(bundle, state.scene, localeSelect.value);
+    webUi.setStrings(activeStrings(localeSelect.value));
+  });
 
   let audioCtx = null;
   let audioEnabled = false;
+  let busFilter = null;
+  let masterGain = null;
   const audioBuffers = new Map();
   const audioBtn = document.getElementById("audio-toggle");
   const preloadAudio = async () => {
@@ -412,14 +438,20 @@ async function main() {
     if (audioEnabled) {
       audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
       await audioCtx.resume();
+      if (!busFilter) {
+        busFilter = audioCtx.createBiquadFilter();
+        busFilter.type = "lowpass";
+        busFilter.frequency.value = 18000;
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.25;
+        busFilter.connect(masterGain).connect(audioCtx.destination);
+      }
       await preloadAudio();
       const first = audioBuffers.values().next().value;
       if (first) {
         const src = audioCtx.createBufferSource();
         src.buffer = first;
-        const g = audioCtx.createGain();
-        g.gain.value = 0.2;
-        src.connect(g).connect(audioCtx.destination);
+        src.connect(busFilter);
         src.start();
       } else {
         playTone(audioCtx, 659.25, 0.08);
@@ -506,7 +538,10 @@ async function main() {
   }
 
   document.getElementById("reset-btn").addEventListener("click", async () => {
-    state = createState(bundle);
+    sim.reset();
+    state.entities = sim.entities;
+    state.controllers = sim.controllers;
+    webUi.mount();
     drawItems = await prepareSceneMeshes(renderer, state);
     if (audioEnabled) playTone(audioCtx, 392.0, 0.08);
   });
@@ -538,29 +573,27 @@ async function main() {
   let fpsFrames = 0;
   let fpsTimer = lastTs;
 
-  function stepFixed(dtSec) {
-    state.tick += 1;
-    state.timeS += dtSec;
-    for (const pEnt of state.controllers) {
-      const pidx = pEnt.components.controller.playerIndex ?? 0;
-      const inp = samplePlayerInput(pidx, keys, touchState);
-      const speed = (pEnt.components.controller.speed ?? 5.5) * dtSec;
-      pEnt.pos[0] += inp.x * speed;
-      if (state.is3d) {
-        pEnt.pos[2] += inp.y * speed;
-        const floorY = pEnt.spawnY ?? 0.5;
-        if (inp.jump && pEnt.pos[1] <= floorY + 0.05) {
-          pEnt.velY = pEnt.components.controller.jump ?? 6.5;
-          if (audioEnabled) playTone(audioCtx, 523.25 + pidx * 60, 0.06);
-        }
-        pEnt.velY += state.gravity * dtSec;
-        pEnt.pos[1] = Math.max(floorY, core.physics_integrate_y(pEnt.pos[1], pEnt.velY, state.gravity, dtSec));
-        if (pEnt.pos[1] <= floorY && pEnt.velY < 0) pEnt.velY = 0;
+  function stepFixed() {
+    const inp = samplePlayerInput(0, keys, touchState);
+    // Browser samplePlayerInput uses -1 for KeyW (up); Zulvox sim move axis uses +1 for forward/up.
+    sim.setInput([inp.x, -inp.y], inp.jump);
+    sim.stepTick();
+    if (audioEnabled && busFilter) {
+      const cam0 = resolveCameraForPlayer(state, 0);
+      const zone = sim.evaluateAudioZone(cam0.eye);
+      if (zone.lowPassHz != null) {
+        busFilter.frequency.setTargetAtTime(Math.max(80, zone.lowPassHz), audioCtx.currentTime, 0.05);
       } else {
-        pEnt.pos[1] -= inp.y * speed;
+        busFilter.frequency.setTargetAtTime(18000, audioCtx.currentTime, 0.05);
+      }
+      for (const cmd of sim.drainAudioDspCommands()) {
+        if (cmd.kind === "setBusFilter" && cmd.lowPassHz != null) {
+          busFilter.frequency.setTargetAtTime(Math.max(80, cmd.lowPassHz), audioCtx.currentTime, 0.04);
+        }
       }
     }
     updateDrawTransforms(drawItems);
+    webUi.update();
   }
 
   function frame(now) {
@@ -570,13 +603,14 @@ async function main() {
     lastTs = now;
     const steps = core.step_accumulator(state.accumMs, dtMs, state.fixedMs);
     state.accumMs = Math.max(0, state.accumMs + dtMs - steps * state.fixedMs);
-    for (let i = 0; i < steps; i++) stepFixed(state.fixedMs / 1000);
+    for (let i = 0; i < steps; i++) stepFixed();
 
     const splitCfg = resolveSplitCfg();
     const viewports = computeSplitViewports(canvas.width, canvas.height, splitCfg);
     const cameras = viewports.map((vp) => resolveCameraForPlayer(state, vp.playerIndex));
     updateSplitBadges(viewports, canvas, splitCfg.showPlayerBadges !== false);
-    renderer.render(state.scene, drawItems, viewports, cameras, {
+    const visibleItems = drawItems.filter((d) => d.ent.visible !== false);
+    renderer.render(state.scene, visibleItems, viewports, cameras, {
       shadows: shadowsOn,
       timeS: state.timeS,
       dividerColor: splitCfg.dividerColor || "#0f172a",

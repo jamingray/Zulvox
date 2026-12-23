@@ -128,5 +128,6 @@ export function onEvent(
     });
   }
   ctx.events.emit("gate-unlocked", { gateId: ctx.entity.id, keyId });
+  ctx.audio.setMusicState("shrine");
   ctx.log("vine gate parted", { keyId });
 }

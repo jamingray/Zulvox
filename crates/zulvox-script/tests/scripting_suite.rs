@@ -1813,3 +1813,101 @@ export function init(ctx: ScriptContext): void {
     assert_eq!(st["tAfterStop"], json!(0));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v25_audio_dsp_commands_queue_outside_state_digest() {
+    use zulvox_contract::{AudioBus, ReverbPreset};
+    use zulvox_sim::AudioDspCommand;
+
+    let dir = temp_proj("z25-audio-dsp-cmds");
+    fs::write(
+        dir.join("scripts/audio_ctrl.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  if (ctx.props.fire) {
+    ctx.audio.setMusicState("sanctum");
+    ctx.audio.setBusFilter("sfx", { lowPassHz: 4200, highPassHz: 180 });
+    ctx.audio.setBusReverb("ambient", "cavern", 0.55);
+    ctx.audio.setBusDucking("sfx", "music", { duckGain: 0.25, attackMs: 10, releaseMs: 180, threshold: 0.04 });
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let make_scene = |fire: bool| {
+        let mut s = parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": { "name": "V25Audio", "space": "3d" },
+                "assets": {},
+                "entities": []
+            }"#,
+        )
+        .unwrap();
+        let mut props = std::collections::BTreeMap::new();
+        props.insert("fire".to_string(), json!(fire));
+        s.entities.push(
+            EntityDoc::new("dj", "DJ").with_component(Component::Script(ScriptComponent {
+                module: "scripts/audio_ctrl.ts".to_string(),
+                props,
+            })),
+        );
+        s
+    };
+
+    let mut w_quiet = World::from_scene(make_scene(false), None, 42);
+    let eng1 = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w_quiet.attach_script_engine(Box::new(eng1)).unwrap();
+
+    let mut w_dsp = World::from_scene(make_scene(true), None, 42);
+    let eng2 = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w_dsp.attach_script_engine(Box::new(eng2)).unwrap();
+
+    assert!(w_dsp.script_errors.is_empty(), "{:?}", w_dsp.script_errors);
+    assert_eq!(
+        w_quiet.digest(),
+        w_dsp.digest(),
+        "audio DSP commands must not affect StateDigest"
+    );
+
+    let cmds = w_dsp.drain_audio_dsp_commands();
+    assert_eq!(cmds.len(), 4, "cmds={cmds:?}");
+    assert_eq!(
+        cmds[0],
+        AudioDspCommand::SetMusicState {
+            state: "sanctum".to_string()
+        }
+    );
+    assert_eq!(
+        cmds[1],
+        AudioDspCommand::SetBusFilter {
+            bus: AudioBus::Sfx,
+            low_pass_hz: Some(4200.0),
+            high_pass_hz: Some(180.0),
+        }
+    );
+    assert_eq!(
+        cmds[2],
+        AudioDspCommand::SetBusReverb {
+            bus: AudioBus::Ambient,
+            preset: ReverbPreset::Cavern,
+            wet: 0.55,
+        }
+    );
+    assert_eq!(
+        cmds[3],
+        AudioDspCommand::SetBusDucking {
+            source_bus: AudioBus::Sfx,
+            target_bus: AudioBus::Music,
+            duck_gain: 0.25,
+            attack_ms: 10.0,
+            release_ms: 180.0,
+            threshold: 0.04,
+        }
+    );
+    assert!(w_dsp.drain_audio_dsp_commands().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -567,6 +567,27 @@ static RULES: &[RuleMeta] = &[
         remediation: "Register a valid `*.seq.json` (`kind: \"sequence\"`) with positive finite `durationS`, non-negative `speed`, supported properties (`position`/`rotation`/`scale`/`visible`/`fov`), and non-decreasing keyframe times in `[0, durationS]`.",
         since: "2.4.0",
     },
+    RuleMeta {
+        code: "audio-zone-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `audioZone` component specifies invalid volume dimensions, blend distance, reverb wet mix, or filter cutoff frequencies.",
+        remediation: "Ensure `radius > 0` / positive `extents`, `blendDistance >= 0`, `reverbWet` in `[0, 1]`, and `lowPassHz`/`highPassHz` in `[20, 22000]` with `highPassHz < lowPassHz`.",
+        since: "2.5.0",
+    },
+    RuleMeta {
+        code: "adaptive-music-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `adaptiveMusic` component specifies invalid BPM/meter/crossfade, empty stems, missing audio assets, or out-of-range stem state gains.",
+        remediation: "Set `bpm` in `[20, 300]`, `beatsPerBar` in `1..=16`, `crossfadeBeats >= 0`, declare at least one stem referencing an `audio` asset, and keep stem state gains in `[0, 1]`.",
+        since: "2.5.0",
+    },
+    RuleMeta {
+        code: "texture-ktx2-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A declared `.ktx2` texture asset is missing the KTX2 header magic, has zero dimensions, or uses an unsupported `vkFormat`.",
+        remediation: "Repack the texture via `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7]` using RGBA8 (`37`/`43`), BC7 (`145`/`146`), or ASTC 4x4 (`157`/`158`).",
+        since: "2.5.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

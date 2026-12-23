@@ -34,7 +34,7 @@ const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
 ];
 
 /// Returns the proportional advance width (in `em` units, multiply by `font_size`) for `ch`
-/// in the embedded `UBUNTU_LIGHT` UI font.
+/// in the embedded `UBUNTU_LIGHT` UI font, with deterministic widths for Latin-1, symbols, and CJK.
 pub fn glyph_advance_em(ch: char) -> f32 {
     let code = ch as u32;
     if code < 0x20 {
@@ -42,6 +42,20 @@ pub fn glyph_advance_em(ch: char) -> f32 {
     }
     if (0x20..=0x7E).contains(&code) {
         UBUNTU_LIGHT_ADVANCE_EM[(code - 0x20) as usize]
+    } else if (0x2E80..=0x9FFF).contains(&code)
+        || (0xAC00..=0xD7AF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
+    {
+        0.95
+    } else if matches!(ch, '¡' | '¿') {
+        0.28
+    } else if matches!(ch, '—' | '–' | '…') {
+        0.82
+    } else if matches!(ch, '★' | '☆' | '→' | '←' | '↑' | '↓' | '×' | '·' | '•') {
+        0.62
+    } else if (0x00C0..=0x024F).contains(&code) {
+        0.52
     } else {
         UBUNTU_LIGHT_ADVANCE_EM[(b'?' - 0x20) as usize]
     }
@@ -108,6 +122,10 @@ pub struct ComputedUiNode {
     pub offset_x: f32,
     #[serde(default)]
     pub offset_y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_asset: Option<String>,
     pub font_size: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
@@ -554,6 +572,8 @@ fn collect_layout(
         transitions: entry.node.style.transitions.clone(),
         offset_x: entry.node.style.offset_x.unwrap_or(0.0),
         offset_y: entry.node.style.offset_y.unwrap_or(0.0),
+        slice: entry.node.style.slice,
+        image_asset: entry.node.image_asset.clone(),
         font_size: entry.font_size,
         background: entry.node.style.background.clone(),
         border_color: entry.node.style.border_color.clone(),

@@ -2320,3 +2320,77 @@ fn v23_anim_graph_ik_decal_and_probe_validation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v25_audio_zone_adaptive_music_and_ktx2_rules_validate() {
+    use std::collections::BTreeMap;
+    use zulvox_contract::{
+        AdaptiveMusicComponent, AdaptiveMusicStem, AudioBus, AudioZoneComponent, AudioZoneShape,
+        ReverbPreset,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zulvox_v25_critic_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_ktx = dir.join("bad.ktx2");
+    std::fs::write(&bad_ktx, b"not-a-ktx2-file").unwrap();
+    let wav = dir.join("mus.wav");
+    std::fs::write(&wav, b"RIFF0000WAVE").unwrap();
+
+    let mut scene = base_3d();
+    scene.assets.insert(
+        "bad_ktx".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "bad.ktx2".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "mus".to_string(),
+        AssetDecl {
+            kind: AssetKind::Audio,
+            path: "mus.wav".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("zone_bad", "Bad Zone").with_component(Component::AudioZone(
+            AudioZoneComponent {
+                shape: AudioZoneShape::Sphere,
+                radius: -1.0,
+                extents: [0.0, 2.0, 2.0],
+                blend_distance: -0.5,
+                priority: 0,
+                reverb_preset: ReverbPreset::Cavern,
+                reverb_wet: 1.5,
+                low_pass_hz: Some(500.0),
+                high_pass_hz: Some(2000.0),
+                bus_ducking_db: None,
+                enabled: true,
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("music_bad", "Bad Music").with_component(Component::AdaptiveMusic(
+            AdaptiveMusicComponent {
+                bus: AudioBus::Music,
+                bpm: 10.0,
+                beats_per_bar: 0,
+                crossfade_beats: -1.0,
+                active_state: "explore".to_string(),
+                playing: true,
+                volume: 2.0,
+                stems: vec![AdaptiveMusicStem {
+                    name: "s1".to_string(),
+                    asset: "missing_audio".to_string(),
+                    states: BTreeMap::from([("explore".to_string(), 1.5)]),
+                }],
+            },
+        )),
+    );
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    assert!(rep.has_code("audio-zone-invalid"));
+    assert!(rep.has_code("adaptive-music-invalid"));
+    assert!(rep.has_code("texture-ktx2-invalid"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

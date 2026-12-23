@@ -107,6 +107,14 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if (in.params.z > 1.5) {
+        let tex_c = textureSample(t_font, s_font, in.uv);
+        let out_a = tex_c.a * in.color.a;
+        if (out_a <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(tex_c.rgb * in.color.rgb, out_a);
+    }
     if (in.params.z > 0.5) {
         let tex_a = textureSample(t_font, s_font, in.uv).a;
         let alpha = in.color.a * tex_a;
@@ -289,7 +297,7 @@ struct QuadSpec {
     border_color: [f32; 4],
     border_width: f32,
     border_radius: f32,
-    is_glyph: bool,
+    mode: f32,
     aa_width: f32,
 }
 
@@ -298,12 +306,7 @@ fn push_quad(verts: &mut Vec<UiVertex>, indices: &mut Vec<u32>, q: QuadSpec) {
         return;
     }
     let base = verts.len() as u32;
-    let params = [
-        q.border_width,
-        q.border_radius,
-        if q.is_glyph { 1.0 } else { 0.0 },
-        q.aa_width,
-    ];
+    let params = [q.border_width, q.border_radius, q.mode, q.aa_width];
     let rect_size = [q.w, q.h];
     verts.push(UiVertex {
         pos: [q.x, q.y],
@@ -340,6 +343,411 @@ fn push_quad(verts: &mut Vec<UiVertex>, indices: &mut Vec<u32>, q: QuadSpec) {
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
+const ATLAS_ROWS: u32 = 8; // 8 * 128 = 1024
+const ATLAS_SLOTS_PER_PAGE: u32 = ATLAS_COLS * ATLAS_ROWS; // 128
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum UiBindTarget {
+    FontPage(usize),
+    Image(String),
+}
+
+struct UiExtraDraw {
+    bind: UiBindTarget,
+    verts: Vec<UiVertex>,
+    indices: Vec<u32>,
+}
+
+struct UiImageTex {
+    _tex: wgpu::Texture,
+    bg: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+struct FontAtlasPage {
+    tex: wgpu::Texture,
+    bg: wgpu::BindGroup,
+    pixels: Vec<u8>,
+    next_slot: u32,
+    dirty: bool,
+}
+
+struct DynamicGlyphAtlas {
+    pages: Vec<FontAtlasPage>,
+    cache: HashMap<char, (usize, GlyphMetric)>,
+    fallback_fonts: Vec<ab_glyph::FontArc>,
+}
+
+fn load_fallback_fonts() -> Vec<ab_glyph::FontArc> {
+    let mut out = Vec::new();
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\seguisym.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ]
+    };
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(font) = ab_glyph::FontArc::try_from_vec(bytes)
+        {
+            out.push(font);
+        }
+    }
+    out
+}
+
+fn upload_font_page_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {
+    let mut cur_w = ATLAS_W;
+    let mut cur_h = ATLAS_H;
+    let mut cur_pixels = rgba.to_vec();
+    for mip in 0..ATLAS_MIPS {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 < ATLAS_MIPS {
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
+            for y in 0..next_h {
+                for x in 0..next_w {
+                    let sx = (x * 2).min(cur_w - 1);
+                    let sy = (y * 2).min(cur_h - 1);
+                    let sx1 = (sx + 1).min(cur_w - 1);
+                    let sy1 = (sy + 1).min(cur_h - 1);
+                    let a00 = cur_pixels[((sy * cur_w + sx) * 4 + 3) as usize] as u32;
+                    let a10 = cur_pixels[((sy * cur_w + sx1) * 4 + 3) as usize] as u32;
+                    let a01 = cur_pixels[((sy1 * cur_w + sx) * 4 + 3) as usize] as u32;
+                    let a11 = cur_pixels[((sy1 * cur_w + sx1) * 4 + 3) as usize] as u32;
+                    let out_a = ((a00 + a10 + a01 + a11 + 2) / 4) as u8;
+                    let dst = ((y * next_w + x) * 4) as usize;
+                    next_pixels[dst] = 255;
+                    next_pixels[dst + 1] = 255;
+                    next_pixels[dst + 2] = 255;
+                    next_pixels[dst + 3] = out_a;
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_pixels = next_pixels;
+        }
+    }
+}
+
+impl DynamicGlyphAtlas {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let base_pixels = font_atlas_data().pixels.clone();
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-ui-font-atlas-p0"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: ATLAS_MIPS,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        upload_font_page_mips(queue, &tex, &base_pixels);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-ui-font-bg-p0"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            pages: vec![FontAtlasPage {
+                tex,
+                bg,
+                pixels: base_pixels,
+                next_slot: GLYPH_COUNT as u32,
+                dirty: false,
+            }],
+            cache: HashMap::new(),
+            fallback_fonts: load_fallback_fonts(),
+        }
+    }
+
+    fn alloc_page(
+        &mut self,
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> usize {
+        let idx = self.pages.len();
+        let pixels = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-ui-font-atlas-page"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: ATLAS_MIPS,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-ui-font-bg-page"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.pages.push(FontAtlasPage {
+            tex,
+            bg,
+            pixels,
+            next_slot: 0,
+            dirty: true,
+        });
+        idx
+    }
+
+    fn get_or_rasterize(
+        &mut self,
+        ch: char,
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> (usize, GlyphMetric) {
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            return (0, font_atlas_data().metrics[(code - 0x20) as usize]);
+        }
+        if let Some(&hit) = self.cache.get(&ch) {
+            return hit;
+        }
+        let page_idx = if self
+            .pages
+            .last()
+            .is_some_and(|p| p.next_slot < ATLAS_SLOTS_PER_PAGE)
+        {
+            self.pages.len() - 1
+        } else {
+            self.alloc_page(device, bgl, sampler)
+        };
+        let slot = self.pages[page_idx].next_slot;
+        self.pages[page_idx].next_slot += 1;
+        let ox = (slot % ATLAS_COLS) * CELL_W;
+        let oy = (slot / ATLAS_COLS) * CELL_H;
+        let scale = PxScale::from(TTF_BAKE_PX);
+        let embedded = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
+            .expect("embedded UBUNTU_LIGHT TTF font must parse");
+
+        let mut metric = None;
+        fn rasterize_with<F: Font>(
+            font: &F,
+            ch: char,
+            ox: u32,
+            oy: u32,
+            scale: PxScale,
+            pixels: &mut [u8],
+        ) -> Option<GlyphMetric> {
+            let gid = font.glyph_id(ch);
+            if gid.0 == 0 {
+                return None;
+            }
+            let advance_em = font.as_scaled(scale).h_advance(gid) / TTF_BAKE_PX;
+            let mut glyph = gid.with_scale(scale);
+            glyph.position = ab_glyph::point(0.0, 0.0);
+            let Some(outlined) = font.outline_glyph(glyph) else {
+                return Some(GlyphMetric {
+                    advance_em,
+                    ..GlyphMetric::default()
+                });
+            };
+            let bounds = outlined.px_bounds();
+            let gw: f32 = bounds.width().max(1.0);
+            let gh: f32 = bounds.height().max(1.0);
+            let fit_scale = (54.0_f32 / gw).min(112.0_f32 / gh).min(1.0_f32);
+            let x_pad = 4.0f32;
+            let target_base_y = TTF_BASELINE_IN_CELL;
+            outlined.draw(|gx, gy, cov| {
+                let px_f = x_pad + gx as f32 * fit_scale;
+                let py_f = target_base_y + (bounds.min.y + gy as f32) * fit_scale;
+                let px = ox + (px_f.round().clamp(2.0, (CELL_W - 3) as f32) as u32);
+                let py = oy + (py_f.round().clamp(2.0, (CELL_H - 3) as f32) as u32);
+                let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let off = ((py * ATLAS_W + px) * 4) as usize;
+                pixels[off] = 255;
+                pixels[off + 1] = 255;
+                pixels[off + 2] = 255;
+                pixels[off + 3] = pixels[off + 3].max(a);
+            });
+            let y_top = (target_base_y + bounds.min.y * fit_scale).clamp(2.0, (CELL_H - 3) as f32);
+            Some(GlyphMetric {
+                advance_em,
+                offset_x_px: bounds.min.x * fit_scale - 0.5,
+                offset_y_px: bounds.min.y * fit_scale - 0.5,
+                tight_w_px: gw * fit_scale + 1.0,
+                tight_h_px: gh * fit_scale + 1.0,
+                uv0: [
+                    (ox as f32 + x_pad - 0.5) / ATLAS_W as f32,
+                    (oy as f32 + y_top - 0.5) / ATLAS_H as f32,
+                ],
+                uv1: [
+                    (ox as f32 + x_pad + gw * fit_scale + 0.5) / ATLAS_W as f32,
+                    (oy as f32 + y_top + gh * fit_scale + 0.5) / ATLAS_H as f32,
+                ],
+                drawable: true,
+            })
+        }
+
+        let page_pixels = &mut self.pages[page_idx].pixels;
+        if let Some(m) = rasterize_with(&embedded, ch, ox, oy, scale, page_pixels) {
+            metric = Some(m);
+        } else {
+            for fb in &self.fallback_fonts {
+                if let Some(m) = rasterize_with(fb, ch, ox, oy, scale, page_pixels) {
+                    metric = Some(m);
+                    break;
+                }
+            }
+        }
+        let final_metric = metric.unwrap_or_else(|| font_atlas_data().metrics[(b'?' - 0x20) as usize]);
+        self.pages[page_idx].dirty = true;
+        self.cache.insert(ch, (page_idx, final_metric));
+        (page_idx, final_metric)
+    }
+
+    fn flush_dirty(&mut self, queue: &wgpu::Queue) {
+        for page in &mut self.pages {
+            if page.dirty {
+                upload_font_page_mips(queue, &page.tex, &page.pixels);
+                page.dirty = false;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_nine_slice_quads(
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tex_w: f32,
+    tex_h: f32,
+    slice: [f32; 4], // [top, right, bottom, left] matching UiStyle.slice CSS order
+    color: [f32; 4],
+    mode: f32,
+    aa_width: f32,
+) {
+    let st = slice[0].max(0.0).min(h * 0.5);
+    let sr = slice[1].max(0.0).min(w * 0.5);
+    let sb = slice[2].max(0.0).min(h * 0.5);
+    let sl = slice[3].max(0.0).min(w * 0.5);
+    let tw = tex_w.max(1.0);
+    let th = tex_h.max(1.0);
+    let ut = (slice[0].max(0.0) / th).clamp(0.0, 0.5);
+    let ur = (1.0 - slice[1].max(0.0) / tw).clamp(0.5, 1.0);
+    let ub = (1.0 - slice[2].max(0.0) / th).clamp(0.5, 1.0);
+    let ul = (slice[3].max(0.0) / tw).clamp(0.0, 0.5);
+    let xs = [x, x + sl, x + w - sr, x + w];
+    let ys = [y, y + st, y + h - sb, y + h];
+    let us = [0.0, ul, ur, 1.0];
+    let vs = [0.0, ut, ub, 1.0];
+    for row in 0..3 {
+        for col in 0..3 {
+            let qw = xs[col + 1] - xs[col];
+            let qh = ys[row + 1] - ys[row];
+            if qw > 0.0 && qh > 0.0 {
+                push_quad(
+                    verts,
+                    indices,
+                    QuadSpec {
+                        x: xs[col],
+                        y: ys[row],
+                        w: qw,
+                        h: qh,
+                        uv0: [us[col], vs[row]],
+                        uv1: [us[col + 1], vs[row + 1]],
+                        color,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        border_radius: 0.0,
+                        mode,
+                        aa_width,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn push_extra_quad(extras: &mut Vec<UiExtraDraw>, bind: UiBindTarget, q: QuadSpec) {
+    if let Some(last) = extras.last_mut()
+        && last.bind == bind
+    {
+        push_quad(&mut last.verts, &mut last.indices, q);
+        return;
+    }
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    push_quad(&mut verts, &mut indices, q);
+    extras.push(UiExtraDraw {
+        bind,
+        verts,
+        indices,
+    });
+}
+
 fn push_text(
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
@@ -348,6 +756,28 @@ fn push_text(
     padding: [f32; 4],
     color: [f32; 4],
     centered: bool,
+) {
+    push_text_paged(
+        verts, indices, text, node, padding, color, centered, None, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_text_paged(
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    text: &str,
+    node: &ComputedUiNode,
+    padding: [f32; 4],
+    color: [f32; 4],
+    centered: bool,
+    mut extra_draws: Option<&mut Vec<UiExtraDraw>>,
+    mut dyn_atlas: Option<(
+        &mut DynamicGlyphAtlas,
+        &wgpu::Device,
+        &wgpu::BindGroupLayout,
+        &wgpu::Sampler,
+    )>,
 ) {
     if text.is_empty() {
         return;
@@ -393,35 +823,42 @@ fn push_text(
             if code < 0x20 {
                 continue;
             }
-            let glyph_idx = if (0x20..=0x7E).contains(&code) {
-                (code - 0x20) as usize
+            let (page_idx, metric) = if let Some((ref mut atlas_dyn, device, bgl, sampler)) =
+                dyn_atlas
+            {
+                atlas_dyn.get_or_rasterize(ch, device, bgl, sampler)
             } else {
-                (b'?' - 0x20) as usize
+                let glyph_idx = if (0x20..=0x7E).contains(&code) {
+                    (code - 0x20) as usize
+                } else {
+                    (b'?' - 0x20) as usize
+                };
+                (0, atlas.metrics[glyph_idx])
             };
-            let metric = atlas.metrics[glyph_idx];
             if metric.drawable && code != 0x20 {
                 let qw = metric.tight_w_px * bake_s;
                 let qh = metric.tight_h_px * bake_s;
                 let qx = cx + metric.offset_x_px * bake_s;
                 let qy = baseline_y + metric.offset_y_px * bake_s;
-                push_quad(
-                    verts,
-                    indices,
-                    QuadSpec {
-                        x: qx,
-                        y: qy,
-                        w: qw,
-                        h: qh,
-                        uv0: metric.uv0,
-                        uv1: metric.uv1,
-                        color,
-                        border_color: [0.0; 4],
-                        border_width: 0.0,
-                        border_radius: 0.0,
-                        is_glyph: true,
-                        aa_width: 0.75,
-                    },
-                );
+                let q = QuadSpec {
+                    x: qx,
+                    y: qy,
+                    w: qw,
+                    h: qh,
+                    uv0: metric.uv0,
+                    uv1: metric.uv1,
+                    color,
+                    border_color: [0.0; 4],
+                    border_width: 0.0,
+                    border_radius: 0.0,
+                    mode: 1.0,
+                    aa_width: 0.75,
+                };
+                if page_idx == 0 {
+                    push_quad(verts, indices, q);
+                } else if let Some(ref mut extras) = extra_draws {
+                    push_extra_quad(extras, UiBindTarget::FontPage(page_idx), q);
+                }
             }
             cx += metric.advance_em * fs;
         }
@@ -508,6 +945,119 @@ fn clip_quad_to_rect(
     ))
 }
 
+struct UiImageCtx<'a> {
+    project_root: Option<&'a std::path::Path>,
+    assets: Option<&'a BTreeMap<String, zulvox_contract::AssetDecl>>,
+    cache: &'a mut HashMap<String, Option<UiImageTex>>,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    bgl: &'a wgpu::BindGroupLayout,
+    sampler: &'a wgpu::Sampler,
+}
+
+fn ensure_ui_image(
+    ctx: &mut UiImageCtx<'_>,
+    raw_ref: &str,
+) -> Option<(String, u32, u32)> {
+    let rel = ctx
+        .assets
+        .and_then(|a| a.get(raw_ref))
+        .map(|d| d.path.as_str())
+        .unwrap_or(raw_ref);
+    let key = rel.replace('\\', "/");
+    if let Some(entry) = ctx.cache.get(&key) {
+        return entry.as_ref().map(|t| (key, t.width, t.height));
+    }
+    let root = ctx.project_root?;
+    if key.contains("..") || key.starts_with('/') {
+        ctx.cache.insert(key, None);
+        return None;
+    }
+    let full = root.join(&key);
+    let Ok(bytes) = std::fs::read(&full) else {
+        ctx.cache.insert(key, None);
+        return None;
+    };
+    let (w, h, rgba) = if crate::ktx2::is_ktx2_path(&full) || crate::ktx2::is_ktx2_bytes(&bytes) {
+        let Ok(img) = crate::ktx2::parse_ktx2(&bytes) else {
+            ctx.cache.insert(key, None);
+            return None;
+        };
+        let Ok(dec) = crate::ktx2::decode_ktx2_level0_to_rgba(&img) else {
+            ctx.cache.insert(key, None);
+            return None;
+        };
+        dec
+    } else {
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            ctx.cache.insert(key, None);
+            return None;
+        };
+        let rgba8 = img.to_rgba8();
+        let (iw, ih) = rgba8.dimensions();
+        (iw, ih, rgba8.into_raw())
+    };
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("zulvox-ui-image"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zulvox-ui-image-bg"),
+        layout: ctx.bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(ctx.sampler),
+            },
+        ],
+    });
+    ctx.cache.insert(
+        key.clone(),
+        Some(UiImageTex {
+            _tex: tex,
+            bg,
+            width: w,
+            height: h,
+        }),
+    );
+    Some((key, w, h))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ui_geometry(
     doc: &UiDocument,
@@ -523,9 +1073,16 @@ fn build_ui_geometry(
     active_text_input_id: Option<&str>,
     transitions: Option<&mut HashMap<String, NodeTransitionState>>,
     render_dt_s: f32,
-) -> (Vec<UiVertex>, Vec<u32>) {
+    dyn_atlas: Option<(
+        &mut DynamicGlyphAtlas,
+        &wgpu::Device,
+        &wgpu::BindGroupLayout,
+        &wgpu::Sampler,
+    )>,
+    mut img_ctx: Option<&mut UiImageCtx<'_>>,
+) -> (Vec<UiVertex>, Vec<u32>, Vec<UiExtraDraw>) {
     let Ok(layout) = layout_ui(doc, logical_width, logical_height, strings, bindings) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let aa_width = 0.75 / ui_scale.max(0.5);
     let dt_ms = (render_dt_s.clamp(0.0, 0.25)) * 1000.0;
@@ -535,8 +1092,10 @@ fn build_ui_geometry(
 
     let mut verts = Vec::new();
     let mut indices = Vec::new();
+    let mut extras: Vec<UiExtraDraw> = Vec::new();
     let mut deferred_dropdown: Option<&ComputedUiNode> = None;
     let mut trans_map = transitions;
+    let mut dyn_atlas = dyn_atlas;
 
     for (idx, node) in layout.nodes.iter().enumerate() {
         if !node.visible || node.width <= 0.0 || node.height <= 0.0 {
@@ -664,24 +1223,115 @@ fn build_ui_geometry(
                     [0.0; 4]
                 };
 
-                push_quad(
-                    &mut verts,
-                    &mut indices,
-                    QuadSpec {
-                        x: node.x,
-                        y: node.y,
-                        w: node.width,
-                        h: node.height,
-                        uv0: [0.0, 0.0],
-                        uv1: [1.0, 1.0],
-                        color: bg,
-                        border_color: border,
-                        border_width: eff_bw,
-                        border_radius: br,
-                        is_glyph: false,
-                        aa_width,
-                    },
-                );
+                let drawn_image = if let Some(ref img_ref) = node.image_asset
+                    && let Some(ref mut ic) = img_ctx
+                    && let Some((key, iw, ih)) = ensure_ui_image(ic, img_ref)
+                {
+                    let tint = [1.0, 1.0, 1.0, node.opacity.clamp(0.0, 1.0)];
+                    let mut iv = Vec::new();
+                    let mut ii = Vec::new();
+                    if let Some(slice) = node.slice {
+                        push_nine_slice_quads(
+                            &mut iv,
+                            &mut ii,
+                            node.x,
+                            node.y,
+                            node.width,
+                            node.height,
+                            iw as f32,
+                            ih as f32,
+                            slice,
+                            tint,
+                            2.0,
+                            aa_width,
+                        );
+                    } else {
+                        push_quad(
+                            &mut iv,
+                            &mut ii,
+                            QuadSpec {
+                                x: node.x,
+                                y: node.y,
+                                w: node.width,
+                                h: node.height,
+                                uv0: [0.0, 0.0],
+                                uv1: [1.0, 1.0],
+                                color: tint,
+                                border_color: [0.0; 4],
+                                border_width: 0.0,
+                                border_radius: 0.0,
+                                mode: 2.0,
+                                aa_width,
+                            },
+                        );
+                    }
+                    extras.push(UiExtraDraw {
+                        bind: UiBindTarget::Image(key),
+                        verts: iv,
+                        indices: ii,
+                    });
+                    true
+                } else {
+                    false
+                };
+
+                if !drawn_image {
+                    push_quad(
+                        &mut verts,
+                        &mut indices,
+                        QuadSpec {
+                            x: node.x,
+                            y: node.y,
+                            w: node.width,
+                            h: node.height,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: bg,
+                            border_color: border,
+                            border_width: eff_bw,
+                            border_radius: br,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                    if node.kind == UiNodeKind::Panel
+                        && let Some(slice) = node.slice
+                    {
+                        let st = slice[0].max(2.0).min(node.height * 0.25);
+                        let sr = slice[1].max(2.0).min(node.width * 0.25);
+                        let sb = slice[2].max(2.0).min(node.height * 0.25);
+                        let sl = slice[3].max(2.0).min(node.width * 0.25);
+                        let inner_x = node.x + sl * 0.5;
+                        let inner_y = node.y + st * 0.5;
+                        let inner_w = (node.width - (sl + sr) * 0.5).max(0.0);
+                        let inner_h = (node.height - (st + sb) * 0.5).max(0.0);
+                        if inner_w > 2.0 && inner_h > 2.0 {
+                            let bevel = if eff_bw > 0.0 {
+                                [border[0], border[1], border[2], (border[3] * 0.35).clamp(0.0, 1.0)]
+                            } else {
+                                [0.58, 0.72, 0.90, 0.22 * node.opacity]
+                            };
+                            push_quad(
+                                &mut verts,
+                                &mut indices,
+                                QuadSpec {
+                                    x: inner_x,
+                                    y: inner_y,
+                                    w: inner_w,
+                                    h: inner_h,
+                                    uv0: [0.0, 0.0],
+                                    uv1: [1.0, 1.0],
+                                    color: [0.0; 4],
+                                    border_color: bevel,
+                                    border_width: 1.0,
+                                    border_radius: (br - 2.0).max(0.0),
+                                    mode: 0.0,
+                                    aa_width,
+                                },
+                            );
+                        }
+                    }
+                }
 
                 if let Some(ref text) = node.text {
                     let fg = parse_ui_color_linear(
@@ -690,7 +1340,20 @@ fn build_ui_geometry(
                         node.opacity,
                     );
                     let centered = matches!(node.kind, UiNodeKind::Button | UiNodeKind::Badge);
-                    push_text(&mut verts, &mut indices, text, node, padding, fg, centered);
+                    let da = dyn_atlas
+                        .as_mut()
+                        .map(|(a, d, b, s)| (&mut **a, *d, *b, *s));
+                    push_text_paged(
+                        &mut verts,
+                        &mut indices,
+                        text,
+                        node,
+                        padding,
+                        fg,
+                        centered,
+                        Some(&mut extras),
+                        da,
+                    );
                 }
             }
             UiNodeKind::ProgressBar => {
@@ -722,7 +1385,7 @@ fn build_ui_geometry(
                         border_color: border,
                         border_width: bw,
                         border_radius: br,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -760,7 +1423,7 @@ fn build_ui_geometry(
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: fill_r,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -792,7 +1455,7 @@ fn build_ui_geometry(
                             border_color: border,
                             border_width: bw,
                             border_radius: br,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -803,7 +1466,20 @@ fn build_ui_geometry(
                         [0.973, 0.980, 0.988, 1.0],
                         node.opacity,
                     );
-                    push_text(&mut verts, &mut indices, text, node, padding, fg, false);
+                    let da = dyn_atlas
+                        .as_mut()
+                        .map(|(a, d, b, s)| (&mut **a, *d, *b, *s));
+                    push_text_paged(
+                        &mut verts,
+                        &mut indices,
+                        text,
+                        node,
+                        padding,
+                        fg,
+                        false,
+                        Some(&mut extras),
+                        da,
+                    );
                 }
             }
             UiNodeKind::Slider => {
@@ -842,7 +1518,7 @@ fn build_ui_geometry(
                             border_color: focus_col,
                             border_width: 1.5,
                             border_radius: 6.0,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -861,7 +1537,7 @@ fn build_ui_geometry(
                         border_color: [0.278, 0.333, 0.412, node.opacity],
                         border_width: 1.0,
                         border_radius: track_h * 0.5,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -886,7 +1562,7 @@ fn build_ui_geometry(
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: track_h * 0.5,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -913,7 +1589,7 @@ fn build_ui_geometry(
                         },
                         border_width: 1.5,
                         border_radius: knob_s * 0.5,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -955,7 +1631,7 @@ fn build_ui_geometry(
                         border_color: border,
                         border_width: if is_focused { 2.0 } else { 1.0 },
                         border_radius: pill_h * 0.5,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -979,7 +1655,7 @@ fn build_ui_geometry(
                         border_color: [0.0; 4],
                         border_width: 0.0,
                         border_radius: knob_s * 0.5,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -1024,7 +1700,7 @@ fn build_ui_geometry(
                         border_color: border,
                         border_width: if is_focused { 2.0 } else { bw.max(1.0) },
                         border_radius: br.max(4.0),
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -1087,7 +1763,7 @@ fn build_ui_geometry(
                         border_color: border,
                         border_width: if is_typing || is_focused { 2.0 } else { bw.max(1.0) },
                         border_radius: br.max(4.0),
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -1125,7 +1801,7 @@ fn build_ui_geometry(
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: 0.0,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -1159,7 +1835,7 @@ fn build_ui_geometry(
                             border_color: border,
                             border_width: if draw_border { bw } else { 0.0 },
                             border_radius: br,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -1186,15 +1862,67 @@ fn build_ui_geometry(
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: 2.0,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
                 }
             }
             UiNodeKind::Container | UiNodeKind::Spacer | UiNodeKind::Image => {
-                let draw_bg = node.background.is_some();
-                let draw_border = bw > 0.0 && node.border_color.is_some();
+                let drawn_image = if node.kind == UiNodeKind::Image
+                    && let Some(ref img_ref) = node.image_asset
+                    && let Some(ref mut ic) = img_ctx
+                    && let Some((key, iw, ih)) = ensure_ui_image(ic, img_ref)
+                {
+                    let tint = [1.0, 1.0, 1.0, node.opacity.clamp(0.0, 1.0)];
+                    let mut iv = Vec::new();
+                    let mut ii = Vec::new();
+                    if let Some(slice) = node.slice {
+                        push_nine_slice_quads(
+                            &mut iv,
+                            &mut ii,
+                            node.x,
+                            node.y,
+                            node.width,
+                            node.height,
+                            iw as f32,
+                            ih as f32,
+                            slice,
+                            tint,
+                            2.0,
+                            aa_width,
+                        );
+                    } else {
+                        push_quad(
+                            &mut iv,
+                            &mut ii,
+                            QuadSpec {
+                                x: node.x,
+                                y: node.y,
+                                w: node.width,
+                                h: node.height,
+                                uv0: [0.0, 0.0],
+                                uv1: [1.0, 1.0],
+                                color: tint,
+                                border_color: [0.0; 4],
+                                border_width: 0.0,
+                                border_radius: 0.0,
+                                mode: 2.0,
+                                aa_width,
+                            },
+                        );
+                    }
+                    extras.push(UiExtraDraw {
+                        bind: UiBindTarget::Image(key),
+                        verts: iv,
+                        indices: ii,
+                    });
+                    true
+                } else {
+                    false
+                };
+                let draw_bg = !drawn_image && node.background.is_some();
+                let draw_border = !drawn_image && bw > 0.0 && node.border_color.is_some();
                 if draw_bg || draw_border {
                     let bg = parse_ui_color_linear(
                         node.background.as_deref(),
@@ -1224,7 +1952,7 @@ fn build_ui_geometry(
                             border_color: border,
                             border_width: if draw_border { bw } else { 0.0 },
                             border_radius: br,
-                            is_glyph: false,
+                            mode: 0.0,
                             aa_width,
                         },
                     );
@@ -1255,7 +1983,7 @@ fn build_ui_geometry(
                 border_color: [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), 1.0],
                 border_width: 1.5,
                 border_radius: 4.0,
-                is_glyph: false,
+                mode: 0.0,
                 aa_width,
             },
         );
@@ -1277,7 +2005,7 @@ fn build_ui_geometry(
                         border_color: [0.0; 4],
                         border_width: 0.0,
                         border_radius: 3.0,
-                        is_glyph: false,
+                        mode: 0.0,
                         aa_width,
                     },
                 );
@@ -1298,7 +2026,7 @@ fn build_ui_geometry(
     }
 
     let _ = clip_quad_to_rect;
-    (verts, indices)
+    (verts, indices, extras)
 }
 
 struct UiLayerBuffers {
@@ -1380,9 +2108,14 @@ pub struct UiPass {
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     uniform_bgl: wgpu::BindGroupLayout,
+    font_bgl: wgpu::BindGroupLayout,
+    font_sampler: wgpu::Sampler,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    font_bg: wgpu::BindGroup,
+    glyph_atlas: DynamicGlyphAtlas,
+    project_root: Option<std::path::PathBuf>,
+    image_cache: HashMap<String, Option<UiImageTex>>,
     layers: Vec<UiLayerBuffers>,
+    extra_layers: Vec<UiLayerBuffers>,
     pub focused_id: Option<String>,
     pub open_dropdown_id: Option<String>,
     pub active_text_input_id: Option<String>,
@@ -1437,73 +2170,6 @@ impl UiPass {
             immediate_size: 0,
         });
 
-        let atlas_rgba = &font_atlas_data().pixels;
-        let font_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("zulvox-ui-font-atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS_W,
-                height: ATLAS_H,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: ATLAS_MIPS,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let mut cur_w = ATLAS_W;
-        let mut cur_h = ATLAS_H;
-        let mut cur_pixels = atlas_rgba.clone();
-        for mip in 0..ATLAS_MIPS {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &font_tex,
-                    mip_level: mip,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &cur_pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(cur_w * 4),
-                    rows_per_image: Some(cur_h),
-                },
-                wgpu::Extent3d {
-                    width: cur_w,
-                    height: cur_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if mip + 1 < ATLAS_MIPS {
-                let next_w = (cur_w / 2).max(1);
-                let next_h = (cur_h / 2).max(1);
-                let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
-                for y in 0..next_h {
-                    for x in 0..next_w {
-                        let sx = (x * 2).min(cur_w - 1);
-                        let sy = (y * 2).min(cur_h - 1);
-                        let sx1 = (sx + 1).min(cur_w - 1);
-                        let sy1 = (sy + 1).min(cur_h - 1);
-                        let a00 = cur_pixels[((sy * cur_w + sx) * 4 + 3) as usize] as u32;
-                        let a10 = cur_pixels[((sy * cur_w + sx1) * 4 + 3) as usize] as u32;
-                        let a01 = cur_pixels[((sy1 * cur_w + sx) * 4 + 3) as usize] as u32;
-                        let a11 = cur_pixels[((sy1 * cur_w + sx1) * 4 + 3) as usize] as u32;
-                        let out_a = ((a00 + a10 + a01 + a11 + 2) / 4) as u8;
-                        let dst = ((y * next_w + x) * 4) as usize;
-                        next_pixels[dst] = 255;
-                        next_pixels[dst + 1] = 255;
-                        next_pixels[dst + 2] = 255;
-                        next_pixels[dst + 3] = out_a;
-                    }
-                }
-                cur_w = next_w;
-                cur_h = next_h;
-                cur_pixels = next_pixels;
-            }
-        }
-        let font_view = font_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let font_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("zulvox-ui-font-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1513,36 +2179,38 @@ impl UiPass {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..wgpu::SamplerDescriptor::default()
         });
-        let font_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("zulvox-ui-font-bg"),
-            layout: &font_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&font_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&font_sampler),
-                },
-            ],
-        });
-
+        let glyph_atlas = DynamicGlyphAtlas::new(device, queue, &font_bgl, &font_sampler);
         let layers = vec![UiLayerBuffers::new(device, &uniform_bgl, "0")];
 
         Self {
             shader,
             layout,
             uniform_bgl,
+            font_bgl,
+            font_sampler,
             pipelines: HashMap::new(),
-            font_bg,
+            glyph_atlas,
+            project_root: None,
+            image_cache: HashMap::new(),
             layers,
+            extra_layers: Vec::new(),
             focused_id: None,
             open_dropdown_id: None,
             active_text_input_id: None,
             render_dt_s: 1.0 / 60.0,
             transitions: HashMap::new(),
         }
+    }
+
+    /// Sets the project root directory used for resolving `imageAsset` UI textures (PNG/JPG/KTX2).
+    pub fn set_project_root(&mut self, root: Option<std::path::PathBuf>) {
+        self.project_root = root;
+        self.image_cache.clear();
+    }
+
+    /// Returns the number of allocated dynamic Unicode font atlas pages.
+    pub fn glyph_page_count(&self) -> usize {
+        self.glyph_atlas.pages.len()
     }
 
     pub fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -1644,6 +2312,31 @@ impl UiPass {
         pressed_id: Option<&str>,
         slot: usize,
     ) -> bool {
+        self.encode_document_slot_scaled_with_assets(
+            device, queue, encoder, color_view, format, width, height, ui_scale, doc, strings,
+            bindings, hovered_id, pressed_id, slot, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_document_slot_scaled_with_assets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        ui_scale: f32,
+        doc: &UiDocument,
+        strings: &BTreeMap<String, String>,
+        bindings: &BTreeMap<String, String>,
+        hovered_id: Option<&str>,
+        pressed_id: Option<&str>,
+        slot: usize,
+        assets: Option<&BTreeMap<String, zulvox_contract::AssetDecl>>,
+    ) -> bool {
         let eff_scale = if ui_scale.is_finite() && ui_scale > 0.0 {
             ui_scale.clamp(0.5, 4.0)
         } else {
@@ -1651,7 +2344,16 @@ impl UiPass {
         };
         let logical_w = (width as f32 / eff_scale).max(1.0);
         let logical_h = (height as f32 / eff_scale).max(1.0);
-        let (verts, indices) = build_ui_geometry(
+        let mut img_ctx = UiImageCtx {
+            project_root: self.project_root.as_deref(),
+            assets,
+            cache: &mut self.image_cache,
+            device,
+            queue,
+            bgl: &self.font_bgl,
+            sampler: &self.font_sampler,
+        };
+        let (verts, indices, extras) = build_ui_geometry(
             doc,
             logical_w,
             logical_h,
@@ -1665,8 +2367,16 @@ impl UiPass {
             self.active_text_input_id.as_deref(),
             Some(&mut self.transitions),
             self.render_dt_s,
+            Some((
+                &mut self.glyph_atlas,
+                device,
+                &self.font_bgl,
+                &self.font_sampler,
+            )),
+            Some(&mut img_ctx),
         );
-        if indices.is_empty() {
+        self.glyph_atlas.flush_dirty(queue);
+        if indices.is_empty() && extras.is_empty() {
             return false;
         }
         self.ensure_pipeline(device, format);
@@ -1675,17 +2385,28 @@ impl UiPass {
             self.layers
                 .push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
         }
+        let uni = UiUniforms {
+            viewport: [logical_w, logical_h, eff_scale, 0.0],
+        };
         let layer = &mut self.layers[slot];
-        layer.ensure_capacity(device, verts.len(), indices.len());
-        queue.write_buffer(
-            &layer.uniform_buf,
-            0,
-            bytemuck::bytes_of(&UiUniforms {
-                viewport: [logical_w, logical_h, eff_scale, 0.0],
-            }),
-        );
-        queue.write_buffer(&layer.vb, 0, bytemuck::cast_slice(&verts));
-        queue.write_buffer(&layer.ib, 0, bytemuck::cast_slice(&indices));
+        if !indices.is_empty() {
+            layer.ensure_capacity(device, verts.len(), indices.len());
+            queue.write_buffer(&layer.uniform_buf, 0, bytemuck::bytes_of(&uni));
+            queue.write_buffer(&layer.vb, 0, bytemuck::cast_slice(&verts));
+            queue.write_buffer(&layer.ib, 0, bytemuck::cast_slice(&indices));
+        }
+        while self.extra_layers.len() < extras.len() {
+            let suffix = format!("extra-{}", self.extra_layers.len());
+            self.extra_layers
+                .push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
+        }
+        for (ei, extra) in extras.iter().enumerate() {
+            let el = &mut self.extra_layers[ei];
+            el.ensure_capacity(device, extra.verts.len(), extra.indices.len());
+            queue.write_buffer(&el.uniform_buf, 0, bytemuck::bytes_of(&uni));
+            queue.write_buffer(&el.vb, 0, bytemuck::cast_slice(&extra.verts));
+            queue.write_buffer(&el.ib, 0, bytemuck::cast_slice(&extra.indices));
+        }
 
         let pipe = &self.pipelines[&format];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1709,11 +2430,30 @@ impl UiPass {
             multiview_mask: None,
         });
         pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &layer.uniform_bg, &[]);
-        pass.set_bind_group(1, &self.font_bg, &[]);
-        pass.set_vertex_buffer(0, layer.vb.slice(..));
-        pass.set_index_buffer(layer.ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        if !indices.is_empty() {
+            pass.set_bind_group(0, &self.layers[slot].uniform_bg, &[]);
+            pass.set_bind_group(1, &self.glyph_atlas.pages[0].bg, &[]);
+            pass.set_vertex_buffer(0, self.layers[slot].vb.slice(..));
+            pass.set_index_buffer(self.layers[slot].ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        }
+        for (ei, extra) in extras.iter().enumerate() {
+            let bg = match extra.bind {
+                UiBindTarget::FontPage(p) => self.glyph_atlas.pages.get(p).map(|pg| &pg.bg),
+                UiBindTarget::Image(ref k) => self
+                    .image_cache
+                    .get(k)
+                    .and_then(|o| o.as_ref().map(|t| &t.bg)),
+            };
+            if let Some(bg) = bg {
+                let el = &self.extra_layers[ei];
+                pass.set_bind_group(0, &el.uniform_bg, &[]);
+                pass.set_bind_group(1, bg, &[]);
+                pass.set_vertex_buffer(0, el.vb.slice(..));
+                pass.set_index_buffer(el.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..extra.indices.len() as u32, 0, 0..1);
+            }
+        }
         true
     }
 
@@ -1757,7 +2497,7 @@ impl UiPass {
         };
         let doc = world.apply_ui_overrides(raw_doc);
         let bindings = world.ui_bindings();
-        self.encode_document_slot_scaled(
+        self.encode_document_slot_scaled_with_assets(
             device,
             queue,
             encoder,
@@ -1772,6 +2512,7 @@ impl UiPass {
             hovered_id,
             pressed_id,
             0,
+            Some(&world.scene.assets),
         )
     }
 }
@@ -1822,6 +2563,8 @@ mod tests {
             transitions: Vec::new(),
             offset_x: 0.0,
             offset_y: 0.0,
+            slice: None,
+            image_asset: None,
             font_size: 20.0,
             background: None,
             border_color: None,

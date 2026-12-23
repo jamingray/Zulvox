@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v2.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v2.5.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -271,6 +271,15 @@ Zulvox `v2.4.0` keeps `schemaVersion: 1` strictly backwards-compatible while add
 - **Rich UI Widgets & Focus (`UiNodeKind`, `UiFocusNeighbors`, `UiTransitionSpec`):** Added `slider`, `toggle`, `scroll-view`, `dropdown`, and `text-input` widgets with `{ui.<nodeId>.value|checked|option|text}` bindings, built-in `ui-audio-bus:<master|music|sfx|ambient|ui>[:<0..1>]` actions, `ui-change`/`ui-focus` events, `focusNeighbors` navigation, and render-time CSS `transition` interpolation (rules #76 `ui-widget-invalid` and #77 `ui-focus-neighbor-invalid`).
 - **Moving-Platform Carry (`controller.carryOnMovingPlatforms`):** Grounded `character3d`/`character2d` controllers inherit per-tick kinematic displacement from their supporting `groundEntity` automatically (default `true`).
 - **Deterministic Sequencer (`*.seq.json`, `sequencer`):** `SequenceDocument` (`kind: "sequence"`) animates `position`, `rotation`, `scale`, `visible`, and `fov` tracks with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out` easing and fires deterministic `EventBus` markers (rule #78 `sequence-invalid`). Controlled via `@zulvox/api` `ctx.sequence.{play, pause, stop, seek, time, isPlaying}`.
+
+## v2.5.0 Audio DSP, Adaptive Music, KTX2/BC7 Compression, Async Streaming, 9-Slice/Unicode UI & WebGPU Parity
+
+Zulvox `v2.5.0` completes the 5-milestone Modern Engine Parity Roadmap while keeping `schemaVersion: 1` and golden `StateDigest` parity intact:
+
+- **Audio DSP & Adaptive Music (`audioZone`, `adaptiveMusic`):** Per-bus stereo biquad `LowPass`/`HighPass` filters, Schroeder/comb-allpass `StereoReverb` presets (`off`/`room`/`hall`/`cavern`/`sanctum`/`cathedral`), sidechain bus ducking, chunked WAV streaming, and beat-quantized stem crossfading (rules #79 `audio-zone-invalid`, #80 `adaptive-music-invalid`). Controlled via `@zulvox/api` `ctx.audio.{setMusicState, setBusFilter, setBusReverb, setBusDucking}`.
+- **KTX2 / BC7 / ASTC Textures & Async Streaming:** Pure-Rust KTX2 parser/encoder (`zulvox assets pack-ktx2 --bc7`) with native `TEXTURE_COMPRESSION_BC`/`ASTC` uploads, Mode-6 CPU fallback decode, and non-blocking `AssetStreamQueue` background loading (rule #81 `texture-ktx2-invalid`).
+- **UI Polish (`UiStyle.slice`, Unicode Font Paging):** 9-slice `Image`/`Panel` borders and dynamic `ab_glyph` Unicode font atlas paging in `UiPass`.
+- **WebGPU Gameplay & UI Parity (`zulvox export --target web`):** Transpiles TypeScript scripts and bundles `zulvox-sim-web.js` + `zulvox-ui-web.js` so exported web builds execute gameplay scripts, triggers, goals, `SceneDocument.ui` overlays, and `selftest/solve.json` verification in both browser and Node.
 
 ## Scene Components
 
@@ -710,9 +719,48 @@ Example:
 {"sequence":"skylift_patrol","playing":true,"loop":true,"speed":1.0}
 ```
 
+### `audioZone` (both)
+
+Spatial audio DSP zone blending reverb presets, low/high-pass filters, and bus ducking from listener position (`v2.5.0`, outside `StateDigest`).
+
+- `shape`: `"sphere" | "box"` (default `"sphere"`) — Influence volume shape.
+- `radius`: `number` (default `8.0`) — Sphere radius in metres (`> 0`).
+- `extents`: `[number, number, number]` (default `[6,6,6]`) — Box half-extents in metres.
+- `blendDistance`: `number` (default `1.5`) — Outer falloff feather distance in metres (`>= 0`).
+- `priority`: `integer` (default `0`) — Higher priority wins when overlapping zones compete.
+- `reverbPreset`: `"off" | "room" | "hall" | "cavern" | "sanctum" | "cathedral"` (default `"off"`) — Schroeder/comb-allpass reverb preset.
+- `reverbWet`: `number` (default `0.0`) — Wet reverb mix in `[0, 1]`.
+- `lowPassHz`: `number | null` (default `null`) — Optional low-pass filter cutoff (`20..=22000` Hz).
+- `highPassHz`: `number | null` (default `null`) — Optional high-pass filter cutoff (`20..=22000` Hz).
+- `busDuckingDb`: `number | null` (default `null`) — Optional attenuation applied to `music` when active.
+- `enabled`: `boolean` (default `true`) — Toggle zone participation.
+
+Example:
+```json
+{"shape":"sphere","radius":7.5,"reverbPreset":"sanctum","reverbWet":0.35,"lowPassHz":4200}
+```
+
+### `adaptiveMusic` (both)
+
+Beat-quantized adaptive music controller crossfading synchronized audio stems by state (`v2.5.0`, outside `StateDigest`).
+
+- `bus`: `AudioBus` (default `"music"`) — Mixer bus routing the adaptive music stems.
+- `bpm`: `number` (default `120.0`) — Tempo in beats per minute (`20..=300`).
+- `beatsPerBar`: `integer` (default `4`) — Beats per measure (`1..=16`).
+- `crossfadeBeats`: `number` (default `2.0`) — Crossfade duration measured in beats (`>= 0`).
+- `activeState`: `string` (default `"explore"`) — Initial active music state label.
+- `playing`: `boolean` (default `true`) — Whether stems start playing automatically.
+- `volume`: `number` (default `1.0`) — Master multiplier for this music controller.
+- `stems*`: `AdaptiveMusicStem[]` (default `[]`) — Synchronized stems mapping state names to target gains (`[0, 1]`).
+
+Example:
+```json
+{"bpm":96,"beatsPerBar":4,"crossfadeBeats":2,"activeState":"explore","stems":[{"name":"explore","asset":"music_explore","states":{"explore":1.0,"sanctum":0.0}}]}
+```
+
 ## Validation Rule Codes
 
-### Error (69)
+### Error (72)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -783,6 +831,9 @@ Example:
 - `ui-widget-invalid`: An interactive UI widget (`slider`, `toggle`, `scroll-view`, `dropdown`, `text-input`) specifies invalid numeric bounds, step, options, or selected index. Fix: Ensure `slider` has finite `min < max` and positive `step`, `dropdown` has non-empty `options` with `selectedIndex` in bounds, and `scroll-view` has non-negative `scrollY`.
 - `ui-focus-neighbor-invalid`: A UI node's `focusNeighbors` references a target node ID that does not exist in the UI tree. Fix: Point `up`/`down`/`left`/`right`/`next`/`prev` to valid node IDs in the same `UiDocument`, or omit them for automatic geometric navigation.
 - `sequence-invalid`: A `sequencer` component references a missing or malformed `*.seq.json` asset, or declares invalid duration/speed/tracks/keyframes. Fix: Register a valid `*.seq.json` (`kind: "sequence"`) with positive finite `durationS`, non-negative `speed`, supported properties (`position`/`rotation`/`scale`/`visible`/`fov`), and non-decreasing keyframe times in `[0, durationS]`.
+- `audio-zone-invalid`: An `audioZone` component specifies invalid volume dimensions, blend distance, reverb wet mix, or filter cutoff frequencies. Fix: Ensure `radius > 0` / positive `extents`, `blendDistance >= 0`, `reverbWet` in `[0, 1]`, and `lowPassHz`/`highPassHz` in `[20, 22000]` with `highPassHz < lowPassHz`.
+- `adaptive-music-invalid`: An `adaptiveMusic` component specifies invalid BPM/meter/crossfade, empty stems, missing audio assets, or out-of-range stem state gains. Fix: Set `bpm` in `[20, 300]`, `beatsPerBar` in `1..=16`, `crossfadeBeats >= 0`, declare at least one stem referencing an `audio` asset, and keep stem state gains in `[0, 1]`.
+- `texture-ktx2-invalid`: A declared `.ktx2` texture asset is missing the KTX2 header magic, has zero dimensions, or uses an unsupported `vkFormat`. Fix: Repack the texture via `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7]` using RGBA8 (`37`/`43`), BC7 (`145`/`146`), or ASTC 4x4 (`157`/`158`).
 
 ### Warning (9)
 

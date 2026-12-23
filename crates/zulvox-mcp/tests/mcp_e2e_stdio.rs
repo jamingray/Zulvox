@@ -584,7 +584,7 @@ fn mcp_stdio_e2e_offscreen_render_and_inspect() {
     );
     assert!(init.get("result").is_some(), "initialize failed: {init}");
     assert_eq!(init["result"]["serverInfo"]["name"], "zulvox-mcp");
-    assert_eq!(init["result"]["serverInfo"]["version"], "2.4.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "2.5.0");
     mcp.notify("notifications/initialized");
 
     mcp.call_tool("project_open", json!({ "dir": kd3d }));
@@ -2074,8 +2074,8 @@ fn mcp_tools_enable_schemas_list_changed_strict_args_and_selftest_relpath() {
         .iter()
         .find(|t| t["target"] == "web")
         .expect("web target");
-    assert_eq!(web_t["featureParity"]["quickjsScripts"], false);
-    assert_eq!(web_t["featureParity"]["sceneUiOverlay"], false);
+    assert_eq!(web_t["featureParity"]["quickjsScripts"], true);
+    assert_eq!(web_t["featureParity"]["sceneUiOverlay"], true);
     let win_t = targets
         .iter()
         .find(|t| t["target"] == "windows")

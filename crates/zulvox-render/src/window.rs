@@ -14,8 +14,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 use zulvox_audio::{
-    AudioAttenuation, AudioBackend, AudioBus, AudioClip, AudioPlayOptions, CpalAudioBackend,
-    Listener, PlayRequest, load_audio_file, preset_spec, synthesize,
+    AdaptiveMusicController, AdaptiveStemState, AudioAttenuation, AudioBackend, AudioBus,
+    AudioClip, AudioPlayOptions, AudioStreamSource, BusDspConfig, CpalAudioBackend, Listener,
+    PlayRequest, ReverbPreset, SidechainDuckConfig, load_audio_file, preset_spec, synthesize,
 };
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, CameraComponent, CameraKind, Component, GraphicsCapabilities,
@@ -26,7 +27,7 @@ use zulvox_contract::{
 use zulvox_net::{
     BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
 };
-use zulvox_sim::{GraphicsCommand, InputCommand, World};
+use zulvox_sim::{AudioDspCommand, GraphicsCommand, InputCommand, ResolvedAudioZone, World};
 use zulvox_ui::{UiFocusNavDir, UiFocusState, hit_test_ui, layout_ui, move_focus};
 
 use crate::camera::resolve_camera;
@@ -598,6 +599,8 @@ struct PlayApp {
     audio: Arc<dyn AudioBackend>,
     audio_clips: BTreeMap<String, Arc<AudioClip>>,
     event_clips: BTreeMap<String, Arc<AudioClip>>,
+    manual_bus_dsp: BTreeMap<AudioBus, BusDspConfig>,
+    last_audio_zone: Option<ResolvedAudioZone>,
     last_event_seq: u64,
     accum_s: f64,
     last_frame: Instant,
@@ -870,6 +873,92 @@ impl PlayApp {
                         rolloff: item.rolloff.unwrap_or(1.0),
                     },
                 );
+            }
+        }
+        let adaptive_init = {
+            let w = self.world.blocking_lock();
+            w.entities.values().find_map(|ent| match ent.components.get("adaptiveMusic") {
+                Some(Component::AdaptiveMusic(am)) if ent.alive && am.playing && !am.stems.is_empty() => {
+                    let stems: Vec<(String, String, Option<String>, BTreeMap<String, f32>)> = am
+                        .stems
+                        .iter()
+                        .map(|s| {
+                            let resolved = w.scene.assets.get(&s.asset).map(|d| d.path.clone());
+                            (s.name.clone(), s.asset.clone(), resolved, s.states.clone())
+                        })
+                        .collect();
+                    Some((
+                        am.bus,
+                        am.bpm,
+                        am.beats_per_bar,
+                        am.crossfade_beats,
+                        am.volume,
+                        am.active_state.clone(),
+                        stems,
+                    ))
+                }
+                _ => None,
+            })
+        };
+        if let Some((bus, bpm, beats_per_bar, crossfade_beats, volume, initial_state, stems)) =
+            adaptive_init
+        {
+            let mut stem_states = Vec::new();
+            for (name, asset, resolved_path, states) in stems {
+                let rel = resolved_path.as_deref().unwrap_or(&asset);
+                let full_path = self.project_root.as_ref().map(|r| r.join(rel));
+                let voice_id = if let Some(ref p) = full_path
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                    && let Ok(src) = AudioStreamSource::open_wav(p, true)
+                {
+                    self.audio.play_stream(src, &name, volume, bus)
+                } else if let Some(clip) = load_audio_clip(
+                    self.project_root.as_deref(),
+                    &mut self.audio_clips,
+                    &asset,
+                    resolved_path.as_deref(),
+                ) {
+                    self.audio.play_with_options(
+                        PlayRequest {
+                            clip,
+                            label: name.clone(),
+                            position: None,
+                            volume,
+                            spatial: false,
+                            looped: true,
+                            max_distance: 20.0,
+                        },
+                        AudioPlayOptions {
+                            bus,
+                            ..AudioPlayOptions::default()
+                        },
+                    )
+                } else {
+                    0
+                };
+                if voice_id != 0 {
+                    stem_states.push(AdaptiveStemState {
+                        name,
+                        voice_id,
+                        states,
+                        current_gain: 0.0,
+                        start_gain: 0.0,
+                        target_gain: 0.0,
+                    });
+                }
+            }
+            if !stem_states.is_empty() {
+                let ctrl = AdaptiveMusicController::new(
+                    bpm,
+                    beats_per_bar,
+                    crossfade_beats,
+                    volume,
+                    initial_state,
+                    stem_states,
+                );
+                self.audio.set_adaptive_music(Some(ctrl));
             }
         }
     }
@@ -1544,10 +1633,11 @@ impl PlayApp {
         self.last_frame = now;
         self.accum_s += frame_dt;
 
-        let (alpha, tick_rate, tick, listener, new_events, cues, gfx_cmds, audio_vols) = {
+        let (alpha, tick_rate, tick, listener, new_events, cues, gfx_cmds, audio_vols, audio_dsp_cmds, audio_zone) = {
             let mut w = self.world.blocking_lock();
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
+            let audio_dsp_cmds = w.drain_audio_dsp_commands();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
                 let mut applied_look = false;
@@ -1606,6 +1696,7 @@ impl PlayApp {
                     (cue, resolved)
                 })
                 .collect();
+            let audio_zone = w.evaluate_audio_zone(listener.position);
             (
                 alpha,
                 w.clock.tick_rate,
@@ -1615,6 +1706,8 @@ impl PlayApp {
                 cues,
                 gfx_cmds,
                 audio_vols,
+                audio_dsp_cmds,
+                audio_zone,
             )
         };
         if !gfx_cmds.is_empty() {
@@ -1622,6 +1715,89 @@ impl PlayApp {
         }
         for (bus, vol) in audio_vols {
             self.audio.set_bus_volume(bus, vol);
+        }
+        for cmd in audio_dsp_cmds {
+            match cmd {
+                AudioDspCommand::SetMusicState { state } => {
+                    self.audio.set_adaptive_music_state(&state);
+                }
+                AudioDspCommand::SetBusFilter {
+                    bus,
+                    low_pass_hz,
+                    high_pass_hz,
+                } => {
+                    let entry = self.manual_bus_dsp.entry(bus).or_default();
+                    entry.low_pass_hz = low_pass_hz;
+                    entry.high_pass_hz = high_pass_hz;
+                    self.audio.set_bus_dsp(bus, *entry);
+                }
+                AudioDspCommand::SetBusReverb { bus, preset, wet } => {
+                    let entry = self.manual_bus_dsp.entry(bus).or_default();
+                    entry.reverb_preset = preset;
+                    entry.reverb_wet = wet;
+                    self.audio.set_bus_dsp(bus, *entry);
+                }
+                AudioDspCommand::SetBusDucking {
+                    source_bus,
+                    target_bus,
+                    duck_gain,
+                    attack_ms,
+                    release_ms,
+                    threshold,
+                } => {
+                    self.audio.set_sidechain_duck(SidechainDuckConfig {
+                        source_bus,
+                        target_bus,
+                        duck_gain,
+                        attack_ms,
+                        release_ms,
+                        threshold,
+                    });
+                }
+            }
+        }
+        let zone_changed = self.last_audio_zone != Some(audio_zone);
+        if zone_changed {
+            self.last_audio_zone = Some(audio_zone);
+            if audio_zone.weight > 0.0 {
+                let zone_cfg = BusDspConfig {
+                    low_pass_hz: audio_zone.low_pass_hz,
+                    high_pass_hz: audio_zone.high_pass_hz,
+                    reverb_preset: audio_zone.reverb_preset,
+                    reverb_wet: audio_zone.reverb_wet,
+                };
+                self.audio.set_bus_dsp(AudioBus::Sfx, zone_cfg);
+                self.audio.set_bus_dsp(AudioBus::Ambient, zone_cfg);
+                if let Some(db) = audio_zone.bus_ducking_db {
+                    let gain = 10.0_f32.powf(db / 20.0).clamp(0.0, 1.0);
+                    self.audio.set_sidechain_duck(SidechainDuckConfig {
+                        source_bus: AudioBus::Sfx,
+                        target_bus: AudioBus::Music,
+                        duck_gain: gain,
+                        ..SidechainDuckConfig::default()
+                    });
+                }
+            } else {
+                let sfx_cfg = self
+                    .manual_bus_dsp
+                    .get(&AudioBus::Sfx)
+                    .copied()
+                    .unwrap_or(BusDspConfig {
+                        reverb_preset: ReverbPreset::Off,
+                        ..BusDspConfig::default()
+                    });
+                let amb_cfg = self
+                    .manual_bus_dsp
+                    .get(&AudioBus::Ambient)
+                    .copied()
+                    .unwrap_or(BusDspConfig {
+                        reverb_preset: ReverbPreset::Off,
+                        ..BusDspConfig::default()
+                    });
+                self.audio.set_bus_dsp(AudioBus::Sfx, sfx_cfg);
+                self.audio.set_bus_dsp(AudioBus::Ambient, amb_cfg);
+                self.audio.clear_sidechain_duck(AudioBus::Music);
+            }
         }
 
         self.audio.set_listener(listener);
@@ -1678,6 +1854,7 @@ impl PlayApp {
             return;
         };
         let frame_id = self.total_rendered;
+        gpu.renderer.pump_streaming(4);
         gpu.renderer.set_external_frame_id(Some(frame_id));
         let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
         let want_fg = fg_cap && self.overlay_state.settings.frame_gen && !self.overlay_state.open;
@@ -2110,6 +2287,7 @@ impl ApplicationHandler for PlayApp {
                 }
             };
 
+        renderer.set_async_streaming(true);
         renderer.set_splitscreen_override(self.opts.split_screen.clone());
         let size = window.inner_size();
         let win_w = size.width.max(1);
@@ -3283,6 +3461,8 @@ pub fn run_play_window(
         audio: CpalAudioBackend::new_or_null(),
         audio_clips: BTreeMap::new(),
         event_clips: build_event_fallback_clips(),
+        manual_bus_dsp: BTreeMap::new(),
+        last_audio_zone: None,
         last_event_seq,
         accum_s: 0.0,
         last_frame: Instant::now(),

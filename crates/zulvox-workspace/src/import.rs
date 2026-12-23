@@ -471,7 +471,7 @@ pub fn probe_import_tools() -> ImportToolsStatus {
     ImportToolsStatus {
         native_mesh_formats: vec!["glb".into(), "gltf".into(), "obj".into()],
         native_audio_formats: vec!["wav".into(), "ogg".into(), "oga".into(), "mp3".into()],
-        native_texture_formats: vec!["png".into(), "jpg".into(), "jpeg".into(), "hdr".into()],
+        native_texture_formats: vec!["png".into(), "jpg".into(), "jpeg".into(), "hdr".into(), "ktx2".into()],
         bridge_mesh_formats: vec!["fbx".into(), "blend".into()],
         blender,
         assimp,
@@ -680,6 +680,27 @@ fn validate_texture_bytes(ext: &str, bytes: &[u8]) -> Result<serde_json::Value, 
                 ));
             }
             Ok(serde_json::json!({ "format": "hdr" }))
+        }
+        "ktx2" => {
+            const KTX2_MAGIC: [u8; 12] = [
+                0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+            ];
+            if bytes.len() < 80 || bytes[..12] != KTX2_MAGIC {
+                return Err(WorkspaceError::ImportFailed(
+                    "invalid KTX2 v2 magic header".into(),
+                ));
+            }
+            let vk_format = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+            let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+            let mip_levels = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+            Ok(serde_json::json!({
+                "format": "ktx2",
+                "vkFormat": vk_format,
+                "width": width,
+                "height": height,
+                "mipLevels": mip_levels.max(1)
+            }))
         }
         _ => Err(WorkspaceError::ImportFailed(format!(
             "unsupported texture format '.{ext}'"
@@ -1011,7 +1032,7 @@ impl Workspace {
                     details,
                 )
             }
-            "png" | "jpg" | "jpeg" | "hdr" => {
+            "png" | "jpg" | "jpeg" | "hdr" | "ktx2" => {
                 let bytes = fs::read(&opts.source_path)?;
                 let details = validate_texture_bytes(&ext, &bytes)?;
                 (

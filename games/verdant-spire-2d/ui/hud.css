@@ -28,6 +28,7 @@
   background: var(--spire-bg);
   border: 1px solid var(--spire-emerald-border);
   border-radius: 10px;
+  slice: 10 10 10 10;
   transition: opacity 180ms ease-out;
 }
 

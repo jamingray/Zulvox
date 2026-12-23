@@ -1247,6 +1247,23 @@ pub fn validate_scene(
                     None,
                     Some(format!("/assets/{key}/path")),
                 );
+            } else if decl.kind == AssetKind::Texture
+                && decl.path.to_ascii_lowercase().ends_with(".ktx2")
+            {
+                match std::fs::read(&full) {
+                    Ok(bytes) => {
+                        validate_ktx2_bytes(&mut findings, key, &decl.path, &bytes);
+                    }
+                    Err(err) => {
+                        push_finding(
+                            &mut findings,
+                            "texture-ktx2-invalid",
+                            format!("failed to read KTX2 texture '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        );
+                    }
+                }
             } else if decl.kind == AssetKind::Shader {
                 validated_shaders.insert(key.clone());
                 match std::fs::read_to_string(&full) {
@@ -3095,6 +3112,175 @@ pub fn validate_scene(
                         }
                     }
                 }
+                Component::AudioZone(az) => {
+                    let base = format!("/entities/{idx}/components/audioZone");
+                    if !az.radius.is_finite() || az.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!("audioZone radius {} must be finite and > 0", az.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    for (ci, ext) in az.extents.iter().enumerate() {
+                        if !ext.is_finite() || *ext <= 0.0 {
+                            push_finding(
+                                &mut findings,
+                                "audio-zone-invalid",
+                                format!("audioZone extents[{ci}]={ext} must be finite and > 0"),
+                                Some(eid),
+                                Some(format!("{base}/extents/{ci}")),
+                            );
+                        }
+                    }
+                    if !az.blend_distance.is_finite() || az.blend_distance < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!(
+                                "audioZone blendDistance {} must be finite and >= 0",
+                                az.blend_distance
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/blendDistance")),
+                        );
+                    }
+                    if !az.reverb_wet.is_finite() || !(0.0..=1.0).contains(&az.reverb_wet) {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!("audioZone reverbWet {} must be in [0, 1]", az.reverb_wet),
+                            Some(eid),
+                            Some(format!("{base}/reverbWet")),
+                        );
+                    }
+                    if let Some(lp) = az.low_pass_hz
+                        && (!lp.is_finite() || !(20.0..=22_000.0).contains(&lp))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!("audioZone lowPassHz {lp} must be in [20, 22000]"),
+                            Some(eid),
+                            Some(format!("{base}/lowPassHz")),
+                        );
+                    }
+                    if let Some(hp) = az.high_pass_hz
+                        && (!hp.is_finite() || !(20.0..=22_000.0).contains(&hp))
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!("audioZone highPassHz {hp} must be in [20, 22000]"),
+                            Some(eid),
+                            Some(format!("{base}/highPassHz")),
+                        );
+                    }
+                    if let (Some(hp), Some(lp)) = (az.high_pass_hz, az.low_pass_hz)
+                        && hp >= lp
+                    {
+                        push_finding(
+                            &mut findings,
+                            "audio-zone-invalid",
+                            format!("audioZone highPassHz {hp} must be < lowPassHz {lp}"),
+                            Some(eid),
+                            Some(format!("{base}/highPassHz")),
+                        );
+                    }
+                }
+                Component::AdaptiveMusic(am) => {
+                    let base = format!("/entities/{idx}/components/adaptiveMusic");
+                    if !am.bpm.is_finite() || !(20.0..=300.0).contains(&am.bpm) {
+                        push_finding(
+                            &mut findings,
+                            "adaptive-music-invalid",
+                            format!("adaptiveMusic bpm {} must be in [20, 300]", am.bpm),
+                            Some(eid),
+                            Some(format!("{base}/bpm")),
+                        );
+                    }
+                    if !(1..=16).contains(&am.beats_per_bar) {
+                        push_finding(
+                            &mut findings,
+                            "adaptive-music-invalid",
+                            format!(
+                                "adaptiveMusic beatsPerBar {} must be in 1..=16",
+                                am.beats_per_bar
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/beatsPerBar")),
+                        );
+                    }
+                    if !am.crossfade_beats.is_finite() || am.crossfade_beats < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "adaptive-music-invalid",
+                            format!(
+                                "adaptiveMusic crossfadeBeats {} must be finite and >= 0",
+                                am.crossfade_beats
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/crossfadeBeats")),
+                        );
+                    }
+                    if !am.volume.is_finite() || !(0.0..=1.0).contains(&am.volume) {
+                        push_finding(
+                            &mut findings,
+                            "adaptive-music-invalid",
+                            format!("adaptiveMusic volume {} must be in [0, 1]", am.volume),
+                            Some(eid),
+                            Some(format!("{base}/volume")),
+                        );
+                    }
+                    if am.stems.is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "adaptive-music-invalid",
+                            "adaptiveMusic must declare at least one stem".to_string(),
+                            Some(eid),
+                            Some(format!("{base}/stems")),
+                        );
+                    }
+                    for (si, stem) in am.stems.iter().enumerate() {
+                        match doc.assets.get(&stem.asset) {
+                            None => push_finding(
+                                &mut findings,
+                                "adaptive-music-invalid",
+                                format!(
+                                    "adaptiveMusic stem[{si}] asset '{}' is not declared in scene.assets",
+                                    stem.asset
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/stems/{si}/asset")),
+                            ),
+                            Some(decl) if decl.kind != AssetKind::Audio => push_finding(
+                                &mut findings,
+                                "adaptive-music-invalid",
+                                format!(
+                                    "adaptiveMusic stem[{si}] asset '{}' must have kind 'audio' (got {:?})",
+                                    stem.asset, decl.kind
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/stems/{si}/asset")),
+                            ),
+                            _ => {}
+                        }
+                        for (st_name, gain) in &stem.states {
+                            if !gain.is_finite() || !(0.0..=1.0).contains(gain) {
+                                push_finding(
+                                    &mut findings,
+                                    "adaptive-music-invalid",
+                                    format!(
+                                        "adaptiveMusic stem[{si}] state '{st_name}' gain {gain} must be in [0, 1]"
+                                    ),
+                                    Some(eid),
+                                    Some(format!("{base}/stems/{si}/states/{st_name}")),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3546,6 +3732,47 @@ pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationRepo
         );
     }
     ValidationReport::from_findings(findings)
+}
+
+fn validate_ktx2_bytes(findings: &mut Vec<Finding>, key: &str, path: &str, bytes: &[u8]) {
+    const KTX2_MAGIC: [u8; 12] = [
+        0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
+    ];
+    let fpath = Some(format!("/assets/{key}/path"));
+    if bytes.len() < 80 || bytes[..12] != KTX2_MAGIC {
+        push_finding(
+            findings,
+            "texture-ktx2-invalid",
+            format!("asset '{key}' ({path}) is missing the 12-byte KTX2 header magic"),
+            None,
+            fpath,
+        );
+        return;
+    }
+    let vk_format = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let width = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    if width == 0 || height == 0 {
+        push_finding(
+            findings,
+            "texture-ktx2-invalid",
+            format!("asset '{key}' ({path}) has invalid KTX2 dimensions {width}x{height}"),
+            None,
+            fpath,
+        );
+        return;
+    }
+    if !matches!(vk_format, 37 | 43 | 145 | 146 | 157 | 158) {
+        push_finding(
+            findings,
+            "texture-ktx2-invalid",
+            format!(
+                "asset '{key}' ({path}) uses unsupported KTX2 vkFormat {vk_format} (expected RGBA8 37/43, BC7 145/146, or ASTC 4x4 157/158)"
+            ),
+            None,
+            fpath,
+        );
+    }
 }
 
 fn validate_sequence_doc(

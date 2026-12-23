@@ -28,6 +28,7 @@
   background: var(--obs-bg);
   border: 1px solid var(--obs-gold-border);
   border-radius: 10px;
+  slice: 12 12 12 12;
   transition: opacity 180ms ease-out;
 }
 

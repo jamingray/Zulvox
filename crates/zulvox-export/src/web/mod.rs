@@ -1,4 +1,4 @@
-//! WebGPU / WebGL2 / Canvas2D Web & WASM exporter (`--target web`) for Zulvox `v2.4.0`.
+//! WebGPU / WebGL2 / Canvas2D Web & WASM exporter (`--target web`) for Zulvox `v2.5.0`.
 //!
 //! Emits a self-contained browser bundle containing:
 //! - `game.zpak` (deterministic archive)
@@ -36,6 +36,8 @@ pub const SKY_WGSL: &str = include_str!("assets/sky.wgsl");
 const STYLES_CSS: &str = include_str!("assets/styles.css");
 const ZULVOX_MESHES_JS: &str = include_str!("assets/zulvox-meshes.js");
 const ZULVOX_GPU_JS: &str = include_str!("assets/zulvox-gpu.js");
+const ZULVOX_SIM_WEB_JS: &str = include_str!("assets/zulvox-sim-web.js");
+const ZULVOX_UI_WEB_JS: &str = include_str!("assets/zulvox-ui-web.js");
 const ZULVOX_WEB_JS: &str = include_str!("assets/zulvox-web.js");
 const SELFTEST_WEB_MJS: &str = include_str!("assets/selftest-web.mjs");
 
@@ -103,7 +105,7 @@ fn push_func_body(code_vec: &mut Vec<u8>, local_groups: &[(u32, u8)], body: &[u8
 /// - `step_accumulator(accum_ms: f32, dt_ms: f32, fixed_ms: f32) -> i32`
 /// - `fnv1a_step(hash: i32, byte: i32) -> i32`
 /// - `clamp_unit(v: f32) -> f32`
-/// - `api_version() -> i32` (`2400` for `v2.4.0`)
+/// - `api_version() -> i32` (`2500` for `v2.5.0`)
 /// - `pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32`
 /// - `aces_tonemap_channel(x: f32) -> f32`
 /// - `physics_integrate_y(y: f32, vy: f32, gravity: f32, dt: f32) -> f32`
@@ -236,10 +238,10 @@ pub fn build_zulvox_core_wasm() -> Vec<u8> {
     body_clamp.push(0x96);
     push_func_body(&mut code_sec, &[], &body_clamp);
 
-    // func 4: api_version() -> 2400
+    // func 4: api_version() -> 2500
     let mut body_api = Vec::new();
     body_api.push(0x41);
-    encode_sleb128(2400, &mut body_api);
+    encode_sleb128(2500, &mut body_api);
     push_func_body(&mut code_sec, &[], &body_api);
 
     // func 5: pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32
@@ -380,6 +382,59 @@ fn load_wgsl_map(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
     Ok(map)
 }
 
+fn load_compiled_scripts(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
+    let mut rels = Vec::new();
+    collect_rel_files(root, &root.join("scripts"), &mut rels)?;
+    rels.sort();
+    let mut map = BTreeMap::new();
+    for rel in rels {
+        if !rel.ends_with(".ts") || rel.ends_with(".d.ts") {
+            continue;
+        }
+        let src = fs::read_to_string(root.join(&rel))?;
+        match zulvox_script::transpile_ts(&rel, &src) {
+            Ok(out) => {
+                map.insert(rel, out.js_code);
+            }
+            Err(err) => {
+                return Err(ExportError::PreflightFailed(format!(
+                    "failed to transpile script '{rel}' for web export: {err:?}"
+                )));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn load_sequences_map(
+    root: &Path,
+    startup_scene_json: &Value,
+) -> Result<BTreeMap<String, Value>, ExportError> {
+    let mut rels = Vec::new();
+    collect_rel_files(root, &root.join("assets"), &mut rels)?;
+    rels.sort();
+    let mut by_path = BTreeMap::new();
+    let mut map = BTreeMap::new();
+    for rel in rels {
+        if rel.ends_with(".seq.json") {
+            let raw = fs::read_to_string(root.join(&rel))?;
+            let val: Value = serde_json::from_str(&raw)?;
+            by_path.insert(rel.clone(), val.clone());
+            map.insert(rel, val);
+        }
+    }
+    if let Some(assets) = startup_scene_json.get("assets").and_then(Value::as_object) {
+        for (key, decl) in assets {
+            if let Some(p) = decl.get("path").and_then(Value::as_str)
+                && let Some(seq_val) = by_path.get(&p.replace('\\', "/"))
+            {
+                map.insert(key.clone(), seq_val.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
 fn write_text(
     out_dir: &Path,
     rel: &str,
@@ -478,6 +533,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     <main class="stage">
       <div class="viewport-wrap" id="viewport-wrap">
         <canvas id="viewport" width="1280" height="720"></canvas>
+        <div id="ui-overlay" class="ui-overlay"></div>
         <div id="badge-layer"></div>
         <div id="touch-controls" class="touch-controls" aria-label="Touch Controls">
           <div class="dpad">
@@ -519,7 +575,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     </main>
     <footer class="footer">
       <span id="status-line">Initializing Zulvox Web runtime...</span>
-      <span>Zulvox v2.4.0 WebGPU / WebGL2</span>
+      <span>Zulvox v2.5.0 WebGPU / WebGL2</span>
     </footer>
   </div>
   <script type="module" src="./zulvox-web.js"{js_sri}></script>
@@ -574,6 +630,18 @@ pub fn export_web_bundle(
         &mut artifacts,
     )?;
     write_text(out_dir, "zulvox-gpu.js", ZULVOX_GPU_JS, &mut artifacts)?;
+    write_text(
+        out_dir,
+        "zulvox-sim-web.js",
+        ZULVOX_SIM_WEB_JS,
+        &mut artifacts,
+    )?;
+    write_text(
+        out_dir,
+        "zulvox-ui-web.js",
+        ZULVOX_UI_WEB_JS,
+        &mut artifacts,
+    )?;
     write_text(out_dir, "zulvox-web.js", ZULVOX_WEB_JS, &mut artifacts)?;
     write_text(
         out_dir,
@@ -601,6 +669,14 @@ pub fn export_web_bundle(
     sri_files.insert(
         "zulvox-gpu.js".to_string(),
         sha384_sri(ZULVOX_GPU_JS.as_bytes()),
+    );
+    sri_files.insert(
+        "zulvox-sim-web.js".to_string(),
+        sha384_sri(ZULVOX_SIM_WEB_JS.as_bytes()),
+    );
+    sri_files.insert(
+        "zulvox-ui-web.js".to_string(),
+        sha384_sri(ZULVOX_UI_WEB_JS.as_bytes()),
     );
     sri_files.insert(
         "zulvox-web.js".to_string(),
@@ -657,10 +733,12 @@ pub fn export_web_bundle(
     let strings = load_json_map(project_root, "strings")?;
     let selftests = load_json_map(project_root, "selftest")?;
     let shaders = load_wgsl_map(project_root)?;
+    let compiled_scripts = load_compiled_scripts(project_root)?;
+    let sequences = load_sequences_map(project_root, &startup_scene_json)?;
 
     let bundle = json!({
         "formatVersion": 1,
-        "webParityVersion": "2.4.0",
+        "webParityVersion": "2.5.0",
         "manifest": pak_manifest,
         "project": project_json,
         "distribution": distribution_val,
@@ -671,6 +749,8 @@ pub fn export_web_bundle(
         "prefabs": prefabs,
         "strings": strings,
         "shaders": shaders,
+        "compiledScripts": compiled_scripts,
+        "sequences": sequences,
         "selftests": selftests,
         "assets": asset_rels,
     });

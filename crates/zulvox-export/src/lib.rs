@@ -181,13 +181,13 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
         ExportTarget::Web => ExportTargetParity {
             renderer: "WebGPU / WebGL2 / Canvas2D".to_string(),
             physics_rapier: false,
-            quickjs_scripts: false,
-            scene_ui_overlay: false,
-            ui_click_actions: false,
+            quickjs_scripts: true,
+            scene_ui_overlay: true,
+            ui_click_actions: true,
             builtin_graphics_overlay: false,
             audio: "Web Audio API".to_string(),
             notes: vec![
-                "Web exports currently render scenes, .glb assets, and a localized strings sidebar; they do not execute QuickJS gameplay scripts, Rapier physics, SceneDocument.ui overlays, or ui-click actions yet.".to_string(),
+                "v2.5.0 WebGPU/WebGL2 bundle includes transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, SceneDocument.ui overlay with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering.".to_string(),
             ],
         },
     }

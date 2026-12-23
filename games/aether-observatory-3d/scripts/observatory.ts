@@ -151,5 +151,6 @@ export function onEvent(
     });
   }
   ctx.events.emit("gate-unlocked", { gateId: ctx.entity.id, keyId });
+  ctx.audio.setMusicState("sanctum");
   ctx.log("sanctum gate unsealed", { keyId });
 }

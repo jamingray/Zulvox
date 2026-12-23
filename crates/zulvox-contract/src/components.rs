@@ -667,6 +667,123 @@ pub enum Component {
     Decal(DecalComponent),
     ReflectionProbe(ReflectionProbeComponent),
     Sequencer(SequencerComponent),
+    AudioZone(AudioZoneComponent),
+    AdaptiveMusic(AdaptiveMusicComponent),
+}
+
+/// Reverb acoustics preset for spatial [`AudioZoneComponent`] volumes and DSP buses (`v2.5.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReverbPreset {
+    #[default]
+    Off,
+    Room,
+    Hall,
+    Cavern,
+    Sanctum,
+    Cathedral,
+}
+
+/// Volume shape for a spatial [`AudioZoneComponent`] (`v2.5.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioZoneShape {
+    #[default]
+    Sphere,
+    Box,
+}
+
+/// Spatial audio DSP zone blending reverb, low/high-pass filters, and bus ducking from listener position (`v2.5.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AudioZoneComponent {
+    #[serde(default)]
+    pub shape: AudioZoneShape,
+    #[serde(default = "default_audio_zone_radius")]
+    pub radius: f32,
+    #[serde(default = "default_probe_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_probe_blend")]
+    pub blend_distance: f32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub reverb_preset: ReverbPreset,
+    #[serde(default)]
+    pub reverb_wet: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_pass_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_pass_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_ducking_db: Option<f32>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for AudioZoneComponent {
+    fn default() -> Self {
+        Self {
+            shape: AudioZoneShape::Sphere,
+            radius: 8.0,
+            extents: [6.0, 6.0, 6.0],
+            blend_distance: 1.5,
+            priority: 0,
+            reverb_preset: ReverbPreset::Off,
+            reverb_wet: 0.0,
+            low_pass_hz: None,
+            high_pass_hz: None,
+            bus_ducking_db: None,
+            enabled: true,
+        }
+    }
+}
+
+/// Single synchronized stem inside an [`AdaptiveMusicComponent`] (`v2.5.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdaptiveMusicStem {
+    pub name: String,
+    pub asset: String,
+    #[serde(default)]
+    pub states: BTreeMap<String, f32>,
+}
+
+/// Beat-quantized adaptive music controller crossfading synchronized stems by game state (`v2.5.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdaptiveMusicComponent {
+    #[serde(default = "default_music_bus")]
+    pub bus: AudioBus,
+    #[serde(default = "default_music_bpm")]
+    pub bpm: f32,
+    #[serde(default = "default_beats_per_bar")]
+    pub beats_per_bar: u32,
+    #[serde(default = "default_crossfade_beats")]
+    pub crossfade_beats: f32,
+    #[serde(default = "default_music_state")]
+    pub active_state: String,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(default = "default_one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub stems: Vec<AdaptiveMusicStem>,
+}
+
+impl Default for AdaptiveMusicComponent {
+    fn default() -> Self {
+        Self {
+            bus: AudioBus::Music,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            crossfade_beats: 2.0,
+            active_state: "explore".to_string(),
+            playing: true,
+            volume: 1.0,
+            stems: Vec::new(),
+        }
+    }
 }
 
 /// Deterministic timeline sequencer player referencing a `*.seq.json` asset (`v2.4.0`).
@@ -947,6 +1064,8 @@ impl Component {
             Self::Decal(_) => "decal",
             Self::ReflectionProbe(_) => "reflectionProbe",
             Self::Sequencer(_) => "sequencer",
+            Self::AudioZone(_) => "audioZone",
+            Self::AdaptiveMusic(_) => "adaptiveMusic",
         }
     }
 
@@ -984,6 +1103,8 @@ impl Component {
             Self::Decal(c) => serde_json::to_value(c),
             Self::ReflectionProbe(c) => serde_json::to_value(c),
             Self::Sequencer(c) => serde_json::to_value(c),
+            Self::AudioZone(c) => serde_json::to_value(c),
+            Self::AdaptiveMusic(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1043,6 +1164,30 @@ fn default_probe_radius() -> f32 {
 
 fn default_probe_blend() -> f32 {
     1.5
+}
+
+fn default_audio_zone_radius() -> f32 {
+    8.0
+}
+
+fn default_music_bus() -> AudioBus {
+    AudioBus::Music
+}
+
+fn default_music_bpm() -> f32 {
+    120.0
+}
+
+fn default_beats_per_bar() -> u32 {
+    4
+}
+
+fn default_crossfade_beats() -> f32 {
+    2.0
+}
+
+fn default_music_state() -> String {
+    "explore".to_string()
 }
 
 fn default_probe_resolution() -> u32 {

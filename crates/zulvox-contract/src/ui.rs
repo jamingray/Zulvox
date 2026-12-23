@@ -131,6 +131,9 @@ pub struct UiStyle {
     /// Vertical visual translation offset in logical pixels (from CSS `transform: translate(...)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_y: Option<f32>,
+    /// Optional 9-slice border insets `[top, right, bottom, left]` in pixels (`v2.5.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice: Option<[f32; 4]>,
 }
 
 /// Single node in a declarative UI tree.
@@ -171,6 +174,9 @@ pub struct UiNode {
     pub focusable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_neighbors: Option<UiFocusNeighbors>,
+    /// Optional texture asset key or relative path for `image` / 9-slice `panel` nodes (`v2.5.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_asset: Option<String>,
     #[serde(default)]
     pub style: UiStyle,
     #[serde(default)]
@@ -198,6 +204,7 @@ impl Default for UiNode {
             scroll_y: None,
             focusable: None,
             focus_neighbors: None,
+            image_asset: None,
             style: UiStyle::default(),
             children: Vec::new(),
         }

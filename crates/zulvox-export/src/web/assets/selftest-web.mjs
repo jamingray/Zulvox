@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { buildBuiltinMesh, parseGlb } from "./zulvox-meshes.js";
 import { computeSplitViewports, GLSL_PBR_FRAG, GLSL_PBR_VERT, GLSL_SHADOW_VERT, GLSL_SKY_FRAG } from "./zulvox-gpu.js";
 import { PBR_WGSL, SHADOW_WGSL, SKY_WGSL } from "./zulvox-shaders.js";
+import { ZulvoxWebSim } from "./zulvox-sim-web.js";
+import { validateUiDocument } from "./zulvox-ui-web.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ZPAK_MAGIC = Buffer.from([0x5a, 0x50, 0x41, 0x4b, 0x00, 0x01, 0x00, 0x00]);
@@ -24,10 +26,14 @@ let pakValid = false;
 let bundleValid = false;
 let sriValid = false;
 let shadersValid = false;
+let gameplayValid = false;
+let uiValid = false;
+let selftestResults = {};
 let glbAssetsVerified = 0;
 let glbEmissiveStrengthCount = 0;
 let entryCount = 0;
 let archiveSha256 = "";
+let wasmRawExports = null;
 const wasmExports = {};
 
 try {
@@ -38,6 +44,7 @@ try {
   } else {
     const { instance } = await WebAssembly.instantiate(wasmBytes, {});
     const ex = instance.exports;
+    wasmRawExports = ex;
     wasmExports.version = ex.version();
     wasmExports.apiVersion = ex.api_version();
     wasmExports.stepAccumulator = ex.step_accumulator(0, 32, 16);
@@ -55,7 +62,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 2400) errors.push(`api_version() expected 2400, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 2500) errors.push(`api_version() expected 2500, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);
@@ -167,11 +174,49 @@ try {
     }
   }
   bundleValid = errors.length === bundleErrorsStart;
+
+  const uiCheck = validateUiDocument(bundle.startupSceneJson, {}, bundle.startupSceneJson?.meta?.strings || {});
+  uiValid = uiCheck.ok;
+  if (!uiValid) {
+    for (const e of uiCheck.errors) errors.push(`ui: ${e}`);
+  }
+
+  const sim = new ZulvoxWebSim(bundle, wasmRawExports, 1);
+  const stMap = bundle.selftests || {};
+  const solveKey = Object.keys(stMap).find((k) => k.endsWith("solve.json"));
+  const smokeKey = Object.keys(stMap).find((k) => k.endsWith("smoke.json"));
+  let gpOk = true;
+  if (smokeKey) {
+    const res = sim.runSelfTest(stMap[smokeKey]);
+    selftestResults.smoke = res;
+    if (!res.ok) {
+      gpOk = false;
+      errors.push(`web selftest smoke failed: ${res.failures.join("; ")}`);
+    }
+  }
+  if (solveKey) {
+    const res = sim.runSelfTest(stMap[solveKey]);
+    selftestResults.solve = res;
+    if (!res.ok) {
+      gpOk = false;
+      errors.push(`web selftest solve failed: ${res.failures.join("; ")}`);
+    }
+  }
+  if (!smokeKey && !solveKey) {
+    // Minimal bundle without selftests: verify fixed ticks execute cleanly.
+    sim.reset();
+    for (let i = 0; i < 4; i++) sim.stepTick();
+    if (sim.scriptErrors.length > 0) {
+      gpOk = false;
+      errors.push(`web runtime script errors: ${sim.scriptErrors.join("; ")}`);
+    }
+  }
+  gameplayValid = gpOk;
 } catch (err) {
   errors.push(`bundle error: ${err.message}`);
 }
 
-const ok = wasmValid && pakValid && bundleValid && sriValid && shadersValid && errors.length === 0;
+const ok = wasmValid && pakValid && bundleValid && sriValid && shadersValid && gameplayValid && uiValid && errors.length === 0;
 console.log(JSON.stringify({
   ok,
   wasmValid,
@@ -179,6 +224,9 @@ console.log(JSON.stringify({
   bundleValid,
   sriValid,
   shadersValid,
+  gameplayValid,
+  uiValid,
+  selftestResults,
   glbAssetsVerified,
   glbEmissiveStrengthCount,
   entryCount,

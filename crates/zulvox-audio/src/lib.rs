@@ -1,25 +1,31 @@
 //! Deterministic procedural synthesis presets, spatial mixer, and optional audio output for Zulvox (Milestone 4).
 
+pub mod adaptive;
 pub mod backend;
 pub mod codec;
+pub mod dsp;
 pub mod mixer;
+pub mod stream;
 pub mod synth;
 pub mod wav;
 
+pub use adaptive::{AdaptiveMusicController, AdaptiveStemState};
 pub use backend::{AudioBackend, CpalAudioBackend, NullAudioBackend};
 pub use codec::{
     AudioFormat, AudioInfo, decode_audio, decode_mp3, decode_ogg, detect_audio_format,
     inspect_audio_file, is_supported_audio_extension, load_audio_file,
 };
+pub use dsp::{BusDspConfig, SidechainDuckConfig, StereoBiquad, StereoReverb};
 pub use mixer::{
     AudioEngine, AudioPlayOptions, AudioStatus, Listener, PlayRequest, SAMPLE_RATE,
     compute_spatial_attenuation,
 };
+pub use stream::AudioStreamSource;
 pub use synth::{
     SynthReport, SynthSpec, Waveform, list_presets, preset_spec, synthesize, synthesize_to_wav_file,
 };
 pub use wav::{AudioClip, decode_wav, encode_wav_pcm16, load_wav_file};
-pub use zulvox_contract::{AudioAttenuation, AudioBus};
+pub use zulvox_contract::{AudioAttenuation, AudioBus, ReverbPreset};
 
 /// Errors produced by WAV decoding, synthesis, or audio output backends.
 #[derive(Debug, thiserror::Error)]

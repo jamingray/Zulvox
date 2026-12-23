@@ -1,0 +1,995 @@
+// Zulvox Web Simulation Runtime (v2.5.0) — dual Browser + Node ESM deterministic gameplay core.
+// Executes transpiled @zulvox/api TypeScript scripts, fixed-tick 3D/2D controllers & AABB collisions,
+// tilemap solids, timeline sequences + moving-platform carry, triggers, goals, raycasts, and selftests.
+
+function normalizeQuat(q) {
+  const len = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (len < 1e-6) return [0, 0, 0, 1];
+  return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpVec3(a, b, t) {
+  return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+}
+
+function slerpQuat(a, b, t) {
+  let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+  if (dot < 0) {
+    dot = -dot;
+    bx = -bx; by = -by; bz = -bz; bw = -bw;
+  }
+  if (dot > 0.9995) {
+    return normalizeQuat([lerp(a[0], bx, t), lerp(a[1], by, t), lerp(a[2], bz, t), lerp(a[3], bw, t)]);
+  }
+  const theta = Math.acos(Math.min(1, Math.max(-1, dot)));
+  const sinTheta = Math.sin(theta);
+  const wa = Math.sin((1 - t) * theta) / sinTheta;
+  const wb = Math.sin(t * theta) / sinTheta;
+  return normalizeQuat([
+    wa * a[0] + wb * bx,
+    wa * a[1] + wb * by,
+    wa * a[2] + wb * bz,
+    wa * a[3] + wb * bw,
+  ]);
+}
+
+function makeRng(seed) {
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function compileScriptModule(jsSource) {
+  // Strip ESM imports (type-only or @zulvox/api) and rewrite exports into a local exports bag.
+  let code = String(jsSource || "");
+  code = code.replace(/^\s*import\s[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "");
+  code = code.replace(/^\s*import\s+["'][^"']+["'];?\s*$/gm, "");
+  code = code.replace(/export\s+default\s+/, "const __zv_default = ");
+  const exportedNames = [];
+  code = code.replace(/export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)/g, (_m, name) => {
+    exportedNames.push(name);
+    return `function ${name}`;
+  });
+  code = code.replace(/export\s+(?:const|let|var)\s+([A-Za-z0-9_$]+)/g, (_m, name) => {
+    exportedNames.push(name);
+    return `const ${name}`;
+  });
+  code = code.replace(/export\s*\{([^}]+)\};?/g, (_m, body) => {
+    const assigns = [];
+    for (const part of body.split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const [local, alias] = cleaned.split(/\s+as\s+/);
+      assigns.push(`__zv_exports[${JSON.stringify((alias || local).trim())}] = ${local.trim()};`);
+    }
+    return assigns.join("\n");
+  });
+  const tail = [
+    `if (typeof __zv_default !== "undefined") __zv_exports.default = __zv_default;`,
+    ...exportedNames.map((n) => `if (typeof ${n} !== "undefined") __zv_exports[${JSON.stringify(n)}] = ${n};`),
+    `return __zv_exports;`,
+  ].join("\n");
+  // eslint-disable-next-line no-new-func
+  const factory = new Function(`"use strict";\nconst __zv_exports = {};\n${code}\n${tail}`);
+  return factory();
+}
+
+function colliderHalfExtents(col, scale, is3d) {
+  if (!col) return null;
+  const sx = Math.abs(scale?.[0] ?? 1);
+  const sy = Math.abs(scale?.[1] ?? 1);
+  const sz = Math.abs(scale?.[2] ?? 1);
+  const shape = String(col.shape || "").toLowerCase();
+  if (shape === "box" || shape === "rect2d") {
+    const s = col.size || [1, 1, 1];
+    return [
+      Math.max(0.01, (s[0] ?? 1) * 0.5 * sx),
+      Math.max(0.01, (s[1] ?? 1) * 0.5 * sy),
+      is3d ? Math.max(0.01, (s[2] ?? 1) * 0.5 * sz) : 0.5,
+    ];
+  }
+  if (shape === "sphere" || shape === "circle2d") {
+    const r = (col.radius ?? 0.5) * Math.max(sx, sy, is3d ? sz : 1);
+    return [r, r, is3d ? r : 0.5];
+  }
+  if (shape === "cylinder") {
+    const r = (col.radius ?? 0.5) * Math.max(sx, is3d ? sz : 1);
+    const totalH = (col.height ?? 1.0) * sy;
+    return [r, Math.max(0.01, totalH * 0.5), is3d ? r : 0.5];
+  }
+  if (shape === "capsule" || shape === "capsule2d") {
+    const r = (col.radius ?? 0.4) * Math.max(sx, is3d ? sz : 1);
+    const totalH = (col.height ?? (r * 2)) * sy;
+    const hh = Math.max(r, totalH * 0.5);
+    return [r, hh, is3d ? r : 0.5];
+  }
+  return [0.5 * sx, 0.5 * sy, is3d ? 0.5 * sz : 0.5];
+}
+
+function aabbFromEntity(ent, is3d) {
+  const col = ent.components?.collider;
+  if (!col || !ent.colliderEnabled) return null;
+  const he = colliderHalfExtents(col, ent.scale, is3d);
+  if (!he) return null;
+  const c = col.center || [0, 0, 0];
+  const cx = ent.pos[0] + c[0];
+  const cy = ent.pos[1] + c[1];
+  const cz = ent.pos[2] + (is3d ? c[2] : 0);
+  return {
+    id: ent.id,
+    ent,
+    minX: cx - he[0], maxX: cx + he[0],
+    minY: cy - he[1], maxY: cy + he[1],
+    minZ: cz - he[2], maxZ: cz + he[2],
+    isTrigger: Boolean(ent.isSensor),
+    layer: ent.collisionLayer >>> 0,
+    mask: ent.collisionMask >>> 0,
+  };
+}
+
+function aabbOverlap(a, b, is3d) {
+  if (a.maxX <= b.minX || a.minX >= b.maxX) return false;
+  if (a.maxY <= b.minY || a.minY >= b.maxY) return false;
+  if (is3d && (a.maxZ <= b.minZ || a.minZ >= b.maxZ)) return false;
+  return true;
+}
+
+function rayIntersectAabb(origin, dir, maxDist, box, is3d) {
+  let tmin = 0;
+  let tmax = maxDist;
+  const axes = is3d ? 3 : 2;
+  const mins = [box.minX, box.minY, box.minZ];
+  const maxs = [box.maxX, box.maxY, box.maxZ];
+  let hitNormal = [0, 1, 0];
+  for (let i = 0; i < axes; i++) {
+    const d = dir[i];
+    const o = origin[i];
+    if (Math.abs(d) < 1e-8) {
+      if (o < mins[i] || o > maxs[i]) return null;
+    } else {
+      const inv = 1 / d;
+      let t1 = (mins[i] - o) * inv;
+      let t2 = (maxs[i] - o) * inv;
+      let nSign = -1;
+      if (t1 > t2) {
+        const tmp = t1; t1 = t2; t2 = tmp;
+        nSign = 1;
+      }
+      if (t1 > tmin) {
+        tmin = t1;
+        hitNormal = [i === 0 ? nSign : 0, i === 1 ? nSign : 0, i === 2 ? nSign : 0];
+      }
+      tmax = Math.min(tmax, t2);
+      if (tmin > tmax) return null;
+    }
+  }
+  if (tmin < 0 || tmin > maxDist) return null;
+  return {
+    entityId: box.id,
+    distance: tmin,
+    point: [origin[0] + dir[0] * tmin, origin[1] + dir[1] * tmin, origin[2] + dir[2] * tmin],
+    normal: hitNormal,
+  };
+}
+
+function sampleTrack(track, t) {
+  const kfs = track?.keyframes || [];
+  if (kfs.length === 0) return null;
+  const valOf = (kf) => kf.vec3 ?? kf.quat ?? kf.value ?? null;
+  if (t <= (kfs[0].timeS ?? 0)) return valOf(kfs[0]);
+  const last = kfs[kfs.length - 1];
+  if (t >= (last.timeS ?? 0)) return valOf(last);
+  for (let i = 0; i < kfs.length - 1; i++) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    const ta = a.timeS ?? 0;
+    const tb = b.timeS ?? 0;
+    if (t >= ta && t <= tb) {
+      const span = Math.max(1e-6, tb - ta);
+      const u = (t - ta) / span;
+      if (a.vec3 && b.vec3) return lerpVec3(a.vec3, b.vec3, u);
+      if (a.quat && b.quat) return slerpQuat(a.quat, b.quat, u);
+      if (typeof a.value === "number" && typeof b.value === "number") return lerp(a.value, b.value, u);
+      return valOf(a);
+    }
+  }
+  return valOf(last);
+}
+
+export class ZulvoxWebSim {
+  constructor(bundle, wasmExports = null, seed = 1) {
+    this.bundle = bundle || {};
+    this.wasm = wasmExports;
+    this.seed = seed >>> 0;
+    this.compiledModules = new Map();
+    this._compileAllScripts();
+    this.reset();
+  }
+
+  _compileAllScripts() {
+    const scripts = this.bundle.compiledScripts || {};
+    for (const [rel, js] of Object.entries(scripts)) {
+      const norm = rel.replace(/\\/g, "/");
+      try {
+        const mod = compileScriptModule(js);
+        this.compiledModules.set(norm, mod);
+      } catch (err) {
+        this.compileErrors = this.compileErrors || [];
+        this.compileErrors.push(`${norm}: ${err.message}`);
+      }
+    }
+  }
+
+  reset() {
+    const scene = this.bundle.startupSceneJson || { meta: { space: "3d", strings: {} }, assets: {}, entities: [] };
+    this.scene = scene;
+    this.is3d = (scene.meta?.space || "3d") === "3d";
+    this.tickRate = Math.max(1, Math.min(240, scene.meta?.tickRate || this.bundle.project?.physics?.tickRate || 60));
+    this.fixedDt = 1 / this.tickRate;
+    this.fixedMs = 1000 / this.tickRate;
+    const rawGrav = scene.meta?.gravity ?? this.bundle.project?.physics?.gravity ?? (this.is3d ? [0, -9.81, 0] : [0, -18.0, 0]);
+    this.gravityVec = Array.isArray(rawGrav) ? rawGrav : [0, -Math.abs(rawGrav || 9.81), 0];
+    this.gravityY = this.gravityVec[1] ?? (this.is3d ? -9.81 : -18.0);
+    this.tick = 0;
+    this.timeS = 0;
+    this.accumMs = 0;
+    this.paused = false;
+    this.rng = makeRng(this.seed);
+    this.events = [];
+    this.eventLog = [];
+    this.eventSeq = 1;
+    this.logs = [];
+    this.scriptErrors = [...(this.compileErrors || [])];
+    this.audioCues = [];
+    this.audioDspCommands = [];
+    this.graphicsState = {
+      preset: "high",
+      windowMode: "windowed",
+      renderWidth: null,
+      renderHeight: null,
+      uiScale: 1.0,
+    };
+    this.saves = new Map();
+    this.goalsReachedIds = new Set();
+    this.goalsTotal = 0;
+    this.overlaps = new Set();
+    this.uiOverrides = { values: {}, checked: {}, selectedIndex: {}, texts: {}, scrollY: {} };
+    this.input = {
+      actions: new Set(),
+      prevActions: new Set(),
+      axes: { move: [0, 0], look: [0, 0] },
+    };
+    this.activeMusicState = null;
+
+    this.entities = [];
+    this.entityMap = new Map();
+    this.tilemapSolids = [];
+
+    for (const raw of scene.entities || []) {
+      const col = raw.components?.collider || null;
+      const ent = {
+        ...raw,
+        tags: [...(raw.tags || [])],
+        pos: [...(raw.transform?.position || [0, 0, 0])],
+        prevPos: [...(raw.transform?.position || [0, 0, 0])],
+        rot: [...(raw.transform?.rotation || [0, 0, 0, 1])],
+        scale: [...(raw.transform?.scale || [1, 1, 1])],
+        vel: [0, 0, 0],
+        grounded: false,
+        alive: true,
+        visible: true,
+        colliderEnabled: Boolean(col),
+        isSensor: Boolean(col?.isTrigger),
+        collisionLayer: (col?.collisionLayer ?? 1) >>> 0,
+        collisionMask: (col?.collisionMask ?? 0xffffffff) >>> 0,
+        scriptState: {},
+        animParams: {},
+        animState: raw.components?.animator?.clip || "idle",
+        ikTargets: {},
+        sequenceTime: raw.components?.sequencer?.startTimeS ?? 0,
+        sequencePlaying: Boolean(raw.components?.sequencer?.playing ?? false),
+        sequenceLoop: Boolean(raw.components?.sequencer?.loop ?? true),
+        sequenceSpeed: raw.components?.sequencer?.speed ?? 1.0,
+      };
+      if (ent.components?.goal) {
+        this.goalsTotal += 1;
+      }
+      if (ent.components?.adaptiveMusic?.activeState) {
+        this.activeMusicState = ent.components.adaptiveMusic.activeState;
+      }
+      if (ent.components?.tilemap) {
+        this._buildTilemapSolids(ent);
+      }
+      this.entities.push(ent);
+      this.entityMap.set(ent.id, ent);
+    }
+
+    this.controllers = this.entities.filter((e) => e.components?.controller);
+    // Run script init hooks.
+    for (const ent of this.entities) {
+      const sc = ent.components?.script;
+      if (!sc) continue;
+      this._callScriptHook(ent, "init", []);
+    }
+    this.eventQueue = [];
+  }
+
+  _buildTilemapSolids(ent) {
+    const tm = ent.components.tilemap;
+    const cellW = tm.cellSize?.[0] ?? 1;
+    const cellH = tm.cellSize?.[1] ?? 1;
+    for (const layer of tm.layers || []) {
+      if (!layer.solid) continue;
+      const rows = layer.rows || [];
+      const rowCount = rows.length;
+      for (let r = 0; r < rowCount; r++) {
+        const line = String(rows[r] || "");
+        for (let c = 0; c < line.length; c++) {
+          const ch = line[c];
+          if (ch === " " || ch === ".") continue;
+          if (!(ch in (tm.legend || {}))) continue;
+          const x0 = ent.pos[0] + c * cellW;
+          const y0 = ent.pos[1] + (rowCount - 1 - r) * cellH;
+          this.tilemapSolids.push({
+            id: `${ent.id}:${r}:${c}`,
+            minX: x0, maxX: x0 + cellW,
+            minY: y0, maxY: y0 + cellH,
+            minZ: -10, maxZ: 10,
+            isTrigger: false,
+            layer: 1,
+            mask: 0xffffffff,
+          });
+        }
+      }
+    }
+  }
+
+  _resolveHook(mod, hookName) {
+    if (!mod) return null;
+    if (typeof mod[hookName] === "function") return { fn: mod[hookName], ctx: mod };
+    if (mod.default && typeof mod.default[hookName] === "function") {
+      return { fn: mod.default[hookName], ctx: mod.default };
+    }
+    return null;
+  }
+
+  _makeEntityHandle(ent) {
+    const sim = this;
+    return {
+      get id() { return ent.id; },
+      get name() { return ent.name; },
+      get tags() { return [...ent.tags]; },
+      hasTag(tag) { return ent.tags.includes(String(tag)); },
+      get position() { return [...ent.pos]; },
+      set position(v) { if (Array.isArray(v)) ent.pos = [Number(v[0]) || 0, Number(v[1]) || 0, Number(v[2]) || 0]; },
+      get rotation() { return [...ent.rot]; },
+      set rotation(v) { if (Array.isArray(v)) ent.rot = [Number(v[0]) || 0, Number(v[1]) || 0, Number(v[2]) || 0, Number(v[3] ?? 1)]; },
+      get scale() { return [...ent.scale]; },
+      set scale(v) { if (Array.isArray(v)) ent.scale = [Number(v[0]) || 1, Number(v[1]) || 1, Number(v[2]) || 1]; },
+      get visible() { return ent.visible; },
+      set visible(v) { ent.visible = Boolean(v); },
+      setColliderEnabled(on) { ent.colliderEnabled = Boolean(on); return true; },
+      setSensor(on) { ent.isSensor = Boolean(on); return true; },
+      setCollisionGroups(layer, mask) { ent.collisionLayer = layer >>> 0; ent.collisionMask = mask >>> 0; return true; },
+      setJointEnabled() { return Boolean(ent.components?.joint); },
+      setJointMotor() { return Boolean(ent.components?.joint); },
+      setJointMotorPosition() { return Boolean(ent.components?.joint); },
+      sequencePlay() { ent.sequencePlaying = true; return Boolean(ent.components?.sequencer); },
+      sequencePause() { ent.sequencePlaying = false; return Boolean(ent.components?.sequencer); },
+      sequenceStop() { ent.sequencePlaying = false; ent.sequenceTime = 0; return Boolean(ent.components?.sequencer); },
+      sequenceSeek(t) { ent.sequenceTime = Math.max(0, Number(t) || 0); return Boolean(ent.components?.sequencer); },
+      sequenceTime() { return ent.components?.sequencer ? ent.sequenceTime : null; },
+      sequenceIsPlaying() { return ent.components?.sequencer ? ent.sequencePlaying : null; },
+      animState() { return ent.animState; },
+      setAnimParam(name, val) { ent.animParams[String(name)] = val; return true; },
+      getAnimParam(name) { return name in ent.animParams ? ent.animParams[name] : null; },
+      setIkTarget(chain, target, weight = 1) { ent.ikTargets[String(chain)] = { target, weight }; return true; },
+      clearIkTarget(chain) { delete ent.ikTargets[String(chain)]; return true; },
+      setIkWeight(chain, weight) { if (ent.ikTargets[chain]) ent.ikTargets[chain].weight = weight; return true; },
+      despawn() { ent.alive = false; ent.visible = false; ent.colliderEnabled = false; return true; },
+    };
+  }
+
+  _makeCtx(ent) {
+    const sim = this;
+    const sc = ent.components?.script;
+    const props = sc?.props ? JSON.parse(JSON.stringify(sc.props)) : {};
+    return {
+      entity: this._makeEntityHandle(ent),
+      world: {
+        get space() { return sim.is3d ? "3d" : "2d"; },
+        get count() { return sim.entities.filter((e) => e.alive).length; },
+        find(id) {
+          const t = sim.entityMap.get(String(id));
+          return t && t.alive ? sim._makeEntityHandle(t) : null;
+        },
+        findByTag(tag) {
+          return sim.entities.filter((e) => e.alive && e.tags.includes(String(tag))).map((e) => sim._makeEntityHandle(e));
+        },
+        all() {
+          return sim.entities.filter((e) => e.alive).map((e) => sim._makeEntityHandle(e));
+        },
+        raycast(origin, dir, maxDist = 100, opts = {}) {
+          const mask = (opts?.mask ?? 0xffffffff) >>> 0;
+          const len = Math.hypot(dir[0] || 0, dir[1] || 0, dir[2] || 0) || 1;
+          const nd = [(dir[0] || 0) / len, (dir[1] || 0) / len, (dir[2] || 0) / len];
+          let best = null;
+          for (const other of sim.entities) {
+            if (!other.alive || !other.colliderEnabled) continue;
+            const box = aabbFromEntity(other, sim.is3d);
+            if (!box || (box.layer & mask) === 0) continue;
+            const hit = rayIntersectAabb(origin, nd, maxDist, box, sim.is3d);
+            if (hit && (!best || hit.distance < best.distance)) {
+              best = hit;
+            }
+          }
+          return best;
+        },
+      },
+      input: {
+        isPressed(action) { return sim.input.actions.has(String(action)); },
+        justPressed(action) { return sim.input.actions.has(String(action)) && !sim.input.prevActions.has(String(action)); },
+        axis(name) { return [...(sim.input.axes[String(name)] || [0, 0])]; },
+      },
+      events: {
+        emit(name, data = {}) { sim.emitEvent(String(name), ent.id, null, data); },
+        emitTo(targetId, name, data = {}) { sim.emitEvent(String(name), ent.id, String(targetId), data); },
+      },
+      graphics: {
+        getSettings() { return { ...sim.graphicsState }; },
+        getCapabilities() { return { backend: "web", rayTracingSupported: false }; },
+        getDisplaySettings() { return { windowMode: sim.graphicsState.windowMode, renderWidth: sim.graphicsState.renderWidth, renderHeight: sim.graphicsState.renderHeight }; },
+        setPreset(p) { sim.graphicsState.preset = String(p); return true; },
+        apply(patch) { Object.assign(sim.graphicsState, patch || {}); return true; },
+        setWindowMode(m) { sim.graphicsState.windowMode = String(m); return true; },
+        setResolution() { return true; },
+        setRenderResolution(w, h) { sim.graphicsState.renderWidth = w; sim.graphicsState.renderHeight = h; return true; },
+        save() {},
+        reset() {},
+        openBuiltinOverlay() {},
+        closeBuiltinOverlay() {},
+      },
+      save: {
+        write(slot, data) { sim.saves.set(String(slot), JSON.parse(JSON.stringify(data))); return true; },
+        read(slot) { return sim.saves.has(String(slot)) ? JSON.parse(JSON.stringify(sim.saves.get(String(slot)))) : null; },
+        list() { return [...sim.saves.keys()]; },
+        remove(slot) { return sim.saves.delete(String(slot)); },
+      },
+      anim: {
+        state(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t ? t.animState : null; },
+        setParam(id, name, val) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; t.animParams[name] = val; return true; },
+        getParam(id, name) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t && name in t.animParams ? t.animParams[name] : null; },
+        setIkTarget(id, chain, target, weight = 1) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; t.ikTargets[chain] = { target, weight }; return true; },
+        clearIkTarget(id, chain) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; delete t.ikTargets[chain]; return true; },
+        setIkWeight(id, chain, weight) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t || !t.ikTargets[chain]) return false; t.ikTargets[chain].weight = weight; return true; },
+      },
+      sequence: {
+        play(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.sequencer) return false; t.sequencePlaying = true; return true; },
+        pause(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.sequencer) return false; t.sequencePlaying = false; return true; },
+        stop(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.sequencer) return false; t.sequencePlaying = false; t.sequenceTime = 0; return true; },
+        seek(id, s) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.sequencer) return false; t.sequenceTime = Math.max(0, Number(s) || 0); return true; },
+        time(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.components?.sequencer ? t.sequenceTime : null; },
+        isPlaying(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.components?.sequencer ? t.sequencePlaying : null; },
+      },
+      audio: {
+        setMusicState(state) {
+          sim.activeMusicState = String(state);
+          sim.audioDspCommands.push({ kind: "setMusicState", state: String(state) });
+          return true;
+        },
+        setBusFilter(bus, opts = {}) {
+          sim.audioDspCommands.push({ kind: "setBusFilter", bus: String(bus), lowPassHz: opts.lowPassHz ?? null, highPassHz: opts.highPassHz ?? null });
+          return true;
+        },
+        setBusReverb(bus, preset, wet = 0.25) {
+          sim.audioDspCommands.push({ kind: "setBusReverb", bus: String(bus), preset: String(preset), wet: Number(wet) || 0.25 });
+          return true;
+        },
+        setBusDucking(sourceBus, targetBus, opts = {}) {
+          sim.audioDspCommands.push({ kind: "setBusDucking", sourceBus: String(sourceBus), targetBus: String(targetBus), duckGain: opts.duckGain ?? 0.35 });
+          return true;
+        },
+      },
+      time: { tick: sim.tick, dt: sim.fixedDt, elapsed: sim.timeS },
+      rng: { next: () => sim.rng() },
+      get state() { return ent.scriptState; },
+      set state(v) { ent.scriptState = v && typeof v === "object" ? v : {}; },
+      props,
+      log(message, data) { sim.logs.push({ entityId: ent.id, message: String(message), data }); },
+    };
+  }
+
+  _callScriptHook(ent, hookName, args) {
+    const sc = ent.components?.script;
+    if (!sc?.module) return;
+    const modKey = String(sc.module).replace(/\\/g, "/");
+    const mod = this.compiledModules.get(modKey);
+    const hook = this._resolveHook(mod, hookName);
+    if (!hook) return;
+    try {
+      hook.fn.call(hook.ctx, this._makeCtx(ent), ...args);
+    } catch (err) {
+      this.scriptErrors.push(`${ent.id}:${hookName}: ${err.message}`);
+    }
+  }
+
+  emitEvent(name, source, target, data) {
+    const ev = { seq: this.eventSeq++, tick: this.tick, name, source, target, data: data || {} };
+    this.eventLog.push(ev);
+    if (name === "audio-play") {
+      this.audioCues.push(ev.data);
+    }
+    if (this.eventQueue) {
+      this.eventQueue.push(ev);
+    }
+  }
+
+  _flushEvents() {
+    let guard = 0;
+    while (this.eventQueue.length > 0 && guard < 128) {
+      guard += 1;
+      const batch = this.eventQueue.splice(0, this.eventQueue.length);
+      for (const ev of batch) {
+        if (ev.target) {
+          const t = this.entityMap.get(ev.target);
+          if (t && t.alive && t.components?.script) {
+            this._callScriptHook(t, "onEvent", [ev]);
+          }
+        } else {
+          for (const ent of this.entities) {
+            if (ent.alive && ent.components?.script) {
+              this._callScriptHook(ent, "onEvent", [ev]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  drainAudioDspCommands() {
+    return this.audioDspCommands.splice(0, this.audioDspCommands.length);
+  }
+
+  drainAudioCues() {
+    return this.audioCues.splice(0, this.audioCues.length);
+  }
+
+  evaluateAudioZone(listenerPos) {
+    let best = null;
+    for (const ent of this.entities) {
+      const z = ent.components?.audioZone;
+      if (!ent.alive || !z || z.enabled === false) continue;
+      const dx = listenerPos[0] - ent.pos[0];
+      const dy = listenerPos[1] - ent.pos[1];
+      const dz = listenerPos[2] - ent.pos[2];
+      let signed = 0;
+      if ((z.shape || "sphere") === "box") {
+        const ex = z.extents || [4, 4, 4];
+        const qx = Math.abs(dx) - ex[0];
+        const qy = Math.abs(dy) - ex[1];
+        const qz = Math.abs(dz) - ex[2];
+        const out = Math.hypot(Math.max(0, qx), Math.max(0, qy), Math.max(0, qz));
+        const inside = Math.min(0, Math.max(qx, Math.max(qy, qz)));
+        signed = out + inside;
+      } else {
+        signed = Math.hypot(dx, dy, dz) - (z.radius ?? 6);
+      }
+      const blend = Math.max(0, z.blendDistance ?? 2);
+      let weight = 0;
+      if (signed <= 0) weight = 1;
+      else if (blend > 1e-4 && signed < blend) {
+        const t = 1 - signed / blend;
+        weight = t * t * (3 - 2 * t);
+      }
+      if (weight <= 0) continue;
+      const cand = {
+        priority: z.priority ?? 0,
+        weight,
+        reverbPreset: z.reverbPreset || "off",
+        reverbWet: (z.reverbWet ?? 0) * weight,
+        lowPassHz: z.lowPassHz != null ? z.lowPassHz + (20000 - z.lowPassHz) * (1 - weight) : null,
+        highPassHz: z.highPassHz != null ? 20 + (z.highPassHz - 20) * weight : null,
+      };
+      if (!best || cand.priority > best.priority || (cand.priority === best.priority && cand.weight > best.weight)) {
+        best = cand;
+      }
+    }
+    return best || { priority: 0, weight: 0, reverbPreset: "off", reverbWet: 0, lowPassHz: null, highPassHz: null };
+  }
+
+  setInput(moveAxis, jumpPressed = false) {
+    this.input.prevActions = new Set(this.input.actions);
+    this.input.axes.move = [Number(moveAxis?.[0]) || 0, Number(moveAxis?.[1]) || 0];
+    this.input.actions.clear();
+    if (jumpPressed) this.input.actions.add("jump");
+  }
+
+  dispatchUiClick(nodeId, action) {
+    this.emitEvent("ui-click", "ui", null, { nodeId, action: action || null });
+    if (action === "ui-reset") {
+      this.reset();
+      return { handled: true, reset: true };
+    }
+    if (action === "ui-pause" || action === "ui-toggle-pause") {
+      this.paused = !this.paused;
+      return { handled: true, paused: this.paused };
+    }
+    if (action && action.startsWith("ui-graphics-")) {
+      if (action.startsWith("ui-graphics-render-res:")) {
+        const spec = action.slice("ui-graphics-render-res:".length);
+        if (spec === "auto") {
+          this.graphicsState.renderWidth = null;
+          this.graphicsState.renderHeight = null;
+        } else if (spec.includes("x")) {
+          const [rw, rh] = spec.split("x").map(Number);
+          if (Number.isFinite(rw) && Number.isFinite(rh)) {
+            this.graphicsState.renderWidth = rw;
+            this.graphicsState.renderHeight = rh;
+          }
+        }
+      } else if (action.startsWith("ui-graphics-window-mode:")) {
+        this.graphicsState.windowMode = action.slice("ui-graphics-window-mode:".length);
+      }
+      this._flushEvents();
+      return { handled: true };
+    }
+    if (action) {
+      this.emitEvent(action, "ui", null, { nodeId });
+    }
+    this._flushEvents();
+    return { handled: true };
+  }
+
+  dispatchUiValueChange(nodeId, action, value) {
+    this.uiOverrides.values[nodeId] = value;
+    if (action) {
+      this.emitEvent(action, "ui", null, { nodeId, value });
+      this._flushEvents();
+    }
+  }
+
+  uiBindings() {
+    const out = {
+      tick: String(this.tick),
+      tickRate: String(this.tickRate),
+      goalsReached: String(this.goalsReachedIds.size),
+      goalsTotal: String(this.goalsTotal),
+      "graphics.windowMode": this.graphicsState.windowMode,
+      "graphics.renderResolution": this.graphicsState.renderWidth && this.graphicsState.renderHeight
+        ? `${this.graphicsState.renderWidth}x${this.graphicsState.renderHeight}`
+        : "Auto",
+    };
+    if (this.activeMusicState) {
+      out["audio.musicState"] = this.activeMusicState;
+    }
+    for (const ent of this.entities) {
+      for (const [k, v] of Object.entries(ent.scriptState || {})) {
+        out[`state.${ent.id}.${k}`] = String(v);
+      }
+    }
+    return out;
+  }
+
+  _stepSequences(dt) {
+    const seqs = this.bundle.sequences || {};
+    for (const ent of this.entities) {
+      const sc = ent.components?.sequencer;
+      if (!ent.alive || !sc || !ent.sequencePlaying) continue;
+      const doc = seqs[sc.sequence];
+      if (!doc || !doc.durationS) continue;
+      const prevPos = [...ent.pos];
+      ent.sequenceTime += dt * (ent.sequenceSpeed || 1);
+      if (ent.sequenceTime >= doc.durationS) {
+        ent.sequenceTime = ent.sequenceLoop ? ent.sequenceTime % doc.durationS : doc.durationS;
+        if (!ent.sequenceLoop) ent.sequencePlaying = false;
+      }
+      for (const tr of doc.tracks || []) {
+        const tgt = this.entityMap.get(tr.targetEntity || ent.id);
+        if (!tgt) continue;
+        const val = sampleTrack(tr, ent.sequenceTime);
+        if (val == null) continue;
+        if (tr.property === "position" && Array.isArray(val)) tgt.pos = [...val];
+        else if (tr.property === "rotation" && Array.isArray(val)) tgt.rot = normalizeQuat(val);
+        else if (tr.property === "scale" && Array.isArray(val)) tgt.scale = [...val];
+      }
+      const dx = ent.pos[0] - prevPos[0];
+      const dy = ent.pos[1] - prevPos[1];
+      const dz = ent.pos[2] - prevPos[2];
+      if (Math.hypot(dx, dy, dz) > 1e-6) {
+        const platBox = aabbFromEntity({ ...ent, pos: prevPos }, this.is3d);
+        if (platBox) {
+          for (const p of this.controllers) {
+            const pBox = aabbFromEntity(p, this.is3d);
+            if (pBox && Math.abs(pBox.minY - platBox.maxY) < 0.15 &&
+                pBox.maxX > platBox.minX && pBox.minX < platBox.maxX &&
+                (!this.is3d || (pBox.maxZ > platBox.minZ && pBox.minZ < platBox.maxZ))) {
+              p.pos[0] += dx; p.pos[1] += dy; p.pos[2] += dz;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  _collectSolidBoxes(ignoreId) {
+    const out = [...this.tilemapSolids];
+    for (const ent of this.entities) {
+      if (!ent.alive || ent.id === ignoreId || !ent.colliderEnabled || ent.isSensor) continue;
+      const box = aabbFromEntity(ent, this.is3d);
+      if (box) out.push(box);
+    }
+    return out;
+  }
+
+  _moveAndSlide(ent, dx, dy, dz) {
+    const solids = this._collectSolidBoxes(ent.id);
+    const col = ent.components?.collider;
+    const he = colliderHalfExtents(col, ent.scale, this.is3d) || [0.4, 0.8, 0.4];
+    const c = col?.center || [0, 0, 0];
+    const makeBox = (px, py, pz) => ({
+      minX: px + c[0] - he[0], maxX: px + c[0] + he[0],
+      minY: py + c[1] - he[1], maxY: py + c[1] + he[1],
+      minZ: pz + (this.is3d ? c[2] : 0) - he[2], maxZ: pz + (this.is3d ? c[2] : 0) + he[2],
+    });
+
+    // X axis
+    if (dx !== 0) {
+      let nx = ent.pos[0] + dx;
+      const test = makeBox(nx, ent.pos[1], ent.pos[2]);
+      for (const s of solids) {
+        if (aabbOverlap(test, s, this.is3d)) {
+          nx = dx > 0 ? s.minX - he[0] - c[0] : s.maxX + he[0] - c[0];
+          test.minX = nx + c[0] - he[0];
+          test.maxX = nx + c[0] + he[0];
+        }
+      }
+      ent.pos[0] = nx;
+    }
+
+    // Z axis (3D only)
+    if (this.is3d && dz !== 0) {
+      let nz = ent.pos[2] + dz;
+      const test = makeBox(ent.pos[0], ent.pos[1], nz);
+      for (const s of solids) {
+        if (aabbOverlap(test, s, this.is3d)) {
+          nz = dz > 0 ? s.minZ - he[2] - c[2] : s.maxZ + he[2] - c[2];
+          test.minZ = nz + c[2] - he[2];
+          test.maxZ = nz + c[2] + he[2];
+        }
+      }
+      ent.pos[2] = nz;
+    }
+
+    // Y axis
+    let grounded = false;
+    let ny = ent.pos[1] + dy;
+    const testY = makeBox(ent.pos[0], ny, ent.pos[2]);
+    for (const s of solids) {
+      if (aabbOverlap(testY, s, this.is3d)) {
+        if (dy <= 0) {
+          ny = s.maxY + he[1] - c[1];
+          grounded = true;
+          ent.vel[1] = 0;
+        } else {
+          ny = s.minY - he[1] - c[1];
+          ent.vel[1] = 0;
+        }
+        testY.minY = ny + c[1] - he[1];
+        testY.maxY = ny + c[1] + he[1];
+      }
+    }
+    ent.pos[1] = ny;
+    // Also detect resting right on top of a solid surface.
+    if (!grounded && ent.vel[1] <= 0.05) {
+      const foot = makeBox(ent.pos[0], ent.pos[1] - 0.04, ent.pos[2]);
+      for (const s of solids) {
+        if (aabbOverlap(foot, s, this.is3d)) {
+          grounded = true;
+          break;
+        }
+      }
+    }
+    ent.grounded = grounded;
+  }
+
+  stepTick() {
+    if (this.paused) return;
+    const dt = this.fixedDt;
+    this.tick += 1;
+    this.timeS = this.tick * dt;
+    this._stepSequences(dt);
+
+    const gravMag = Math.abs(this.gravityY);
+    const moveAxis = this.input.axes.move || [0, 0];
+    const jumpPressed = this.input.actions.has("jump");
+
+    for (const ent of this.controllers) {
+      if (!ent.alive) continue;
+      ent.prevPos = [...ent.pos];
+      const ctrl = ent.components.controller;
+      const kind = String(ctrl.kind || "").toLowerCase();
+      const speed = ctrl.speed ?? 6.0;
+      const jump = ctrl.jump ?? 7.0;
+      const mx = Math.max(-1, Math.min(1, moveAxis[0] || 0));
+      const my = Math.max(-1, Math.min(1, moveAxis[1] || 0));
+
+      if (kind === "character3d") {
+        if (ent.grounded && jumpPressed && jump > 0) ent.vel[1] = jump;
+        else if (ent.grounded && ent.vel[1] < 0) ent.vel[1] = -0.5;
+        else ent.vel[1] = Math.max(-45, ent.vel[1] - gravMag * dt);
+        const dx = mx * speed * dt;
+        const dz = -my * speed * dt; // +Y move axis moves toward -Z (native convention)
+        this._moveAndSlide(ent, dx, ent.vel[1] * dt, dz);
+        if (Math.hypot(dx, dz) > 1e-4) {
+          const yaw = Math.atan2(-dx, -dz);
+          ent.rot = [0, Math.sin(yaw * 0.5), 0, Math.cos(yaw * 0.5)];
+        }
+      } else if (kind === "character2d" || kind === "platformer2d") {
+        if (ent.grounded && jumpPressed && jump > 0) ent.vel[1] = jump;
+        else if (ent.grounded && ent.vel[1] < 0) ent.vel[1] = -0.5;
+        else ent.vel[1] = Math.max(-45, ent.vel[1] - gravMag * dt);
+        const dy = this.wasm && ent.vel[1] < 0 && !ent.grounded
+          ? this.wasm.physics_integrate_y(ent.pos[1], ent.vel[1], -gravMag, 0) - ent.pos[1] + ent.vel[1] * dt
+          : ent.vel[1] * dt;
+        this._moveAndSlide(ent, mx * speed * dt, dy, 0);
+      } else {
+        this._moveAndSlide(ent, mx * speed * dt, my * speed * dt, 0);
+      }
+    }
+
+    // Script update hooks.
+    for (const ent of this.entities) {
+      if (ent.alive && ent.components?.script) {
+        this._callScriptHook(ent, "update", [dt]);
+      }
+    }
+
+    // Trigger and goal overlap detection.
+    const nextOverlaps = new Set();
+    for (const p of this.controllers) {
+      if (!p.alive) continue;
+      const pBox = aabbFromEntity(p, this.is3d);
+      if (!pBox) continue;
+      for (const other of this.entities) {
+        if (!other.alive || other.id === p.id || !other.colliderEnabled) continue;
+        if (!other.isSensor && !other.components?.goal) continue;
+        const oBox = aabbFromEntity(other, this.is3d);
+        if (!oBox) continue;
+        if (aabbOverlap(pBox, oBox, this.is3d)) {
+          const pairKey = `${other.id}|${p.id}`;
+          nextOverlaps.add(pairKey);
+          if (!this.overlaps.has(pairKey)) {
+            if (other.components?.script) {
+              this._callScriptHook(other, "onTrigger", [this._makeEntityHandle(p), "enter"]);
+            }
+            if (other.components?.goal && !this.goalsReachedIds.has(other.components.goal.id || other.id)) {
+              const gid = other.components.goal.id || other.id;
+              this.goalsReachedIds.add(gid);
+              this.emitEvent("goal-reached", other.id, null, { goalId: gid, by: p.id });
+            }
+          }
+        }
+      }
+    }
+    for (const oldKey of this.overlaps) {
+      if (!nextOverlaps.has(oldKey)) {
+        const [otherId, pId] = oldKey.split("|");
+        const other = this.entityMap.get(otherId);
+        const p = this.entityMap.get(pId);
+        if (other && p && other.alive && other.components?.script) {
+          this._callScriptHook(other, "onTrigger", [this._makeEntityHandle(p), "exit"]);
+        }
+      }
+    }
+    this.overlaps = nextOverlaps;
+    this._flushEvents();
+  }
+
+  _findUiNode(node, id) {
+    if (!node) return null;
+    if (node.id === id) return node;
+    for (const c of node.children || []) {
+      const hit = this._findUiNode(c, id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  runSelfTest(scenario) {
+    this.reset();
+    const maxFrames = scenario?.maxFrames ?? 600;
+    const steps = scenario?.steps || [];
+    let si = 0;
+    let remaining = steps[0]?.frames ?? 0;
+    let stepTriggered = false;
+
+    for (let f = 0; f < maxFrames; f++) {
+      let move = [0, 0];
+      let jump = false;
+      if (si < steps.length) {
+        const st = steps[si];
+        if (!stepTriggered) {
+          if (st.uiClick) {
+            const uiNode = this._findUiNode(this.scene?.ui?.root, st.uiClick);
+            this.dispatchUiClick(st.uiClick, uiNode?.action ?? null);
+          }
+          if (st.reset) {
+            this.reset();
+          }
+          stepTriggered = true;
+        }
+        if (st.axis === "move" && Array.isArray(st.value)) {
+          move = [st.value[0] || 0, st.value[1] || 0];
+        }
+        if (st.action === "jump") jump = true;
+        remaining -= 1;
+        if (remaining <= 0) {
+          si += 1;
+          remaining = steps[si]?.frames ?? 0;
+          stepTriggered = false;
+        }
+      }
+      this.setInput(move, jump);
+      this.stepTick();
+      if (scenario?.expect?.goals != null && this.goalsReachedIds.size >= scenario.expect.goals) {
+        const evNames = new Set(this.eventLog.map((e) => e.name));
+        const allEvs = (scenario.expect.events || []).every((name) => evNames.has(name));
+        if (allEvs && si >= steps.length) break;
+      }
+    }
+
+    const failures = [];
+    const exp = scenario?.expect || {};
+    if (exp.goals != null && this.goalsReachedIds.size < exp.goals) {
+      failures.push(`expected goals >= ${exp.goals}, got ${this.goalsReachedIds.size}`);
+    }
+    const evNames = new Set(this.eventLog.map((e) => e.name));
+    for (const reqEv of exp.events || []) {
+      if (!evNames.has(reqEv)) {
+        failures.push(`missing expected event '${reqEv}' (seen: ${[...evNames].join(", ")})`);
+      }
+    }
+    for (const [entId, expectedFields] of Object.entries(exp.scriptState || {})) {
+      const ent = this.entityMap.get(entId);
+      if (!ent) {
+        failures.push(`missing entity '${entId}' for scriptState assertion`);
+        continue;
+      }
+      for (const [k, v] of Object.entries(expectedFields || {})) {
+        if (ent.scriptState[k] !== v) {
+          failures.push(`scriptState.${entId}.${k}: expected ${JSON.stringify(v)}, got ${JSON.stringify(ent.scriptState[k])}`);
+        }
+      }
+    }
+    let nonfinite = 0;
+    for (const e of this.entities) {
+      for (const v of [...e.pos, ...e.rot, ...e.scale]) {
+        if (!Number.isFinite(v)) nonfinite += 1;
+      }
+    }
+    if (exp.maxNonfinite != null && nonfinite > exp.maxNonfinite) {
+      failures.push(`nonfinite values ${nonfinite} > ${exp.maxNonfinite}`);
+    }
+    if (exp.maxScriptErrors != null && this.scriptErrors.length > exp.maxScriptErrors) {
+      failures.push(`scriptErrors ${this.scriptErrors.length} > ${exp.maxScriptErrors}: ${this.scriptErrors.join("; ")}`);
+    }
+
+    return {
+      ok: failures.length === 0,
+      ticks: this.tick,
+      goalsReached: this.goalsReachedIds.size,
+      events: [...evNames],
+      scriptErrors: [...this.scriptErrors],
+      failures,
+    };
+  }
+}

@@ -279,6 +279,20 @@ enum AssetsCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Pack a PNG/JPEG/image texture into a mipmapped KTX2 container (RGBA8 or BC7 Mode-6).
+    PackKtx2 {
+        src: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Compress mip levels using BC7 Mode-6 blocks (`TEXTURE_COMPRESSION_BC` with CPU fallback).
+        #[arg(long)]
+        bc7: bool,
+        /// Store as linear `UNORM` instead of `SRGB` (for normal/roughness/ORM maps).
+        #[arg(long)]
+        linear: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -1294,6 +1308,13 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             AssetsCommands::AudioInfo { file, json } => {
                 cmd_assets_audio_info(&file, json).map(DispatchOutcome::Exit)
             }
+            AssetsCommands::PackKtx2 {
+                src,
+                out,
+                bc7,
+                linear,
+                json,
+            } => cmd_assets_pack_ktx2(&src, &out, bc7, !linear, json).map(DispatchOutcome::Exit),
         },
         Commands::GraphicsInfo { json } => cmd_graphics_info(json).map(DispatchOutcome::Exit),
         Commands::Net { action } => match action {
@@ -3915,6 +3936,32 @@ fn cmd_assets_import(args: AssetsImportArgs) -> Result<ExitCode, String> {
             Ok(ExitCode::from(1))
         }
     }
+}
+
+fn cmd_assets_pack_ktx2(
+    src: &Path,
+    out: &Path,
+    bc7: bool,
+    srgb: bool,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let report = zulvox_render::pack_ktx2_file(src, out, bc7, srgb)?;
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize pack-ktx2 report: {e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "KTX2 PACK OK: {}x{} {} mips={} bytes={} -> {}",
+            report.width,
+            report.height,
+            report.format,
+            report.mip_levels,
+            report.bytes,
+            report.out
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_assets_audio_info(file: &Path, json: bool) -> Result<ExitCode, String> {

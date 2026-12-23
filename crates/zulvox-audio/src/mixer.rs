@@ -5,6 +5,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{AudioAttenuation, AudioBus};
 
+use crate::adaptive::AdaptiveMusicController;
+use crate::dsp::{BusDspConfig, BusDspState, SidechainDuckConfig, SidechainState};
+use crate::stream::AudioStreamSource;
 use crate::wav::AudioClip;
 
 /// Default stereo output sample rate used by [`AudioEngine`] and synth presets.
@@ -83,6 +86,8 @@ pub struct AudioStatus {
     pub bus_volumes: BTreeMap<AudioBus, f32>,
     #[serde(default)]
     pub bus_muted: BTreeMap<AudioBus, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_music_state: Option<String>,
 }
 
 #[derive(Debug)]
@@ -112,18 +117,35 @@ pub struct AudioEngine {
     muted: bool,
     bus_volumes: BTreeMap<AudioBus, f32>,
     bus_muted: BTreeMap<AudioBus, bool>,
+    bus_dsp: BTreeMap<AudioBus, BusDspState>,
+    sidechains: Vec<SidechainState>,
+    adaptive_music: Option<AdaptiveMusicController>,
+    stream_voices: BTreeMap<u64, StreamVoice>,
     total_played: u64,
     recent_labels: VecDeque<String>,
+}
+
+#[derive(Debug)]
+struct StreamVoice {
+    source: AudioStreamSource,
+    volume: f32,
+    bus: AudioBus,
+    scratch: Vec<f32>,
 }
 
 impl AudioEngine {
     /// Creates a new mixer targeting `sample_rate` with the given backend label.
     pub fn new(backend: impl Into<String>, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(1);
         let bus_volumes = ALL_BUSES.into_iter().map(|b| (b, 1.0)).collect();
         let bus_muted = ALL_BUSES.into_iter().map(|b| (b, false)).collect();
+        let bus_dsp = ALL_BUSES
+            .into_iter()
+            .map(|b| (b, BusDspState::new(sr)))
+            .collect();
         Self {
             backend: backend.into(),
-            sample_rate: sample_rate.max(1),
+            sample_rate: sr,
             next_voice_id: 1,
             voices: BTreeMap::new(),
             listener: Listener::default(),
@@ -131,9 +153,71 @@ impl AudioEngine {
             muted: false,
             bus_volumes,
             bus_muted,
+            bus_dsp,
+            sidechains: Vec::new(),
+            adaptive_music: None,
+            stream_voices: BTreeMap::new(),
             total_played: 0,
             recent_labels: VecDeque::new(),
         }
+    }
+
+    /// Configures per-bus stereo DSP filter and reverb chain.
+    pub fn set_bus_dsp(&mut self, bus: AudioBus, cfg: BusDspConfig) {
+        let sr = self.sample_rate;
+        let entry = self
+            .bus_dsp
+            .entry(bus)
+            .or_insert_with(|| BusDspState::new(sr));
+        entry.apply(cfg, sr);
+    }
+
+    /// Adds or replaces a sidechain ducking rule (`source_bus` attenuating `target_bus`).
+    pub fn set_sidechain_duck(&mut self, cfg: SidechainDuckConfig) {
+        self.sidechains
+            .retain(|s| !(s.config.source_bus == cfg.source_bus && s.config.target_bus == cfg.target_bus));
+        self.sidechains.push(SidechainState::new(cfg));
+    }
+
+    pub fn clear_sidechain_duck(&mut self, target_bus: AudioBus) {
+        self.sidechains.retain(|s| s.config.target_bus != target_bus);
+    }
+
+    pub fn set_adaptive_music(&mut self, ctrl: Option<AdaptiveMusicController>) {
+        self.adaptive_music = ctrl;
+    }
+
+    pub fn set_adaptive_music_state(&mut self, state: &str) {
+        if let Some(ref mut ctrl) = self.adaptive_music {
+            ctrl.request_state(state);
+        }
+    }
+
+    /// Opens a chunked disk-streamed PCM16 WAV voice on `bus`.
+    pub fn play_stream(
+        &mut self,
+        source: AudioStreamSource,
+        label: impl Into<String>,
+        volume: f32,
+        bus: AudioBus,
+    ) -> u64 {
+        let id = self.next_voice_id;
+        self.next_voice_id = self.next_voice_id.saturating_add(1);
+        self.total_played = self.total_played.saturating_add(1);
+        if self.recent_labels.len() >= MAX_RECENT_LABELS {
+            self.recent_labels.pop_front();
+        }
+        self.recent_labels.push_back(label.into());
+        self.stream_voices.insert(
+            id,
+            StreamVoice {
+                source,
+                volume: sanitize_non_neg(volume),
+                bus,
+                scratch: Vec::new(),
+            },
+        );
+        id
     }
 
     /// Starts playing a clip with default [`AudioPlayOptions`] and returns its voice ID.
@@ -176,12 +260,15 @@ impl AudioEngine {
 
     /// Stops an active voice by ID, returning `true` if it was playing.
     pub fn stop(&mut self, id: u64) -> bool {
-        self.voices.remove(&id).is_some()
+        let a = self.voices.remove(&id).is_some();
+        let b = self.stream_voices.remove(&id).is_some();
+        a || b
     }
 
     /// Stops all currently active voices.
     pub fn stop_all(&mut self) {
         self.voices.clear();
+        self.stream_voices.clear();
     }
 
     /// Updates the listener pose for subsequent rendered blocks.
@@ -243,23 +330,53 @@ impl AudioEngine {
         AudioStatus {
             backend: self.backend.clone(),
             sample_rate: self.sample_rate,
-            active_voices: self.voices.len(),
+            active_voices: self.voices.len() + self.stream_voices.len(),
             master_volume: self.master_volume,
             muted: self.muted,
             total_played: self.total_played,
             recent_labels: self.recent_labels.iter().cloned().collect(),
             bus_volumes: self.bus_volumes.clone(),
             bus_muted: self.bus_muted.clone(),
+            adaptive_music_state: self
+                .adaptive_music
+                .as_ref()
+                .map(|m| m.active_state.clone()),
         }
     }
 
-    /// Renders interleaved stereo samples (`[L0, R0, L1, R1, ...]`) into `out`, clamped to `[-1, 1]`.
+    /// Renders interleaved stereo samples (`[L0, R0, L1, R1, ...]`) into `out`,
+    /// running per-bus DSP (biquad LP/HP + reverb), sidechain ducking, and clamping to `[-1, 1]`.
     pub fn render_stereo_block(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         let frames = out.len() / 2;
-        if frames == 0 || self.voices.is_empty() {
+        if frames == 0 {
             return;
         }
+        if let Some(ref mut am) = self.adaptive_music {
+            am.advance(frames, self.sample_rate);
+        }
+        if self.voices.is_empty() && self.stream_voices.is_empty() {
+            return;
+        }
+
+        let bus_idx = |bus: AudioBus| -> usize {
+            match bus {
+                AudioBus::Master => 0,
+                AudioBus::Music => 1,
+                AudioBus::Sfx => 2,
+                AudioBus::Ambient => 3,
+                AudioBus::Ui => 4,
+            }
+        };
+
+        let sample_len = frames * 2;
+        let mut bus_bufs = [
+            vec![0.0_f32; sample_len],
+            vec![0.0_f32; sample_len],
+            vec![0.0_f32; sample_len],
+            vec![0.0_f32; sample_len],
+            vec![0.0_f32; sample_len],
+        ];
 
         let listener = self.listener;
         let master_effective = if self.muted { 0.0 } else { self.master_volume };
@@ -273,10 +390,15 @@ impl AudioEngine {
                 finished.push(id);
                 continue;
             }
-
+            let stem_gain = self
+                .adaptive_music
+                .as_ref()
+                .and_then(|am| am.stem_gain_for_voice(id))
+                .unwrap_or(1.0);
             let bus_gain = effective_bus_gain(&self.bus_volumes, &self.bus_muted, voice.bus);
-            let (gain_l, gain_r) = compute_gains(master_effective, bus_gain, voice, &listener);
+            let (gl_raw, gr_raw) = compute_gains(1.0, bus_gain * stem_gain, voice, &listener);
             let step = f64::from(voice.clip.sample_rate) / output_sr;
+            let dst = &mut bus_bufs[bus_idx(voice.bus)];
 
             for f in 0..frames {
                 if voice.frame_pos >= clip_frames as f64 {
@@ -287,7 +409,6 @@ impl AudioEngine {
                         break;
                     }
                 }
-
                 let idx0 = voice.frame_pos.floor() as usize;
                 let frac = (voice.frame_pos - idx0 as f64) as f32;
                 let idx1 = if idx0 + 1 < clip_frames {
@@ -297,7 +418,6 @@ impl AudioEngine {
                 } else {
                     idx0
                 };
-
                 let (sl, sr) = sample_frame_pair(
                     &voice.clip.samples,
                     channels,
@@ -306,14 +426,70 @@ impl AudioEngine {
                     frac,
                     voice.spatial,
                 );
-                out[f * 2] += sl * gain_l;
-                out[f * 2 + 1] += sr * gain_r;
+                dst[f * 2] += sl * gl_raw;
+                dst[f * 2 + 1] += sr * gr_raw;
                 voice.frame_pos += step;
             }
         }
-
         for id in finished {
             self.voices.remove(&id);
+        }
+
+        let mut finished_streams = Vec::new();
+        for (&id, sv) in &mut self.stream_voices {
+            if sv.scratch.len() != sample_len {
+                sv.scratch.resize(sample_len, 0.0);
+            }
+            let read_frames = sv.source.read_stereo_frames(&mut sv.scratch[..sample_len]);
+            if read_frames == 0 {
+                finished_streams.push(id);
+                continue;
+            }
+            let stem_gain = self
+                .adaptive_music
+                .as_ref()
+                .and_then(|am| am.stem_gain_for_voice(id))
+                .unwrap_or(1.0);
+            let bus_gain = effective_bus_gain(&self.bus_volumes, &self.bus_muted, sv.bus);
+            let gain = bus_gain * sv.volume * stem_gain;
+            let dst = &mut bus_bufs[bus_idx(sv.bus)];
+            for f in 0..read_frames {
+                dst[f * 2] += sv.scratch[f * 2] * gain;
+                dst[f * 2 + 1] += sv.scratch[f * 2 + 1] * gain;
+            }
+            if read_frames < frames && !sv.source.looped {
+                finished_streams.push(id);
+            }
+        }
+        for id in finished_streams {
+            self.stream_voices.remove(&id);
+        }
+
+        // Apply per-bus DSP chain (HP -> LP -> Reverb).
+        for bus in ALL_BUSES {
+            if let Some(dsp) = self.bus_dsp.get_mut(&bus) {
+                dsp.process_buffer(&mut bus_bufs[bus_idx(bus)]);
+            }
+        }
+
+        // Apply sidechain bus ducking multipliers.
+        let mut bus_duck_gains = [1.0_f32; 5];
+        for sc in &mut self.sidechains {
+            let src_i = bus_idx(sc.config.source_bus);
+            let tgt_i = bus_idx(sc.config.target_bus);
+            let g = sc.update_gain(&bus_bufs[src_i], frames, self.sample_rate);
+            bus_duck_gains[tgt_i] *= g;
+        }
+
+        // Sum all buses into output with master volume & hard clamp.
+        for (bi, buf) in bus_bufs.iter().enumerate() {
+            let g = master_effective * bus_duck_gains[bi];
+            if g <= 0.0 {
+                continue;
+            }
+            for i in 0..sample_len {
+                out[i] += buf[i] * g;
+            }
         }
 
         for sample in out.iter_mut() {

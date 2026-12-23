@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.4.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.5.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v2.4.0`)
+# Zulvox Game Development Workflow (`v2.5.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **78** static rules, **24** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **81** static rules, **26** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -44,7 +44,7 @@ Follow this loop in order so context stays lean and every change is validated an
 8. **Performance diagnosis:**
    - After profiling ticks, inspect hotspots and root causes with `profile_summary`, `profile_why`, `profile_diff`, and `profile_trace`.
 9. **Standalone export & integrity verification (pure MCP or CLI):**
-   - Call `export_targets` (inspect each target's `featureParity` — note `web` currently previews scenes/GLBs/strings without QuickJS gameplay scripts or `SceneDocument.ui` overlays), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
+   - Call `export_targets` (inspect each target's `featureParity` — as of `v2.5.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, timeline sequences, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
 
 ## MCP Resources
 
@@ -62,7 +62,7 @@ Read these resources on demand instead of guessing APIs or schemas:
 All non-builtin assets live under the project directory and are referenced via clean project-relative POSIX paths in `scene.assets` (no absolute paths or `..`):
 
 - **3D Meshes (`.glb` / `.gltf` / `.obj` / `.fbx` / `.blend`):** Static or rigged/skinned glTF 2.0 assets including **`KHR_materials_emissive_strength`**. Convert `.obj`+`.mtl` natively and `.fbx`/`.blend` via optional Blender/Assimp/FBX2glTF using MCP `assets_import` (`import` toolset; CLI: `zulvox assets import`). Attach an `animator` component for skeletal clip playback and auto-locomotion blending. Right-handed coordinates (`+X` right, `+Y` up, `-Z` forward), metres, unit quaternions `[x, y, z, w]`.
-- **Textures (`.png` / `.jpeg` / `.hdr`):** Sprites, tilesets, equirectangular IBLs, and material textures.
+- **Textures (`.png` / `.jpeg` / `.hdr` / `.ktx2`):** Sprites, tilesets, equirectangular IBLs, and material textures, including mipmapped KTX2 containers (`RGBA8`, `BC7` Mode-6 desktop with CPU fallback, and `ASTC 4×4`). Pack via `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7] [--linear]` (validated by rule #81 `texture-ktx2-invalid`). Windowed playback streams textures asynchronously off the render thread via `AssetStreamQueue`.
 - **Audio (`.wav` / `.ogg` / `.oga` / `.mp3`):** Sound effects and music cues decoded via pure-Rust `symphonia` (kept outside `StateDigest`). `AudioComponent` supports `bus` (`master` | `music` | `sfx` | `ambient` | `ui`), `attenuation` (`linear` | `inverse` | `exponential`), `refDistance`, and `rolloff`, with per-bus persisted volumes in `SettingsDocument`. Inspect with MCP `audio_status` (`audio` toolset; CLI: `zulvox assets audio-info`).
 - **Custom Surface Shaders (`*.shader.wgsl`):** Declare an entry in `scene.assets` with `"kind": "shader"` and `"path": "shaders/<name>.shader.wgsl"`, then reference that **asset key** via `mesh.shader` (not a raw file path) with optional `mesh.shaderParams` (`p0`..`p3` vec4 slots). Must implement:
   ```wgsl
@@ -87,7 +87,7 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 
 ## Cross-Platform Export, WebGPU/WebGL2 & Signing (`v2.0.0`)
 
-- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D scene & `.glb` viewer, localized strings sidebar, Web Audio, touch controls, W3C SHA-384 SRI, 8-export `zulvox_core.wasm` — **no** QuickJS gameplay scripts or `SceneDocument.ui` overlays yet; inspect `featureParity` in `export_targets` and `export-manifest.json`).
+- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, `SceneDocument.ui` 9-slice HUD overlays & live clicks, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 2500`).
 - **Distribution manifest:** Optional `distribution` block on `zulvox.project.json` (`version`, `bundleId`, `androidPackage`, `appleTeamId`, `macosMinVersion`, `iosMinVersion`, `androidMinSdk`, `orientation`, public `signingIdentity`, `timestampUrl`, `webBackend`, `webSri`).
 - **MCP & CLI equivalents:**
   - `export_targets` — inspect available targets, player binaries, and `featureParity`
@@ -138,3 +138,19 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
   - Declare `*.seq.json` (`SequenceDocument`) assets with `"kind": "sequence"` (`durationS`, `loop`, `tracks` animating `position`/`rotation`/`scale`/`visible`/`fov` with `linear`/`step`/`ease-in`/`ease-out`/`ease-in-out`, and deterministic `events` markers), attach the `sequencer` component (`sequence`, `playing`, `loop`, `speed`, `startTimeS`; rule #78 `sequence-invalid`), and control playback via TypeScript `ctx.sequence.{play, pause, stop, seek, time, isPlaying}` and matching `EntityHandle` methods.
 - **Studio Editor (`zulvox-editor`):**
   - Multi-scene tabs & isolated Prefab Stage (`*.prefab.json` preview + `Save Prefab`), interactive viewport Terrain sculpt & 2D TileMap brush painters committing atomic workspace revisions, revision-backed `Ctrl+Z`/`Ctrl+Y` Undo/Redo stack, `48×48` RGBA thumbnail previews in `Assets & Prefabs`, safe `Workspace::rename_asset` reference refactoring, and `sequencer` / `Carry on Moving Platforms` Inspector controls.
+
+## Audio DSP, Adaptive Music, KTX2/BC7, Streaming, UI Polish & WebGPU Parity (`v2.5.0`)
+
+- **Audio DSP & Adaptive Music (strictly outside `StateDigest`):**
+  - Per-bus biquad `LowPass`/`HighPass` filters, Schroeder/comb-allpass `StereoReverb` presets (`off` | `room` | `hall` | `cavern` | `sanctum` | `cathedral`), sidechain bus ducking, and chunked PCM16 WAV disk streaming (`AudioStreamSource::open_wav`).
+  - `audioZone` component (`shape`: `sphere` | `box`, `radius`/`extents`, `blendDistance`, `priority`, `reverbPreset`, `reverbWet`, `lowPassHz`, `highPassHz`, `busDuckingDb`, `enabled`; rule #79 `audio-zone-invalid`) blended smoothly from listener position.
+  - `adaptiveMusic` component (`bus`, `bpm`, `beatsPerBar`, `crossfadeBeats`, `activeState`, `playing`, `volume`, `stems`; rule #80 `adaptive-music-invalid`) crossfading beat-quantized looping stems.
+  - TypeScript `@zulvox/api` `ctx.audio.{setMusicState, setBusFilter, setBusReverb, setBusDucking}` queues non-digested `AudioDspCommand` updates.
+- **KTX2 / BC7 / ASTC & Async Streaming:**
+  - `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7] [--linear]` encodes mipmapped KTX2 v2 textures (`BC7` Mode-6 stopped at `>= 4×4` for clean block alignment, automatic CPU fallback decode on adapters without `TEXTURE_COMPRESSION_BC`). Rule #81 `texture-ktx2-invalid` validates `.ktx2` assets.
+  - `WgpuRenderer` opportunistically requests `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC` and streams textures off-thread via `AssetStreamQueue` in windowed playback (draining synchronously before offscreen `render_png`).
+- **UI Polish (`UiPass` + `@zulvox/ui`):**
+  - 9-slice border rendering (`UiStyle.slice` CSS `[top, right, bottom, left]`, `UiNode.imageAsset`, CSS `slice`/`border-image-slice`, TSX `slice`/`src`/`imageAsset`) for `Panel` and `Image` nodes.
+  - Dynamic paged `ab_glyph` Unicode/extended-glyph font atlas (`1024×1024` pages of 128 cells, system fallback TTFs for symbols beyond embedded `UBUNTU_LIGHT`).
+- **WebGPU Export Gameplay & UI Parity:**
+  - `zulvox export --target web` transpiles `scripts/**/*.ts` via `zulvox_script::transpile_ts` into `game.bundle.json` (`compiledScripts`), bundles `assets/**/*.seq.json` (`sequences`), emits `zulvox-sim-web.js` + `zulvox-ui-web.js` with W3C SHA-384 SRI hashes, and verifies `gameplayValid: true` & `uiValid: true` (including `selftest/solve.json`) in `selftest-web.mjs`.

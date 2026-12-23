@@ -30,15 +30,15 @@ pub use asset_gen::{
     DEFAULT_PROCGEN_PROVIDER_ID,
 };
 pub use components::{
-    AlphaMode, AnimatorComponent, AudioAttenuation, AudioBus, AudioComponent, BUILTIN_ASSETS,
-    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
-    ControllerComponent, ControllerKind, DecalComponent, GoalComponent, HudComponent,
-    IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
-    LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode,
-    Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, RigidBodyComponent,
-    RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent, SpriteComponent,
-    TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer, TriggerComponent,
-    VfxEmitterComponent, is_builtin_asset,
+    AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
+    AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, CameraComponent,
+    CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
+    ControllerKind, DecalComponent, GoalComponent, HudComponent, IkChainSpec, JointComponent,
+    JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LockAxes, MeshComponent,
+    MovementSpace, NavAgentComponent, NavAgentMode, Parallax2dComponent, ReflectionProbeComponent,
+    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent,
+    SequencerComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
+    TilemapComponent, TilemapLayer, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
@@ -91,7 +91,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.4.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "2.5.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
