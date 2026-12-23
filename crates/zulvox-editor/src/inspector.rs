@@ -8,18 +8,20 @@ use zulvox_contract::{
     AudioComponent, AudioZoneComponent, AudioZoneShape,
     BUILTIN_ASSETS, BehaviorComponent, BloomConfig, BoneSocketComponent, CameraBlendCurve,
     CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
-    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DialogueComponent,
-    DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape, FoliageAreaShape,
-    FoliageScatterComponent, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
-    IblConfig, IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
-    LightKind, LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace,
-    NavCostZoneComponent, NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent,
-    NavObstacleShape, OceanConfig, Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode,
-    ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset, RigidBodyComponent,
-    RigidBodyKind, RtGiConfig, ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality,
-    SplineComponent, SplineKind, SpriteAnimatorComponent, SpriteComponent, SsaoConfig, SsrConfig,
-    StreamVolumeComponent, StreamVolumeShape, TrailComponent,
-    TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualCameraComponent,
+    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DestructibleComponent,
+    DialogueComponent, DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape,
+    FoliageAreaShape, FoliageScatterComponent, ForceVolumeComponent, ForceVolumeKind,
+    ForceVolumeShape, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    HitboxComponent, HurtboxComponent, IblConfig, IblPreset, InventoryComponent, JointComponent,
+    JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LowLatencyMode,
+    MeshComponent, MotionBlurConfig, MovementSpace, NavCostZoneComponent, NavCostZoneShape,
+    NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape, OceanConfig,
+    Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
+    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
+    ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SplineComponent, SplineKind,
+    SpriteAnimatorComponent, SpriteComponent, SsaoConfig, SsrConfig, StatsComponent,
+    StreamVolumeComponent, StreamVolumeShape, TrailComponent, TransformDoc, UpscalerMode,
+    UpscalerQuality, VehicleComponent, VfxEmitterComponent, VirtualCameraComponent,
     VirtualCameraMode, VirtualGeometryConfig, VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
@@ -60,6 +62,13 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "boneSocket",
     "streamVolume",
     "spriteAnimator",
+    "stats",
+    "hitbox",
+    "hurtbox",
+    "inventory",
+    "forceVolume",
+    "vehicle",
+    "destructible",
     "collider",
     "rigidbody",
     "controller",
@@ -295,6 +304,13 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "boneSocket" => Component::BoneSocket(BoneSocketComponent::default()),
         "streamVolume" => Component::StreamVolume(StreamVolumeComponent::default()),
         "spriteAnimator" => Component::SpriteAnimator(SpriteAnimatorComponent::default()),
+        "stats" => Component::Stats(StatsComponent::default()),
+        "hitbox" => Component::Hitbox(HitboxComponent::default()),
+        "hurtbox" => Component::Hurtbox(HurtboxComponent::default()),
+        "inventory" => Component::Inventory(InventoryComponent::default()),
+        "forceVolume" => Component::ForceVolume(ForceVolumeComponent::default()),
+        "vehicle" => Component::Vehicle(VehicleComponent::default()),
+        "destructible" => Component::Destructible(DestructibleComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -771,6 +787,27 @@ impl EditorApp {
                                 }
                                 Component::SpriteAnimator(sa) => {
                                     live_changed |= draw_sprite_animator_editor(ui, &sel_id, sa);
+                                }
+                                Component::Stats(st) => {
+                                    live_changed |= draw_stats_editor(ui, st);
+                                }
+                                Component::Hitbox(hb) => {
+                                    live_changed |= draw_hitbox_editor(ui, hb);
+                                }
+                                Component::Hurtbox(hb) => {
+                                    live_changed |= draw_hurtbox_editor(ui, hb);
+                                }
+                                Component::Inventory(inv) => {
+                                    live_changed |= draw_inventory_editor(ui, inv);
+                                }
+                                Component::ForceVolume(fv) => {
+                                    live_changed |= draw_force_volume_editor(ui, fv);
+                                }
+                                Component::Vehicle(veh) => {
+                                    live_changed |= draw_vehicle_editor(ui, veh);
+                                }
+                                Component::Destructible(dest) => {
+                                    live_changed |= draw_destructible_editor(ui, dest);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1754,6 +1791,13 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::BoneSocket(_)
             | Component::StreamVolume(_)
             | Component::SpriteAnimator(_)
+            | Component::Stats(_)
+            | Component::Hitbox(_)
+            | Component::Hurtbox(_)
+            | Component::Inventory(_)
+            | Component::ForceVolume(_)
+            | Component::Vehicle(_)
+            | Component::Destructible(_)
     )
 }
 
@@ -3474,6 +3518,118 @@ fn draw_sprite_animator_editor(
         changed |= ui.checkbox(&mut sa.auto_locomotion, "Auto Loco").changed();
         changed |= ui.checkbox(&mut sa.flip_x_from_velocity, "FlipX Vel").changed();
     });
+    changed
+}
+
+fn draw_stats_editor(ui: &mut Ui, st: &mut StatsComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Team").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut st.team).desired_width(110.0))
+            .changed();
+    });
+    changed |= slider_f32_row(ui, "HP", &mut st.hp, 0.0..=1000.0);
+    changed |= slider_f32_row(ui, "Max HP", &mut st.max_hp, 1.0..=1000.0);
+    changed |= slider_f32_row(ui, "Stamina", &mut st.stamina, 0.0..=1000.0);
+    changed |= slider_f32_row(ui, "Mana", &mut st.mana, 0.0..=1000.0);
+    changed |= ui
+        .checkbox(&mut st.destroy_on_zero_hp, "Destroy at 0 HP")
+        .changed();
+    changed
+}
+
+fn draw_hitbox_editor(ui: &mut Ui, hb: &mut HitboxComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Team").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut hb.team).desired_width(110.0))
+            .changed();
+        changed |= ui.checkbox(&mut hb.active, "Active").changed();
+    });
+    changed |= slider_f32_row(ui, "Damage", &mut hb.damage, 0.0..=500.0);
+    changed |= slider_f32_row(ui, "Radius", &mut hb.radius, 0.05..=10.0);
+    changed
+}
+
+fn draw_hurtbox_editor(ui: &mut Ui, hb: &mut HurtboxComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Team").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut hb.team).desired_width(110.0))
+            .changed();
+        changed |= ui.checkbox(&mut hb.enabled, "Enabled").changed();
+    });
+    changed |= slider_f32_row(ui, "iFrames (s)", &mut hb.i_frames_s, 0.0..=5.0);
+    changed |= slider_f32_row(ui, "Dmg Mult", &mut hb.damage_multiplier, 0.0..=5.0);
+    changed
+}
+
+fn draw_inventory_editor(ui: &mut Ui, inv: &mut InventoryComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Database").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut inv.database).desired_width(130.0))
+            .changed();
+    });
+    changed |= slider_u32_row(ui, "Capacity", &mut inv.capacity, 1..=256);
+    changed
+}
+
+fn draw_force_volume_editor(ui: &mut Ui, fv: &mut ForceVolumeComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
+        for (k, lbl) in [
+            (ForceVolumeKind::Wind, "Wind"),
+            (ForceVolumeKind::Buoyancy, "Buoy"),
+            (ForceVolumeKind::Gravity, "Grav"),
+            (ForceVolumeKind::JumpPad, "Jump"),
+        ] {
+            if toolbar_toggle(ui, lbl, fv.kind == k, ACCENT) {
+                fv.kind = k;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut fv.enabled, "Enabled").changed();
+        for (s, lbl) in [(ForceVolumeShape::Box, "Box"), (ForceVolumeShape::Sphere, "Sphere")] {
+            if toolbar_toggle(ui, lbl, fv.shape == s, ACCENT) {
+                fv.shape = s;
+                changed = true;
+            }
+        }
+    });
+    changed |= vec3_grid_row(ui, "Force", &mut fv.force, 0.25);
+    changed |= slider_f32_row(ui, "Drag", &mut fv.drag, 0.0..=5.0);
+    changed
+}
+
+fn draw_vehicle_editor(ui: &mut Ui, veh: &mut VehicleComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut veh.enabled, "Enabled").changed();
+        changed |= ui
+            .checkbox(&mut veh.driver_controlled, "Driver Input")
+            .changed();
+    });
+    changed |= slider_f32_row(ui, "Max Speed", &mut veh.max_speed, 1.0..=60.0);
+    changed |= slider_f32_row(ui, "Engine", &mut veh.engine_force, 0.0..=80.0);
+    changed |= slider_f32_row(ui, "Stiffness", &mut veh.suspension_stiffness, 1.0..=100.0);
+    changed
+}
+
+fn draw_destructible_editor(ui: &mut Ui, dest: &mut DestructibleComponent) -> bool {
+    let mut changed = false;
+    changed |= slider_f32_row(ui, "HP", &mut dest.hp, 0.0..=500.0);
+    changed |= slider_f32_row(ui, "Max HP", &mut dest.max_hp, 1.0..=500.0);
+    changed |= slider_u32_row(ui, "Shards", &mut dest.shard_count, 1..=32);
+    changed |= slider_f32_row(ui, "Impulse", &mut dest.shard_impulse, 0.0..=25.0);
+    changed |= ui.checkbox(&mut dest.broken, "Broken").changed();
     changed
 }
 

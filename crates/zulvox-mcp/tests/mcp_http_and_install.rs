@@ -70,7 +70,7 @@ async fn streamable_http_full_lifecycle() {
     assert_eq!(init_json["id"], 1);
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(init_json["result"]["serverInfo"]["name"], "zulvox-mcp");
-    assert_eq!(init_json["result"]["serverInfo"]["version"], "3.1.0");
+    assert_eq!(init_json["result"]["serverInfo"]["version"], "3.2.0");
 
     // 3. notifications/initialized -> 202 Accepted
     let notif_resp = client

@@ -105,7 +105,7 @@ fn push_func_body(code_vec: &mut Vec<u8>, local_groups: &[(u32, u8)], body: &[u8
 /// - `step_accumulator(accum_ms: f32, dt_ms: f32, fixed_ms: f32) -> i32`
 /// - `fnv1a_step(hash: i32, byte: i32) -> i32`
 /// - `clamp_unit(v: f32) -> f32`
-/// - `api_version() -> i32` (`3100` for `v3.1.0`)
+/// - `api_version() -> i32` (`3200` for `v3.2.0`)
 /// - `pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32`
 /// - `aces_tonemap_channel(x: f32) -> f32`
 /// - `physics_integrate_y(y: f32, vy: f32, gravity: f32, dt: f32) -> f32`
@@ -238,10 +238,10 @@ pub fn build_zulvox_core_wasm() -> Vec<u8> {
     body_clamp.push(0x96);
     push_func_body(&mut code_sec, &[], &body_clamp);
 
-    // func 4: api_version() -> 3100
+    // func 4: api_version() -> 3200
     let mut body_api = Vec::new();
     body_api.push(0x41);
-    encode_sleb128(3100, &mut body_api);
+    encode_sleb128(3200, &mut body_api);
     push_func_body(&mut code_sec, &[], &body_api);
 
     // func 5: pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32
@@ -550,6 +550,42 @@ fn load_spritesheets_map(
     Ok(map)
 }
 
+fn load_items_map(
+    root: &Path,
+    startup_scene_json: &Value,
+    scenes: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, ExportError> {
+    let mut rels = Vec::new();
+    collect_rel_files(root, &root.join("assets"), &mut rels)?;
+    rels.sort();
+    let mut by_path = BTreeMap::new();
+    let mut map = BTreeMap::new();
+    for rel in rels {
+        if rel.ends_with(".items.json") {
+            let raw = fs::read_to_string(root.join(&rel))?;
+            let val: Value = serde_json::from_str(&raw)?;
+            by_path.insert(rel.clone(), val.clone());
+            map.insert(rel, val);
+        }
+    }
+    let mut bind_assets = |scene_val: &Value| {
+        if let Some(assets) = scene_val.get("assets").and_then(Value::as_object) {
+            for (key, decl) in assets {
+                if let Some(p) = decl.get("path").and_then(Value::as_str)
+                    && let Some(val) = by_path.get(&p.replace('\\', "/"))
+                {
+                    map.insert(key.clone(), val.clone());
+                }
+            }
+        }
+    };
+    bind_assets(startup_scene_json);
+    for sv in scenes.values() {
+        bind_assets(sv);
+    }
+    Ok(map)
+}
+
 fn load_dialogues_map(
     root: &Path,
     startup_scene_json: &Value,
@@ -727,7 +763,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     </main>
     <footer class="footer">
       <span id="status-line">Initializing Zulvox Web runtime...</span>
-      <span>Zulvox v3.1.0 WebGPU / WebGL2</span>
+      <span>Zulvox v3.2.0 WebGPU / WebGL2</span>
     </footer>
   </div>
   <script type="module" src="./zulvox-web.js"{js_sri}></script>
@@ -891,10 +927,11 @@ pub fn export_web_bundle(
     let behaviors = load_behaviors_map(project_root, &startup_scene_json)?;
     let dialogues = load_dialogues_map(project_root, &startup_scene_json)?;
     let spritesheets = load_spritesheets_map(project_root, &startup_scene_json, &scenes)?;
+    let items = load_items_map(project_root, &startup_scene_json, &scenes)?;
 
     let bundle = json!({
         "formatVersion": 1,
-        "webParityVersion": "3.1.0",
+        "webParityVersion": "3.2.0",
         "manifest": pak_manifest,
         "project": project_json,
         "distribution": distribution_val,
@@ -911,6 +948,7 @@ pub fn export_web_bundle(
         "behaviors": behaviors,
         "dialogues": dialogues,
         "spritesheets": spritesheets,
+        "items": items,
         "selftests": selftests,
         "assets": asset_rels,
     });

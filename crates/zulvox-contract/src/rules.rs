@@ -693,6 +693,41 @@ static RULES: &[RuleMeta] = &[
         remediation: "Keep `coyoteTimeS` and `jumpBufferS` finite within `0.0..=2.0`, set positive finite `holdS`/`windowS` for hold/double-tap triggers, and provide a non-empty `chordWith` action for chord triggers.",
         since: "3.1.0",
     },
+    RuleMeta {
+        code: "stats-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `stats` component defines non-finite, negative, or out-of-range `hp`/`maxHp`/`stamina`/`mana` or attribute values.",
+        remediation: "Ensure `maxHp >= 0`, `hp` finite and `>= 0`, `maxStamina >= 0`, `maxMana >= 0`, and all `attributes` values are finite.",
+        since: "3.2.0",
+    },
+    RuleMeta {
+        code: "combat-box-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `hitbox` or `hurtbox` specifies invalid shape dimensions, negative damage/i-frames/multiplier, or malformed status effect parameters.",
+        remediation: "Set finite positive `extents`/`radius`, `damage >= 0`, `iFramesS >= 0`, `damageMultiplier >= 0`, and valid status effect `durationS > 0` / `tickIntervalS > 0`.",
+        since: "3.2.0",
+    },
+    RuleMeta {
+        code: "items-inventory-invalid",
+        severity: RuleSeverity::Error,
+        summary: "An `*.items.json` database, `inventory` component, or dialogue `has-item`/`give-item`/`take-item` entry is missing, malformed, or references an unknown item/table.",
+        remediation: "Declare a valid `ItemDatabaseDocument` (`kind: \"items\"`) with unique non-empty item IDs, valid loot weights/counts, and reference valid item keys.",
+        since: "3.2.0",
+    },
+    RuleMeta {
+        code: "force-volume-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `forceVolume` specifies invalid shape dimensions, non-finite force vector, or negative fluid density/drag.",
+        remediation: "Set finite positive `extents`/`radius`, finite `force`, `fluidDensity >= 0`, and `drag >= 0`.",
+        since: "3.2.0",
+    },
+    RuleMeta {
+        code: "vehicle-destructible-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `vehicle` or `destructible` specifies missing/invalid wheels, non-positive suspension/health values, or missing loot/mesh references.",
+        remediation: "Provide at least one wheel with positive `restLength`/`radius`, finite positive stiffness/speed/health, and valid optional `shardMesh`/`lootDatabase`/`lootTable` references.",
+        since: "3.2.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

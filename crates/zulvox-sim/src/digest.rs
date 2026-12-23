@@ -110,6 +110,31 @@ pub fn compute_digest_with_dialogue(
             hash_f32(&mut h_ph, ent.coyote_timer_s);
             hash_f32(&mut h_ph, ent.jump_buffer_timer_s);
         }
+        if ent.vehicle_state.is_some() || ent.destructible_state.is_some() {
+            h_ph.update([0xAB]);
+            if let Some(ref vs) = ent.vehicle_state {
+                h_ph.update([1]);
+                hash_f32(&mut h_ph, vs.throttle);
+                hash_f32(&mut h_ph, vs.steer);
+                hash_f32(&mut h_ph, vs.brake);
+                hash_f32(&mut h_ph, vs.speed);
+                h_ph.update(vs.grounded_wheels.to_le_bytes());
+                h_ph.update((vs.wheel_compressions.len() as u64).to_le_bytes());
+                for c in &vs.wheel_compressions {
+                    hash_f32(&mut h_ph, *c);
+                }
+            } else {
+                h_ph.update([0]);
+            }
+            if let Some(ref ds) = ent.destructible_state {
+                h_ph.update([1]);
+                hash_f32(&mut h_ph, ds.hp);
+                hash_f32(&mut h_ph, ds.max_hp);
+                h_ph.update([u8::from(ds.broken)]);
+            } else {
+                h_ph.update([0]);
+            }
+        }
 
         h_sc.update((id.len() as u64).to_le_bytes());
         h_sc.update(id.as_bytes());
@@ -260,6 +285,69 @@ pub fn compute_digest_with_dialogue(
                 Some(false) => 1,
                 Some(true) => 2,
             }]);
+        }
+        if ent.stats_state.is_some() || ent.combat_state.is_some() {
+            h_sc.update([0xA9]);
+            if let Some(ref st) = ent.stats_state {
+                h_sc.update([1]);
+                hash_f32(&mut h_sc, st.hp);
+                hash_f32(&mut h_sc, st.max_hp);
+                hash_f32(&mut h_sc, st.stamina);
+                hash_f32(&mut h_sc, st.max_stamina);
+                hash_f32(&mut h_sc, st.mana);
+                hash_f32(&mut h_sc, st.max_mana);
+                h_sc.update((st.team.len() as u64).to_le_bytes());
+                h_sc.update(st.team.as_bytes());
+                h_sc.update((st.attributes.len() as u64).to_le_bytes());
+                for (k, v) in &st.attributes {
+                    h_sc.update((k.len() as u64).to_le_bytes());
+                    h_sc.update(k.as_bytes());
+                    hash_f32(&mut h_sc, *v);
+                }
+                h_sc.update((st.active_effects.len() as u64).to_le_bytes());
+                for eff in &st.active_effects {
+                    h_sc.update((eff.id.len() as u64).to_le_bytes());
+                    h_sc.update(eff.id.as_bytes());
+                    h_sc.update((eff.stat.len() as u64).to_le_bytes());
+                    h_sc.update(eff.stat.as_bytes());
+                    h_sc.update([eff.op as u8]);
+                    hash_f32(&mut h_sc, eff.value);
+                    hash_f32(&mut h_sc, eff.remaining_s);
+                    hash_f32(&mut h_sc, eff.tick_accum_s);
+                }
+            } else {
+                h_sc.update([0]);
+            }
+            if let Some(ref cb) = ent.combat_state {
+                h_sc.update([1]);
+                hash_f32(&mut h_sc, cb.i_frame_timer_s);
+                h_sc.update((cb.hit_dedupe.len() as u64).to_le_bytes());
+                for hid in &cb.hit_dedupe {
+                    h_sc.update((hid.len() as u64).to_le_bytes());
+                    h_sc.update(hid.as_bytes());
+                }
+            } else {
+                h_sc.update([0]);
+            }
+        }
+        if let Some(ref inv) = ent.inventory_state {
+            h_sc.update([0xAA]);
+            h_sc.update((inv.database.len() as u64).to_le_bytes());
+            h_sc.update(inv.database.as_bytes());
+            h_sc.update(inv.capacity.to_le_bytes());
+            h_sc.update((inv.items.len() as u64).to_le_bytes());
+            for stack in &inv.items {
+                h_sc.update((stack.item.len() as u64).to_le_bytes());
+                h_sc.update(stack.item.as_bytes());
+                h_sc.update(stack.count.to_le_bytes());
+            }
+            h_sc.update((inv.equipped.len() as u64).to_le_bytes());
+            for (slot, item) in &inv.equipped {
+                h_sc.update((slot.len() as u64).to_le_bytes());
+                h_sc.update(slot.as_bytes());
+                h_sc.update((item.len() as u64).to_le_bytes());
+                h_sc.update(item.as_bytes());
+            }
         }
     }
 

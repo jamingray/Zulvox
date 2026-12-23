@@ -688,6 +688,414 @@ pub enum Component {
     BoneSocket(BoneSocketComponent),
     StreamVolume(StreamVolumeComponent),
     SpriteAnimator(SpriteAnimatorComponent),
+    Stats(StatsComponent),
+    Hitbox(HitboxComponent),
+    Hurtbox(HurtboxComponent),
+    Inventory(InventoryComponent),
+    ForceVolume(ForceVolumeComponent),
+    Vehicle(VehicleComponent),
+    Destructible(DestructibleComponent),
+}
+
+/// How a timed [`StatusEffectSpec`] modifies a stat (`v3.2.0`, `GAP-RPG1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusEffectOp {
+    #[default]
+    Add,
+    Multiply,
+    Dot,
+    Regen,
+}
+
+/// Timed modifier or periodic damage/heal effect attached to [`StatsComponent`] or [`HitboxComponent`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatusEffectSpec {
+    pub id: String,
+    pub stat: String,
+    #[serde(default)]
+    pub op: StatusEffectOp,
+    #[serde(default)]
+    pub value: f32,
+    #[serde(default = "default_one")]
+    pub duration_s: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_interval_s: Option<f32>,
+}
+
+/// Declarative RPG stats, team affinity, attributes, and active status effects (`v3.2.0`, `GAP-RPG1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StatsComponent {
+    #[serde(default = "default_hundred")]
+    pub hp: f32,
+    #[serde(default = "default_hundred")]
+    pub max_hp: f32,
+    #[serde(default = "default_hundred")]
+    pub stamina: f32,
+    #[serde(default = "default_hundred")]
+    pub max_stamina: f32,
+    #[serde(default)]
+    pub mana: f32,
+    #[serde(default)]
+    pub max_mana: f32,
+    #[serde(default = "default_neutral_team")]
+    pub team: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_effects: Vec<StatusEffectSpec>,
+    #[serde(default)]
+    pub destroy_on_zero_hp: bool,
+    #[serde(default = "default_hit_reaction_strength")]
+    pub hit_reaction_strength: f32,
+    #[serde(default = "default_camera_shake_on_hit")]
+    pub camera_shake_on_hit: f32,
+}
+
+impl Default for StatsComponent {
+    fn default() -> Self {
+        Self {
+            hp: 100.0,
+            max_hp: 100.0,
+            stamina: 100.0,
+            max_stamina: 100.0,
+            mana: 0.0,
+            max_mana: 0.0,
+            team: default_neutral_team(),
+            attributes: BTreeMap::new(),
+            active_effects: Vec::new(),
+            destroy_on_zero_hp: false,
+            hit_reaction_strength: default_hit_reaction_strength(),
+            camera_shake_on_hit: default_camera_shake_on_hit(),
+        }
+    }
+}
+
+/// Collision volume shape for [`HitboxComponent`] and [`HurtboxComponent`] (`v3.2.0`, `GAP-RPG1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CombatBoxShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Offensive damage volume evaluated deterministically against opposing [`HurtboxComponent`]s (`v3.2.0`, `GAP-RPG1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HitboxComponent {
+    #[serde(default)]
+    pub shape: CombatBoxShape,
+    #[serde(default = "default_combat_box_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_combat_box_radius")]
+    pub radius: f32,
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default = "default_hitbox_damage")]
+    pub damage: f32,
+    #[serde(default = "default_hitbox_knockback")]
+    pub knockback: [f32; 3],
+    #[serde(default = "default_neutral_team")]
+    pub team: String,
+    #[serde(default = "default_collision_layer", skip_serializing_if = "is_default_collision_layer")]
+    pub layer: u32,
+    #[serde(default = "default_collision_mask", skip_serializing_if = "is_default_collision_mask")]
+    pub mask: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_effect: Option<StatusEffectSpec>,
+}
+
+impl Default for HitboxComponent {
+    fn default() -> Self {
+        Self {
+            shape: CombatBoxShape::Box,
+            extents: default_combat_box_extents(),
+            radius: default_combat_box_radius(),
+            offset: [0.0; 3],
+            damage: default_hitbox_damage(),
+            knockback: default_hitbox_knockback(),
+            team: default_neutral_team(),
+            layer: default_collision_layer(),
+            mask: default_collision_mask(),
+            hit_id: None,
+            active: true,
+            status_effect: None,
+        }
+    }
+}
+
+/// Defensive damage receiver with i-frames and damage scaling (`v3.2.0`, `GAP-RPG1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HurtboxComponent {
+    #[serde(default)]
+    pub shape: CombatBoxShape,
+    #[serde(default = "default_hurtbox_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_combat_box_radius")]
+    pub radius: f32,
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default = "default_neutral_team")]
+    pub team: String,
+    #[serde(default = "default_collision_layer", skip_serializing_if = "is_default_collision_layer")]
+    pub layer: u32,
+    #[serde(default = "default_iframes_s")]
+    pub i_frames_s: f32,
+    #[serde(default = "default_one")]
+    pub damage_multiplier: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for HurtboxComponent {
+    fn default() -> Self {
+        Self {
+            shape: CombatBoxShape::Box,
+            extents: default_hurtbox_extents(),
+            radius: default_combat_box_radius(),
+            offset: [0.0; 3],
+            team: default_neutral_team(),
+            layer: default_collision_layer(),
+            i_frames_s: default_iframes_s(),
+            damage_multiplier: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Item stack stored inside an [`InventoryComponent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InventoryStack {
+    pub item: String,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+}
+
+/// Slot-based inventory with stacking, equipment auto-bound to `boneSocket`s, and optional initial loot table (`v3.2.0`, `GAP-RPG2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InventoryComponent {
+    pub database: String,
+    #[serde(default = "default_inventory_capacity")]
+    pub capacity: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<InventoryStack>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub equipped: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot_table: Option<String>,
+}
+
+impl Default for InventoryComponent {
+    fn default() -> Self {
+        Self {
+            database: String::new(),
+            capacity: default_inventory_capacity(),
+            items: Vec::new(),
+            equipped: BTreeMap::new(),
+            loot_table: None,
+        }
+    }
+}
+
+/// Kind of physical force volume (`v3.2.0`, `GAP-PH1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ForceVolumeKind {
+    Buoyancy,
+    #[default]
+    Wind,
+    Gravity,
+    JumpPad,
+}
+
+/// Shape of a [`ForceVolumeComponent`] (`v3.2.0`, `GAP-PH1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ForceVolumeShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Deterministic buoyancy, wind, gravity override, or jump-pad volume (`v3.2.0`, `GAP-PH1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForceVolumeComponent {
+    #[serde(default)]
+    pub kind: ForceVolumeKind,
+    #[serde(default)]
+    pub shape: ForceVolumeShape,
+    #[serde(default = "default_force_volume_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_three")]
+    pub radius: f32,
+    #[serde(default = "default_force_vector")]
+    pub force: [f32; 3],
+    #[serde(default = "default_fluid_density")]
+    pub fluid_density: f32,
+    #[serde(default = "default_force_drag")]
+    pub drag: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_y: Option<f32>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for ForceVolumeComponent {
+    fn default() -> Self {
+        Self {
+            kind: ForceVolumeKind::Wind,
+            shape: ForceVolumeShape::Box,
+            extents: default_force_volume_extents(),
+            radius: 3.0,
+            force: default_force_vector(),
+            fluid_density: default_fluid_density(),
+            drag: default_force_drag(),
+            surface_y: None,
+            enabled: true,
+        }
+    }
+}
+
+/// Single wheel specification on a deterministic raycast suspension [`VehicleComponent`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VehicleWheelSpec {
+    #[serde(default)]
+    pub offset: [f32; 3],
+    #[serde(default = "default_wheel_rest_length")]
+    pub rest_length: f32,
+    #[serde(default = "default_wheel_radius")]
+    pub radius: f32,
+    #[serde(default)]
+    pub steerable: bool,
+    #[serde(default = "default_true")]
+    pub driven: bool,
+}
+
+/// Deterministic raycast suspension vehicle controller (`v3.2.0`, `GAP-PH1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VehicleComponent {
+    #[serde(default)]
+    pub wheels: Vec<VehicleWheelSpec>,
+    #[serde(default = "default_suspension_stiffness")]
+    pub suspension_stiffness: f32,
+    #[serde(default = "default_suspension_damping")]
+    pub suspension_damping: f32,
+    #[serde(default = "default_vehicle_max_speed")]
+    pub max_speed: f32,
+    #[serde(default = "default_vehicle_engine_force")]
+    pub engine_force: f32,
+    #[serde(default = "default_vehicle_brake_force")]
+    pub brake_force: f32,
+    #[serde(default = "default_vehicle_max_steer_deg")]
+    pub max_steer_deg: f32,
+    #[serde(default = "default_true")]
+    pub driver_controlled: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for VehicleComponent {
+    fn default() -> Self {
+        Self {
+            wheels: vec![
+                VehicleWheelSpec {
+                    offset: [-0.9, 0.0, -1.2],
+                    rest_length: default_wheel_rest_length(),
+                    radius: default_wheel_radius(),
+                    steerable: true,
+                    driven: true,
+                },
+                VehicleWheelSpec {
+                    offset: [0.9, 0.0, -1.2],
+                    rest_length: default_wheel_rest_length(),
+                    radius: default_wheel_radius(),
+                    steerable: true,
+                    driven: true,
+                },
+                VehicleWheelSpec {
+                    offset: [-0.9, 0.0, 1.2],
+                    rest_length: default_wheel_rest_length(),
+                    radius: default_wheel_radius(),
+                    steerable: false,
+                    driven: true,
+                },
+                VehicleWheelSpec {
+                    offset: [0.9, 0.0, 1.2],
+                    rest_length: default_wheel_rest_length(),
+                    radius: default_wheel_radius(),
+                    steerable: false,
+                    driven: true,
+                },
+            ],
+            suspension_stiffness: default_suspension_stiffness(),
+            suspension_damping: default_suspension_damping(),
+            max_speed: default_vehicle_max_speed(),
+            engine_force: default_vehicle_engine_force(),
+            brake_force: default_vehicle_brake_force(),
+            max_steer_deg: default_vehicle_max_steer_deg(),
+            driver_controlled: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Fracture-swap destructible prop spawning ChaCha8-scattered shards and optional loot (`v3.2.0`, `GAP-PH1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DestructibleComponent {
+    #[serde(default = "default_destructible_hp")]
+    pub hp: f32,
+    #[serde(default = "default_destructible_hp")]
+    pub max_hp: f32,
+    #[serde(default = "default_shard_count")]
+    pub shard_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_mesh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_color: Option<String>,
+    #[serde(default = "default_shard_impulse")]
+    pub shard_impulse: f32,
+    #[serde(default = "default_shard_lifetime_s")]
+    pub shard_lifetime_s: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot_database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loot_table: Option<String>,
+    #[serde(default = "default_foliage_seed")]
+    pub seed: u64,
+    #[serde(default)]
+    pub broken: bool,
+}
+
+impl Default for DestructibleComponent {
+    fn default() -> Self {
+        Self {
+            hp: default_destructible_hp(),
+            max_hp: default_destructible_hp(),
+            shard_count: default_shard_count(),
+            shard_mesh: None,
+            shard_color: None,
+            shard_impulse: default_shard_impulse(),
+            shard_lifetime_s: default_shard_lifetime_s(),
+            loot_database: None,
+            loot_table: None,
+            seed: 1,
+            broken: false,
+        }
+    }
 }
 
 /// Volume shape for additive sub-scene streaming triggers (`v3.1.0`, `GAP-W3`).
@@ -1652,6 +2060,13 @@ impl Component {
             Self::BoneSocket(_) => "boneSocket",
             Self::StreamVolume(_) => "streamVolume",
             Self::SpriteAnimator(_) => "spriteAnimator",
+            Self::Stats(_) => "stats",
+            Self::Hitbox(_) => "hitbox",
+            Self::Hurtbox(_) => "hurtbox",
+            Self::Inventory(_) => "inventory",
+            Self::ForceVolume(_) => "forceVolume",
+            Self::Vehicle(_) => "vehicle",
+            Self::Destructible(_) => "destructible",
         }
     }
 
@@ -1704,6 +2119,13 @@ impl Component {
             Self::BoneSocket(c) => serde_json::to_value(c),
             Self::StreamVolume(c) => serde_json::to_value(c),
             Self::SpriteAnimator(c) => serde_json::to_value(c),
+            Self::Stats(c) => serde_json::to_value(c),
+            Self::Hitbox(c) => serde_json::to_value(c),
+            Self::Hurtbox(c) => serde_json::to_value(c),
+            Self::Inventory(c) => serde_json::to_value(c),
+            Self::ForceVolume(c) => serde_json::to_value(c),
+            Self::Vehicle(c) => serde_json::to_value(c),
+            Self::Destructible(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1739,6 +2161,118 @@ fn default_stream_load_radius() -> f32 {
 
 fn default_stream_unload_radius() -> f32 {
     14.0
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_hundred() -> f32 {
+    100.0
+}
+
+fn default_neutral_team() -> String {
+    "neutral".to_string()
+}
+
+fn default_hit_reaction_strength() -> f32 {
+    0.6
+}
+
+fn default_camera_shake_on_hit() -> f32 {
+    0.25
+}
+
+fn default_combat_box_extents() -> [f32; 3] {
+    [0.6, 0.6, 0.6]
+}
+
+fn default_hurtbox_extents() -> [f32; 3] {
+    [0.5, 0.9, 0.5]
+}
+
+fn default_combat_box_radius() -> f32 {
+    0.6
+}
+
+fn default_hitbox_damage() -> f32 {
+    10.0
+}
+
+fn default_hitbox_knockback() -> [f32; 3] {
+    [0.0, 1.5, -4.0]
+}
+
+fn default_iframes_s() -> f32 {
+    0.35
+}
+
+fn default_inventory_capacity() -> u32 {
+    24
+}
+
+fn default_force_volume_extents() -> [f32; 3] {
+    [3.0, 2.0, 3.0]
+}
+
+fn default_force_vector() -> [f32; 3] {
+    [0.0, 12.0, 0.0]
+}
+
+fn default_fluid_density() -> f32 {
+    1.2
+}
+
+fn default_force_drag() -> f32 {
+    0.25
+}
+
+fn default_wheel_rest_length() -> f32 {
+    0.6
+}
+
+fn default_wheel_radius() -> f32 {
+    0.35
+}
+
+fn default_suspension_stiffness() -> f32 {
+    28.0
+}
+
+fn default_suspension_damping() -> f32 {
+    4.5
+}
+
+fn default_vehicle_max_speed() -> f32 {
+    14.0
+}
+
+fn default_vehicle_engine_force() -> f32 {
+    18.0
+}
+
+fn default_vehicle_brake_force() -> f32 {
+    20.0
+}
+
+fn default_vehicle_max_steer_deg() -> f32 {
+    28.0
+}
+
+fn default_destructible_hp() -> f32 {
+    30.0
+}
+
+fn default_shard_count() -> u32 {
+    6
+}
+
+fn default_shard_impulse() -> f32 {
+    5.0
+}
+
+fn default_shard_lifetime_s() -> f32 {
+    3.0
 }
 
 fn default_collision_layer() -> u32 {

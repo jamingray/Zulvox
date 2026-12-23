@@ -1479,3 +1479,207 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
     wf.step_n(1);
     assert!(wf.entities["hero"].linear_velocity[1] > 3.0, "coyote jump must launch player upward");
 }
+
+#[test]
+fn v32_combat_inventory_force_vehicle_destructible_determinism() {
+    use zulvox_contract::{
+        ColliderComponent, ColliderShape, Component, DestructibleComponent, EntityDoc,
+        ForceVolumeComponent, ForceVolumeKind, HitboxComponent, HurtboxComponent,
+        InventoryComponent, InventoryStack, RigidBodyComponent, RigidBodyKind, StatsComponent,
+        StatusEffectOp, StatusEffectSpec, VehicleComponent, parse_dialogue_json, parse_items_json,
+    };
+
+    let mut scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": {
+                "name": "V32Sim",
+                "space": "3d",
+                "bounds": { "min": [-20, -4, -20], "max": [20, 20, 20] }
+            },
+            "assets": {},
+            "entities": []
+        }"#,
+    )
+    .unwrap();
+    let static_rb = || RigidBodyComponent {
+        kind: RigidBodyKind::Static,
+        mass: None,
+        friction: None,
+        restitution: None,
+        ccd: false,
+        lock_axes: None,
+        gravity_scale: 1.0,
+    };
+    let box_col = |size: [f32; 3]| ColliderComponent {
+        shape: ColliderShape::Box,
+        size: Some(size),
+        radius: None,
+        height: None,
+        center: [0.0; 3],
+        is_trigger: false,
+        friction: None,
+        restitution: None,
+        collision_layer: 1,
+        collision_mask: u32::MAX,
+    };
+    scene.entities.push(
+        EntityDoc::new("floor", "Floor")
+            .with_position([0.0, -0.5, 0.0])
+            .with_component(Component::RigidBody(static_rb()))
+            .with_component(Component::Collider(box_col([30.0, 1.0, 30.0]))),
+    );
+    scene.entities.push(
+        EntityDoc::new("player", "Player")
+            .with_position([0.0, 0.8, 0.0])
+            .with_component(Component::Stats(StatsComponent {
+                hp: 100.0,
+                max_hp: 100.0,
+                team: "player".to_string(),
+                active_effects: vec![StatusEffectSpec {
+                    id: "regen_buff".to_string(),
+                    stat: "hp".to_string(),
+                    op: StatusEffectOp::Regen,
+                    value: 2.0,
+                    duration_s: 1.0,
+                    tick_interval_s: Some(0.2),
+                }],
+                ..Default::default()
+            }))
+            .with_component(Component::Hurtbox(HurtboxComponent {
+                team: "player".to_string(),
+                i_frames_s: 0.35,
+                ..Default::default()
+            }))
+            .with_component(Component::Inventory(InventoryComponent {
+                database: "items".to_string(),
+                items: vec![InventoryStack {
+                    item: "shard".to_string(),
+                    count: 2,
+                }],
+                equipped: [("hand_r".to_string(), "lantern".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("hazard", "Hazard")
+            .with_position([0.0, 0.8, 0.0])
+            .with_component(Component::Hitbox(HitboxComponent {
+                team: "enemy".to_string(),
+                damage: 15.0,
+                hit_id: Some("slash_1".to_string()),
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("updraft", "Updraft")
+            .with_position([5.0, 1.0, 0.0])
+            .with_component(Component::ForceVolume(ForceVolumeComponent {
+                kind: ForceVolumeKind::Wind,
+                extents: [2.0, 2.0, 2.0],
+                force: [0.0, 18.0, 0.0],
+                drag: 0.1,
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("crate_body", "Crate")
+            .with_position([5.0, 0.8, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Dynamic,
+                mass: Some(1.0),
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 0.2,
+            }))
+            .with_component(Component::Collider(box_col([0.6, 0.6, 0.6]))),
+    );
+    scene.entities.push(
+        EntityDoc::new("skiff", "Skiff")
+            .with_position([-4.0, 0.8, 0.0])
+            .with_component(Component::Vehicle(VehicleComponent {
+                driver_controlled: false,
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("urn", "Urn")
+            .with_position([3.0, 0.5, 0.0])
+            .with_component(Component::Destructible(DestructibleComponent {
+                hp: 10.0,
+                max_hp: 10.0,
+                shard_count: 4,
+                loot_database: Some("items".to_string()),
+                loot_table: Some("urn_loot".to_string()),
+                seed: 42,
+                ..Default::default()
+            })),
+    );
+    let db = parse_items_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "items",
+            "name": "Items",
+            "items": [
+                { "id": "lantern", "nameKey": "@l", "equipSlot": "hand_r", "meshAsset": "builtin:sphere", "statModifiers": { "defense": 4 } },
+                { "id": "shard", "nameKey": "@s", "stackable": true, "maxStack": 10 }
+            ],
+            "lootTables": [
+                { "id": "urn_loot", "rolls": 1, "entries": [{ "item": "shard", "weight": 1.0, "minCount": 1, "maxCount": 2 }] }
+            ]
+        }"##,
+    )
+    .unwrap();
+    let dlg = parse_dialogue_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "trade",
+            "name": "Trade",
+            "entryNode": "ask",
+            "nodes": [{
+                "id": "ask",
+                "speakerKey": "@s",
+                "lineKey": "@l",
+                "choices": [{
+                    "id": "give",
+                    "textKey": "@t",
+                    "condition": { "item": "shard", "minCount": 2 },
+                    "effects": [{ "op": "take-item", "item": "shard", "count": 1 }]
+                }]
+            }]
+        }"##,
+    )
+    .unwrap();
+
+    let mut w1 = World::from_scene(scene.clone(), None, 77);
+    let mut w2 = World::from_scene(scene, None, 77);
+    w1.register_item_database("items".to_string(), db.clone());
+    w2.register_item_database("items".to_string(), db);
+    w1.register_dialogue("trade".to_string(), dlg.clone());
+    w2.register_dialogue("trade".to_string(), dlg);
+
+    assert!(w1.entities.contains_key("player::equip_hand_r"));
+    assert!(w1.vehicle_set_controls("skiff", 1.0, 0.25, 0.0));
+    assert!(w2.vehicle_set_controls("skiff", 1.0, 0.25, 0.0));
+    w1.step_n(5);
+    let snap = w1.snapshot().unwrap();
+    w1.step_n(20);
+    w2.restore(&snap).unwrap();
+    w2.step_n(20);
+    assert_eq!(w1.digest(), w2.digest(), "v3.2.0 systems must be snapshot/restore bit-exact");
+
+    // Verify combat hit occurred once (dedupe + i-frames), dialogue item op worked, wind lifted crate, vehicle moved, destructible shattered.
+    let hp = w1.combat_get_stat("player", "hp").unwrap();
+    assert!(hp < 100.0 && hp >= 85.0, "expected single deduped hit, got hp={hp}");
+    assert!(w1.dialogue_start("trade") && w1.dialogue_choose(0));
+    assert_eq!(w1.inventory_count("player", "shard"), 1);
+    assert!(w1.entities["crate_body"].transform.position[1] > 0.9);
+    assert!(w1.entities["skiff"].transform.position[2].abs() > 0.05);
+    assert!(w1.destructible_damage("urn", 15.0));
+    assert!(w1.entities["urn"].destructible_state.as_ref().unwrap().broken);
+    assert!(w1.entities.keys().any(|k| k.starts_with("urn::shard_")));
+}

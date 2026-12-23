@@ -32,6 +32,7 @@ pub enum AssetCategory {
     Behaviors,
     Dialogues,
     SpriteSheets,
+    Items,
     Shaders,
     Scripts,
     Audio,
@@ -168,6 +169,11 @@ impl ThumbnailCache {
                         let cell_x = ((fx * 2.0).fract() - 0.5).abs() < 0.35;
                         let cell_y = ((fy * 2.0).fract() - 0.5).abs() < 0.35;
                         if cell_x && cell_y { Some(0.92) } else { None }
+                    }
+                    AssetCategory::Items => {
+                        let box_body = fx > 0.24 && fx < 0.76 && fy > 0.32 && fy < 0.78;
+                        let clasp = fx > 0.44 && fx < 0.56 && fy > 0.44 && fy < 0.58;
+                        if box_body && !clasp { Some(0.92) } else if clasp { Some(0.55) } else { None }
                     }
                     AssetCategory::Audio => {
                         let wave = (fx * 18.0).sin().abs() * 0.32;
@@ -398,6 +404,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Behaviors => ("BT", PURPLE),
         AssetCategory::Dialogues => ("DLG", AMBER),
         AssetCategory::SpriteSheets => ("SPR", GREEN),
+        AssetCategory::Items => ("ITM", AMBER),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         AssetCategory::Audio => ("AUD", GREEN),
@@ -608,6 +615,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: "spritesheet".to_string(),
+                    });
+                } else if lower.ends_with(".items.json") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Items,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "items".to_string(),
                     });
                 }
             }
@@ -1125,6 +1146,7 @@ impl EditorApp {
                 (AssetCategory::Behaviors, "Behaviors"),
                 (AssetCategory::Dialogues, "Dialogues"),
                 (AssetCategory::SpriteSheets, "Sprites"),
+                (AssetCategory::Items, "Items"),
                 (AssetCategory::Shaders, "Shaders"),
                 (AssetCategory::Scripts, "Scripts"),
                 (AssetCategory::Audio, "Audio"),
@@ -1383,6 +1405,7 @@ impl EditorApp {
                                             AssetCategory::Audio
                                             | AssetCategory::Sequences
                                             | AssetCategory::SpriteSheets
+                                            | AssetCategory::Items
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };
@@ -1488,6 +1511,7 @@ impl EditorApp {
                                             AssetCategory::Audio
                                             | AssetCategory::Sequences
                                             | AssetCategory::SpriteSheets
+                                            | AssetCategory::Items
                                             | AssetCategory::Scenes
                                             | AssetCategory::All => None,
                                         };

@@ -2267,3 +2267,117 @@ export function init(ctx: ScriptContext): void {
     assert_eq!(w.active_scene_path.as_deref(), Some("scenes/next.scene.json"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v32_combat_inventory_vehicle_script_api() {
+    use zulvox_contract::{
+        Component, DestructibleComponent, EntityDoc, ForceVolumeComponent, HitboxComponent,
+        HurtboxComponent, InventoryComponent, StatsComponent, VehicleComponent, parse_items_json,
+    };
+
+    let dir = temp_proj("v32-api");
+    fs::write(
+        dir.join("scripts/rpg.ts"),
+        r#"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.damaged = ctx.combat.applyDamage("hero", 20, { knockback: [0, 1, -2], hitId: "s1" });
+  ctx.state.hpAfterDmg = ctx.combat.getStat("hero", "hp");
+  ctx.state.healed = ctx.combat.heal("hero", 10);
+  ctx.state.hpAfterHeal = ctx.combat.getStat("hero", "hp");
+  ctx.state.buffOk = ctx.combat.applyEffect("hero", { id: "atk_up", stat: "attack", op: "add", value: 5, durationS: 2.0 });
+  ctx.state.atkEff = ctx.combat.getStat("hero", "attack");
+  ctx.state.hbOff = ctx.combat.setHitboxActive("hero", false);
+  ctx.state.fvOff = ctx.combat.setForceVolumeEnabled("wind", false);
+  ctx.state.added = ctx.inventory.add("hero", "shard", 3);
+  ctx.state.countBefore = ctx.inventory.count("hero", "shard");
+  ctx.state.removed = ctx.inventory.remove("hero", "shard", 1);
+  ctx.state.countAfter = ctx.inventory.count("hero", "shard");
+  ctx.state.equipped = ctx.inventory.equip("hero", "hand_r", "lantern");
+  ctx.state.lootLen = ctx.inventory.rollLoot("hero", "crate_loot").length;
+  ctx.state.unequipped = ctx.inventory.unequip("hero", "hand_r");
+  ctx.state.vehOk = ctx.vehicle.setControls("skiff", 0.75, -0.25, 0.0);
+  ctx.state.vehState = ctx.vehicle.getState("skiff");
+  ctx.state.broken = ctx.combat.damageDestructible("urn", 99);
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scene = generate_template(ProjectTemplate::ThreeDEmpty, "V32Api").scene;
+    scene.entities.push(
+        EntityDoc::new("hero", "Hero")
+            .with_component(Component::Script(ScriptComponent {
+                module: "scripts/rpg.ts".to_string(),
+                props: Default::default(),
+            }))
+            .with_component(Component::Stats(StatsComponent {
+                hp: 100.0,
+                max_hp: 100.0,
+                attributes: [("attack".to_string(), 10.0)].into_iter().collect(),
+                ..Default::default()
+            }))
+            .with_component(Component::Hitbox(HitboxComponent::default()))
+            .with_component(Component::Hurtbox(HurtboxComponent::default()))
+            .with_component(Component::Inventory(InventoryComponent {
+                database: "items".to_string(),
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("wind", "Wind").with_component(Component::ForceVolume(ForceVolumeComponent::default())),
+    );
+    scene.entities.push(
+        EntityDoc::new("skiff", "Skiff").with_component(Component::Vehicle(VehicleComponent::default())),
+    );
+    scene.entities.push(
+        EntityDoc::new("urn", "Urn").with_component(Component::Destructible(DestructibleComponent {
+            hp: 10.0,
+            max_hp: 10.0,
+            shard_count: 3,
+            ..Default::default()
+        })),
+    );
+    let db = parse_items_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "items",
+            "name": "Items",
+            "items": [
+                { "id": "lantern", "nameKey": "@l", "equipSlot": "hand_r", "meshAsset": "builtin:sphere" },
+                { "id": "shard", "nameKey": "@s", "stackable": true, "maxStack": 10 }
+            ],
+            "lootTables": [
+                { "id": "crate_loot", "rolls": 2, "entries": [{ "item": "shard", "weight": 1.0, "minCount": 1, "maxCount": 2 }] }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let mut w = World::from_scene(scene, None, 29);
+    w.register_item_database("items".to_string(), db);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
+
+    let st = &w.entities["hero"].script_state;
+    assert_eq!(st["damaged"], json!(true));
+    assert_eq!(st["hpAfterDmg"], json!(80));
+    assert_eq!(st["healed"], json!(true));
+    assert_eq!(st["hpAfterHeal"], json!(90));
+    assert_eq!(st["buffOk"], json!(true));
+    assert_eq!(st["atkEff"], json!(15));
+    assert_eq!(st["hbOff"], json!(true));
+    assert_eq!(st["fvOff"], json!(true));
+    assert_eq!(st["added"], json!(3));
+    assert_eq!(st["countBefore"], json!(3));
+    assert_eq!(st["removed"], json!(1));
+    assert_eq!(st["countAfter"], json!(2));
+    assert_eq!(st["equipped"], json!(true));
+    assert_eq!(st["lootLen"], json!(2));
+    assert_eq!(st["unequipped"], json!(true));
+    assert_eq!(st["vehOk"], json!(true));
+    assert_eq!(st["vehState"]["throttle"], json!(0.75));
+    assert_eq!(st["broken"], json!(true));
+    let _ = fs::remove_dir_all(&dir);
+}

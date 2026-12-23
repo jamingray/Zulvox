@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v3.1.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v3.2.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -319,6 +319,14 @@ Zulvox `v3.1.0` kicks off Wave 3 (`schemaVersion: 1` additive, `api_version() ==
 - **Multi-Scene Worlds & Additive Streaming (`EntityDoc.persistent`, `streamVolume`):** Deterministic tick-boundary scene transitions (`ctx.world.loadScene`, `ui-scene-load:<scenePath>`) carrying `persistent: true` entities and dialogue flags/counters across scenes, plus `streamVolume` proximity chunks (`ctx.world.loadSubScene`/`unloadSubScene` with deterministic `<prefix>::<id>` prefixing; rules #93 `scene-ref-invalid`, #94 `stream-volume-invalid`).
 - **2D Sprite Sheet Flipbooks (`*.spritesheet.json`, `spriteAnimator`):** `SpriteSheetDocument` (`kind: "spritesheet"`, schema #12) defines grid or pixel-rect atlases, clips (`fps`, `loop`), and deterministic frame events. `spriteAnimator` adds auto-locomotion, `flipXFromVelocity`, and `@zulvox/api` `ctx.spriteAnim.*` (rule #95 `spritesheet-invalid`, `StateDigest` tag `0xA7` only when present).
 - **Enhanced Input, Rebinding & Game Feel:** Runtime key/button rebinding persisted to `SettingsDocument.inputBindings` (`ui-input-rebind:<action>`, `ui-input-rebind-reset`), hold/chord/double-tap `InputMapConfig.actionTriggers`, deterministic `ControllerComponent.{coyoteTimeS, jumpBufferS}` (`StateDigest` tag `0xA8` only when active), and non-digested `ctx.input.rumble` (rule #96 `input-binding-invalid`).
+
+## v3.2.0 Combat, Stats, Inventory/Loot, Force Volumes, Vehicles & Destructibles
+
+Zulvox `v3.2.0` adds deterministic RPG gameplay and advanced physics (`schemaVersion: 1` additive, `api_version() == 3200`):
+
+- **Stats, Status Effects & Combat (`stats`, `hitbox`, `hurtbox`):** Declarative HP/stamina/mana/attributes with timed `add`/`multiply`/`dot`/`regen` status effects, team & layer/mask combat hitboxes with hit-ID deduplication, invulnerability frames, knockback impulses, damped `hitReaction` (`0xA6`), non-digested `cameraShake`, `@zulvox/api` `ctx.combat.*`, and `{stats.*}` UI bindings (rules #97 `stats-invalid`, #98 `combat-box-invalid`, `StateDigest` tag `0xA9` only when present).
+- **Items, Inventory & Loot (`*.items.json`, `inventory`):** `ItemDatabaseDocument` (`kind: "items"`, schema #13) with stacking, equip slots auto-attached to matching `boneSocket`s, deterministic ChaCha8 loot tables, dialogue `has-item`/`give-item`/`take-item` conditions & effects, `@zulvox/api` `ctx.inventory.*`, and `{inventory.*}` UI bindings (rule #99 `items-inventory-invalid`, `StateDigest` tag `0xAA` only when present).
+- **Force Volumes, Raycast Vehicles & Destructibles (`forceVolume`, `vehicle`, `destructible`):** Buoyancy/wind/gravity/jump-pad volumes (rule #100 `force-volume-invalid`), deterministic raycast suspension `vehicle` rigs (`ctx.vehicle.*`), and fracture-swap `destructible` props spawning ChaCha8-scattered shards and loot drops (rule #101 `vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present).
 
 ## Scene Components
 
@@ -1032,9 +1040,146 @@ Example:
 {"sheet":"explorer_sheet","clip":"idle","speed":1.0,"playing":true,"loop":true,"autoLocomotion":true,"flipXFromVelocity":true}
 ```
 
+### `stats` (both)
+
+Declarative RPG stats (HP/stamina/mana), team affinity, attributes, and timed status effects (`v3.2.0`).
+
+- `hp`: `number` (default `100.0`) — Current health.
+- `maxHp`: `number` (default `100.0`) — Maximum health.
+- `stamina`: `number` (default `100.0`) — Current stamina.
+- `maxStamina`: `number` (default `100.0`) — Maximum stamina.
+- `mana`: `number` (default `0.0`) — Current mana.
+- `maxMana`: `number` (default `0.0`) — Maximum mana.
+- `team`: `string` (default `"neutral"`) — Team identifier used for friendly-fire filtering.
+- `attributes`: `map<string,number>` (default `{}`) — Named numeric attributes modified by gear/status effects.
+- `activeEffects`: `StatusEffectSpec[]` (default `[]`) — Initial timed `add`/`multiply`/`dot`/`regen` status effects.
+- `destroyOnZeroHp`: `boolean` (default `false`) — Deactivate entity automatically when HP reaches 0.
+- `hitReactionStrength`: `number` (default `0.6`) — Procedural hit-reaction impulse amplitude on damage.
+- `cameraShakeOnHit`: `number` (default `0.25`) — Non-digested trauma camera shake impulse on damage.
+
+Example:
+```json
+{"hp":100,"maxHp":100,"stamina":100,"maxStamina":100,"team":"player","attributes":{"attack":15,"defense":5}}
+```
+
+### `hitbox` (both)
+
+Offensive combat volume delivering damage, knockback, and optional status effects to opposing hurtboxes (`v3.2.0`).
+
+- `shape`: `box|sphere` (default `"box"`) — Volume shape.
+- `extents`: `[number, number, number]` (default `[0.6,0.6,0.6]`) — Box half-extents (m).
+- `radius`: `number` (default `0.6`) — Sphere radius (m).
+- `offset`: `[number, number, number]` (default `[0,0,0]`) — Local center offset.
+- `damage`: `number` (default `10.0`) — Base damage dealt.
+- `knockback`: `[number, number, number]` (default `[0,1.5,-4]`) — Knockback velocity impulse.
+- `team`: `string` (default `"neutral"`) — Attacking team (same non-neutral team ignored).
+- `layer`: `u32` (default `1`) — Hitbox collision layer bitmask.
+- `mask`: `u32` (default `4294967295`) — Hurtbox layer filter bitmask.
+- `hitId`: `string` (default `null`) — Optional swing ID for per-target deduplication.
+- `active`: `boolean` (default `true`) — Whether the hitbox is currently active.
+- `statusEffect`: `StatusEffectSpec` (default `null`) — Optional status effect applied on hit.
+
+Example:
+```json
+{"shape":"sphere","radius":1.2,"damage":18,"knockback":[0,2.0,-3.5],"team":"enemy","active":true}
+```
+
+### `hurtbox` (both)
+
+Defensive combat receiver with invulnerability frames and damage multiplier (`v3.2.0`).
+
+- `shape`: `box|sphere` (default `"box"`) — Volume shape.
+- `extents`: `[number, number, number]` (default `[0.5,0.9,0.5]`) — Box half-extents (m).
+- `radius`: `number` (default `0.6`) — Sphere radius (m).
+- `offset`: `[number, number, number]` (default `[0,0,0]`) — Local center offset.
+- `team`: `string` (default `"neutral"`) — Defending team identifier.
+- `layer`: `u32` (default `1`) — Hurtbox layer bitmask.
+- `iFramesS`: `number` (default `0.35`) — Post-hit invulnerability duration (s).
+- `damageMultiplier`: `number` (default `1.0`) — Incoming damage scaling factor.
+- `enabled`: `boolean` (default `true`) — Enable/disable hurtbox reception.
+
+Example:
+```json
+{"shape":"box","extents":[0.5,0.9,0.5],"team":"player","iFramesS":0.4,"damageMultiplier":1.0}
+```
+
+### `inventory` (both)
+
+Slot-based inventory referencing an `*.items.json` database with stacking, equipment `boneSocket` auto-binding, and loot rolls (`v3.2.0`).
+
+- `database*`: `string` (default `—`) — Asset key referencing an `ItemDatabaseDocument` (`kind: "items"`).
+- `capacity`: `u32` (default `24`) — Maximum number of item stacks.
+- `items`: `InventoryStack[]` (default `[]`) — Initial `{ item, count }` stacks.
+- `equipped`: `map<string,string>` (default `{}`) — Map of `equipSlot -> itemId` auto-attached to matching `boneSocket`.
+- `lootTable`: `string` (default `null`) — Optional loot table rolled deterministically on spawn.
+
+Example:
+```json
+{"database":"observatory_items","capacity":16,"items":[{"item":"aether_shard","count":2}],"equipped":{"hand_r":"relic_lantern"}}
+```
+
+### `forceVolume` (both)
+
+Deterministic buoyancy, wind, gravity override, or jump-pad volume affecting dynamic bodies and controllers (`v3.2.0`).
+
+- `kind`: `buoyancy|wind|gravity|jumpPad` (default `"wind"`) — Physical force behavior.
+- `shape`: `box|sphere` (default `"box"`) — Volume shape.
+- `extents`: `[number, number, number]` (default `[3,2,3]`) — Box half-extents (m).
+- `radius`: `number` (default `3.0`) — Sphere radius (m).
+- `force`: `[number, number, number]` (default `[0,12,0]`) — Force/acceleration or jump-pad impulse vector.
+- `fluidDensity`: `number` (default `1.2`) — Buoyancy density multiplier.
+- `drag`: `number` (default `0.25`) — Linear velocity damping inside the volume.
+- `surfaceY`: `number` (default `null`) — Optional water surface height for buoyancy.
+- `enabled`: `boolean` (default `true`) — Toggle volume forces.
+
+Example:
+```json
+{"kind":"wind","shape":"box","extents":[2.5,4,2.5],"force":[0,14,0],"drag":0.15,"enabled":true}
+```
+
+### `vehicle` (both)
+
+Deterministic raycast suspension vehicle with steerable/driven wheels and script controls (`v3.2.0`).
+
+- `wheels*`: `VehicleWheelSpec[]` (default `4-wheel rig`) — Wheel offsets, rest lengths, radii, and steer/drive flags.
+- `suspensionStiffness`: `number` (default `28.0`) — Spring stiffness coefficient.
+- `suspensionDamping`: `number` (default `4.5`) — Spring damping coefficient.
+- `maxSpeed`: `number` (default `14.0`) — Top horizontal speed (m/s).
+- `engineForce`: `number` (default `18.0`) — Throttle acceleration magnitude.
+- `brakeForce`: `number` (default `20.0`) — Braking deceleration magnitude.
+- `maxSteerDeg`: `number` (default `28.0`) — Maximum steering angle in degrees.
+- `driverControlled`: `boolean` (default `true`) — Read move input directly when enabled.
+- `enabled`: `boolean` (default `true`) — Toggle vehicle physics.
+
+Example:
+```json
+{"suspensionStiffness":28,"suspensionDamping":4.5,"maxSpeed":14,"engineForce":18,"brakeForce":20,"maxSteerDeg":28}
+```
+
+### `destructible` (both)
+
+Fracture-swap prop that shatters into ChaCha8-scattered shard entities and rolls optional loot when HP reaches 0 (`v3.2.0`).
+
+- `hp`: `number` (default `30.0`) — Current structural health.
+- `maxHp`: `number` (default `30.0`) — Maximum structural health.
+- `shardCount`: `u32` (default `6`) — Number of shard entities spawned on fracture.
+- `shardMesh`: `string` (default `null`) — Optional mesh asset key for fracture shards.
+- `shardColor`: `string` (default `null`) — Optional hex color override for shards.
+- `shardImpulse`: `number` (default `5.0`) — Radial launch impulse applied to shards.
+- `shardLifetimeS`: `number` (default `3.0`) — Seconds before shards expire.
+- `lootDatabase`: `string` (default `null`) — Optional `*.items.json` asset key for loot drops.
+- `lootTable`: `string` (default `null`) — Optional loot table ID rolled on shatter.
+- `seed`: `u64` (default `1`) — Deterministic ChaCha8 seed for shard scatter and loot.
+- `broken`: `boolean` (default `false`) — Whether the prop is already fractured.
+
+Example:
+```json
+{"hp":20,"maxHp":20,"shardCount":6,"shardImpulse":5.0,"lootDatabase":"observatory_items","lootTable":"urn_loot","seed":7}
+```
+
 ## Validation Rule Codes
 
-### Error (87)
+### Error (92)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -1123,6 +1268,11 @@ Example:
 - `stream-volume-invalid`: A `streamVolume` component specifies invalid extents/radius, `unloadRadius < loadRadius`, empty/unsafe `prefix`, or self-referencing `subScene`. Fix: Set finite positive `extents`/`radius`, `loadRadius > 0`, `unloadRadius >= loadRadius`, and a unique ASCII alphanumeric/`_`/`-` `prefix`.
 - `spritesheet-invalid`: A `spriteAnimator` component or `*.spritesheet.json` asset is missing, malformed, has invalid dimensions/frame rects/clip indices, or references an unknown texture/clip. Fix: Declare a valid `SpriteSheetDocument` (`kind: "spritesheet"`, positive sheet/frame dims, valid `texture` asset key, unique non-empty clips with valid frame indices) and reference valid clip names.
 - `input-binding-invalid`: A `controller` specifies invalid `coyoteTimeS`/`jumpBufferS` timers or `meta.input.actionTriggers` defines invalid `holdS`, `windowS`, or `chordWith` settings. Fix: Keep `coyoteTimeS` and `jumpBufferS` finite within `0.0..=2.0`, set positive finite `holdS`/`windowS` for hold/double-tap triggers, and provide a non-empty `chordWith` action for chord triggers.
+- `stats-invalid`: A `stats` component defines non-finite, negative, or out-of-range `hp`/`maxHp`/`stamina`/`mana` or attribute values. Fix: Ensure `maxHp >= 0`, `hp` finite and `>= 0`, `maxStamina >= 0`, `maxMana >= 0`, and all `attributes` values are finite.
+- `combat-box-invalid`: A `hitbox` or `hurtbox` specifies invalid shape dimensions, negative damage/i-frames/multiplier, or malformed status effect parameters. Fix: Set finite positive `extents`/`radius`, `damage >= 0`, `iFramesS >= 0`, `damageMultiplier >= 0`, and valid status effect `durationS > 0` / `tickIntervalS > 0`.
+- `items-inventory-invalid`: An `*.items.json` database, `inventory` component, or dialogue `has-item`/`give-item`/`take-item` entry is missing, malformed, or references an unknown item/table. Fix: Declare a valid `ItemDatabaseDocument` (`kind: "items"`) with unique non-empty item IDs, valid loot weights/counts, and reference valid item keys.
+- `force-volume-invalid`: A `forceVolume` specifies invalid shape dimensions, non-finite force vector, or negative fluid density/drag. Fix: Set finite positive `extents`/`radius`, finite `force`, `fluidDensity >= 0`, and `drag >= 0`.
+- `vehicle-destructible-invalid`: A `vehicle` or `destructible` specifies missing/invalid wheels, non-positive suspension/health values, or missing loot/mesh references. Fix: Provide at least one wheel with positive `restLength`/`radius`, finite positive stiffness/speed/health, and valid optional `shardMesh`/`lootDatabase`/`lootTable` references.
 
 ### Warning (9)
 

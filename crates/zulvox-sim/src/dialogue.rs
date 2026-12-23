@@ -40,6 +40,24 @@ pub fn eval_dialogue_condition(
     flags: &BTreeMap<String, bool>,
     counters: &BTreeMap<String, i32>,
 ) -> bool {
+    eval_dialogue_condition_with_inventory(cond, flags, counters, None)
+}
+
+/// Evaluates a [`DialogueCondition`] against quest `flags`, `counters`, and optional inventory item counts.
+pub fn eval_dialogue_condition_with_inventory(
+    cond: &DialogueCondition,
+    flags: &BTreeMap<String, bool>,
+    counters: &BTreeMap<String, i32>,
+    item_counts: Option<&BTreeMap<String, u32>>,
+) -> bool {
+    if let Some(ref item_id) = cond.item {
+        let min_req = cond.min_count.unwrap_or(1);
+        let have = item_counts
+            .and_then(|m| m.get(item_id))
+            .copied()
+            .unwrap_or(0);
+        return have >= min_req;
+    }
     if let Some(ref fkey) = cond.flag {
         let actual = flags.get(fkey).copied().unwrap_or(false);
         return match cond.op {

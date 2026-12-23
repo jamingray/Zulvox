@@ -34,6 +34,7 @@ let glbEmissiveStrengthCount = 0;
 let ktx2VerifiedCount = 0;
 let scenesBundledCount = 0;
 let spritesheetsVerifiedCount = 0;
+let itemDatabasesVerifiedCount = 0;
 let f10DrawerPresent = false;
 let entryCount = 0;
 let archiveSha256 = "";
@@ -66,7 +67,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 3100) errors.push(`api_version() expected 3100, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 3200) errors.push(`api_version() expected 3200, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);
@@ -226,6 +227,16 @@ try {
     }
     spritesheetsVerifiedCount += 1;
   }
+  const seenItemDbs = new Set();
+  for (const [k, db] of Object.entries(bundle.items || {})) {
+    if (!db || typeof db !== "object" || seenItemDbs.has(db.id || k)) continue;
+    seenItemDbs.add(db.id || k);
+    if (!Array.isArray(db.items)) {
+      errors.push(`items database ${k} missing items array`);
+      continue;
+    }
+    itemDatabasesVerifiedCount += 1;
+  }
 
   const uiCheck = validateUiDocument(bundle.startupSceneJson, {}, bundle.startupSceneJson?.meta?.strings || {});
   uiValid = uiCheck.ok;
@@ -284,6 +295,7 @@ console.log(JSON.stringify({
   ktx2VerifiedCount,
   scenesBundledCount,
   spritesheetsVerifiedCount,
+  itemDatabasesVerifiedCount,
   f10DrawerPresent,
   entryCount,
   archiveSha256,

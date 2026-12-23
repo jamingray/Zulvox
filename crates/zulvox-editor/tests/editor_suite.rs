@@ -1522,3 +1522,72 @@ fn editor_viewport_renders_2d_scene_with_fog_volume() {
     let _ = std::fs::remove_file(&out_png);
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn v32_combat_inventory_and_physics_inspector_badges() {
+    use zulvox_contract::{
+        DestructibleComponent, ForceVolumeComponent, HitboxComponent, HurtboxComponent,
+        InventoryComponent, StatsComponent, VehicleComponent,
+    };
+    let proj = TempEditorProject::create("v32-inspector");
+    std::fs::create_dir_all(proj.dir.join("assets/items")).unwrap();
+    std::fs::write(
+        proj.dir.join("assets/items/test.items.json"),
+        r#"{ "schemaVersion": 1, "id": "test_items", "name": "Test Items", "items": [{ "id": "gem", "nameKey": "item.gem" }] }"#,
+    )
+    .unwrap();
+    let manifest_raw = std::fs::read_to_string(proj.dir.join("zulvox.project.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let sc_rel = manifest["startupScene"].as_str().unwrap();
+    let sc_path = proj.dir.join(sc_rel);
+    let mut sc_doc =
+        zulvox_contract::parse_scene_json(&std::fs::read_to_string(&sc_path).unwrap()).unwrap();
+    sc_doc.assets.insert(
+        "test_items".to_string(),
+        zulvox_contract::AssetDecl {
+            kind: zulvox_contract::AssetKind::Items,
+            path: "assets/items/test.items.json".to_string(),
+        },
+    );
+    std::fs::write(&sc_path, serde_json::to_string_pretty(&sc_doc).unwrap()).unwrap();
+
+    let mut app = EditorApp::open(default_cfg(proj.dir.clone())).expect("open editor");
+    let pid = app
+        .world
+        .entities
+        .keys()
+        .next()
+        .cloned()
+        .expect("has entity");
+    for (k, c, badge) in [
+        ("stats", Component::Stats(StatsComponent::default()), "STA"),
+        ("hitbox", Component::Hitbox(HitboxComponent::default()), "HIT"),
+        ("hurtbox", Component::Hurtbox(HurtboxComponent::default()), "HRT"),
+        (
+            "inventory",
+            Component::Inventory(InventoryComponent {
+                database: "test_items".to_string(),
+                ..InventoryComponent::default()
+            }),
+            "INV",
+        ),
+        ("forceVolume", Component::ForceVolume(ForceVolumeComponent::default()), "FRC"),
+        ("vehicle", Component::Vehicle(VehicleComponent::default()), "VEH"),
+        ("destructible", Component::Destructible(DestructibleComponent::default()), "DST"),
+    ] {
+        app.commit_entity_component(&pid, k, c).expect(k);
+        assert_eq!(zulvox_editor::theme::component_badge(k).0, badge);
+    }
+    let ent = &app.world.entities[&pid];
+    for k in [
+        "stats",
+        "hitbox",
+        "hurtbox",
+        "inventory",
+        "forceVolume",
+        "vehicle",
+        "destructible",
+    ] {
+        assert!(ent.components.contains_key(k), "missing {k}");
+    }
+}

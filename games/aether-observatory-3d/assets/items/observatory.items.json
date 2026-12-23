@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "observatory_items",
+  "name": "Observatory Relics",
+  "items": [
+    {
+      "id": "relic_lantern",
+      "nameKey": "item.lantern",
+      "equipSlot": "hand_r",
+      "meshAsset": "builtin:sphere",
+      "statModifiers": {
+        "defense": 4.0
+      },
+      "tags": ["relic", "light"]
+    },
+    {
+      "id": "aether_shard",
+      "nameKey": "item.shard",
+      "stackable": true,
+      "maxStack": 99,
+      "tags": ["currency", "crystal"]
+    }
+  ],
+  "lootTables": [
+    {
+      "id": "urn_loot",
+      "rolls": 2,
+      "entries": [
+        {
+          "item": "aether_shard",
+          "weight": 1.0,
+          "minCount": 1,
+          "maxCount": 3
+        }
+      ]
+    }
+  ]
+}

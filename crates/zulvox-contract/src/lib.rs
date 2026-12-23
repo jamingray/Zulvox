@@ -11,6 +11,7 @@ pub mod components;
 pub mod dialogue;
 pub mod explain;
 pub mod freeze;
+pub mod items;
 pub mod manifest;
 pub mod material;
 pub mod patch;
@@ -41,18 +42,21 @@ pub use components::{
     AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
     AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS,
     BehaviorComponent, BoneSocketComponent, CameraBlendCurve, CameraComponent, CameraKind,
-    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
-    ControllerKind, DecalComponent, DialogueComponent, FogVolumeComponent, FogVolumeShape,
-    FoliageAreaShape, FoliageScatterComponent, GoalComponent, HudComponent, IkChainSpec,
+    CameraProjection, ColliderComponent, ColliderShape, CombatBoxShape, Component,
+    ControllerComponent, ControllerKind, DecalComponent, DestructibleComponent, DialogueComponent,
+    FogVolumeComponent, FogVolumeShape, FoliageAreaShape, FoliageScatterComponent,
+    ForceVolumeComponent, ForceVolumeKind, ForceVolumeShape, GoalComponent, HitboxComponent,
+    HudComponent, HurtboxComponent, IkChainSpec, InventoryComponent, InventoryStack,
     JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LockAxes,
     MeshComponent, MovementSpace, NavAgentComponent, NavAgentMode, NavCostZoneComponent,
     NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape,
     Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset,
     RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent, SpawnComponent,
-    SplineComponent, SpriteAnimatorComponent, SpriteComponent, StreamVolumeComponent,
-    StreamVolumeShape, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
-    TrailComponent, TriggerComponent, VfxEmitterComponent, VirtualCameraComponent,
-    VirtualCameraMode, is_builtin_asset,
+    SplineComponent, SpriteAnimatorComponent, SpriteComponent, StatsComponent, StatusEffectOp,
+    StatusEffectSpec, StreamVolumeComponent, StreamVolumeShape, TerrainComponent, TerrainOp,
+    TilemapComponent, TilemapLayer, TrailComponent, TriggerComponent, VehicleComponent,
+    VehicleWheelSpec, VfxEmitterComponent, VirtualCameraComponent, VirtualCameraMode,
+    is_builtin_asset,
 };
 pub use dialogue::{
     DialogueChoice, DialogueCompareOp, DialogueCondition, DialogueDocument, DialogueEffect,
@@ -63,6 +67,7 @@ pub use explain::{
     render_for_ai_markdown, search_explain,
 };
 pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
+pub use items::{ItemDatabaseDocument, ItemDef, LootEntry, LootTableDef, parse_items_json};
 pub use manifest::{
     ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, DistributionConfig,
     InputActionDecl, InputActionKind, InputActionTrigger, InputMapConfig, InputTriggerKind,
@@ -115,7 +120,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "3.1.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "3.2.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

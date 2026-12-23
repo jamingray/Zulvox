@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.4.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 Planned (`v3.1.0`–`v3.4.0`, Milestones 9–12)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 In Progress (`v3.1.0`–`v3.2.0` Complete, Milestones 9–10; M11–M12 Planned)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -508,7 +508,7 @@ Every Wave 3 milestone preserves Zulvox's core invariants:
 
 ---
 
-#### Milestone 10 (`v3.2.0`) — Combat, Stats, Inventory/Loot & Physics Volumes / Vehicles / Destructibles
+#### Milestone 10 (`v3.2.0`) — Combat, Stats, Inventory/Loot & Physics Volumes / Vehicles / Destructibles *(Complete — see [M29](milestones/M29-v3.2-combat-inventory-physics-volumes-vehicles.md))*
 
 - **Target Version:** `3.2.0`
 - **Priority:** Importance `High` · Feasibility `High`–`Medium`

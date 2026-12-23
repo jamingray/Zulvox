@@ -356,7 +356,63 @@ declare module "@zulvox/api" {
     readonly dialogue: DialogueView;
     readonly camera: CameraView;
     readonly spriteAnim: SpriteAnimView;
+    readonly combat: CombatView;
+    readonly inventory: InventoryView;
+    readonly vehicle: VehicleView;
     log(message: string, data?: unknown): void;
+  }
+
+  export interface StatusEffectSpec {
+    id: string;
+    stat: string;
+    op: "add" | "multiply" | "dot" | "regen";
+    value: number;
+    durationS: number;
+    tickIntervalS?: number | null;
+  }
+
+  export interface CombatView {
+    getStats(entity: string | EntityHandle): Record<string, unknown> | null;
+    getStat(entity: string | EntityHandle, key: string): number | null;
+    applyDamage(
+      entity: string | EntityHandle,
+      amount: number,
+      opts?: { knockback?: Vec3; hitId?: string; statusEffect?: StatusEffectSpec }
+    ): boolean;
+    heal(entity: string | EntityHandle, amount: number): boolean;
+    applyEffect(entity: string | EntityHandle, effect: StatusEffectSpec): boolean;
+    setHitboxActive(entity: string | EntityHandle, active: boolean): boolean;
+    damageDestructible(entity: string | EntityHandle, amount: number): boolean;
+    setForceVolumeEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
+  }
+
+  export interface InventoryStack {
+    item: string;
+    count: number;
+  }
+
+  export interface InventoryView {
+    add(entity: string | EntityHandle, itemId: string, count?: number): number;
+    remove(entity: string | EntityHandle, itemId: string, count?: number): number;
+    count(entity: string | EntityHandle, itemId: string): number;
+    equip(entity: string | EntityHandle, slot: string, itemId: string): boolean;
+    unequip(entity: string | EntityHandle, slot: string): boolean;
+    rollLoot(entity: string | EntityHandle, tableId: string, seedOffset?: number): InventoryStack[];
+    list(entity: string | EntityHandle): InventoryStack[];
+  }
+
+  export interface VehicleStateData {
+    throttle: number;
+    steer: number;
+    brake: number;
+    speed: number;
+    groundedWheels: number;
+    wheelCompressions: number[];
+  }
+
+  export interface VehicleView {
+    setControls(entity: string | EntityHandle, throttle: number, steer: number, brake?: number): boolean;
+    getState(entity: string | EntityHandle): VehicleStateData | null;
   }
 
   export interface SpriteAnimView {

@@ -7,6 +7,10 @@ fn default_schema_version() -> u32 {
     crate::SCHEMA_VERSION
 }
 
+fn default_one_u32() -> u32 {
+    1
+}
+
 /// Typed value compared against quest flags/counters inside [`DialogueCondition`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -39,6 +43,10 @@ pub struct DialogueCondition {
     pub flag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_count: Option<u32>,
     #[serde(default)]
     pub op: DialogueCompareOp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +68,16 @@ pub enum DialogueEffect {
     AddCounter {
         key: String,
         delta: i32,
+    },
+    GiveItem {
+        item: String,
+        #[serde(default = "default_one_u32")]
+        count: u32,
+    },
+    TakeItem {
+        item: String,
+        #[serde(default = "default_one_u32")]
+        count: u32,
     },
     #[serde(rename_all = "camelCase")]
     EmitEvent {

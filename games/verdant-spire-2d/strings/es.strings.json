@@ -23,13 +23,17 @@
     "dlg.shrine.awaken": "La Semilla Solar devuelve la luz calida al alto dosel.",
     "dlg.shrine.choiceAccept": "Aceptar la Bendicion del Dosel.",
     "dlg.shrine.blessed": "Que la aguja verdosa guie tus pasos.",
-    "title.subtitle": "Edicion Flipbook del Dosel — v3.1.0",
+    "title.subtitle": "Edicion Flipbook del Dosel — v3.2.0",
     "title.play": "Jugar Aguja",
     "title.canopy": "Entrar al Dosel Superior",
     "title.rebindJump": "Reasignar Salto ({input.bind.jump})",
     "title.resetKeys": "Restablecer Teclas",
     "canopy.title": "Cornisas del Dosel Superior",
     "canopy.return": "Volver a la Aguja",
-    "canopy.goal": "Alcanza el Faro del Dosel"
+    "canopy.goal": "Alcanza el Faro del Dosel",
+    "canopy.stats": "PV: {stats.hp}/{stats.maxHp}",
+    "canopy.inventory": "Objetos: {inventory.count} (Amuleto Equipado)",
+    "item.charm": "Amuleto Semilla Solar",
+    "item.nectar": "Nectar Ambar"
   }
 }

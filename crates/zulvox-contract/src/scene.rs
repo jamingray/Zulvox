@@ -49,6 +49,8 @@ pub enum AssetKind {
     Dialogue,
     #[serde(rename = "spritesheet", alias = "sprite_sheet")]
     SpriteSheet,
+    #[serde(rename = "items", alias = "item_database")]
+    Items,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

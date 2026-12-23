@@ -2041,6 +2041,129 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r#"{"sheet":"explorer_sheet","clip":"idle","speed":1.0,"playing":true,"loop":true,"autoLocomotion":true,"flipXFromVelocity":true}"#,
     },
+    ComponentMeta {
+        name: "stats",
+        space: "both",
+        summary: "Declarative RPG stats (HP/stamina/mana), team affinity, attributes, and timed status effects (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "hp", field_type: "number", required: false, default: "100.0", description: "Current health." },
+            ComponentFieldMeta { name: "maxHp", field_type: "number", required: false, default: "100.0", description: "Maximum health." },
+            ComponentFieldMeta { name: "stamina", field_type: "number", required: false, default: "100.0", description: "Current stamina." },
+            ComponentFieldMeta { name: "maxStamina", field_type: "number", required: false, default: "100.0", description: "Maximum stamina." },
+            ComponentFieldMeta { name: "mana", field_type: "number", required: false, default: "0.0", description: "Current mana." },
+            ComponentFieldMeta { name: "maxMana", field_type: "number", required: false, default: "0.0", description: "Maximum mana." },
+            ComponentFieldMeta { name: "team", field_type: "string", required: false, default: "\"neutral\"", description: "Team identifier used for friendly-fire filtering." },
+            ComponentFieldMeta { name: "attributes", field_type: "map<string,number>", required: false, default: "{}", description: "Named numeric attributes modified by gear/status effects." },
+            ComponentFieldMeta { name: "activeEffects", field_type: "StatusEffectSpec[]", required: false, default: "[]", description: "Initial timed `add`/`multiply`/`dot`/`regen` status effects." },
+            ComponentFieldMeta { name: "destroyOnZeroHp", field_type: "boolean", required: false, default: "false", description: "Deactivate entity automatically when HP reaches 0." },
+            ComponentFieldMeta { name: "hitReactionStrength", field_type: "number", required: false, default: "0.6", description: "Procedural hit-reaction impulse amplitude on damage." },
+            ComponentFieldMeta { name: "cameraShakeOnHit", field_type: "number", required: false, default: "0.25", description: "Non-digested trauma camera shake impulse on damage." },
+        ],
+        example_json: r#"{"hp":100,"maxHp":100,"stamina":100,"maxStamina":100,"team":"player","attributes":{"attack":15,"defense":5}}"#,
+    },
+    ComponentMeta {
+        name: "hitbox",
+        space: "both",
+        summary: "Offensive combat volume delivering damage, knockback, and optional status effects to opposing hurtboxes (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "box|sphere", required: false, default: "\"box\"", description: "Volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[0.6,0.6,0.6]", description: "Box half-extents (m)." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "0.6", description: "Sphere radius (m)." },
+            ComponentFieldMeta { name: "offset", field_type: "[number, number, number]", required: false, default: "[0,0,0]", description: "Local center offset." },
+            ComponentFieldMeta { name: "damage", field_type: "number", required: false, default: "10.0", description: "Base damage dealt." },
+            ComponentFieldMeta { name: "knockback", field_type: "[number, number, number]", required: false, default: "[0,1.5,-4]", description: "Knockback velocity impulse." },
+            ComponentFieldMeta { name: "team", field_type: "string", required: false, default: "\"neutral\"", description: "Attacking team (same non-neutral team ignored)." },
+            ComponentFieldMeta { name: "layer", field_type: "u32", required: false, default: "1", description: "Hitbox collision layer bitmask." },
+            ComponentFieldMeta { name: "mask", field_type: "u32", required: false, default: "4294967295", description: "Hurtbox layer filter bitmask." },
+            ComponentFieldMeta { name: "hitId", field_type: "string", required: false, default: "null", description: "Optional swing ID for per-target deduplication." },
+            ComponentFieldMeta { name: "active", field_type: "boolean", required: false, default: "true", description: "Whether the hitbox is currently active." },
+            ComponentFieldMeta { name: "statusEffect", field_type: "StatusEffectSpec", required: false, default: "null", description: "Optional status effect applied on hit." },
+        ],
+        example_json: r#"{"shape":"sphere","radius":1.2,"damage":18,"knockback":[0,2.0,-3.5],"team":"enemy","active":true}"#,
+    },
+    ComponentMeta {
+        name: "hurtbox",
+        space: "both",
+        summary: "Defensive combat receiver with invulnerability frames and damage multiplier (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "box|sphere", required: false, default: "\"box\"", description: "Volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[0.5,0.9,0.5]", description: "Box half-extents (m)." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "0.6", description: "Sphere radius (m)." },
+            ComponentFieldMeta { name: "offset", field_type: "[number, number, number]", required: false, default: "[0,0,0]", description: "Local center offset." },
+            ComponentFieldMeta { name: "team", field_type: "string", required: false, default: "\"neutral\"", description: "Defending team identifier." },
+            ComponentFieldMeta { name: "layer", field_type: "u32", required: false, default: "1", description: "Hurtbox layer bitmask." },
+            ComponentFieldMeta { name: "iFramesS", field_type: "number", required: false, default: "0.35", description: "Post-hit invulnerability duration (s)." },
+            ComponentFieldMeta { name: "damageMultiplier", field_type: "number", required: false, default: "1.0", description: "Incoming damage scaling factor." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Enable/disable hurtbox reception." },
+        ],
+        example_json: r#"{"shape":"box","extents":[0.5,0.9,0.5],"team":"player","iFramesS":0.4,"damageMultiplier":1.0}"#,
+    },
+    ComponentMeta {
+        name: "inventory",
+        space: "both",
+        summary: "Slot-based inventory referencing an `*.items.json` database with stacking, equipment `boneSocket` auto-binding, and loot rolls (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "database", field_type: "string", required: true, default: "—", description: "Asset key referencing an `ItemDatabaseDocument` (`kind: \"items\"`)." },
+            ComponentFieldMeta { name: "capacity", field_type: "u32", required: false, default: "24", description: "Maximum number of item stacks." },
+            ComponentFieldMeta { name: "items", field_type: "InventoryStack[]", required: false, default: "[]", description: "Initial `{ item, count }` stacks." },
+            ComponentFieldMeta { name: "equipped", field_type: "map<string,string>", required: false, default: "{}", description: "Map of `equipSlot -> itemId` auto-attached to matching `boneSocket`." },
+            ComponentFieldMeta { name: "lootTable", field_type: "string", required: false, default: "null", description: "Optional loot table rolled deterministically on spawn." },
+        ],
+        example_json: r#"{"database":"observatory_items","capacity":16,"items":[{"item":"aether_shard","count":2}],"equipped":{"hand_r":"relic_lantern"}}"#,
+    },
+    ComponentMeta {
+        name: "forceVolume",
+        space: "both",
+        summary: "Deterministic buoyancy, wind, gravity override, or jump-pad volume affecting dynamic bodies and controllers (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "kind", field_type: "buoyancy|wind|gravity|jumpPad", required: false, default: "\"wind\"", description: "Physical force behavior." },
+            ComponentFieldMeta { name: "shape", field_type: "box|sphere", required: false, default: "\"box\"", description: "Volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[3,2,3]", description: "Box half-extents (m)." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "3.0", description: "Sphere radius (m)." },
+            ComponentFieldMeta { name: "force", field_type: "[number, number, number]", required: false, default: "[0,12,0]", description: "Force/acceleration or jump-pad impulse vector." },
+            ComponentFieldMeta { name: "fluidDensity", field_type: "number", required: false, default: "1.2", description: "Buoyancy density multiplier." },
+            ComponentFieldMeta { name: "drag", field_type: "number", required: false, default: "0.25", description: "Linear velocity damping inside the volume." },
+            ComponentFieldMeta { name: "surfaceY", field_type: "number", required: false, default: "null", description: "Optional water surface height for buoyancy." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle volume forces." },
+        ],
+        example_json: r#"{"kind":"wind","shape":"box","extents":[2.5,4,2.5],"force":[0,14,0],"drag":0.15,"enabled":true}"#,
+    },
+    ComponentMeta {
+        name: "vehicle",
+        space: "both",
+        summary: "Deterministic raycast suspension vehicle with steerable/driven wheels and script controls (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "wheels", field_type: "VehicleWheelSpec[]", required: true, default: "4-wheel rig", description: "Wheel offsets, rest lengths, radii, and steer/drive flags." },
+            ComponentFieldMeta { name: "suspensionStiffness", field_type: "number", required: false, default: "28.0", description: "Spring stiffness coefficient." },
+            ComponentFieldMeta { name: "suspensionDamping", field_type: "number", required: false, default: "4.5", description: "Spring damping coefficient." },
+            ComponentFieldMeta { name: "maxSpeed", field_type: "number", required: false, default: "14.0", description: "Top horizontal speed (m/s)." },
+            ComponentFieldMeta { name: "engineForce", field_type: "number", required: false, default: "18.0", description: "Throttle acceleration magnitude." },
+            ComponentFieldMeta { name: "brakeForce", field_type: "number", required: false, default: "20.0", description: "Braking deceleration magnitude." },
+            ComponentFieldMeta { name: "maxSteerDeg", field_type: "number", required: false, default: "28.0", description: "Maximum steering angle in degrees." },
+            ComponentFieldMeta { name: "driverControlled", field_type: "boolean", required: false, default: "true", description: "Read move input directly when enabled." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle vehicle physics." },
+        ],
+        example_json: r#"{"suspensionStiffness":28,"suspensionDamping":4.5,"maxSpeed":14,"engineForce":18,"brakeForce":20,"maxSteerDeg":28}"#,
+    },
+    ComponentMeta {
+        name: "destructible",
+        space: "both",
+        summary: "Fracture-swap prop that shatters into ChaCha8-scattered shard entities and rolls optional loot when HP reaches 0 (`v3.2.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "hp", field_type: "number", required: false, default: "30.0", description: "Current structural health." },
+            ComponentFieldMeta { name: "maxHp", field_type: "number", required: false, default: "30.0", description: "Maximum structural health." },
+            ComponentFieldMeta { name: "shardCount", field_type: "u32", required: false, default: "6", description: "Number of shard entities spawned on fracture." },
+            ComponentFieldMeta { name: "shardMesh", field_type: "string", required: false, default: "null", description: "Optional mesh asset key for fracture shards." },
+            ComponentFieldMeta { name: "shardColor", field_type: "string", required: false, default: "null", description: "Optional hex color override for shards." },
+            ComponentFieldMeta { name: "shardImpulse", field_type: "number", required: false, default: "5.0", description: "Radial launch impulse applied to shards." },
+            ComponentFieldMeta { name: "shardLifetimeS", field_type: "number", required: false, default: "3.0", description: "Seconds before shards expire." },
+            ComponentFieldMeta { name: "lootDatabase", field_type: "string", required: false, default: "null", description: "Optional `*.items.json` asset key for loot drops." },
+            ComponentFieldMeta { name: "lootTable", field_type: "string", required: false, default: "null", description: "Optional loot table ID rolled on shatter." },
+            ComponentFieldMeta { name: "seed", field_type: "u64", required: false, default: "1", description: "Deterministic ChaCha8 seed for shard scatter and loot." },
+            ComponentFieldMeta { name: "broken", field_type: "boolean", required: false, default: "false", description: "Whether the prop is already fractured." },
+        ],
+        example_json: r#"{"hp":20,"maxHp":20,"shardCount":6,"shardImpulse":5.0,"lootDatabase":"observatory_items","lootTable":"urn_loot","seed":7}"#,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2849,6 +2972,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Multi-Scene Worlds & Additive Streaming (`EntityDoc.persistent`, `streamVolume`):** Deterministic tick-boundary scene transitions (`ctx.world.loadScene`, `ui-scene-load:<scenePath>`) carrying `persistent: true` entities and dialogue flags/counters across scenes, plus `streamVolume` proximity chunks (`ctx.world.loadSubScene`/`unloadSubScene` with deterministic `<prefix>::<id>` prefixing; rules #93 `scene-ref-invalid`, #94 `stream-volume-invalid`).\n\
 - **2D Sprite Sheet Flipbooks (`*.spritesheet.json`, `spriteAnimator`):** `SpriteSheetDocument` (`kind: \"spritesheet\"`, schema #12) defines grid or pixel-rect atlases, clips (`fps`, `loop`), and deterministic frame events. `spriteAnimator` adds auto-locomotion, `flipXFromVelocity`, and `@zulvox/api` `ctx.spriteAnim.*` (rule #95 `spritesheet-invalid`, `StateDigest` tag `0xA7` only when present).\n\
 - **Enhanced Input, Rebinding & Game Feel:** Runtime key/button rebinding persisted to `SettingsDocument.inputBindings` (`ui-input-rebind:<action>`, `ui-input-rebind-reset`), hold/chord/double-tap `InputMapConfig.actionTriggers`, deterministic `ControllerComponent.{coyoteTimeS, jumpBufferS}` (`StateDigest` tag `0xA8` only when active), and non-digested `ctx.input.rumble` (rule #96 `input-binding-invalid`).\n\n",
+    );
+
+    out.push_str("## v3.2.0 Combat, Stats, Inventory/Loot, Force Volumes, Vehicles & Destructibles\n\n");
+    out.push_str(
+        "Zulvox `v3.2.0` adds deterministic RPG gameplay and advanced physics (`schemaVersion: 1` additive, `api_version() == 3200`):\n\n\
+- **Stats, Status Effects & Combat (`stats`, `hitbox`, `hurtbox`):** Declarative HP/stamina/mana/attributes with timed `add`/`multiply`/`dot`/`regen` status effects, team & layer/mask combat hitboxes with hit-ID deduplication, invulnerability frames, knockback impulses, damped `hitReaction` (`0xA6`), non-digested `cameraShake`, `@zulvox/api` `ctx.combat.*`, and `{stats.*}` UI bindings (rules #97 `stats-invalid`, #98 `combat-box-invalid`, `StateDigest` tag `0xA9` only when present).\n\
+- **Items, Inventory & Loot (`*.items.json`, `inventory`):** `ItemDatabaseDocument` (`kind: \"items\"`, schema #13) with stacking, equip slots auto-attached to matching `boneSocket`s, deterministic ChaCha8 loot tables, dialogue `has-item`/`give-item`/`take-item` conditions & effects, `@zulvox/api` `ctx.inventory.*`, and `{inventory.*}` UI bindings (rule #99 `items-inventory-invalid`, `StateDigest` tag `0xAA` only when present).\n\
+- **Force Volumes, Raycast Vehicles & Destructibles (`forceVolume`, `vehicle`, `destructible`):** Buoyancy/wind/gravity/jump-pad volumes (rule #100 `force-volume-invalid`), deterministic raycast suspension `vehicle` rigs (`ctx.vehicle.*`), and fracture-swap `destructible` props spawning ChaCha8-scattered shards and loot drops (rule #101 `vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

@@ -3,11 +3,12 @@ use std::path::Path;
 
 use zulvox_contract::{
     AssetKind, BehaviorTreeDocument, BtNode, Component, DialogueDocument, FoliageAreaShape,
-    GraphicsSettings, IblPreset, InputTriggerKind, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument,
-    ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace, SplineKind,
-    SpriteSheetDocument, StreamVolumeShape, StringsCatalog, VirtualCameraMode, find_rule,
-    is_builtin_asset, parse_behavior_tree_json, parse_dialogue_json, parse_material_json,
-    parse_prefab_json, parse_spritesheet_json,
+    GraphicsSettings, IblPreset, InputTriggerKind, ItemDatabaseDocument, MAX_TICK_RATE,
+    MIN_TICK_RATE, PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument,
+    SceneSpace, SplineKind, SpriteSheetDocument, StatusEffectSpec, StreamVolumeShape,
+    StringsCatalog, VirtualCameraMode, find_rule, is_builtin_asset, parse_behavior_tree_json,
+    parse_dialogue_json, parse_items_json, parse_material_json, parse_prefab_json,
+    parse_spritesheet_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -1371,6 +1372,28 @@ pub fn validate_scene(
                         &mut findings,
                         "dialogue-invalid",
                         format!("failed to read dialogue graph '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
+                }
+            } else if decl.kind == AssetKind::Items {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => match parse_items_json(&raw) {
+                        Ok(db) => {
+                            validate_item_database_doc(&mut findings, key, &db, None);
+                        }
+                        Err(err) => push_finding(
+                            &mut findings,
+                            "items-inventory-invalid",
+                            format!("invalid items database '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        ),
+                    },
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "items-inventory-invalid",
+                        format!("failed to read items database '{}': {err}", decl.path),
                         None,
                         Some(format!("/assets/{key}/path")),
                     ),
@@ -4262,6 +4285,477 @@ pub fn validate_scene(
                         }
                     }
                 }
+                Component::Stats(st) => {
+                    let base = format!("/entities/{idx}/components/stats");
+                    for (field, val) in [
+                        ("hp", st.hp),
+                        ("maxHp", st.max_hp),
+                        ("stamina", st.stamina),
+                        ("maxStamina", st.max_stamina),
+                        ("mana", st.mana),
+                        ("maxMana", st.max_mana),
+                        ("hitReactionStrength", st.hit_reaction_strength),
+                        ("cameraShakeOnHit", st.camera_shake_on_hit),
+                    ] {
+                        if !val.is_finite() || val < 0.0 {
+                            push_finding(
+                                &mut findings,
+                                "stats-invalid",
+                                format!("stats.{field} ({val}) must be finite and >= 0"),
+                                Some(eid),
+                                Some(format!("{base}/{field}")),
+                            );
+                        }
+                    }
+                    for (k, v) in &st.attributes {
+                        if k.trim().is_empty() || !v.is_finite() {
+                            push_finding(
+                                &mut findings,
+                                "stats-invalid",
+                                format!(
+                                    "stats.attributes['{k}'] ({v}) must have non-empty key and finite value"
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/attributes")),
+                            );
+                        }
+                    }
+                    for eff in &st.active_effects {
+                        validate_status_effect_spec(
+                            &mut findings,
+                            "stats-invalid",
+                            eff,
+                            Some(eid),
+                            &format!("{base}/activeEffects"),
+                        );
+                    }
+                }
+                Component::Hitbox(hb) => {
+                    let base = format!("/entities/{idx}/components/hitbox");
+                    if hb.extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            "hitbox.extents values must be finite and > 0",
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !hb.radius.is_finite() || hb.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            format!("hitbox.radius ({}) must be finite and > 0", hb.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if hb.offset.iter().any(|v| !v.is_finite())
+                        || hb.knockback.iter().any(|v| !v.is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            "hitbox.offset and knockback must be finite",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if !hb.damage.is_finite() || hb.damage < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            format!("hitbox.damage ({}) must be finite and >= 0", hb.damage),
+                            Some(eid),
+                            Some(format!("{base}/damage")),
+                        );
+                    }
+                    if let Some(ref eff) = hb.status_effect {
+                        validate_status_effect_spec(
+                            &mut findings,
+                            "combat-box-invalid",
+                            eff,
+                            Some(eid),
+                            &format!("{base}/statusEffect"),
+                        );
+                    }
+                }
+                Component::Hurtbox(hb) => {
+                    let base = format!("/entities/{idx}/components/hurtbox");
+                    if hb.extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            "hurtbox.extents values must be finite and > 0",
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !hb.radius.is_finite() || hb.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            format!("hurtbox.radius ({}) must be finite and > 0", hb.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if hb.offset.iter().any(|v| !v.is_finite()) {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            "hurtbox.offset must be finite",
+                            Some(eid),
+                            Some(format!("{base}/offset")),
+                        );
+                    }
+                    if !hb.i_frames_s.is_finite() || hb.i_frames_s < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            format!("hurtbox.iFramesS ({}) must be finite and >= 0", hb.i_frames_s),
+                            Some(eid),
+                            Some(format!("{base}/iFramesS")),
+                        );
+                    }
+                    if !hb.damage_multiplier.is_finite() || hb.damage_multiplier < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "combat-box-invalid",
+                            format!(
+                                "hurtbox.damageMultiplier ({}) must be finite and >= 0",
+                                hb.damage_multiplier
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/damageMultiplier")),
+                        );
+                    }
+                }
+                Component::Inventory(inv) => {
+                    let base = format!("/entities/{idx}/components/inventory");
+                    if inv.capacity == 0 {
+                        push_finding(
+                            &mut findings,
+                            "items-inventory-invalid",
+                            "inventory.capacity must be >= 1",
+                            Some(eid),
+                            Some(format!("{base}/capacity")),
+                        );
+                    }
+                    let db_loaded = match doc.assets.get(&inv.database) {
+                        Some(decl) if decl.kind == AssetKind::Items => project_root
+                            .and_then(|root| std::fs::read_to_string(root.join(&decl.path)).ok())
+                            .and_then(|raw| parse_items_json(&raw).ok()),
+                        _ => {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                format!(
+                                    "inventory references missing or non-items asset '{}'",
+                                    inv.database
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/database")),
+                            );
+                            None
+                        }
+                    };
+                    for stack in &inv.items {
+                        if stack.item.trim().is_empty() || stack.count == 0 {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                format!(
+                                    "inventory stack '{}' must have non-empty item id and count >= 1",
+                                    stack.item
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/items")),
+                            );
+                        } else if let Some(ref db) = db_loaded
+                            && !db.items.iter().any(|i| i.id == stack.item)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                format!(
+                                    "inventory item '{}' not found in items database '{}'",
+                                    stack.item, inv.database
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/items")),
+                            );
+                        }
+                    }
+                    for (slot, item_id) in &inv.equipped {
+                        if slot.trim().is_empty() || item_id.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                "inventory.equipped slots and item IDs must be non-empty",
+                                Some(eid),
+                                Some(format!("{base}/equipped")),
+                            );
+                        } else if let Some(ref db) = db_loaded
+                            && !db.items.iter().any(|i| i.id == *item_id)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                format!(
+                                    "equipped item '{item_id}' for slot '{slot}' not found in '{}'",
+                                    inv.database
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/equipped")),
+                            );
+                        }
+                    }
+                    if let Some(ref table_id) = inv.loot_table {
+                        if table_id.trim().is_empty() {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                "inventory.lootTable must be non-empty when provided",
+                                Some(eid),
+                                Some(format!("{base}/lootTable")),
+                            );
+                        } else if let Some(ref db) = db_loaded
+                            && !db.loot_tables.iter().any(|t| t.id == *table_id)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "items-inventory-invalid",
+                                format!(
+                                    "inventory.lootTable '{table_id}' not found in '{}'",
+                                    inv.database
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/lootTable")),
+                            );
+                        }
+                    }
+                }
+                Component::ForceVolume(fv) => {
+                    let base = format!("/entities/{idx}/components/forceVolume");
+                    if fv.extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            "forceVolume.extents values must be finite and > 0",
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !fv.radius.is_finite() || fv.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            format!("forceVolume.radius ({}) must be finite and > 0", fv.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if fv.force.iter().any(|v| !v.is_finite()) {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            "forceVolume.force must be finite",
+                            Some(eid),
+                            Some(format!("{base}/force")),
+                        );
+                    }
+                    if !fv.fluid_density.is_finite() || fv.fluid_density < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            format!(
+                                "forceVolume.fluidDensity ({}) must be finite and >= 0",
+                                fv.fluid_density
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/fluidDensity")),
+                        );
+                    }
+                    if !fv.drag.is_finite() || fv.drag < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            format!("forceVolume.drag ({}) must be finite and >= 0", fv.drag),
+                            Some(eid),
+                            Some(format!("{base}/drag")),
+                        );
+                    }
+                    if let Some(sy) = fv.surface_y
+                        && !sy.is_finite()
+                    {
+                        push_finding(
+                            &mut findings,
+                            "force-volume-invalid",
+                            "forceVolume.surfaceY must be finite",
+                            Some(eid),
+                            Some(format!("{base}/surfaceY")),
+                        );
+                    }
+                }
+                Component::Vehicle(veh) => {
+                    let base = format!("/entities/{idx}/components/vehicle");
+                    if veh.wheels.is_empty() {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            "vehicle.wheels must contain at least one wheel",
+                            Some(eid),
+                            Some(format!("{base}/wheels")),
+                        );
+                    }
+                    for (wi, w) in veh.wheels.iter().enumerate() {
+                        if w.offset.iter().any(|v| !v.is_finite())
+                            || !w.rest_length.is_finite()
+                            || w.rest_length <= 0.0
+                            || !w.radius.is_finite()
+                            || w.radius <= 0.0
+                        {
+                            push_finding(
+                                &mut findings,
+                                "vehicle-destructible-invalid",
+                                format!(
+                                    "vehicle.wheels[{wi}] has invalid offset, restLength, or radius"
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/wheels/{wi}")),
+                            );
+                        }
+                    }
+                    if !veh.suspension_stiffness.is_finite()
+                        || veh.suspension_stiffness <= 0.0
+                        || !veh.suspension_damping.is_finite()
+                        || veh.suspension_damping < 0.0
+                        || !veh.max_speed.is_finite()
+                        || veh.max_speed <= 0.0
+                        || !veh.engine_force.is_finite()
+                        || veh.engine_force < 0.0
+                        || !veh.brake_force.is_finite()
+                        || veh.brake_force < 0.0
+                        || !veh.max_steer_deg.is_finite()
+                        || !(0.0..=85.0).contains(&veh.max_steer_deg)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            "vehicle suspension/drive parameters are invalid or out of range",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                }
+                Component::Destructible(dest) => {
+                    let base = format!("/entities/{idx}/components/destructible");
+                    if !dest.hp.is_finite()
+                        || dest.hp < 0.0
+                        || !dest.max_hp.is_finite()
+                        || dest.max_hp <= 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            "destructible.hp must be >= 0 and maxHp > 0",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if dest.shard_count > 64 {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            format!(
+                                "destructible.shardCount ({}) must be <= 64",
+                                dest.shard_count
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/shardCount")),
+                        );
+                    }
+                    if !dest.shard_impulse.is_finite()
+                        || dest.shard_impulse < 0.0
+                        || !dest.shard_lifetime_s.is_finite()
+                        || dest.shard_lifetime_s <= 0.0
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            "destructible shardImpulse must be >= 0 and shardLifetimeS > 0",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    }
+                    if let Some(ref mesh) = dest.shard_mesh
+                        && !mesh.starts_with("builtin:")
+                        && !doc.assets.contains_key(mesh)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            format!("destructible.shardMesh '{mesh}' not found in scene.assets"),
+                            Some(eid),
+                            Some(format!("{base}/shardMesh")),
+                        );
+                    }
+                    if let Some(ref col) = dest.shard_color
+                        && !is_valid_hex_color(col)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            format!("destructible.shardColor '{col}' is not a valid hex color"),
+                            Some(eid),
+                            Some(format!("{base}/shardColor")),
+                        );
+                    }
+                    if let Some(ref db_key) = dest.loot_database {
+                        let db_loaded = match doc.assets.get(db_key) {
+                            Some(decl) if decl.kind == AssetKind::Items => project_root
+                                .and_then(|root| {
+                                    std::fs::read_to_string(root.join(&decl.path)).ok()
+                                })
+                                .and_then(|raw| parse_items_json(&raw).ok()),
+                            _ => {
+                                push_finding(
+                                    &mut findings,
+                                    "vehicle-destructible-invalid",
+                                    format!(
+                                        "destructible.lootDatabase '{db_key}' is missing or not kind 'items'"
+                                    ),
+                                    Some(eid),
+                                    Some(format!("{base}/lootDatabase")),
+                                );
+                                None
+                            }
+                        };
+                        if let Some(ref table_id) = dest.loot_table
+                            && let Some(ref db) = db_loaded
+                            && !db.loot_tables.iter().any(|t| t.id == *table_id)
+                        {
+                            push_finding(
+                                &mut findings,
+                                "vehicle-destructible-invalid",
+                                format!(
+                                    "destructible.lootTable '{table_id}' not found in '{db_key}'"
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/lootTable")),
+                            );
+                        }
+                    } else if dest.loot_table.is_some() {
+                        push_finding(
+                            &mut findings,
+                            "vehicle-destructible-invalid",
+                            "destructible.lootTable requires destructible.lootDatabase",
+                            Some(eid),
+                            Some(format!("{base}/lootTable")),
+                        );
+                    }
+                }
             }
         }
 
@@ -5185,20 +5679,34 @@ fn validate_dialogue_doc(
                     Some(base.clone()),
                 );
             }
-            if let Some(ref cond) = ch.condition
-                && cond.flag.as_deref().is_none_or(|s| s.trim().is_empty())
-                && cond.counter.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
-                push_finding(
-                    findings,
-                    "dialogue-invalid",
-                    format!(
-                        "dialogue '{asset_key}' node '{nid}' choice '{}' condition requires flag or counter",
-                        ch.id
-                    ),
-                    eid,
-                    Some(base.clone()),
-                );
+            if let Some(ref cond) = ch.condition {
+                let has_flag = cond.flag.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_counter = cond.counter.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_item = cond.item.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_flag && !has_counter && !has_item {
+                    push_finding(
+                        findings,
+                        "dialogue-invalid",
+                        format!(
+                            "dialogue '{asset_key}' node '{nid}' choice '{}' condition requires flag, counter, or item",
+                            ch.id
+                        ),
+                        eid,
+                        Some(base.clone()),
+                    );
+                }
+                if has_item && cond.min_count == Some(0) {
+                    push_finding(
+                        findings,
+                        "items-inventory-invalid",
+                        format!(
+                            "dialogue '{asset_key}' node '{nid}' choice '{}' item condition minCount must be >= 1",
+                            ch.id
+                        ),
+                        eid,
+                        Some(base.clone()),
+                    );
+                }
             }
             for eff in &ch.effects {
                 match eff {
@@ -5211,6 +5719,21 @@ fn validate_dialogue_doc(
                             findings,
                             "dialogue-invalid",
                             format!("dialogue '{asset_key}' choice '{}' effect has empty key", ch.id),
+                            eid,
+                            Some(base.clone()),
+                        );
+                    }
+                    zulvox_contract::DialogueEffect::GiveItem { item, count }
+                    | zulvox_contract::DialogueEffect::TakeItem { item, count }
+                        if item.trim().is_empty() || *count == 0 =>
+                    {
+                        push_finding(
+                            findings,
+                            "items-inventory-invalid",
+                            format!(
+                                "dialogue '{asset_key}' choice '{}' item effect requires non-empty item and count >= 1",
+                                ch.id
+                            ),
                             eid,
                             Some(base.clone()),
                         );
@@ -5758,6 +6281,174 @@ fn validate_spritesheet_doc(
                     ),
                     eid,
                     Some(format!("{base}/clips")),
+                );
+            }
+        }
+    }
+}
+
+fn validate_status_effect_spec(
+    findings: &mut Vec<Finding>,
+    rule_code: &str,
+    eff: &StatusEffectSpec,
+    eid: Option<&str>,
+    path: &str,
+) {
+    if eff.id.trim().is_empty() || eff.stat.trim().is_empty() {
+        push_finding(
+            findings,
+            rule_code,
+            "status effect requires non-empty id and stat",
+            eid,
+            Some(path.to_string()),
+        );
+    }
+    if !eff.value.is_finite() || !eff.duration_s.is_finite() || eff.duration_s <= 0.0 {
+        push_finding(
+            findings,
+            rule_code,
+            format!("status effect '{}' value must be finite and durationS > 0", eff.id),
+            eid,
+            Some(path.to_string()),
+        );
+    }
+    if let Some(ti) = eff.tick_interval_s
+        && (!ti.is_finite() || ti <= 0.0)
+    {
+        push_finding(
+            findings,
+            rule_code,
+            format!("status effect '{}' tickIntervalS ({ti}) must be finite and > 0", eff.id),
+            eid,
+            Some(path.to_string()),
+        );
+    }
+}
+
+fn validate_item_database_doc(
+    findings: &mut Vec<Finding>,
+    asset_key: &str,
+    db: &ItemDatabaseDocument,
+    eid: Option<&str>,
+) {
+    let base = format!("/assets/{asset_key}/path");
+    if db.schema_version != 1 {
+        push_finding(
+            findings,
+            "items-inventory-invalid",
+            format!("items database '{asset_key}' schemaVersion {} must equal 1", db.schema_version),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    if db.id.trim().is_empty() || db.name.trim().is_empty() {
+        push_finding(
+            findings,
+            "items-inventory-invalid",
+            format!("items database '{asset_key}' requires non-empty id and name"),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    let mut item_ids = BTreeSet::new();
+    for item in &db.items {
+        if item.id.trim().is_empty() || !item_ids.insert(item.id.as_str()) {
+            push_finding(
+                findings,
+                "items-inventory-invalid",
+                format!("items database '{asset_key}' has empty or duplicate item id '{}'", item.id),
+                eid,
+                Some(format!("{base}/items")),
+            );
+        }
+        if item.name_key.trim().is_empty() {
+            push_finding(
+                findings,
+                "items-inventory-invalid",
+                format!("items database '{asset_key}' item '{}' requires non-empty nameKey", item.id),
+                eid,
+                Some(format!("{base}/items")),
+            );
+        }
+        if item.stackable && item.max_stack == 0 {
+            push_finding(
+                findings,
+                "items-inventory-invalid",
+                format!("items database '{asset_key}' item '{}' maxStack must be >= 1", item.id),
+                eid,
+                Some(format!("{base}/items")),
+            );
+        }
+        for (k, v) in &item.stat_modifiers {
+            if k.trim().is_empty() || !v.is_finite() {
+                push_finding(
+                    findings,
+                    "items-inventory-invalid",
+                    format!(
+                        "items database '{asset_key}' item '{}' has invalid stat modifier '{k}'={v}",
+                        item.id
+                    ),
+                    eid,
+                    Some(format!("{base}/items")),
+                );
+            }
+        }
+    }
+    let mut table_ids = BTreeSet::new();
+    for table in &db.loot_tables {
+        if table.id.trim().is_empty() || !table_ids.insert(table.id.as_str()) {
+            push_finding(
+                findings,
+                "items-inventory-invalid",
+                format!("items database '{asset_key}' has empty or duplicate lootTable id '{}'", table.id),
+                eid,
+                Some(format!("{base}/lootTables")),
+            );
+        }
+        if table.rolls == 0 {
+            push_finding(
+                findings,
+                "items-inventory-invalid",
+                format!("items database '{asset_key}' lootTable '{}' rolls must be >= 1", table.id),
+                eid,
+                Some(format!("{base}/lootTables")),
+            );
+        }
+        for entry in &table.entries {
+            if !item_ids.contains(entry.item.as_str()) {
+                push_finding(
+                    findings,
+                    "items-inventory-invalid",
+                    format!(
+                        "items database '{asset_key}' lootTable '{}' references unknown item '{}'",
+                        table.id, entry.item
+                    ),
+                    eid,
+                    Some(format!("{base}/lootTables")),
+                );
+            }
+            if !entry.weight.is_finite() || entry.weight <= 0.0 {
+                push_finding(
+                    findings,
+                    "items-inventory-invalid",
+                    format!(
+                        "items database '{asset_key}' lootTable '{}' entry '{}' weight must be finite and > 0",
+                        table.id, entry.item
+                    ),
+                    eid,
+                    Some(format!("{base}/lootTables")),
+                );
+            }
+            if entry.min_count == 0 || entry.max_count < entry.min_count {
+                push_finding(
+                    findings,
+                    "items-inventory-invalid",
+                    format!(
+                        "items database '{asset_key}' lootTable '{}' entry '{}' has invalid count range {}..={}",
+                        table.id, entry.item, entry.min_count, entry.max_count
+                    ),
+                    eid,
+                    Some(format!("{base}/lootTables")),
                 );
             }
         }

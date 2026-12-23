@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v3.1.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v3.2.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v3.1.0`)
+# Zulvox Game Development Workflow (`v3.2.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **96** static rules, **39** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **101** static rules, **46** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -44,7 +44,7 @@ Follow this loop in order so context stays lean and every change is validated an
 8. **Performance diagnosis:**
    - After profiling ticks, inspect hotspots and root causes with `profile_summary`, `profile_why`, `profile_diff`, and `profile_trace`.
 9. **Standalone export & integrity verification (pure MCP or CLI):**
-   - Call `export_targets` (inspect each target's `featureParity` — as of `v3.1.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, multi-scene transitions & additive `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbook animations, enhanced input triggers/rebinding/rumble, coyote/jump-buffer timers, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera & shake, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, Web Audio DSP zone filtering, and a collapsible `[F10]` Graphics/Audio/Debug drawer), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
+   - Call `export_targets` (inspect each target's `featureParity` — as of `v3.2.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, multi-scene transitions & additive `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbook animations, enhanced input triggers/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox` combat, `*.items.json` `inventory` & loot tables, `forceVolume`/`vehicle`/`destructible` parity, timeline sequences, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera & shake, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, Web Audio DSP zone filtering, and a collapsible `[F10]` Graphics/Audio/Debug drawer), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
 
 ## MCP Resources
 
@@ -87,7 +87,7 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 
 ## Cross-Platform Export, WebGPU/WebGL2 & Signing (`v2.0.0`)
 
-- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, multi-scene transitions & `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbooks, enhanced input/rebinding/rumble, coyote/jump-buffer timers, bundled `*.mat.json` materials, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera/shake, `SceneDocument.ui` 9-slice HUD overlays & live clicks, `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 3100`).
+- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, multi-scene transitions & `streamVolume` sub-scenes, 2D `*.spritesheet.json` flipbooks, enhanced input/rebinding/rumble, coyote/jump-buffer timers, `stats`/`hitbox`/`hurtbox`/`inventory`/`forceVolume`/`vehicle`/`destructible` parity, bundled `*.mat.json` materials & `*.items.json` databases, `*.bt.json` behavior trees & `*.dialogue.json` graphs, pure-JS KTX2/BC7 Mode-6/RGBA8 texture decoding, virtual camera/shake, `SceneDocument.ui` 9-slice HUD overlays & live clicks, `[F10]` Graphics/Audio/Debug drawer, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 3200`).
 - **Distribution manifest:** Optional `distribution` block on `zulvox.project.json` (`version`, `bundleId`, `androidPackage`, `appleTeamId`, `macosMinVersion`, `iosMinVersion`, `androidMinSdk`, `orientation`, public `signingIdentity`, `timestampUrl`, `webBackend`, `webSri`).
 - **MCP & CLI equivalents:**
   - `export_targets` — inspect available targets, player binaries, and `featureParity`
@@ -211,3 +211,18 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
   - Configure deterministic `coyoteTimeS` and `jumpBufferS` on `ControllerComponent` (default `0.0` = strict legacy behavior; hashed under tag `0xA8` only when configured/active) and trigger non-digested haptics via `ctx.input.rumble(lowFreq, highFreq, durationMs, playerIndex?)`.
 - **WebGPU `v3.1.0` Export Upgrades:**
   - `zulvox_core.wasm` exports `api_version() == 3100`; `game.bundle.json` bundles all `scenes/` and `spritesheets`; `selftest-web.mjs` reports `scenesBundledCount` and `spritesheetsVerifiedCount`.
+
+## Combat, Stats, Inventory/Loot, Force Volumes, Vehicles & Destructibles (`v3.2.0`)
+
+- **Stats, Status Effects & Combat (`stats`, `hitbox`, `hurtbox`):**
+  - Declarative `hp`/`maxHp`/`stamina`/`mana`, `team`, `attributes`, and timed `add`/`multiply`/`dot`/`regen` status effects (`stats`, rule `#97 stats-invalid`).
+  - `hitbox`/`hurtbox` volumes with team/layer/mask filtering, `hitId` deduplication, `iFramesS`, knockback triggering damped `hitReaction` (`0xA6`) + non-digested `cameraShake`, and `ctx.combat.{getStats, getStat, applyDamage, heal, applyEffect, setHitboxActive, damageDestructible, setForceVolumeEnabled}` (rule `#98 combat-box-invalid`, `StateDigest` tag `0xA9` only when present).
+- **Items, Inventory & Loot Tables (`*.items.json`, `inventory`):**
+  - Declare `ItemDatabaseDocument` assets under `assets/**/*.items.json` (`"kind": "items"`, schema #13) with stacking, `equipSlot` metadata (auto-attaching equipped items onto matching `boneSocket`s as `{eid}::equip_{slot}`), `statModifiers`, and deterministic ChaCha8 `lootTables` (rule `#99 items-inventory-invalid`, `StateDigest` tag `0xAA` only when present).
+  - Use dialogue `has-item` (`item`/`minCount`), `give-item`, and `take-item` guards/effects; script via `ctx.inventory.{add, remove, count, equip, unequip, rollLoot, list}`; bind HUD widgets to `{stats.*}` and `{inventory.*}`.
+- **Force Volumes, Raycast Vehicles & Destructibles (`forceVolume`, `vehicle`, `destructible`):**
+  - `forceVolume` (`buoyancy` | `wind` | `gravity` | `jumpPad`, `box`/`sphere`, rule `#100 force-volume-invalid`) applies deterministic velocity deltas and drag to dynamic rigidbodies and character controllers.
+  - `vehicle` (`wheels`, suspension stiffness/damping, steering/throttle/brake, `ctx.vehicle.{setControls, getState}`) casts deterministic per-wheel suspension rays via Rapier.
+  - `destructible` (`hp`/`maxHp`, `shardCount`, `shardMesh`/`shardColor`, `lootDatabase`/`lootTable`, `seed`; rule `#101 vehicle-destructible-invalid`, `StateDigest` tag `0xAB` only when present) shatters into ChaCha8-scattered shard entities and rolls loot drops on fracture.
+- **WebGPU `v3.2.0` Export Upgrades:**
+  - `zulvox_core.wasm` exports `api_version() == 3200`; `game.bundle.json` bundles `items` databases across startup and secondary scenes; `selftest-web.mjs` reports `itemDatabasesVerifiedCount`.

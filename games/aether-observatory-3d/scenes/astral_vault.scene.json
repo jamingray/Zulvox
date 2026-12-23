@@ -28,10 +28,16 @@
     "strings": {
       "vault.title": "Astral Vault Chamber",
       "vault.return": "Return to Observatory",
-      "vault.goal": "Reach the Vault Beacon"
+      "vault.goal": "Reach the Vault Beacon",
+      "vault.stats": "HP: {stats.hp}/{stats.maxHp}",
+      "vault.inventory": "Items: {inventory.count} (Relic Equipped)"
     }
   },
   "assets": {
+    "observatory_items": {
+      "kind": "items",
+      "path": "assets/items/observatory.items.json"
+    },
     "hero_mesh": {
       "kind": "mesh",
       "path": "assets/hero.glb"
@@ -191,6 +197,169 @@
         },
         "spawn": {
           "for": "player"
+        },
+        "stats": {
+          "hp": 100.0,
+          "maxHp": 100.0,
+          "stamina": 100.0,
+          "maxStamina": 100.0,
+          "team": "player",
+          "attributes": {
+            "attack": 16.0,
+            "defense": 6.0
+          }
+        },
+        "hurtbox": {
+          "shape": "box",
+          "extents": [0.45, 0.9, 0.45],
+          "team": "player",
+          "iFramesS": 0.4
+        },
+        "inventory": {
+          "database": "observatory_items",
+          "capacity": 16,
+          "items": [
+            {
+              "item": "aether_shard",
+              "count": 2
+            }
+          ],
+          "equipped": {
+            "hand_r": "relic_lantern"
+          }
+        }
+      }
+    },
+    {
+      "id": "wind_updraft",
+      "name": "Aether Updraft",
+      "transform": {
+        "position": [-3.8, 1.5, 1.2],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.5, 3.0, 1.5]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#38bdf8",
+          "emissive": "#0ea5e9",
+          "emissiveStrength": 0.9,
+          "alphaMode": "blend",
+          "opacity": 0.25,
+          "castShadow": false,
+          "receiveShadow": false
+        },
+        "forceVolume": {
+          "kind": "wind",
+          "shape": "box",
+          "extents": [1.8, 2.5, 1.8],
+          "force": [0.0, 14.0, 0.0],
+          "drag": 0.15,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "crystal_urn",
+      "name": "Crystal Urn",
+      "transform": {
+        "position": [-2.2, 0.6, -1.2],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [0.75, 1.2, 0.75]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:cylinder",
+          "color": "#a78bfa",
+          "emissive": "#7c3aed",
+          "emissiveStrength": 1.1,
+          "roughness": 0.25,
+          "metallic": 0.45
+        },
+        "destructible": {
+          "hp": 20.0,
+          "maxHp": 20.0,
+          "shardCount": 6,
+          "shardColor": "#a78bfa",
+          "shardImpulse": 5.2,
+          "shardLifetimeS": 3.0,
+          "lootDatabase": "observatory_items",
+          "lootTable": "urn_loot",
+          "seed": 7
+        }
+      }
+    },
+    {
+      "id": "sky_skiff",
+      "name": "Astral Sky-Skiff",
+      "transform": {
+        "position": [3.8, 0.72, 0.8],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.6, 0.55, 2.8]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:box",
+          "color": "#0284c7",
+          "emissive": "#0369a1",
+          "emissiveStrength": 0.5,
+          "metallic": 0.7,
+          "roughness": 0.28
+        },
+        "vehicle": {
+          "wheels": [
+            { "offset": [-0.75, 0.0, -1.0], "restLength": 0.45, "radius": 0.25, "steerable": true, "driven": true },
+            { "offset": [0.75, 0.0, -1.0], "restLength": 0.45, "radius": 0.25, "steerable": true, "driven": true },
+            { "offset": [-0.75, 0.0, 1.0], "restLength": 0.45, "radius": 0.25, "steerable": false, "driven": true },
+            { "offset": [0.75, 0.0, 1.0], "restLength": 0.45, "radius": 0.25, "steerable": false, "driven": true }
+          ],
+          "suspensionStiffness": 28.0,
+          "suspensionDamping": 4.5,
+          "maxSpeed": 12.0,
+          "engineForce": 16.0,
+          "brakeForce": 18.0,
+          "maxSteerDeg": 28.0,
+          "driverControlled": false,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "vault_sentinel",
+      "name": "Vault Sentinel",
+      "transform": {
+        "position": [2.2, 0.9, -2.5],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [0.85, 1.6, 0.85]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:capsule",
+          "color": "#f97316",
+          "emissive": "#ea580c",
+          "emissiveStrength": 1.0,
+          "metallic": 0.5,
+          "roughness": 0.35
+        },
+        "stats": {
+          "hp": 60.0,
+          "maxHp": 60.0,
+          "team": "enemy"
+        },
+        "hitbox": {
+          "shape": "sphere",
+          "radius": 0.9,
+          "damage": 12.0,
+          "knockback": [0.0, 1.5, 3.0],
+          "team": "enemy",
+          "hitId": "sentinel_aura",
+          "active": true
+        },
+        "hurtbox": {
+          "shape": "box",
+          "extents": [0.55, 0.9, 0.55],
+          "team": "enemy",
+          "iFramesS": 0.25
         }
       }
     },
@@ -309,6 +478,30 @@
               "style": {
                 "color": "#f8fafc",
                 "fontSize": 18.0
+              },
+              "children": []
+            },
+            {
+              "id": "vault_stats_line",
+              "kind": "text",
+              "visible": true,
+              "text": "HP: {stats.hp}/{stats.maxHp}",
+              "textKey": "vault.stats",
+              "style": {
+                "color": "#fda4af",
+                "fontSize": 13.0
+              },
+              "children": []
+            },
+            {
+              "id": "vault_inv_line",
+              "kind": "text",
+              "visible": true,
+              "text": "Items: {inventory.count} (Relic Equipped)",
+              "textKey": "vault.inventory",
+              "style": {
+                "color": "#fde68a",
+                "fontSize": 13.0
               },
               "children": []
             },

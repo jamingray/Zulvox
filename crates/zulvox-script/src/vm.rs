@@ -1631,6 +1631,162 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         })?,
     )?;
     host.set(
+        "combatGetStatsJson",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.combat_get_stats_json(&id))
+        })?,
+    )?;
+    host.set(
+        "combatGetStat",
+        Function::new(ctx.clone(), |id: String, key: String| -> rquickjs::Result<f64> {
+            with_host(|_, w| w.combat_get_stat(&id, &key).map(f64::from).unwrap_or(f64::NAN))
+        })?,
+    )?;
+    host.set(
+        "combatApplyDamage",
+        Function::new(
+            ctx.clone(),
+            |id: String, amount: f64, opts_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let (kb, hit_id, eff) = if opts_json.is_empty() {
+                        (None, None, None)
+                    } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&opts_json) {
+                        let kb = v.get("knockback").and_then(|a| {
+                            let arr = a.as_array()?;
+                            if arr.len() == 3 {
+                                Some([
+                                    arr[0].as_f64()? as f32,
+                                    arr[1].as_f64()? as f32,
+                                    arr[2].as_f64()? as f32,
+                                ])
+                            } else {
+                                None
+                            }
+                        });
+                        let hid = v.get("hitId").and_then(|s| s.as_str()).map(ToOwned::to_owned);
+                        let eff = v
+                            .get("statusEffect")
+                            .and_then(|e| serde_json::from_value(e.clone()).ok());
+                        (kb, hid, eff)
+                    } else {
+                        (None, None, None)
+                    };
+                    w.combat_apply_damage(&id, amount as f32, kb, hit_id.as_deref(), eff.as_ref())
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "combatHeal",
+        Function::new(ctx.clone(), |id: String, amount: f64| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.combat_heal(&id, amount as f32))
+        })?,
+    )?;
+    host.set(
+        "combatApplyEffectJson",
+        Function::new(ctx.clone(), |id: String, eff_json: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                let Ok(eff) = serde_json::from_str::<zulvox_contract::StatusEffectSpec>(&eff_json)
+                else {
+                    return false;
+                };
+                w.combat_apply_effect(&id, &eff)
+            })
+        })?,
+    )?;
+    host.set(
+        "combatSetHitboxActive",
+        Function::new(ctx.clone(), |id: String, active: bool| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.combat_set_hitbox_active(&id, active))
+        })?,
+    )?;
+    host.set(
+        "destructibleDamage",
+        Function::new(ctx.clone(), |id: String, amount: f64| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.destructible_damage(&id, amount as f32))
+        })?,
+    )?;
+    host.set(
+        "forceVolumeSetEnabled",
+        Function::new(ctx.clone(), |id: String, enabled: bool| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.force_volume_set_enabled(&id, enabled))
+        })?,
+    )?;
+    host.set(
+        "inventoryAdd",
+        Function::new(
+            ctx.clone(),
+            |id: String, item_id: String, count: i32| -> rquickjs::Result<i32> {
+                with_host(|_, w| w.inventory_add(&id, &item_id, count.max(0) as u32) as i32)
+            },
+        )?,
+    )?;
+    host.set(
+        "inventoryRemove",
+        Function::new(
+            ctx.clone(),
+            |id: String, item_id: String, count: i32| -> rquickjs::Result<i32> {
+                with_host(|_, w| w.inventory_remove(&id, &item_id, count.max(0) as u32) as i32)
+            },
+        )?,
+    )?;
+    host.set(
+        "inventoryCount",
+        Function::new(ctx.clone(), |id: String, item_id: String| -> rquickjs::Result<i32> {
+            with_host(|_, w| w.inventory_count(&id, &item_id) as i32)
+        })?,
+    )?;
+    host.set(
+        "inventoryEquip",
+        Function::new(
+            ctx.clone(),
+            |id: String, slot: String, item_id: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.inventory_equip(&id, &slot, &item_id))
+            },
+        )?,
+    )?;
+    host.set(
+        "inventoryUnequip",
+        Function::new(ctx.clone(), |id: String, slot: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.inventory_unequip(&id, &slot))
+        })?,
+    )?;
+    host.set(
+        "inventoryRollLootJson",
+        Function::new(
+            ctx.clone(),
+            |id: String, table_id: String, seed_offset: i32| -> rquickjs::Result<String> {
+                with_host(|_, w| {
+                    let rolled = w.inventory_roll_loot(&id, &table_id, seed_offset.max(0) as u64);
+                    serde_json::to_string(&rolled).unwrap_or_else(|_| "[]".to_string())
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "inventoryListJson",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<String> {
+            with_host(|_, w| w.inventory_list_json(&id))
+        })?,
+    )?;
+    host.set(
+        "vehicleSetControls",
+        Function::new(
+            ctx.clone(),
+            |id: String, throttle: f64, steer: f64, brake: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    w.vehicle_set_controls(&id, throttle as f32, steer as f32, brake as f32)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "vehicleStateJson",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.vehicle_state_json(&id))
+        })?,
+    )?;
+    host.set(
         "inputIsTriggered",
         Function::new(
             ctx.clone(),
@@ -2397,6 +2553,48 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     currentFrame(entity) { const f = host.spriteAnimCurrentFrame(unwrapId(entity)); return f < 0 ? null : f; },
   };
 
+  const combat = {
+    getStats(entity) {
+      const s = host.combatGetStatsJson(unwrapId(entity));
+      return s ? JSON.parse(s) : null;
+    },
+    getStat(entity, key) {
+      const v = host.combatGetStat(unwrapId(entity), String(key));
+      return Number.isNaN(v) ? null : v;
+    },
+    applyDamage(entity, amount, opts) {
+      const o = opts && typeof opts === "object" ? JSON.stringify(opts) : "";
+      return host.combatApplyDamage(unwrapId(entity), Number(amount), o);
+    },
+    heal(entity, amount) { return host.combatHeal(unwrapId(entity), Number(amount)); },
+    applyEffect(entity, effect) { return host.combatApplyEffectJson(unwrapId(entity), JSON.stringify(effect)); },
+    setHitboxActive(entity, active) { return host.combatSetHitboxActive(unwrapId(entity), !!active); },
+    damageDestructible(entity, amount) { return host.destructibleDamage(unwrapId(entity), Number(amount)); },
+    setForceVolumeEnabled(entity, enabled) { return host.forceVolumeSetEnabled(unwrapId(entity), !!enabled); },
+  };
+
+  const inventory = {
+    add(entity, itemId, count) { return host.inventoryAdd(unwrapId(entity), String(itemId), count === undefined ? 1 : Math.floor(Number(count))); },
+    remove(entity, itemId, count) { return host.inventoryRemove(unwrapId(entity), String(itemId), count === undefined ? 1 : Math.floor(Number(count))); },
+    count(entity, itemId) { return host.inventoryCount(unwrapId(entity), String(itemId)); },
+    equip(entity, slot, itemId) { return host.inventoryEquip(unwrapId(entity), String(slot), String(itemId)); },
+    unequip(entity, slot) { return host.inventoryUnequip(unwrapId(entity), String(slot)); },
+    rollLoot(entity, tableId, seedOffset) {
+      return JSON.parse(host.inventoryRollLootJson(unwrapId(entity), String(tableId), seedOffset === undefined ? 0 : Math.floor(Number(seedOffset))));
+    },
+    list(entity) { return JSON.parse(host.inventoryListJson(unwrapId(entity))); },
+  };
+
+  const vehicle = {
+    setControls(entity, throttle, steer, brake) {
+      return host.vehicleSetControls(unwrapId(entity), Number(throttle), Number(steer), brake === undefined ? 0 : Number(brake));
+    },
+    getState(entity) {
+      const s = host.vehicleStateJson(unwrapId(entity));
+      return s ? JSON.parse(s) : null;
+    },
+  };
+
   const ai = {
     getBlackboard(entity, key) {
       return JSON.parse(host.aiGetBlackboardJson(unwrapId(entity), String(key)));
@@ -2473,6 +2671,9 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       dialogue,
       camera,
       spriteAnim,
+      combat,
+      inventory,
+      vehicle,
       time,
       rng,
       get state() { return ensureState(id); },

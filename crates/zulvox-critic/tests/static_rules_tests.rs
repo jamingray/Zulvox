@@ -2710,3 +2710,111 @@ fn v31_stream_spritesheet_input_rules_validate() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v32_combat_inventory_and_physics_rules_validate() {
+    use zulvox_contract::{
+        DestructibleComponent, ForceVolumeComponent, HitboxComponent, HurtboxComponent,
+        InventoryComponent, InventoryStack, StatsComponent, StatusEffectOp, StatusEffectSpec,
+        VehicleComponent,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zulvox-v32-critic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/items")).unwrap();
+    std::fs::write(
+        dir.join("assets/items/bad.items.json"),
+        r#"{ "schemaVersion": 1, "id": "bad", "name": "Bad", "items": [{ "id": "gem", "nameKey": "@gem" }], "lootTables": [{ "id": "t1", "rolls": 0, "entries": [{ "item": "missing", "weight": -1.0, "minCount": 2, "maxCount": 1 }] }] }"#,
+    )
+    .unwrap();
+
+    let mut scene = base_3d();
+    scene.assets.insert(
+        "bad_items".to_string(),
+        AssetDecl {
+            kind: AssetKind::Items,
+            path: "assets/items/bad.items.json".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_stats", "BadStats").with_component(Component::Stats(StatsComponent {
+            hp: -5.0,
+            active_effects: vec![StatusEffectSpec {
+                id: "burn".to_string(),
+                stat: "hp".to_string(),
+                op: StatusEffectOp::Dot,
+                value: 2.0,
+                duration_s: 0.0,
+                tick_interval_s: None,
+            }],
+            ..Default::default()
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_combat", "BadCombat")
+            .with_component(Component::Hitbox(HitboxComponent {
+                damage: -1.0,
+                radius: 0.0,
+                ..Default::default()
+            }))
+            .with_component(Component::Hurtbox(HurtboxComponent {
+                i_frames_s: -0.2,
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_inv", "BadInv").with_component(Component::Inventory(
+            InventoryComponent {
+                database: "bad_items".to_string(),
+                capacity: 0,
+                items: vec![InventoryStack {
+                    item: "nope".to_string(),
+                    count: 1,
+                }],
+                loot_table: Some("missing_table".to_string()),
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_fv", "BadFV").with_component(Component::ForceVolume(
+            ForceVolumeComponent {
+                extents: [0.0, 1.0, 1.0],
+                drag: -0.1,
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_veh", "BadVeh")
+            .with_component(Component::Vehicle(VehicleComponent {
+                wheels: vec![],
+                max_steer_deg: 120.0,
+                ..Default::default()
+            }))
+            .with_component(Component::Destructible(DestructibleComponent {
+                hp: 10.0,
+                max_hp: 0.0,
+                shard_count: 100,
+                loot_table: Some("orphan_table".to_string()),
+                ..Default::default()
+            })),
+    );
+
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    for code in [
+        "stats-invalid",
+        "combat-box-invalid",
+        "items-inventory-invalid",
+        "force-volume-invalid",
+        "vehicle-destructible-invalid",
+    ] {
+        assert!(
+            rep.has_code(code),
+            "missing rule code {code}: {:?}",
+            rep.findings
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

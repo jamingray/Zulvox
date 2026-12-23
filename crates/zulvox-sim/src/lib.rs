@@ -5,20 +5,33 @@
 //! while simulation stays bit-exact at the configured `meta.tickRate` (1..=240 Hz).
 
 pub mod behavior;
+pub mod combat;
 pub mod dialogue;
 pub mod digest;
+pub mod inventory;
 pub mod replay;
 pub mod rng;
 pub mod script_api;
 pub mod sequence;
 pub mod spritesheet;
+pub mod vehicle_destructible;
 pub mod world;
 
 pub use behavior::{
     BehaviorRuntimeState, BtFiredEvent, BtMoveGoal, BtStatus, tick_behavior_tree,
 };
-pub use dialogue::{DialogueRuntimeState, eval_dialogue_condition};
+pub use combat::{
+    ActiveStatusEffect, CombatRuntimeState, StatsRuntimeState, can_hit, combat_volumes_overlap,
+};
+pub use dialogue::{
+    DialogueRuntimeState, eval_dialogue_condition, eval_dialogue_condition_with_inventory,
+};
 pub use digest::{StateDigest, compute_digest, compute_digest_with_dialogue, compute_digest_with_vfx};
+pub use inventory::{InventoryRuntimeState, roll_loot_table};
+pub use vehicle_destructible::{
+    DestructibleRuntimeState, VehicleRuntimeState, force_volume_delta_v, point_in_force_volume,
+    quat_yaw, yaw_to_quat,
+};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
     verify_replay_world,

@@ -321,6 +321,11 @@ export class ZulvoxWebSim {
         animState: raw.components?.animator?.clip || "idle",
         persistent: Boolean(raw.persistent),
         spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        statsState: this._initStatsState(raw.components?.stats),
+        combatState: (raw.components?.hitbox || raw.components?.hurtbox) ? { iFrameTimerS: 0, hitDedupe: new Set() } : null,
+        inventoryState: this._initInventoryState(raw.components?.inventory),
+        vehicleState: this._initVehicleState(raw.components?.vehicle),
+        destructibleState: this._initDestructibleState(raw.components?.destructible),
         coyoteTimerS: 0,
         jumpBufferTimerS: 0,
         ikTargets: {},
@@ -532,6 +537,29 @@ export class ZulvoxWebSim {
         setSpeed(id, speed) { return sim.spriteAnimSetSpeed(typeof id === "string" ? id : id?.id, Number(speed)); },
         currentClip(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.spriteAnimState?.clip ?? null; },
         currentFrame(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.spriteAnimState?.frameIndex ?? null; },
+      },
+      combat: {
+        getStats(id) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); return t?.statsState ? { ...t.statsState } : null; },
+        getStat(id, k) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); return t?.statsState ? (t.statsState[k] ?? t.statsState.attributes?.[k] ?? null) : null; },
+        applyDamage(id, amt, opts = {}) { return sim.combatApplyDamage(typeof id === "string" ? id : id?.id, Number(amt), opts); },
+        heal(id, amt) { return sim.combatHeal(typeof id === "string" ? id : id?.id, Number(amt)); },
+        applyEffect(id, eff) { return sim.combatApplyEffect(typeof id === "string" ? id : id?.id, eff); },
+        setHitboxActive(id, active) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); if (!t?.components?.hitbox) return false; t.components.hitbox.active = !!active; return true; },
+        damageDestructible(id, amt) { return sim.destructibleDamage(typeof id === "string" ? id : id?.id, Number(amt)); },
+        setForceVolumeEnabled(id, en) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); if (!t?.components?.forceVolume) return false; t.components.forceVolume.enabled = !!en; return true; },
+      },
+      inventory: {
+        add(id, item, count = 1) { return sim.inventoryAdd(typeof id === "string" ? id : id?.id, String(item), Number(count) | 0); },
+        remove(id, item, count = 1) { return sim.inventoryRemove(typeof id === "string" ? id : id?.id, String(item), Number(count) | 0); },
+        count(id, item) { return sim.inventoryCount(typeof id === "string" ? id : id?.id, String(item)); },
+        equip(id, slot, item) { return sim.inventoryEquip(typeof id === "string" ? id : id?.id, String(slot), String(item)); },
+        unequip(id, slot) { return sim.inventoryUnequip(typeof id === "string" ? id : id?.id, String(slot)); },
+        rollLoot(id, tableId) { return sim.inventoryRollLoot(typeof id === "string" ? id : id?.id, String(tableId)); },
+        list(id) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); return t?.inventoryState ? t.inventoryState.items.map((s) => ({ ...s })) : []; },
+      },
+      vehicle: {
+        setControls(id, throttle, steer, brake = 0) { return sim.vehicleSetControls(typeof id === "string" ? id : id?.id, Number(throttle), Number(steer), Number(brake)); },
+        getState(id) { const t = sim.entityMap.get(typeof id === "string" ? id : id?.id); return t?.vehicleState ? { ...t.vehicleState } : null; },
       },
       events: {
         emit(name, data = {}) { sim.emitEvent(String(name), ent.id, null, data); },
@@ -798,11 +826,181 @@ export class ZulvoxWebSim {
       if (eff.op === "set-flag") this.dialogueState.flags[eff.key] = Boolean(eff.value);
       if (eff.op === "set-counter") this.dialogueState.counters[eff.key] = Number(eff.value) | 0;
       if (eff.op === "add-counter") this.dialogueState.counters[eff.key] = (this.dialogueState.counters[eff.key] ?? 0) + (Number(eff.delta) | 0);
+      if (eff.op === "give-item") { const owner = this._primaryInventoryOwner(); if (owner) this.inventoryAdd(owner, eff.item, eff.count ?? 1); }
+      if (eff.op === "take-item") { const owner = this._primaryInventoryOwner(); if (owner) this.inventoryRemove(owner, eff.item, eff.count ?? 1); }
       if (eff.op === "emit-event") this.emitEvent(eff.event, "dialogue", eff.targetEntity || null, eff.data || {});
     }
     if (ch.next) this.dialogueState.activeNode = ch.next;
     else this.dialogueStop();
     return true;
+  }
+
+  _initStatsState(c) {
+    if (!c) return null;
+    return {
+      hp: c.hp ?? 100, maxHp: c.maxHp ?? 100,
+      stamina: c.stamina ?? 100, maxStamina: c.maxStamina ?? 100,
+      mana: c.mana ?? 0, maxMana: c.maxMana ?? 0,
+      team: c.team || "neutral",
+      attributes: { ...(c.attributes || {}) },
+      activeEffects: (c.activeEffects || []).map((e) => ({ ...e, remainingS: e.durationS ?? 1, tickAccumS: 0 })),
+      destroyOnZeroHp: Boolean(c.destroyOnZeroHp),
+    };
+  }
+  _initInventoryState(c) {
+    if (!c) return null;
+    return { database: c.database || "", capacity: c.capacity ?? 24, items: (c.items || []).map((s) => ({ ...s })), equipped: { ...(c.equipped || {}) } };
+  }
+  _initVehicleState(c) {
+    if (!c) return null;
+    return { throttle: 0, steer: 0, brake: 0, speed: 0, groundedWheels: 0, wheelCompressions: (c.wheels || []).map(() => 0) };
+  }
+  _initDestructibleState(c) {
+    if (!c) return null;
+    return { hp: c.hp ?? 30, maxHp: c.maxHp ?? 30, broken: Boolean(c.broken) };
+  }
+  _primaryInventoryOwner() {
+    const p = this.entityMap.get("player");
+    if (p?.alive && p.inventoryState) return p.id;
+    return this.entities.find((e) => e.alive && e.inventoryState)?.id || null;
+  }
+  _primaryStatsOwner() {
+    const p = this.entityMap.get("player");
+    if (p?.alive && p.statsState) return p.id;
+    return this.entities.find((e) => e.alive && e.statsState)?.id || null;
+  }
+  combatApplyDamage(id, amount, opts = {}) {
+    const ent = this.entityMap.get(id);
+    if (!ent?.alive || !(amount >= 0)) return false;
+    const cb = ent.combatState || (ent.combatState = { iFrameTimerS: 0, hitDedupe: new Set() });
+    if (cb.iFrameTimerS > 0) return false;
+    if (opts.hitId && cb.hitDedupe.has(opts.hitId)) return false;
+    if (opts.hitId) cb.hitDedupe.add(opts.hitId);
+    const mult = ent.components?.hurtbox?.damageMultiplier ?? 1;
+    if (ent.statsState) {
+      ent.statsState.hp = Math.max(0, ent.statsState.hp - amount * mult);
+      if (opts.statusEffect) this.combatApplyEffect(id, opts.statusEffect);
+    }
+    const ifr = ent.components?.hurtbox?.iFramesS ?? 0;
+    if (ifr > 0) cb.iFrameTimerS = ifr;
+    this.emitEvent("combat-hit", null, id, { damage: amount * mult, hitId: opts.hitId || null });
+    return true;
+  }
+  combatHeal(id, amount) {
+    const st = this.entityMap.get(id)?.statsState;
+    if (!st || !(amount >= 0)) return false;
+    st.hp = Math.min(st.maxHp, st.hp + amount);
+    return true;
+  }
+  combatApplyEffect(id, eff) {
+    const st = this.entityMap.get(id)?.statsState;
+    if (!st || !eff?.id) return false;
+    st.activeEffects = st.activeEffects.filter((e) => e.id !== eff.id);
+    st.activeEffects.push({ ...eff, remainingS: eff.durationS ?? 1, tickAccumS: 0 });
+    return true;
+  }
+  inventoryAdd(id, item, count = 1) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    if (!inv || !item || count <= 0) return 0;
+    const existing = inv.items.find((s) => s.item === item);
+    if (existing) existing.count += count;
+    else if (inv.items.length < inv.capacity) inv.items.push({ item, count });
+    else return 0;
+    return count;
+  }
+  inventoryRemove(id, item, count = 1) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    if (!inv || !item || count <= 0) return 0;
+    const existing = inv.items.find((s) => s.item === item);
+    if (!existing) return 0;
+    const take = Math.min(existing.count, count);
+    existing.count -= take;
+    inv.items = inv.items.filter((s) => s.count > 0);
+    return take;
+  }
+  inventoryCount(id, item) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    return inv ? inv.items.filter((s) => s.item === item).reduce((a, b) => a + b.count, 0) : 0;
+  }
+  inventoryEquip(id, slot, item) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    if (!inv || !slot || !item) return false;
+    inv.equipped[slot] = item;
+    return true;
+  }
+  inventoryUnequip(id, slot) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    if (!inv || !inv.equipped[slot]) return false;
+    delete inv.equipped[slot];
+    return true;
+  }
+  inventoryRollLoot(id, tableId) {
+    const inv = this.entityMap.get(id)?.inventoryState;
+    const db = inv ? (this.bundle.items || {})[inv.database] : null;
+    const table = db?.lootTables?.find((t) => t.id === tableId);
+    if (!table || !table.entries?.length) return [];
+    const total = table.entries.reduce((a, e) => a + Math.max(0, e.weight || 1), 0);
+    const out = [];
+    for (let i = 0; i < (table.rolls || 1); i++) {
+      let r = this.rng() * total;
+      let pick = table.entries[table.entries.length - 1];
+      for (const e of table.entries) { r -= Math.max(0, e.weight || 1); if (r <= 0) { pick = e; break; } }
+      const c = Math.max(1, pick.minCount || 1);
+      this.inventoryAdd(id, pick.item, c);
+      out.push({ item: pick.item, count: c });
+    }
+    return out;
+  }
+  vehicleSetControls(id, throttle, steer, brake = 0) {
+    const vs = this.entityMap.get(id)?.vehicleState;
+    if (!vs) return false;
+    vs.throttle = Math.max(-1, Math.min(1, throttle || 0));
+    vs.steer = Math.max(-1, Math.min(1, steer || 0));
+    vs.brake = Math.max(0, Math.min(1, brake || 0));
+    return true;
+  }
+  destructibleDamage(id, amount) {
+    const ent = this.entityMap.get(id);
+    if (!ent?.destructibleState || ent.destructibleState.broken || !(amount >= 0)) return false;
+    ent.destructibleState.hp = Math.max(0, ent.destructibleState.hp - amount);
+    if (ent.destructibleState.hp <= 0) {
+      ent.destructibleState.broken = true;
+      ent.visible = false;
+      ent.colliderEnabled = false;
+      this.emitEvent("destructible-broken", id, null, { entityId: id });
+    }
+    return true;
+  }
+  _stepV32Systems(dt) {
+    for (const ent of this.entities) {
+      if (!ent.alive) continue;
+      if (ent.combatState && ent.combatState.iFrameTimerS > 0) {
+        ent.combatState.iFrameTimerS = Math.max(0, ent.combatState.iFrameTimerS - dt);
+      }
+      const fv = ent.components?.forceVolume;
+      if (fv?.enabled) {
+        const ext = fv.extents || [3, 2, 3];
+        for (const tgt of this.entities) {
+          if (!tgt.alive || tgt === ent || !tgt.components?.controller) continue;
+          const inside = fv.shape === "sphere"
+            ? Math.hypot(tgt.pos[0] - ent.pos[0], tgt.pos[1] - ent.pos[1], tgt.pos[2] - ent.pos[2]) <= (fv.radius ?? 3)
+            : Math.abs(tgt.pos[0] - ent.pos[0]) <= ext[0] && Math.abs(tgt.pos[1] - ent.pos[1]) <= ext[1] && Math.abs(tgt.pos[2] - ent.pos[2]) <= ext[2];
+          if (!inside) continue;
+          const f = fv.force || [0, 12, 0];
+          if (fv.kind === "jumpPad" && tgt.vel[1] < f[1] * 0.5) {
+            tgt.vel[0] += f[0]; tgt.vel[1] += f[1]; tgt.vel[2] += f[2];
+          } else if (fv.kind !== "jumpPad") {
+            tgt.vel[0] += f[0] * dt; tgt.vel[1] += f[1] * dt; tgt.vel[2] += f[2] * dt;
+          }
+        }
+      }
+      const veh = ent.components?.vehicle;
+      if (veh?.enabled && ent.vehicleState) {
+        const vs = ent.vehicleState;
+        vs.speed = Math.max(-(veh.maxSpeed ?? 14) * 0.5, Math.min(veh.maxSpeed ?? 14, vs.speed + vs.throttle * (veh.engineForce ?? 18) * dt));
+        ent.pos[2] -= vs.speed * dt;
+      }
+    }
   }
 
   dialogueStop() {
@@ -974,6 +1172,11 @@ export class ZulvoxWebSim {
         scriptState: prev ? prev.scriptState : {},
         persistent: Boolean(raw.persistent || prev?.persistent),
         spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        statsState: this._initStatsState(raw.components?.stats),
+        combatState: (raw.components?.hitbox || raw.components?.hurtbox) ? { iFrameTimerS: 0, hitDedupe: new Set() } : null,
+        inventoryState: this._initInventoryState(raw.components?.inventory),
+        vehicleState: this._initVehicleState(raw.components?.vehicle),
+        destructibleState: this._initDestructibleState(raw.components?.destructible),
         coyoteTimerS: 0,
         jumpBufferTimerS: 0,
         animParams: {},
@@ -1026,6 +1229,11 @@ export class ZulvoxWebSim {
         scriptState: {},
         persistent: Boolean(raw.persistent),
         spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
+        statsState: this._initStatsState(raw.components?.stats),
+        combatState: (raw.components?.hitbox || raw.components?.hurtbox) ? { iFrameTimerS: 0, hitDedupe: new Set() } : null,
+        inventoryState: this._initInventoryState(raw.components?.inventory),
+        vehicleState: this._initVehicleState(raw.components?.vehicle),
+        destructibleState: this._initDestructibleState(raw.components?.destructible),
         coyoteTimerS: 0,
         jumpBufferTimerS: 0,
         animParams: {},
@@ -1248,6 +1456,29 @@ export class ZulvoxWebSim {
     for (const [k, v] of Object.entries(this.inputRebindOverrides || {})) {
       out[`input.bind.${k}`] = v.join(",");
     }
+    const statsOwner = this._primaryStatsOwner();
+    if (statsOwner) {
+      const st = this.entityMap.get(statsOwner)?.statsState;
+      if (st) {
+        out["stats.hp"] = String(Math.round(st.hp));
+        out["stats.maxHp"] = String(Math.round(st.maxHp));
+        out["stats.stamina"] = String(Math.round(st.stamina));
+        out["stats.maxStamina"] = String(Math.round(st.maxStamina));
+        out["stats.mana"] = String(Math.round(st.mana));
+        out["stats.maxMana"] = String(Math.round(st.maxMana));
+        out["stats.team"] = st.team;
+      }
+    }
+    const invOwner = this._primaryInventoryOwner();
+    if (invOwner) {
+      const inv = this.entityMap.get(invOwner)?.inventoryState;
+      if (inv) {
+        out["inventory.count"] = String(inv.items.reduce((a, b) => a + b.count, 0));
+        out["inventory.slots"] = String(inv.items.length);
+        for (const s of inv.items) out[`inventory.item.${s.item}`] = String(this.inventoryCount(invOwner, s.item));
+        for (const [sl, id] of Object.entries(inv.equipped)) out[`inventory.equipped.${sl}`] = id;
+      }
+    }
     for (const ent of this.entities) {
       for (const [k, v] of Object.entries(ent.scriptState || {})) {
         out[`state.${ent.id}.${k}`] = String(v);
@@ -1455,6 +1686,7 @@ export class ZulvoxWebSim {
       }
     }
     this._stepSpriteAnimators(dt);
+    this._stepV32Systems(dt);
     this._evaluateStreamVolumes();
 
     // Script update hooks.

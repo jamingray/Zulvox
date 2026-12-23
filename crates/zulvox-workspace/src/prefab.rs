@@ -108,6 +108,22 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             Component::SpriteAnimator(sa) => {
                 out.insert(sa.sheet.clone());
             }
+            Component::Inventory(inv) => {
+                out.insert(inv.database.clone());
+            }
+            Component::Destructible(d) => {
+                if let Some(ref db) = d.loot_database {
+                    out.insert(db.clone());
+                }
+                if let Some(ref sm) = d.shard_mesh {
+                    out.insert(sm.clone());
+                }
+            }
+            Component::Stats(_)
+            | Component::Hitbox(_)
+            | Component::Hurtbox(_)
+            | Component::ForceVolume(_)
+            | Component::Vehicle(_) => {}
             Component::StreamVolume(_) => {}
             Component::Foliage(fol) => {
                 out.insert(fol.asset.clone());

@@ -188,6 +188,61 @@ pub struct EntityState {
     pub coyote_timer_s: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub jump_buffer_timer_s: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_state: Option<crate::combat::StatsRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combat_state: Option<crate::combat::CombatRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_state: Option<crate::inventory::InventoryRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vehicle_state: Option<crate::vehicle_destructible::VehicleRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructible_state: Option<crate::vehicle_destructible::DestructibleRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_ttl_s: Option<f32>,
+}
+
+fn init_v32_states(
+    components: &BTreeMap<String, Component>,
+) -> (
+    Option<crate::combat::StatsRuntimeState>,
+    Option<crate::combat::CombatRuntimeState>,
+    Option<crate::inventory::InventoryRuntimeState>,
+    Option<crate::vehicle_destructible::VehicleRuntimeState>,
+    Option<crate::vehicle_destructible::DestructibleRuntimeState>,
+) {
+    let stats_state = components.get("stats").and_then(|c| match c {
+        Component::Stats(s) => Some(crate::combat::StatsRuntimeState::from_component(s)),
+        _ => None,
+    });
+    let combat_state = if components.contains_key("hurtbox") || components.contains_key("hitbox") {
+        Some(crate::combat::CombatRuntimeState::default())
+    } else {
+        None
+    };
+    let inventory_state = components.get("inventory").and_then(|c| match c {
+        Component::Inventory(i) => Some(crate::inventory::InventoryRuntimeState::from_component(i)),
+        _ => None,
+    });
+    let vehicle_state = components.get("vehicle").and_then(|c| match c {
+        Component::Vehicle(v) => {
+            Some(crate::vehicle_destructible::VehicleRuntimeState::from_component(v))
+        }
+        _ => None,
+    });
+    let destructible_state = components.get("destructible").and_then(|c| match c {
+        Component::Destructible(d) => {
+            Some(crate::vehicle_destructible::DestructibleRuntimeState::from_component(d))
+        }
+        _ => None,
+    });
+    (
+        stats_state,
+        combat_state,
+        inventory_state,
+        vehicle_state,
+        destructible_state,
+    )
 }
 
 /// Deterministic pending scene transition applied at tick boundary (`v3.1.0`, `GAP-W2`).
@@ -683,6 +738,8 @@ pub struct World {
     pub scene_catalog: BTreeMap<String, SceneDocument>,
     /// Loaded `*.spritesheet.json` flipbooks keyed by asset key (`v3.1.0`, `GAP-2D1`).
     pub spritesheets: BTreeMap<String, zulvox_contract::SpriteSheetDocument>,
+    /// Loaded `*.items.json` item & loot databases keyed by asset key (`v3.2.0`, `GAP-RPG2`).
+    pub item_databases: BTreeMap<String, zulvox_contract::ItemDatabaseDocument>,
     /// Pending tick-boundary scene transition (`v3.1.0`, `GAP-W2`).
     pub pending_scene_transition: Option<PendingSceneTransition>,
     /// Presentation-only fade overlay for scene transitions (outside `StateDigest`).
@@ -768,6 +825,8 @@ impl World {
                 };
                 max_nav_radius = max_nav_radius.max(r);
             }
+            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
+                init_v32_states(&ent.components.0);
             entities.insert(
                 ent.id.clone(),
                 EntityState {
@@ -836,6 +895,12 @@ impl World {
                     }),
                     coyote_timer_s: 0.0,
                     jump_buffer_timer_s: 0.0,
+                    stats_state,
+                    combat_state,
+                    inventory_state,
+                    vehicle_state,
+                    destructible_state,
+                    shard_ttl_s: None,
                 },
             );
         }
@@ -933,6 +998,7 @@ impl World {
             loaded_sub_scenes: BTreeMap::new(),
             scene_catalog: BTreeMap::new(),
             spritesheets: BTreeMap::new(),
+            item_databases: BTreeMap::new(),
             pending_scene_transition: None,
             transition_overlay: SceneTransitionOverlay::default(),
             rumble_queue: Vec::new(),
@@ -1095,6 +1161,7 @@ impl World {
             self.load_behavior_trees_from_root(r);
             self.load_dialogues_from_root(r);
             self.load_spritesheets_from_root(r);
+            self.load_item_databases_from_root(r);
             self.load_scene_catalog_from_root(r);
         }
         self.project_root = root;
@@ -1141,6 +1208,990 @@ impl World {
         }
         for (k, d) in loaded {
             self.register_spritesheet(k, d);
+        }
+    }
+
+    /// Registers an [`ItemDatabaseDocument`](zulvox_contract::ItemDatabaseDocument) and syncs
+    /// equipment sockets and optional initial loot rolls for entities referencing `key` (`v3.2.0`).
+    pub fn register_item_database(
+        &mut self,
+        key: String,
+        doc: zulvox_contract::ItemDatabaseDocument,
+    ) {
+        self.item_databases.insert(key.clone(), doc);
+        let owners: Vec<(String, Option<String>)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                let inv = e.inventory_state.as_ref()?;
+                if inv.database != key {
+                    return None;
+                }
+                let table = match e.components.get("inventory") {
+                    Some(Component::Inventory(c)) if inv.items.is_empty() => c.loot_table.clone(),
+                    _ => None,
+                };
+                Some((id.clone(), table))
+            })
+            .collect();
+        for (eid, initial_table) in owners {
+            if let Some(table_id) = initial_table {
+                self.inventory_roll_loot(&eid, &table_id, 0);
+            }
+            self.sync_equipment_sockets(&eid);
+        }
+    }
+
+    /// Loads `items` (`*.items.json`) assets declared in `scene.assets` from `root`.
+    pub fn load_item_databases_from_root(&mut self, root: &std::path::Path) {
+        let mut loaded = Vec::new();
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::Items {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_items_json(&text)
+                {
+                    loaded.push((key.clone(), doc));
+                }
+            }
+        }
+        for (k, d) in loaded {
+            self.register_item_database(k, d);
+        }
+    }
+
+    fn primary_inventory_owner(&self) -> Option<String> {
+        if self
+            .entities
+            .get("player")
+            .is_some_and(|e| e.alive && e.inventory_state.is_some())
+        {
+            return Some("player".to_string());
+        }
+        self.entities
+            .iter()
+            .find_map(|(id, e)| (e.alive && e.inventory_state.is_some()).then_some(id.clone()))
+    }
+
+    fn primary_stats_owner(&self) -> Option<String> {
+        if self
+            .entities
+            .get("player")
+            .is_some_and(|e| e.alive && e.stats_state.is_some())
+        {
+            return Some("player".to_string());
+        }
+        self.entities
+            .iter()
+            .find_map(|(id, e)| (e.alive && e.stats_state.is_some()).then_some(id.clone()))
+    }
+
+    fn inventory_item_counts_map(&self, owner: &str) -> BTreeMap<String, u32> {
+        let mut counts = BTreeMap::new();
+        if let Some(inv) = self.entities.get(owner).and_then(|e| e.inventory_state.as_ref()) {
+            for stack in &inv.items {
+                *counts.entry(stack.item.clone()).or_insert(0) += stack.count;
+            }
+        }
+        counts
+    }
+
+    /// Synchronizes `{owner_id}::equip_{slot}` `BoneSocket` attachment entities for equipped gear.
+    pub fn sync_equipment_sockets(&mut self, owner_id: &str) {
+        let Some((db_key, equipped)) = self
+            .entities
+            .get(owner_id)
+            .and_then(|e| e.inventory_state.as_ref())
+            .map(|i| (i.database.clone(), i.equipped.clone()))
+        else {
+            return;
+        };
+        let prefix = format!("{owner_id}::equip_");
+        let existing_keys: Vec<String> = self
+            .entities
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut desired: BTreeMap<String, zulvox_contract::EntityDoc> = BTreeMap::new();
+        if let Some(db) = self.item_databases.get(&db_key) {
+            for (slot, item_id) in &equipped {
+                let Some(def) = db.items.iter().find(|i| &i.id == item_id) else {
+                    continue;
+                };
+                if def.mesh_asset.is_none() && def.sprite_asset.is_none() {
+                    continue;
+                }
+                let eq_id = format!("{prefix}{slot}");
+                let mut doc = EntityDoc::new(&eq_id, format!("Equip {slot}")).with_component(
+                    Component::BoneSocket(zulvox_contract::BoneSocketComponent {
+                        target_entity: owner_id.to_string(),
+                        bone: slot.clone(),
+                        offset: [0.0; 3],
+                        rotation_euler_deg: [0.0; 3],
+                        scale: [0.35, 0.35, 0.35],
+                        enabled: true,
+                    }),
+                );
+                if let Some(ref mesh) = def.mesh_asset {
+                    doc = doc.with_component(Component::Mesh(zulvox_contract::MeshComponent {
+                        asset: mesh.clone(),
+                        material: None,
+                        color: Some("#fbbf24".to_string()),
+                        cast_shadow: true,
+                        receive_shadow: true,
+                        shader: None,
+                        shader_params: BTreeMap::new(),
+                        albedo_map: None,
+                        normal_map: None,
+                        metallic_roughness_map: None,
+                        emissive_map: None,
+                        ao_map: None,
+                        metallic: None,
+                        roughness: None,
+                        normal_scale: None,
+                        emissive: Some("#f59e0b".to_string()),
+                        emissive_strength: Some(1.6),
+                        alpha_mode: None,
+                        alpha_cutoff: None,
+                        opacity: None,
+                        transmission: None,
+                        ior: None,
+                        double_sided: None,
+                    }));
+                } else if let Some(ref spr) = def.sprite_asset {
+                    doc = doc.with_component(Component::Sprite(zulvox_contract::SpriteComponent {
+                        asset: Some(spr.clone()),
+                        color: None,
+                        size: [0.5, 0.5],
+                        pixels_per_unit: None,
+                        anchor: [0.5, 0.5],
+                        sort_layer: 0,
+                        order: 0,
+                        flip_x: false,
+                        flip_y: false,
+                        opacity: 1.0,
+                        visible: true,
+                        normal_map: None,
+                        lit: false,
+                        occluder: false,
+                    }));
+                }
+                desired.insert(eq_id, doc);
+            }
+        }
+        for old_id in existing_keys {
+            if !desired.contains_key(&old_id) {
+                let _ = self.despawn_entity(&old_id);
+            }
+        }
+        for (eq_id, doc) in desired {
+            if let Some(ent) = self.entities.get_mut(&eq_id) {
+                ent.alive = true;
+                ent.visible = true;
+                ent.components = doc.components.0;
+            } else {
+                let _ = self.spawn_entity(doc);
+            }
+        }
+    }
+
+    pub fn combat_get_stats_json(&self, id: &str) -> Option<String> {
+        let st = self.entities.get(id)?.stats_state.as_ref()?;
+        serde_json::to_string(st).ok()
+    }
+
+    pub fn combat_get_stat(&self, id: &str, key: &str) -> Option<f32> {
+        let ent = self.entities.get(id)?;
+        let st = ent.stats_state.as_ref()?;
+        let eq_bonus = ent
+            .inventory_state
+            .as_ref()
+            .map(|inv| inv.stat_bonus(key, self.item_databases.get(&inv.database)))
+            .unwrap_or(0.0);
+        Some(st.effective_stat(key, eq_bonus))
+    }
+
+    pub fn combat_apply_damage(
+        &mut self,
+        id: &str,
+        amount: f32,
+        knockback: Option<[f32; 3]>,
+        hit_id: Option<&str>,
+        effect: Option<&zulvox_contract::StatusEffectSpec>,
+    ) -> bool {
+        if !amount.is_finite() || amount < 0.0 {
+            return false;
+        }
+        let Some((dmg_mult, i_frames_s, hr_str, shake_str, died, applied_dmg)) = (|| {
+            let ent = self.entities.get_mut(id)?;
+            if !ent.alive {
+                return None;
+            }
+            let (dmg_mult, i_frames_s) = match ent.components.get("hurtbox") {
+                Some(Component::Hurtbox(hb)) if hb.enabled => (hb.damage_multiplier, hb.i_frames_s),
+                Some(Component::Hurtbox(_)) => return None,
+                _ => (1.0, 0.0),
+            };
+            let cb = ent
+                .combat_state
+                .get_or_insert_with(crate::combat::CombatRuntimeState::default);
+            if cb.i_frame_timer_s > 0.0 {
+                return None;
+            }
+            if let Some(hid) = hit_id
+                && !hid.is_empty()
+                && !cb.hit_dedupe.insert(hid.to_string())
+            {
+                return None;
+            }
+            let applied_dmg = (amount * dmg_mult).max(0.0);
+            let mut died = false;
+            let mut hr_str = 0.0f32;
+            let mut shake_str = 0.0f32;
+            if let Some(ref mut st) = ent.stats_state {
+                st.hp = (st.hp - applied_dmg).max(0.0);
+                died = st.hp <= 0.0;
+                hr_str = st.hit_reaction_strength;
+                shake_str = st.camera_shake_on_hit;
+                if let Some(eff) = effect {
+                    st.apply_effect(eff);
+                }
+            }
+            if i_frames_s > 0.0 {
+                cb.i_frame_timer_s = i_frames_s;
+            }
+            Some((dmg_mult, i_frames_s, hr_str, shake_str, died, applied_dmg))
+        })() else {
+            return false;
+        };
+        let _ = (dmg_mult, i_frames_s);
+        if let Some(kb) = knockback {
+            let clean_kb = scrub_vec3(kb).0;
+            if self.entities.get(id).is_some_and(|e| e.components.contains_key("controller")) {
+                if let Some(ent) = self.entities.get_mut(id) {
+                    ent.linear_velocity[0] += clean_kb[0];
+                    ent.linear_velocity[1] += clean_kb[1];
+                    ent.linear_velocity[2] += clean_kb[2];
+                }
+                let cur_vy = self.player_vertical_vel.get(id).copied().unwrap_or(0.0);
+                self.player_vertical_vel
+                    .insert(id.to_string(), cur_vy + clean_kb[1]);
+            } else {
+                let _ = self.physics.apply_impulse(id, clean_kb);
+            }
+            if hr_str > 0.0 {
+                let imp = [
+                    clean_kb[0] * hr_str * 0.25,
+                    clean_kb[1] * hr_str * 0.25,
+                    clean_kb[2] * hr_str * 0.25,
+                ];
+                let _ = self.trigger_hit_reaction(id, imp, 0.3);
+            }
+        } else if hr_str > 0.0 {
+            let _ = self.trigger_hit_reaction(id, [0.0, 0.0, -hr_str], 0.3);
+        }
+        if shake_str > 0.0 {
+            let _ = self.camera_shake(shake_str, 0.25);
+        }
+        self.emit_event(
+            "combat-hit",
+            None,
+            Some(id.to_string()),
+            serde_json::json!({ "damage": applied_dmg, "hitId": hit_id }),
+        );
+        if died {
+            let destroy = self
+                .entities
+                .get(id)
+                .and_then(|e| e.stats_state.as_ref())
+                .is_some_and(|s| s.destroy_on_zero_hp);
+            self.emit_event(
+                "entity-died",
+                None,
+                Some(id.to_string()),
+                serde_json::json!({ "entityId": id }),
+            );
+            if destroy {
+                let _ = self.despawn_entity(id);
+            }
+        }
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn combat_heal(&mut self, id: &str, amount: f32) -> bool {
+        if !amount.is_finite() || amount < 0.0 {
+            return false;
+        }
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.stats_state else {
+            return false;
+        };
+        st.hp = (st.hp + amount).clamp(0.0, st.max_hp.max(0.0));
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn combat_apply_effect(
+        &mut self,
+        id: &str,
+        spec: &zulvox_contract::StatusEffectSpec,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut st) = ent.stats_state else {
+            return false;
+        };
+        st.apply_effect(spec);
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn combat_set_hitbox_active(&mut self, id: &str, active: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if let Some(Component::Hitbox(hb)) = ent.components.get_mut("hitbox") {
+            hb.active = active;
+            self.state_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn force_volume_set_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        if let Some(Component::ForceVolume(fv)) = ent.components.get_mut("forceVolume") {
+            fv.enabled = enabled;
+            self.state_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn inventory_add(&mut self, id: &str, item_id: &str, count: u32) -> u32 {
+        let db_key = match self.entities.get(id).and_then(|e| e.inventory_state.as_ref()) {
+            Some(inv) => inv.database.clone(),
+            None => return 0,
+        };
+        let db = self.item_databases.get(&db_key).cloned();
+        let added = match self
+            .entities
+            .get_mut(id)
+            .and_then(|e| e.inventory_state.as_mut())
+        {
+            Some(inv) => inv.add(item_id, count, db.as_ref()),
+            None => return 0,
+        };
+        if added > 0 {
+            self.emit_event(
+                "inventory-added",
+                None,
+                Some(id.to_string()),
+                serde_json::json!({ "item": item_id, "count": added }),
+            );
+            self.state_revision += 1;
+        }
+        added
+    }
+
+    pub fn inventory_remove(&mut self, id: &str, item_id: &str, count: u32) -> u32 {
+        let removed = match self
+            .entities
+            .get_mut(id)
+            .and_then(|e| e.inventory_state.as_mut())
+        {
+            Some(inv) => inv.remove(item_id, count),
+            None => return 0,
+        };
+        if removed > 0 {
+            self.emit_event(
+                "inventory-removed",
+                None,
+                Some(id.to_string()),
+                serde_json::json!({ "item": item_id, "count": removed }),
+            );
+            self.state_revision += 1;
+        }
+        removed
+    }
+
+    pub fn inventory_count(&self, id: &str, item_id: &str) -> u32 {
+        self.entities
+            .get(id)
+            .and_then(|e| e.inventory_state.as_ref())
+            .map(|inv| inv.count(item_id))
+            .unwrap_or(0)
+    }
+
+    pub fn inventory_equip(&mut self, id: &str, slot: &str, item_id: &str) -> bool {
+        if slot.trim().is_empty() || item_id.trim().is_empty() {
+            return false;
+        }
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut inv) = ent.inventory_state else {
+            return false;
+        };
+        inv.equipped.insert(slot.to_string(), item_id.to_string());
+        self.sync_equipment_sockets(id);
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn inventory_unequip(&mut self, id: &str, slot: &str) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut inv) = ent.inventory_state else {
+            return false;
+        };
+        let removed = inv.equipped.remove(slot).is_some();
+        if removed {
+            self.sync_equipment_sockets(id);
+            self.state_revision += 1;
+        }
+        removed
+    }
+
+    pub fn inventory_roll_loot(
+        &mut self,
+        id: &str,
+        table_id: &str,
+        seed_offset: u64,
+    ) -> Vec<zulvox_contract::InventoryStack> {
+        let db_key = match self.entities.get(id).and_then(|e| e.inventory_state.as_ref()) {
+            Some(inv) => inv.database.clone(),
+            None => return Vec::new(),
+        };
+        let Some(db) = self.item_databases.get(&db_key).cloned() else {
+            return Vec::new();
+        };
+        let rolled = crate::inventory::roll_loot_table(
+            &db,
+            table_id,
+            &self.rng,
+            &format!("loot:{id}:{table_id}"),
+            self.clock.tick.wrapping_add(seed_offset),
+        );
+        if let Some(inv) = self
+            .entities
+            .get_mut(id)
+            .and_then(|e| e.inventory_state.as_mut())
+        {
+            for st in &rolled {
+                inv.add(&st.item, st.count, Some(&db));
+            }
+        }
+        if !rolled.is_empty() {
+            self.state_revision += 1;
+        }
+        rolled
+    }
+
+    pub fn inventory_list_json(&self, id: &str) -> String {
+        let items = self
+            .entities
+            .get(id)
+            .and_then(|e| e.inventory_state.as_ref())
+            .map(|inv| inv.items.as_slice())
+            .unwrap_or(&[]);
+        serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn vehicle_set_controls(&mut self, id: &str, throttle: f32, steer: f32, brake: f32) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut vs) = ent.vehicle_state else {
+            return false;
+        };
+        vs.throttle = if throttle.is_finite() {
+            throttle.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        vs.steer = if steer.is_finite() {
+            steer.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        vs.brake = if brake.is_finite() {
+            brake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.state_revision += 1;
+        true
+    }
+
+    pub fn vehicle_state_json(&self, id: &str) -> Option<String> {
+        let vs = self.entities.get(id)?.vehicle_state.as_ref()?;
+        serde_json::to_string(vs).ok()
+    }
+
+    pub fn destructible_damage(&mut self, id: &str, amount: f32) -> bool {
+        if !amount.is_finite() || amount < 0.0 {
+            return false;
+        }
+        let should_shatter = {
+            let Some(ent) = self.entities.get_mut(id) else {
+                return false;
+            };
+            if !ent.alive {
+                return false;
+            }
+            let Some(ref mut ds) = ent.destructible_state else {
+                return false;
+            };
+            if ds.broken {
+                return false;
+            }
+            ds.hp = (ds.hp - amount).max(0.0);
+            if ds.hp <= 0.0 {
+                ds.broken = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_shatter {
+            self.shatter_destructible(id);
+        }
+        self.state_revision += 1;
+        true
+    }
+
+    fn shatter_destructible(&mut self, id: &str) {
+        let Some((pos, comp)) = self.entities.get(id).and_then(|e| match e.components.get("destructible") {
+            Some(Component::Destructible(d)) => Some((e.world_transform.position, d.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        if let Some(ent) = self.entities.get_mut(id) {
+            ent.visible = false;
+            ent.collider_enabled = false;
+        }
+        let _ = self.physics.set_collider_enabled(id, false);
+        let shard_asset = comp
+            .shard_mesh
+            .clone()
+            .unwrap_or_else(|| "builtin:box".to_string());
+        let shard_color = comp
+            .shard_color
+            .clone()
+            .unwrap_or_else(|| "#94a3b8".to_string());
+        let count = comp.shard_count.min(32);
+        let shard_rng = DeterministicRng::new(self.seed ^ comp.seed);
+        for i in 0..count {
+            let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU
+                + shard_rng.next_f32(&format!("shard:{id}:{i}"), self.clock.tick, 0) * 0.6;
+            let elev = 0.55 + shard_rng.next_f32(&format!("shard:{id}:{i}"), self.clock.tick, 1) * 0.6;
+            let vx = angle.cos() * comp.shard_impulse;
+            let vy = elev * comp.shard_impulse;
+            let vz = angle.sin() * comp.shard_impulse;
+            let shard_id = format!("{id}::shard_{i}");
+            let mut sdoc = EntityDoc::new(&shard_id, format!("Shard {i}"))
+                .with_position([pos[0] + angle.cos() * 0.15, pos[1] + 0.15, pos[2] + angle.sin() * 0.15]);
+            sdoc.transform.scale = [0.22, 0.22, 0.22];
+            if self.scene.meta.space == SceneSpace::TwoD {
+                sdoc = sdoc.with_component(Component::Sprite(zulvox_contract::SpriteComponent {
+                    asset: None,
+                    color: Some(shard_color.clone()),
+                    size: [0.24, 0.24],
+                    pixels_per_unit: None,
+                    anchor: [0.5, 0.5],
+                    sort_layer: 0,
+                    order: 0,
+                    flip_x: false,
+                    flip_y: false,
+                    opacity: 1.0,
+                    visible: true,
+                    normal_map: None,
+                    lit: false,
+                    occluder: false,
+                }));
+            } else {
+                sdoc = sdoc.with_component(Component::Mesh(zulvox_contract::MeshComponent {
+                    asset: shard_asset.clone(),
+                    material: None,
+                    color: Some(shard_color.clone()),
+                    cast_shadow: true,
+                    receive_shadow: true,
+                    shader: None,
+                    shader_params: BTreeMap::new(),
+                    albedo_map: None,
+                    normal_map: None,
+                    metallic_roughness_map: None,
+                    emissive_map: None,
+                    ao_map: None,
+                    metallic: None,
+                    roughness: None,
+                    normal_scale: None,
+                    emissive: None,
+                    emissive_strength: None,
+                    alpha_mode: None,
+                    alpha_cutoff: None,
+                    opacity: None,
+                    transmission: None,
+                    ior: None,
+                    double_sided: None,
+                }));
+            }
+            if self.spawn_entity(sdoc).is_ok()
+                && let Some(se) = self.entities.get_mut(&shard_id)
+            {
+                se.linear_velocity = [vx, vy, if self.scene.meta.space == SceneSpace::TwoD { 0.0 } else { vz }];
+                se.shard_ttl_s = Some(comp.shard_lifetime_s.max(0.25));
+            }
+        }
+        let mut drops = Vec::new();
+        if let (Some(db_key), Some(table_id)) = (comp.loot_database.as_ref(), comp.loot_table.as_ref())
+            && let Some(db) = self.item_databases.get(db_key).cloned()
+        {
+            drops = crate::inventory::roll_loot_table(
+                &db,
+                table_id,
+                &shard_rng,
+                &format!("drop:{id}"),
+                self.clock.tick,
+            );
+            if let Some(owner) = self.primary_inventory_owner()
+                && let Some(inv) = self
+                    .entities
+                    .get_mut(&owner)
+                    .and_then(|e| e.inventory_state.as_mut())
+            {
+                for st in &drops {
+                    inv.add(&st.item, st.count, Some(&db));
+                }
+            }
+        }
+        self.emit_event(
+            "destructible-broken",
+            Some(id.to_string()),
+            None,
+            serde_json::json!({ "entityId": id, "shards": count, "loot": drops }),
+        );
+    }
+
+    fn step_force_volumes(&mut self, dt: f32) {
+        let volumes: Vec<(String, [f32; 3], zulvox_contract::ForceVolumeComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("forceVolume") {
+                    Some(Component::ForceVolume(fv)) if fv.enabled => {
+                        Some((id.clone(), e.world_transform.position, fv.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if volumes.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, [f32; 3], [f32; 3], bool)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive || e.components.contains_key("forceVolume") {
+                    return None;
+                }
+                let is_ctrl = e.components.contains_key("controller");
+                let is_dyn = matches!(
+                    e.components.get("rigidbody"),
+                    Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Dynamic
+                );
+                if !is_ctrl && !is_dyn {
+                    return None;
+                }
+                Some((id.clone(), e.world_transform.position, e.linear_velocity, is_ctrl))
+            })
+            .collect();
+        let mut jump_events = Vec::new();
+        for (vid, vpos, fv) in &volumes {
+            for (tid, tpos, tvel, is_ctrl) in &targets {
+                if !crate::vehicle_destructible::point_in_force_volume(*tpos, *vpos, fv) {
+                    continue;
+                }
+                let jp_ready = fv.kind == zulvox_contract::ForceVolumeKind::JumpPad
+                    && tvel[1] < fv.force[1] * 0.5;
+                let (dv, fired) =
+                    crate::vehicle_destructible::force_volume_delta_v(*tpos, *tvel, *vpos, fv, dt, jp_ready);
+                if *is_ctrl {
+                    if let Some(ent) = self.entities.get_mut(tid) {
+                        ent.linear_velocity[0] += dv[0];
+                        ent.linear_velocity[1] += dv[1];
+                        ent.linear_velocity[2] += dv[2];
+                        ent.transform.position[0] += dv[0] * dt;
+                        ent.transform.position[1] += dv[1] * dt;
+                        ent.transform.position[2] += dv[2] * dt;
+                    }
+                    let vy = self.player_vertical_vel.get(tid).copied().unwrap_or(0.0);
+                    self.player_vertical_vel.insert(tid.clone(), vy + dv[1]);
+                } else {
+                    let next_vel = [tvel[0] + dv[0], tvel[1] + dv[1], tvel[2] + dv[2]];
+                    let _ = self.physics.set_linear_velocity(tid, next_vel);
+                    if let Some(ent) = self.entities.get_mut(tid) {
+                        ent.linear_velocity = next_vel;
+                    }
+                }
+                if fired {
+                    jump_events.push((vid.clone(), tid.clone()));
+                }
+            }
+        }
+        for (vid, tid) in jump_events {
+            self.emit_event(
+                "force-volume-impulse",
+                Some(vid),
+                Some(tid),
+                serde_json::json!({}),
+            );
+        }
+    }
+
+    fn step_vehicles(&mut self, dt: f32) {
+        let veh_ids: Vec<(String, zulvox_contract::VehicleComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("vehicle") {
+                    Some(Component::Vehicle(v)) if v.enabled => Some((id.clone(), v.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (vid, cfg) in veh_ids {
+            let (mut pos, rot, mut throttle, mut steer, mut brake, mut speed) = {
+                let Some(ent) = self.entities.get(&vid) else {
+                    continue;
+                };
+                let vs = ent.vehicle_state.as_ref();
+                (
+                    ent.transform.position,
+                    ent.transform.rotation,
+                    vs.map(|s| s.throttle).unwrap_or(0.0),
+                    vs.map(|s| s.steer).unwrap_or(0.0),
+                    vs.map(|s| s.brake).unwrap_or(0.0),
+                    vs.map(|s| s.speed).unwrap_or(0.0),
+                )
+            };
+            if cfg.driver_controlled {
+                let mv = self.player_input(0).axis("move");
+                if mv[0].abs() > 1e-4 || mv[1].abs() > 1e-4 {
+                    throttle = mv[1].clamp(-1.0, 1.0);
+                    steer = mv[0].clamp(-1.0, 1.0);
+                    brake = 0.0;
+                }
+            }
+            let mut yaw = crate::vehicle_destructible::quat_yaw(rot);
+            let mut grounded_wheels = 0u32;
+            let mut avg_ground_y = 0.0f32;
+            let mut compressions = vec![0.0f32; cfg.wheels.len()];
+            let sin_y = yaw.sin();
+            let cos_y = yaw.cos();
+            for (wi, w) in cfg.wheels.iter().enumerate() {
+                let wx = pos[0] + w.offset[0] * cos_y + w.offset[2] * sin_y;
+                let wy = pos[1] + w.offset[1];
+                let wz = pos[2] - w.offset[0] * sin_y + w.offset[2] * cos_y;
+                let max_d = (w.rest_length + w.radius).max(0.05);
+                if let Some(hit) = self
+                    .physics
+                    .raycast_solid([wx, wy, wz], [0.0, -1.0, 0.0], max_d, Some(&vid))
+                {
+                    let comp = ((max_d - hit.distance) / max_d).clamp(0.0, 1.0);
+                    compressions[wi] = comp;
+                    avg_ground_y += hit.point[1] + w.rest_length + w.radius;
+                    grounded_wheels += 1;
+                }
+            }
+            if grounded_wheels > 0 {
+                let target_y = avg_ground_y / grounded_wheels as f32;
+                let err = target_y - pos[1];
+                pos[1] += err * (cfg.suspension_stiffness * 0.08 * dt).clamp(0.0, 0.6);
+            }
+            let accel = throttle * cfg.engine_force - speed.signum() * brake * cfg.brake_force;
+            speed = (speed + accel * dt).clamp(-cfg.max_speed * 0.5, cfg.max_speed);
+            if throttle.abs() < 1e-3 && brake < 1e-3 {
+                speed *= (1.0 - 2.5 * dt).max(0.0);
+            }
+            let steer_rad = steer * cfg.max_steer_deg.to_radians();
+            yaw += steer_rad * (speed / cfg.max_speed.max(1.0)) * dt * 2.4;
+            let fwd = [-yaw.sin(), 0.0, -yaw.cos()];
+            let vel = [fwd[0] * speed, 0.0, fwd[2] * speed];
+            pos[0] += vel[0] * dt;
+            pos[2] += vel[2] * dt;
+            let next_rot = crate::vehicle_destructible::yaw_to_quat(yaw);
+            self.physics.set_pose(&vid, pos, next_rot);
+            if let Some(ent) = self.entities.get_mut(&vid) {
+                ent.transform.position = pos;
+                ent.transform.rotation = next_rot;
+                ent.linear_velocity = vel;
+                ent.grounded = grounded_wheels > 0;
+                ent.vehicle_state = Some(crate::vehicle_destructible::VehicleRuntimeState {
+                    throttle,
+                    steer,
+                    brake,
+                    speed,
+                    grounded_wheels,
+                    wheel_compressions: compressions,
+                });
+            }
+        }
+    }
+
+    fn step_combat_and_destructibles(&mut self, dt: f32) {
+        let mut died_ids = Vec::new();
+        let all_ids: Vec<String> = self.entities.keys().cloned().collect();
+        for id in &all_ids {
+            let Some(ent) = self.entities.get_mut(id) else {
+                continue;
+            };
+            if !ent.alive {
+                continue;
+            }
+            if let Some(ref mut ttl) = ent.shard_ttl_s {
+                ent.linear_velocity[1] -= 9.81 * dt;
+                ent.transform.position[0] += ent.linear_velocity[0] * dt;
+                ent.transform.position[1] += ent.linear_velocity[1] * dt;
+                ent.transform.position[2] += ent.linear_velocity[2] * dt;
+                *ttl -= dt;
+                if *ttl <= 0.0 {
+                    ent.alive = false;
+                    ent.visible = false;
+                }
+                continue;
+            }
+            if let Some(ref mut cb) = ent.combat_state
+                && cb.i_frame_timer_s > 0.0
+            {
+                cb.i_frame_timer_s = (cb.i_frame_timer_s - dt).max(0.0);
+            }
+            if let Some(ref mut st) = ent.stats_state
+                && !st.active_effects.is_empty()
+            {
+                let (_, died) = st.step_effects(dt);
+                if died && st.destroy_on_zero_hp {
+                    died_ids.push(id.clone());
+                }
+            }
+        }
+        for did in died_ids {
+            self.emit_event(
+                "entity-died",
+                None,
+                Some(did.clone()),
+                serde_json::json!({ "entityId": did }),
+            );
+            let _ = self.despawn_entity(&did);
+        }
+
+        let hitboxes: Vec<(String, [f32; 3], zulvox_contract::HitboxComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("hitbox") {
+                    Some(Component::Hitbox(hb)) if hb.active => {
+                        Some((id.clone(), e.world_transform.position, hb.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        if hitboxes.is_empty() {
+            return;
+        }
+        let hurtboxes: Vec<(String, [f32; 3], zulvox_contract::HurtboxComponent)> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                match e.components.get("hurtbox") {
+                    Some(Component::Hurtbox(hb)) if hb.enabled => {
+                        Some((id.clone(), e.world_transform.position, hb.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let destructibles: Vec<(String, [f32; 3])> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                if !e.alive {
+                    return None;
+                }
+                let ds = e.destructible_state.as_ref()?;
+                (!ds.broken).then_some((id.clone(), e.world_transform.position))
+            })
+            .collect();
+
+        let mut pending_hits = Vec::new();
+        let mut pending_destr = Vec::new();
+        for (aid, apos, hb) in &hitboxes {
+            for (did, dpos, hurt) in &hurtboxes {
+                if aid == did || !crate::combat::can_hit(hb, hurt) {
+                    continue;
+                }
+                if crate::combat::combat_volumes_overlap(
+                    *apos, hb.shape, hb.extents, hb.radius, hb.offset, *dpos, hurt.shape,
+                    hurt.extents, hurt.radius, hurt.offset,
+                ) {
+                    pending_hits.push((
+                        did.clone(),
+                        hb.damage,
+                        hb.knockback,
+                        hb.hit_id.clone(),
+                        hb.status_effect.clone(),
+                    ));
+                }
+            }
+            for (did, dpos) in &destructibles {
+                if aid == did {
+                    continue;
+                }
+                if crate::combat::combat_volumes_overlap(
+                    *apos,
+                    hb.shape,
+                    hb.extents,
+                    hb.radius,
+                    hb.offset,
+                    *dpos,
+                    zulvox_contract::CombatBoxShape::Box,
+                    [0.6, 0.6, 0.6],
+                    0.6,
+                    [0.0; 3],
+                ) {
+                    pending_destr.push((did.clone(), hb.damage));
+                }
+            }
+        }
+        for (did, dmg, kb, hid, eff) in pending_hits {
+            let _ = self.combat_apply_damage(&did, dmg, Some(kb), hid.as_deref(), eff.as_ref());
+        }
+        for (did, dmg) in pending_destr {
+            let _ = self.destructible_damage(&did, dmg);
         }
     }
 
@@ -1299,6 +2350,8 @@ impl World {
                 )),
                 _ => None,
             });
+            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
+                init_v32_states(&ent.components.0);
             next_entities.insert(
                 ent.id.clone(),
                 EntityState {
@@ -1362,6 +2415,12 @@ impl World {
                     sprite_anim_state: sa_state,
                     coyote_timer_s: 0.0,
                     jump_buffer_timer_s: 0.0,
+                    stats_state,
+                    combat_state,
+                    inventory_state,
+                    vehicle_state,
+                    destructible_state,
+                    shard_ttl_s: None,
                 },
             );
         }
@@ -1416,6 +2475,7 @@ impl World {
             self.load_behavior_trees_from_root(&root);
             self.load_dialogues_from_root(&root);
             self.load_spritesheets_from_root(&root);
+            self.load_item_databases_from_root(&root);
         }
         self.refresh_world_transforms_inner(true);
         self.nav_grid = if has_nav_agent {
@@ -1466,6 +2526,7 @@ impl World {
         }
         if let Some(root) = self.project_root.clone() {
             self.load_spritesheets_from_root(&root);
+            self.load_item_databases_from_root(&root);
         }
         let local_ids: BTreeSet<String> = sub_doc.entities.iter().map(|e| e.id.clone()).collect();
         let mut added = 0usize;
@@ -1541,6 +2602,8 @@ impl World {
                 )),
                 _ => None,
             });
+            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
+                init_v32_states(&ent.components.0);
             self.entities.insert(
                 new_id,
                 EntityState {
@@ -1581,6 +2644,12 @@ impl World {
                     sprite_anim_state: sa_state,
                     coyote_timer_s: 0.0,
                     jump_buffer_timer_s: 0.0,
+                    stats_state,
+                    combat_state,
+                    inventory_state,
+                    vehicle_state,
+                    destructible_state,
+                    shard_ttl_s: None,
                 },
             );
             added += 1;
@@ -1971,6 +3040,16 @@ impl World {
                     let cur = self.dialogue_state.counters.entry(key.clone()).or_insert(0);
                     *cur = cur.saturating_add(*delta);
                 }
+                zulvox_contract::DialogueEffect::GiveItem { item, count } => {
+                    if let Some(owner) = self.primary_inventory_owner() {
+                        let _ = self.inventory_add(&owner, item, *count);
+                    }
+                }
+                zulvox_contract::DialogueEffect::TakeItem { item, count } => {
+                    if let Some(owner) = self.primary_inventory_owner() {
+                        let _ = self.inventory_remove(&owner, item, *count);
+                    }
+                }
                 zulvox_contract::DialogueEffect::EmitEvent {
                     event,
                     target_entity,
@@ -2063,6 +3142,9 @@ impl World {
         ) else {
             return false;
         };
+        let item_counts = self
+            .primary_inventory_owner()
+            .map(|oid| self.inventory_item_counts_map(&oid));
         let (choice_effects, next_id, next_effects) = {
             let Some(doc) = self.dialogues.get(&dlg_id) else {
                 return false;
@@ -2075,10 +3157,11 @@ impl World {
                 .iter()
                 .filter(|ch| {
                     ch.condition.as_ref().is_none_or(|c| {
-                        crate::dialogue::eval_dialogue_condition(
+                        crate::dialogue::eval_dialogue_condition_with_inventory(
                             c,
                             &self.dialogue_state.flags,
                             &self.dialogue_state.counters,
+                            item_counts.as_ref(),
                         )
                     })
                 })
@@ -3233,6 +4316,8 @@ impl World {
             )),
             _ => None,
         });
+        let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
+            init_v32_states(&doc.components.0);
         let id = doc.id.clone();
         self.entities.insert(
             id.clone(),
@@ -3274,6 +4359,12 @@ impl World {
                 sprite_anim_state,
                 coyote_timer_s: 0.0,
                 jump_buffer_timer_s: 0.0,
+                stats_state,
+                combat_state,
+                inventory_state,
+                vehicle_state,
+                destructible_state,
+                shard_ttl_s: None,
             },
         );
         self.refresh_world_transforms_inner(true);
@@ -4242,15 +5333,19 @@ impl World {
             out.insert("dialogue.nodeId".to_string(), node.id.clone());
             out.insert("dialogue.speaker".to_string(), resolve(&node.speaker_key));
             out.insert("dialogue.line".to_string(), resolve(&node.line_key));
+            let dlg_item_counts = self
+                .primary_inventory_owner()
+                .map(|oid| self.inventory_item_counts_map(&oid));
             let avail: Vec<_> = node
                 .choices
                 .iter()
                 .filter(|ch| {
                     ch.condition.as_ref().is_none_or(|c| {
-                        crate::dialogue::eval_dialogue_condition(
+                        crate::dialogue::eval_dialogue_condition_with_inventory(
                             c,
                             &self.dialogue_state.flags,
                             &self.dialogue_state.counters,
+                            dlg_item_counts.as_ref(),
                         )
                     })
                 })
@@ -4292,6 +5387,41 @@ impl World {
         }
         for (act, keys) in &self.input_rebind_overrides {
             out.insert(format!("input.bind.{act}"), keys.join(","));
+        }
+        if let Some(oid) = self.primary_stats_owner()
+            && let Some(st) = self.entities.get(&oid).and_then(|e| e.stats_state.as_ref())
+        {
+            out.insert("stats.hp".to_string(), format!("{:.0}", st.hp));
+            out.insert("stats.maxHp".to_string(), format!("{:.0}", st.max_hp));
+            out.insert("stats.stamina".to_string(), format!("{:.0}", st.stamina));
+            out.insert("stats.maxStamina".to_string(), format!("{:.0}", st.max_stamina));
+            out.insert("stats.mana".to_string(), format!("{:.0}", st.mana));
+            out.insert("stats.maxMana".to_string(), format!("{:.0}", st.max_mana));
+            out.insert("stats.team".to_string(), st.team.clone());
+            for (k, v) in &st.attributes {
+                out.insert(format!("stats.{k}"), format!("{v:.0}"));
+            }
+        }
+        for (eid, ent) in &self.entities {
+            if let Some(ref st) = ent.stats_state {
+                out.insert(format!("stats.{eid}.hp"), format!("{:.0}", st.hp));
+                out.insert(format!("stats.{eid}.maxHp"), format!("{:.0}", st.max_hp));
+            }
+        }
+        if let Some(oid) = self.primary_inventory_owner()
+            && let Some(inv) = self.entities.get(&oid).and_then(|e| e.inventory_state.as_ref())
+        {
+            out.insert("inventory.count".to_string(), inv.total_count().to_string());
+            out.insert("inventory.slots".to_string(), inv.items.len().to_string());
+            for stack in &inv.items {
+                out.insert(
+                    format!("inventory.item.{}", stack.item),
+                    inv.count(&stack.item).to_string(),
+                );
+            }
+            for (slot, item_id) in &inv.equipped {
+                out.insert(format!("inventory.equipped.{slot}"), item_id.clone());
+            }
         }
         out
     }
@@ -4974,6 +6104,8 @@ impl World {
         }
 
         // 4. Step physics pipeline and collect sorted contact/sensor events.
+        self.step_force_volumes(dt);
+        self.step_vehicles(dt);
         let physics_events = self.physics.step(dt);
 
         // Record current kinematic positions for next tick's moving-platform carry delta.
@@ -5548,6 +6680,7 @@ impl World {
             }
         }
         // Advance deterministic impulse hit-reactions (`v3.0.0`, `GAP-G4`).
+        self.step_combat_and_destructibles(dt);
         for ent in self.entities.values_mut() {
             if let Some(ref mut hr) = ent.hit_reaction {
                 hr.elapsed_s += dt;
@@ -6076,6 +7209,22 @@ impl World {
                         }),
                     coyote_timer_s: old_ent.map(|o| o.coyote_timer_s).unwrap_or(0.0),
                     jump_buffer_timer_s: old_ent.map(|o| o.jump_buffer_timer_s).unwrap_or(0.0),
+                    stats_state: old_ent
+                        .and_then(|o| o.stats_state.clone())
+                        .or_else(|| init_v32_states(&ent.components.0).0),
+                    combat_state: old_ent
+                        .and_then(|o| o.combat_state.clone())
+                        .or_else(|| init_v32_states(&ent.components.0).1),
+                    inventory_state: old_ent
+                        .and_then(|o| o.inventory_state.clone())
+                        .or_else(|| init_v32_states(&ent.components.0).2),
+                    vehicle_state: old_ent
+                        .and_then(|o| o.vehicle_state.clone())
+                        .or_else(|| init_v32_states(&ent.components.0).3),
+                    destructible_state: old_ent
+                        .and_then(|o| o.destructible_state.clone())
+                        .or_else(|| init_v32_states(&ent.components.0).4),
+                    shard_ttl_s: old_ent.and_then(|o| o.shard_ttl_s),
                 },
             );
         }
