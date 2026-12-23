@@ -1,9 +1,9 @@
 ---
 name: zulvox
-description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.6.0` contracts.
+description: Build, validate, playtest, visually inspect, profile, and export deterministic 3D and 2D games using the Zulvox MCP server (`zulvox-mcp`) and canonical `v2.7.0` contracts.
 ---
 
-# Zulvox Game Development Workflow (`v2.6.0`)
+# Zulvox Game Development Workflow (`v2.7.0`)
 
 Use the Zulvox MCP server (`zulvox-mcp`, stdio or Streamable HTTP via `zulvox-mcp serve --http`, MCP `2025-03-26`) to author, validate, playtest, visually inspect, profile, and export deterministic 3D mesh and 2D games.
 
@@ -32,7 +32,7 @@ Follow this loop in order so context stays lean and every change is validated an
    - Create reusable subtrees with `prefab_create` / `prefab_instantiate`.
    - Maintain localization entries with `strings_set` and verify parity with `strings_audit`.
 5. **Static validation & TypeScript build gate (MCP-first, no `PATH` required):**
-   - Run `critic_check` (validates against **84** static rules, **28** components, and `ui_check` / `critic_check_ui` when modifying UI).
+   - Run `critic_check` (validates against **89** static rules, **34** components, and `ui_check` / `critic_check_ui` when modifying UI).
    - Run MCP `script_check({ requireTsc: true })` (CLI equivalent: `zulvox build <project> --require-tsc --json`) before running or exporting scripts.
 6. **Automated playtest & deterministic self-test:**
    - Run `critic_play` to catch unreachable goals, softlocks, fall-outs, or script errors.
@@ -44,7 +44,7 @@ Follow this loop in order so context stays lean and every change is validated an
 8. **Performance diagnosis:**
    - After profiling ticks, inspect hotspots and root causes with `profile_summary`, `profile_why`, `profile_diff`, and `profile_trace`.
 9. **Standalone export & integrity verification (pure MCP or CLI):**
-   - Call `export_targets` (inspect each target's `featureParity` — as of `v2.6.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, timeline sequences, bundled `*.mat.json` materials, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
+   - Call `export_targets` (inspect each target's `featureParity` — as of `v2.7.0`, `web` executes transpiled TypeScript gameplay scripts, deterministic JS/WASM physics & controllers, timeline sequences, bundled `*.mat.json` materials & `*.bt.json` behavior trees, `SceneDocument.ui` overlays with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering), then `export_build` (CLI: `zulvox export`), and verify SHA-256 integrity with `export_verify` (CLI: `zulvox export-verify`).
 
 ## MCP Resources
 
@@ -87,7 +87,7 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 
 ## Cross-Platform Export, WebGPU/WebGL2 & Signing (`v2.0.0`)
 
-- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, bundled `*.mat.json` materials, `SceneDocument.ui` 9-slice HUD overlays & live clicks, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 2600`).
+- **Targets (6):** `windows`, `linux`, `macos` (Metal `.app` + notarization scripts), `android` (Gradle Kotlin DSL + `sign-android.sh`), `ios` (XcodeGen Metal + `ExportOptions.plist`), and `web` (WebGPU/WebGL2/Canvas2D player with transpiled TypeScript gameplay scripts, deterministic JS/WASM controllers/AABB physics/sequences, bundled `*.mat.json` materials & `*.bt.json` behavior trees, `SceneDocument.ui` 9-slice HUD overlays & live clicks, Web Audio DSP zone filtering, localized strings, touch controls, W3C SHA-384 SRI, and 8-export `zulvox_core.wasm` `api_version() == 2700`).
 - **Distribution manifest:** Optional `distribution` block on `zulvox.project.json` (`version`, `bundleId`, `androidPackage`, `appleTeamId`, `macosMinVersion`, `iosMinVersion`, `androidMinSdk`, `orientation`, public `signingIdentity`, `timestampUrl`, `webBackend`, `webSri`).
 - **MCP & CLI equivalents:**
   - `export_targets` — inspect available targets, player binaries, and `featureParity`
@@ -166,3 +166,18 @@ When a human has `zulvox-editor` open on the same project, the Shared Workspace 
 - **Deterministic Ribbon/Trail VFX & Localized Volumetric Fog Volumes:**
   - `trail` component (`widthStart`, `widthEnd`, `lifetimeS`, `minVertexDistance`, `maxPoints`, `colorStart`, `colorEnd`, `emitting`; rule #83 `trail-invalid`) samples tick-deterministic 3D camera-facing or 2D XY-planar ribbon quad strips inside `zulvox-vfx` (only hashed in `StateDigest` when trails exist so legacy digests stay bit-exact). Toggle or reset via `entity.setTrailEmitting(emitting)` and `entity.clearTrail()`.
   - `fogVolume` component (`shape`: `box` | `sphere`, `extents`/`radius`, `density`, `color`, `emission`, `falloff`, `heightFade`, `priority`, `enabled`; rule #84 `fog-volume-invalid`) renders localized atmospheric haze/mist strictly outside `StateDigest` in both 3D (depth-clamped analytical ray-box/ray-sphere) and 2D (world-XY slab).
+
+## Behavior Trees, Dynamic Nav Obstacles, Off-Mesh Links, Splines & Foliage (`v2.7.0`)
+
+- **Deterministic Behavior Trees (`*.bt.json`):**
+  - Declare behavior tree assets under `assets/**/*.bt.json` (`BehaviorTreeDocument`, `"kind": "behavior"`, schema #10) with typed `initialBlackboard` (`bool`, `float`, `vec3`, `string`) and 12 node kinds (`selector`, `sequence`, `parallel`, `inverter`, `repeat`, `cooldown`, `check-blackboard`, `set-blackboard`, `move-to`, `wait`, `emit-event`, `script-leaf`).
+  - Attach `behavior` (`tree`, `enabled`, `tickIntervalTicks`, `blackboardOverrides`; rule #85 `behavior-invalid`). Runtime state (`runningNode`, `blackboard`, timers) is snapshotted and hashed in `StateDigest` under tag `0xA4` (only when present).
+  - Control from TypeScript via `@zulvox/api` `ctx.ai.{getBlackboard, setBlackboard, runningNode, resetTree, setEnabled}`, and assign/inspect live `Running Node:` in `zulvox-editor` (`Behaviors` browser category + `BT` badge).
+- **Dynamic Navigation Obstacles, Off-Mesh Links & Cost Zones:**
+  - `navObstacle` (`shape`: `box` | `cylinder`, `extents`/`radius`/`height`, `carve`, `enabled`; rule #86 `nav-obstacle-invalid`) dynamically carves walkability cells and invalidates the nav grid when toggled or moved.
+  - `navLink` (`start`, `end`, `kind`: `jump` | `drop` | `portal`, `bidirectional`, `cost`, `enabled`; rule #87 `nav-link-invalid`) adds off-mesh A* connections bridging ledges and portals.
+  - `navCostZone` (`shape`: `box` | `sphere`, `extents`/`radius`, `costMultiplier`, `enabled`; rule #87 `nav-link-invalid`) weights A* traversal cost around hazards or rough terrain.
+  - Toggle obstacles and links dynamically from TypeScript via `ctx.world.setNavObstacleEnabled(id, enabled)` and `ctx.world.setNavLinkEnabled(id, enabled)`.
+- **Splines & Seeded GPU-Instanced Foliage:**
+  - `spline` (`kind`: `catmull-rom` | `bezier`, `points`, `closed`, `worldSpace`, `samplesPerSegment`; rule #88 `spline-invalid`) evaluates arc-length-parameterized paths reusable by `SequenceTrack` (`property: "splineProgress"`, `splineEntity`) and `ctx.world.sampleSpline(entityId, t)`.
+  - `foliage` (`asset`, optional `material`/`color`, `areaShape`: `box` | `disc` | `spline` | `terrain`, `extents`/`radius`/`splineEntity`/`splineWidth`/`terrainEntity`, `count`, `minSpacing`, `slopeRangeDeg`, `heightRange`, `scaleRange`, `randomYaw`, `castShadow`, `seed`, `enabled`; rule #89 `foliage-invalid`) scatters ChaCha8-seeded instances strictly outside `StateDigest` and automatically batches opaque static 3D runs into hardware-instanced indirect draw calls (`build_instanced_cull_plan`).

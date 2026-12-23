@@ -1,4 +1,4 @@
-//! Grid/terrain-aware pathfinding and steering agents for Zulvox (Milestone 5).
+//! Grid/terrain-aware pathfinding, off-mesh links, cost zones, and steering agents for Zulvox (`v2.7.0`).
 
 pub mod agent;
 pub mod astar;
@@ -6,4 +6,4 @@ pub mod grid;
 
 pub use agent::{NavAgentState, NavSteerOutput, compute_agent_steering};
 pub use astar::{NavPathResult, find_path, smooth_path};
-pub use grid::{NavGrid, NavObstacle, NavSpan, NavSurface};
+pub use grid::{NavCostZone, NavGrid, NavObstacle, NavOffMeshLink, NavSpan, NavSurface};

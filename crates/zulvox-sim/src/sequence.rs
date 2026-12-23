@@ -170,7 +170,7 @@ pub fn evaluate_sequence_track(track: &SequenceTrack, time_s: f32) -> Option<Seq
             let qb = b.quat.unwrap_or(qa);
             Some(SequenceSample::Quat(quat_slerp(qa, qb, alpha)))
         }
-        "fov" => {
+        "fov" | "splineProgress" => {
             let fa = a.float?;
             let fb = b.float.unwrap_or(fa);
             Some(SequenceSample::Float(canonical_zero_f32(

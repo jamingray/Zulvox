@@ -6,6 +6,7 @@
 
 pub mod anim_graph;
 pub mod asset_gen;
+pub mod behavior;
 pub mod components;
 pub mod explain;
 pub mod freeze;
@@ -18,6 +19,7 @@ pub mod rules;
 pub mod scene;
 pub mod sequence;
 pub mod shader;
+pub mod spline;
 pub mod templates;
 pub mod ui;
 
@@ -30,17 +32,23 @@ pub use asset_gen::{
     AssetGenHooksConfig, AssetGenKind, AssetGenProviderConfig, AssetGenRequest, AssetGenResult,
     DEFAULT_PROCGEN_PROVIDER_ID,
 };
+pub use behavior::{
+    BehaviorTreeDocument, BlackboardValue, BtCompareOp, BtNode, parse_behavior_tree_json,
+};
 pub use components::{
     AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
-    AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, CameraComponent,
-    CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
-    ControllerKind, DecalComponent, FogVolumeComponent, FogVolumeShape, GoalComponent,
+    AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS,
+    BehaviorComponent, CameraComponent, CameraKind, CameraProjection, ColliderComponent,
+    ColliderShape, Component, ControllerComponent, ControllerKind, DecalComponent,
+    FogVolumeComponent, FogVolumeShape, FoliageAreaShape, FoliageScatterComponent, GoalComponent,
     HudComponent, IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind,
     LightComponent, LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent,
-    NavAgentMode, Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape,
-    ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent,
-    SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
-    TrailComponent, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
+    NavAgentMode, NavCostZoneComponent, NavCostZoneShape, NavLinkComponent, NavLinkKind,
+    NavObstacleComponent, NavObstacleShape, Parallax2dComponent, ReflectionProbeComponent,
+    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent,
+    SequencerComponent, SpawnComponent, SplineComponent, SpriteComponent, TerrainComponent,
+    TerrainOp, TilemapComponent, TilemapLayer, TrailComponent, TriggerComponent,
+    VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
@@ -78,6 +86,7 @@ pub use shader::{
     SURFACE_INPUT_WGSL, ShaderTemplateMeta, compose_custom_pbr_wgsl, list_shader_templates,
     pack_shader_params, render_shader_wgsl_docs, shader_template_source,
 };
+pub use spline::{SplineKind, SplineSample, evaluate_spline_local, sample_spline_world};
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
 pub use ui::{
     BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, BuiltinUiActionMeta, RuntimeEventMeta, UiDocument,
@@ -94,7 +103,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.6.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "2.7.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

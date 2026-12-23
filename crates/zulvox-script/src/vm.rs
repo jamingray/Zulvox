@@ -1346,6 +1346,88 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "setNavObstacleEnabled",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_nav_obstacle_enabled(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
+        "setNavLinkEnabled",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_nav_link_enabled(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
+        "sampleSplineJson",
+        Function::new(
+            ctx.clone(),
+            |id: String, t: f32| -> rquickjs::Result<Option<String>> {
+                with_host(|_, w| {
+                    w.sample_spline_world(&id, t)
+                        .and_then(|s| serde_json::to_string(&s).ok())
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "aiGetBlackboardJson",
+        Function::new(
+            ctx.clone(),
+            |id: String, key: String| -> rquickjs::Result<String> {
+                with_host(|_, w| {
+                    w.ai_get_blackboard(&id, &key)
+                        .and_then(|v| serde_json::to_string(&v).ok())
+                        .unwrap_or_else(|| "null".to_string())
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "aiSetBlackboardJson",
+        Function::new(
+            ctx.clone(),
+            |id: String, key: String, val_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let Ok(val) = serde_json::from_str::<zulvox_contract::BlackboardValue>(&val_json)
+                    else {
+                        return false;
+                    };
+                    w.ai_set_blackboard(&id, &key, val)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "aiRunningNode",
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<String>> {
+                with_host(|_, w| w.ai_running_node(&id))
+            },
+        )?,
+    )?;
+    host.set(
+        "aiResetTree",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.ai_reset_tree(&id))
+        })?,
+    )?;
+    host.set(
+        "aiSetEnabled",
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.ai_set_enabled(&id, enabled))
+            },
+        )?,
+    )?;
+    host.set(
         "audioSetMusicState",
         Function::new(ctx.clone(), |state: String| -> rquickjs::Result<bool> {
             with_host(|_, w| {
@@ -1751,6 +1833,16 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     setSensor(entity, sensor) {
       return host.setSensor(unwrapId(entity), !!sensor);
     },
+    setNavObstacleEnabled(entity, enabled) {
+      return host.setNavObstacleEnabled(unwrapId(entity), !!enabled);
+    },
+    setNavLinkEnabled(entity, enabled) {
+      return host.setNavLinkEnabled(unwrapId(entity), !!enabled);
+    },
+    sampleSpline(entity, t) {
+      const raw = host.sampleSplineJson(unwrapId(entity), Number(t));
+      return raw ? JSON.parse(raw) : null;
+    },
     setCollisionGroups(entity, layer, mask) {
       return host.setCollisionGroups(unwrapId(entity), layer >>> 0, mask >>> 0);
     },
@@ -1936,6 +2028,21 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     },
   };
 
+  const ai = {
+    getBlackboard(entity, key) {
+      return JSON.parse(host.aiGetBlackboardJson(unwrapId(entity), String(key)));
+    },
+    setBlackboard(entity, key, value) {
+      return host.aiSetBlackboardJson(unwrapId(entity), String(key), JSON.stringify(value));
+    },
+    runningNode(entity) {
+      const r = host.aiRunningNode(unwrapId(entity));
+      return r === undefined ? null : r;
+    },
+    resetTree(entity) { return host.aiResetTree(unwrapId(entity)); },
+    setEnabled(entity, enabled) { return host.aiSetEnabled(unwrapId(entity), !!enabled); },
+  };
+
   const sequence = {
     play(entity) { return host.sequencePlay(unwrapId(entity)); },
     pause(entity) { return host.sequencePause(unwrapId(entity)); },
@@ -1993,6 +2100,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       anim,
       sequence,
       audio,
+      ai,
       time,
       rng,
       get state() { return ensureState(id); },

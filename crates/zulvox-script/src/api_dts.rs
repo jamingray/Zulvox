@@ -178,6 +178,9 @@ declare module "@zulvox/api" {
       damping?: number,
       maxForce?: number
     ): boolean;
+    setNavObstacleEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
+    setNavLinkEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
+    sampleSpline(entity: string | EntityHandle, t: number): { position: Vec3; tangent: Vec3; length: number } | null;
     reachGoal(goalId: string, target?: string | EntityHandle): boolean;
     readonly goalsReached: readonly string[];
     spawn(options: SpawnOptions): EntityHandle;
@@ -333,7 +336,18 @@ declare module "@zulvox/api" {
     readonly anim: AnimView;
     readonly sequence: SequenceView;
     readonly audio: AudioView;
+    readonly ai: AiView;
     log(message: string, data?: unknown): void;
+  }
+
+  export type BlackboardValue = boolean | number | Vec3 | string;
+
+  export interface AiView {
+    getBlackboard(entity: string | EntityHandle, key: string): BlackboardValue | null;
+    setBlackboard(entity: string | EntityHandle, key: string, value: BlackboardValue): boolean;
+    runningNode(entity: string | EntityHandle): string | null;
+    resetTree(entity: string | EntityHandle): boolean;
+    setEnabled(entity: string | EntityHandle, enabled: boolean): boolean;
   }
 
   export interface SequenceView {

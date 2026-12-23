@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.0.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 In Progress (Milestone 6 `v2.6.0` Complete; Milestones 7–8 Planned)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 In Progress (Milestones 6–7 `v2.6.0`–`v2.7.0` Complete; Milestone 8 `v3.0.0` Planned)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -398,7 +398,7 @@ Wave 2 pushes Zulvox from **feature-complete core parity** to **production autho
 
 ---
 
-### Milestone 7 (`v2.7.0`) — Deterministic Behavior Trees, Dynamic NavLinks/Obstacles, Splines & Foliage Scattering
+### Milestone 7 (`v2.7.0`) — Deterministic Behavior Trees, Dynamic NavLinks/Obstacles, Splines & Foliage Scattering *(Complete — see [M26](milestones/M26-v2.7-behavior-trees-navlinks-splines-foliage.md))*
 
 **Target Version:** `2.7.0`  
 **Priority:** Importance `High` (AI) / `Medium` (World Authoring) · Feasibility `High`–`Medium`  

@@ -131,6 +131,8 @@ pub struct EntityState {
     pub ground_entity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_state: Option<crate::sequence::SequenceRuntimeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_state: Option<crate::behavior::BehaviorRuntimeState>,
 }
 
 /// Non-digested runtime overrides for interactive UI widgets (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`).
@@ -537,6 +539,10 @@ pub struct World {
     pub anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
     /// Loaded `*.seq.json` deterministic timeline sequences keyed by asset key.
     pub sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
+    /// Loaded `*.bt.json` deterministic behavior trees keyed by asset key.
+    pub behavior_trees: BTreeMap<String, zulvox_contract::BehaviorTreeDocument>,
+    /// Last-seen world positions of carving `navObstacle` entities for automatic grid invalidation.
+    prev_nav_obstacle_pos: BTreeMap<String, [f32; 3]>,
     /// Previous-tick world positions of kinematic rigidbodies for moving-platform carry.
     prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
     /// Non-digested interactive UI widget value overrides (`v2.4.0`).
@@ -661,6 +667,15 @@ impl World {
                         )),
                         _ => None,
                     }),
+                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
+                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                            bh.tree.clone(),
+                            bh.enabled,
+                            bh.tick_interval_ticks,
+                            &bh.blackboard_overrides,
+                        )),
+                        _ => None,
+                    }),
                 },
             );
         }
@@ -744,6 +759,8 @@ impl World {
             anim_graphs: BTreeMap::new(),
             anim_clip_durations: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            behavior_trees: BTreeMap::new(),
+            prev_nav_obstacle_pos: BTreeMap::new(),
             prev_kinematic_pos: BTreeMap::new(),
             ui_overrides: UiRuntimeOverrides::default(),
             pending_audio_bus_volumes: Vec::new(),
@@ -898,6 +915,7 @@ impl World {
         if let Some(ref r) = root {
             self.load_anim_graphs_from_root(r);
             self.load_sequences_from_root(r);
+            self.load_behavior_trees_from_root(r);
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
@@ -919,6 +937,134 @@ impl World {
 
     pub fn register_sequence(&mut self, key: String, doc: zulvox_contract::SequenceDocument) {
         self.sequences.insert(key, doc);
+    }
+
+    /// Loads `behavior` (`*.bt.json`) assets declared in `scene.assets` from `root`.
+    pub fn load_behavior_trees_from_root(&mut self, root: &std::path::Path) {
+        for (key, decl) in &self.scene.assets {
+            if decl.kind == zulvox_contract::AssetKind::Behavior {
+                let path = root.join(&decl.path);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(doc) = zulvox_contract::parse_behavior_tree_json(&text)
+                {
+                    self.behavior_trees.insert(key.clone(), doc);
+                }
+            }
+        }
+    }
+
+    pub fn register_behavior_tree(&mut self, key: String, doc: zulvox_contract::BehaviorTreeDocument) {
+        self.behavior_trees.insert(key, doc);
+    }
+
+    /// Reads a blackboard entry on an entity carrying a `BehaviorComponent`.
+    pub fn ai_get_blackboard(&self, id: &str, key: &str) -> Option<zulvox_contract::BlackboardValue> {
+        self.entities
+            .get(id)?
+            .behavior_state
+            .as_ref()?
+            .blackboard
+            .get(key)
+            .cloned()
+    }
+
+    /// Sets a blackboard entry deterministically on an entity carrying a `BehaviorComponent`.
+    pub fn ai_set_blackboard(
+        &mut self,
+        id: &str,
+        key: &str,
+        value: zulvox_contract::BlackboardValue,
+    ) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut bt) = ent.behavior_state else {
+            return false;
+        };
+        bt.blackboard.insert(key.to_string(), value.scrubbed());
+        self.state_revision += 1;
+        true
+    }
+
+    /// Returns the currently running behavior tree node ID for `id`, if any.
+    pub fn ai_running_node(&self, id: &str) -> Option<String> {
+        self.entities
+            .get(id)?
+            .behavior_state
+            .as_ref()?
+            .running_node
+            .clone()
+    }
+
+    /// Resets an entity's behavior tree timers and blackboard back to document defaults.
+    pub fn ai_reset_tree(&mut self, id: &str) -> bool {
+        let tree_id = match self.entities.get(id).and_then(|e| e.behavior_state.as_ref()) {
+            Some(bt) => bt.tree_id.clone(),
+            None => return false,
+        };
+        let doc = self.behavior_trees.get(&tree_id).cloned();
+        if let Some(ent) = self.entities.get_mut(id)
+            && let Some(ref mut bt) = ent.behavior_state
+        {
+            bt.reset(doc.as_ref());
+            self.state_revision += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Enables or disables behavior tree ticking on `id`.
+    pub fn ai_set_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(ref mut bt) = ent.behavior_state else {
+            return false;
+        };
+        bt.enabled = enabled;
+        if let Some(Component::Behavior(bc)) = ent.components.get_mut("behavior") {
+            bc.enabled = enabled;
+        }
+        self.state_revision += 1;
+        true
+    }
+
+    /// Enables or disables a dynamic carving `navObstacle` and invalidates the cached `NavGrid`.
+    pub fn set_nav_obstacle_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(Component::NavObstacle(no)) = ent.components.get_mut("navObstacle") else {
+            return false;
+        };
+        no.enabled = enabled;
+        self.nav_grid = None;
+        self.state_revision += 1;
+        true
+    }
+
+    /// Enables or disables an off-mesh `navLink` and invalidates the cached `NavGrid`.
+    pub fn set_nav_link_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(Component::NavLink(nl)) = ent.components.get_mut("navLink") else {
+            return false;
+        };
+        nl.enabled = enabled;
+        self.nav_grid = None;
+        self.state_revision += 1;
+        true
+    }
+
+    /// Evaluates a `spline` component in world space at normalized arc-length `t_01`.
+    pub fn sample_spline_world(&self, id: &str, t_01: f32) -> Option<zulvox_contract::SplineSample> {
+        let ent = self.entities.get(id)?;
+        let Some(Component::Spline(sp)) = ent.components.get("spline") else {
+            return None;
+        };
+        let wt = &ent.world_transform;
+        zulvox_contract::sample_spline_world(sp, wt.position, wt.rotation, wt.scale, t_01)
     }
 
     pub fn sequence_play(&mut self, id: &str) -> bool {
@@ -1784,6 +1930,15 @@ impl World {
             }
             _ => (None, None),
         };
+        let behavior_state = doc.components.get("behavior").and_then(|c| match c {
+            Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                bh.tree.clone(),
+                bh.enabled,
+                bh.tick_interval_ticks,
+                &bh.blackboard_overrides,
+            )),
+            _ => None,
+        });
         let id = doc.id.clone();
         self.entities.insert(
             id.clone(),
@@ -1819,6 +1974,7 @@ impl World {
                 ik_overrides: BTreeMap::new(),
                 ground_entity: None,
                 sequence_state: None,
+                behavior_state,
             },
         );
         self.refresh_world_transforms_inner(true);
@@ -3090,10 +3246,37 @@ impl World {
                     let Some(doc) = self.sequences.get(&st.sequence_id) else {
                         continue;
                     };
-                    crate::sequence::step_sequence(st, doc, dt)
+                    let (samples, events) = crate::sequence::step_sequence(st, doc, dt);
+                    let spline_refs: Vec<Option<String>> = doc
+                        .tracks
+                        .iter()
+                        .map(|tr| {
+                            if tr.property == "splineProgress" {
+                                tr.spline_entity.clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    (samples, events, spline_refs)
                 };
-                all_samples.extend(res.0);
-                for ev in res.1 {
+                let (samples, events, spline_refs) = res;
+                for (ti, (tgt, prop, samp)) in samples.into_iter().enumerate() {
+                    if prop == "splineProgress"
+                        && let crate::sequence::SequenceSample::Float(t01) = samp
+                        && let Some(Some(spline_id)) = spline_refs.get(ti)
+                        && let Some(sp_sample) = self.sample_spline_world(spline_id, t01)
+                    {
+                        all_samples.push((
+                            tgt,
+                            "position".to_string(),
+                            crate::sequence::SequenceSample::Vec3(sp_sample.position),
+                        ));
+                    } else {
+                        all_samples.push((tgt, prop, samp));
+                    }
+                }
+                for ev in events {
                     all_events.push((sid.clone(), ev));
                 }
             }
@@ -3374,6 +3557,151 @@ impl World {
         self.refresh_world_transforms();
         self.sync_first_person_camera_positions();
         let physics_us = t_physics.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+        // 5a-nav. Invalidate NavGrid if any carving navObstacle moved > 0.05 m, then tick Behavior Trees.
+        let mut obs_moved = false;
+        for (eid, ent) in &self.entities {
+            if !ent.alive {
+                continue;
+            }
+            if let Some(Component::NavObstacle(no)) = ent.components.get("navObstacle")
+                && no.enabled
+                && no.carve
+            {
+                let cur = ent.world_transform.position;
+                if let Some(&prev) = self.prev_nav_obstacle_pos.get(eid) {
+                    let dx = cur[0] - prev[0];
+                    let dy = cur[1] - prev[1];
+                    let dz = cur[2] - prev[2];
+                    if dx * dx + dy * dy + dz * dz > 0.05 * 0.05 {
+                        obs_moved = true;
+                        self.prev_nav_obstacle_pos.insert(eid.clone(), cur);
+                    }
+                } else {
+                    self.prev_nav_obstacle_pos.insert(eid.clone(), cur);
+                }
+            }
+        }
+        if obs_moved {
+            self.nav_grid = None;
+        }
+        let bt_ids: Vec<String> = self
+            .entities
+            .iter()
+            .filter_map(|(id, e)| {
+                let bt = e.behavior_state.as_ref()?;
+                (e.alive
+                    && bt.enabled
+                    && self
+                        .clock
+                        .tick
+                        .is_multiple_of(bt.tick_interval_ticks.max(1) as u64))
+                .then_some(id.clone())
+            })
+            .collect();
+        if !bt_ids.is_empty() {
+            let sim_time_s = self.clock.tick as f32 * dt;
+            let entity_positions: BTreeMap<String, [f32; 3]> = self
+                .entities
+                .iter()
+                .filter(|(_, e)| e.alive)
+                .map(|(k, e)| (k.clone(), e.world_transform.position))
+                .collect();
+            let mut bt_events: Vec<(String, crate::behavior::BtFiredEvent)> = Vec::new();
+            let mut bt_moves: Vec<(String, crate::behavior::BtMoveGoal)> = Vec::new();
+            for bid in bt_ids {
+                let res = {
+                    let Some(ent) = self.entities.get_mut(&bid) else {
+                        continue;
+                    };
+                    let epos = ent.world_transform.position;
+                    let Some(ref mut bt_state) = ent.behavior_state else {
+                        continue;
+                    };
+                    let Some(doc) = self.behavior_trees.get(&bt_state.tree_id) else {
+                        continue;
+                    };
+                    let interval_dt = dt * (bt_state.tick_interval_ticks.max(1) as f32);
+                    crate::behavior::tick_behavior_tree(
+                        bt_state,
+                        doc,
+                        epos,
+                        &entity_positions,
+                        interval_dt,
+                        sim_time_s,
+                    )
+                };
+                for ev in res.1 {
+                    bt_events.push((bid.clone(), ev));
+                }
+                if let Some(mg) = res.2 {
+                    bt_moves.push((bid, mg));
+                }
+            }
+            if !bt_moves.is_empty() {
+                if self.nav_grid.is_none() {
+                    self.nav_grid = Some(build_nav_grid(
+                        &self.scene,
+                        &self.entities,
+                        &self.terrain_grids,
+                        0.45,
+                    ));
+                }
+                for (bid, mg) in bt_moves {
+                    let Some(cur_pos) = self.entities.get(&bid).map(|e| e.world_transform.position)
+                    else {
+                        continue;
+                    };
+                    let grid = self.nav_grid.as_ref().expect("nav_grid built");
+                    let path = zulvox_nav::find_path(grid, cur_pos, mg.target);
+                    let next_pt = path
+                        .waypoints
+                        .iter()
+                        .copied()
+                        .find(|wp| {
+                            let dx = wp[0] - cur_pos[0];
+                            let dz = wp[2] - cur_pos[2];
+                            let dy = wp[1] - cur_pos[1];
+                            (dx * dx + dy * dy + dz * dz).sqrt() > 0.25
+                        })
+                        .unwrap_or(mg.target);
+                    let dx = next_pt[0] - cur_pos[0];
+                    let dy = if self.scene.meta.space == SceneSpace::TwoD {
+                        next_pt[1] - cur_pos[1]
+                    } else {
+                        0.0
+                    };
+                    let dz = if self.scene.meta.space == SceneSpace::ThreeD {
+                        next_pt[2] - cur_pos[2]
+                    } else {
+                        0.0
+                    };
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let speed = mg.speed.unwrap_or(3.0).max(0.0);
+                    if dist <= mg.stop_distance {
+                        if let Some(ent) = self.entities.get_mut(&bid)
+                            && let Some(ref mut bt) = ent.behavior_state
+                        {
+                            bt.move_arrived_node = Some(mg.node_id);
+                        }
+                    } else if dist > 1e-4 && speed > 0.0 {
+                        let step = (speed * dt).min(dist);
+                        let next_pos = [
+                            cur_pos[0] + dx / dist * step,
+                            cur_pos[1] + dy / dist * step,
+                            cur_pos[2] + dz / dist * step,
+                        ];
+                        if let Some(ent) = self.entities.get_mut(&bid) {
+                            ent.transform.position = next_pos;
+                            ent.world_transform.position = next_pos;
+                        }
+                    }
+                }
+            }
+            for (bid, ev) in bt_events {
+                self.emit_event(ev.name, Some(bid), ev.target_entity, ev.data);
+            }
+        }
 
         // 5b. Step deterministic NavAgent entities (only runs when at least one NavAgent is alive).
         let t_nav = std::time::Instant::now();
@@ -4139,6 +4467,15 @@ impl World {
                         )),
                         _ => None,
                     }),
+                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
+                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                            bh.tree.clone(),
+                            bh.enabled,
+                            bh.tick_interval_ticks,
+                            &bh.blackboard_overrides,
+                        )),
+                        _ => None,
+                    }),
                 },
             );
         }
@@ -4660,6 +4997,8 @@ fn build_nav_grid(
     let space = scene.meta.space;
     let mut obstacles = Vec::new();
     let mut surfaces = Vec::new();
+    let mut nav_links = Vec::new();
+    let mut cost_zones = Vec::new();
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     let mut expand_bounds = |p: [f32; 3]| {
@@ -4689,6 +5028,58 @@ fn build_nav_grid(
             let tz1 = ent.world_transform.position[2] + hz;
             expand_bounds([tx0, ent.world_transform.position[1], tz0]);
             expand_bounds([tx1, ent.world_transform.position[1], tz1]);
+        }
+
+        if let Some(Component::NavObstacle(no)) = ent.components.get("navObstacle")
+            && no.enabled
+            && no.carve
+        {
+            let p = ent.world_transform.position;
+            let (hx, hy, hz) = match no.shape {
+                zulvox_contract::NavObstacleShape::Box => (
+                    no.extents[0].abs() * sx,
+                    no.extents[1].abs() * sy,
+                    no.extents[2].abs() * sz,
+                ),
+                zulvox_contract::NavObstacleShape::Cylinder => {
+                    let r = no.radius.abs() * sx.max(sz);
+                    (r, no.height.abs() * sy * 0.5, r)
+                }
+            };
+            let min = [p[0] - hx, p[1] - hy, p[2] - hz];
+            let max = [p[0] + hx, p[1] + hy, p[2] + hz];
+            expand_bounds(min);
+            expand_bounds(max);
+            obstacles.push(NavObstacle::new(min, max));
+        }
+        if let Some(Component::NavLink(nl)) = ent.components.get("navLink")
+            && nl.enabled
+        {
+            expand_bounds(nl.start);
+            expand_bounds(nl.end);
+            nav_links.push(zulvox_nav::NavOffMeshLink {
+                start: nl.start,
+                end: nl.end,
+                cost: nl.cost.max(0.05),
+                bidirectional: nl.bidirectional,
+            });
+        }
+        if let Some(Component::NavCostZone(nc)) = ent.components.get("navCostZone")
+            && nc.enabled
+        {
+            let p = ent.world_transform.position;
+            let hx = nc.extents[0].abs() * sx;
+            let hy = nc.extents[1].abs() * sy;
+            let hz = nc.extents[2].abs() * sz;
+            let r = nc.radius.abs() * sx.max(sy).max(sz);
+            cost_zones.push(zulvox_nav::NavCostZone {
+                min: [p[0] - hx, p[1] - hy, p[2] - hz],
+                max: [p[0] + hx, p[1] + hy, p[2] + hz],
+                is_sphere: nc.shape == zulvox_contract::NavCostZoneShape::Sphere,
+                center: p,
+                radius: r,
+                cost_multiplier: nc.cost_multiplier.max(0.05),
+            });
         }
 
         if !ent.collider_enabled {
@@ -4815,7 +5206,7 @@ fn build_nav_grid(
     });
 
     if space == SceneSpace::TwoD {
-        return NavGrid::build(
+        let mut grid = NavGrid::build(
             space,
             &bounds,
             cell_size,
@@ -4824,6 +5215,9 @@ fn build_nav_grid(
             None,
             MAX_SLOPE_DEG,
         );
+        grid.apply_cost_zones(&cost_zones);
+        grid.set_links(nav_links);
+        return grid;
     }
 
     let mut grid = NavGrid::build_3d_layered(
@@ -4894,6 +5288,8 @@ fn build_nav_grid(
         grid.sync_summary_from_layers();
     }
 
+    grid.apply_cost_zones(&cost_zones);
+    grid.set_links(nav_links);
     grid
 }
 

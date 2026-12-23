@@ -154,6 +154,62 @@ pub fn compute_digest_with_vfx(
             h_sc.update([u8::from(seq.playing), u8::from(seq.looped)]);
             hash_f32(&mut h_sc, seq.speed);
         }
+        if let Some(ref bt) = ent.behavior_state {
+            h_sc.update([0xA4]);
+            h_sc.update((bt.tree_id.len() as u64).to_le_bytes());
+            h_sc.update(bt.tree_id.as_bytes());
+            h_sc.update([u8::from(bt.enabled)]);
+            h_sc.update(bt.tick_interval_ticks.to_le_bytes());
+            match bt.running_node {
+                Some(ref rn) => {
+                    h_sc.update([1]);
+                    h_sc.update((rn.len() as u64).to_le_bytes());
+                    h_sc.update(rn.as_bytes());
+                }
+                None => h_sc.update([0]),
+            }
+            h_sc.update((bt.blackboard.len() as u64).to_le_bytes());
+            for (k, v) in &bt.blackboard {
+                h_sc.update((k.len() as u64).to_le_bytes());
+                h_sc.update(k.as_bytes());
+                match v {
+                    zulvox_contract::BlackboardValue::Bool(b) => h_sc.update([0, u8::from(*b)]),
+                    zulvox_contract::BlackboardValue::Float(f) => {
+                        h_sc.update([1]);
+                        hash_f32(&mut h_sc, *f);
+                    }
+                    zulvox_contract::BlackboardValue::Vec3(vv) => {
+                        h_sc.update([2]);
+                        for c in vv {
+                            hash_f32(&mut h_sc, *c);
+                        }
+                    }
+                    zulvox_contract::BlackboardValue::String(s) => {
+                        h_sc.update([3]);
+                        h_sc.update((s.len() as u64).to_le_bytes());
+                        h_sc.update(s.as_bytes());
+                    }
+                }
+            }
+            h_sc.update((bt.wait_timers.len() as u64).to_le_bytes());
+            for (k, t) in &bt.wait_timers {
+                h_sc.update((k.len() as u64).to_le_bytes());
+                h_sc.update(k.as_bytes());
+                hash_f32(&mut h_sc, *t);
+            }
+            h_sc.update((bt.cooldown_until_s.len() as u64).to_le_bytes());
+            for (k, t) in &bt.cooldown_until_s {
+                h_sc.update((k.len() as u64).to_le_bytes());
+                h_sc.update(k.as_bytes());
+                hash_f32(&mut h_sc, *t);
+            }
+            h_sc.update((bt.repeat_counts.len() as u64).to_le_bytes());
+            for (k, c) in &bt.repeat_counts {
+                h_sc.update((k.len() as u64).to_le_bytes());
+                h_sc.update(k.as_bytes());
+                h_sc.update(c.to_le_bytes());
+            }
+        }
     }
 
     if let Some(vd) = vfx_digest {

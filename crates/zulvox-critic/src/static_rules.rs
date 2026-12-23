@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use zulvox_contract::{
-    AssetKind, Component, GraphicsSettings, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE,
-    PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace,
-    StringsCatalog, find_rule, is_builtin_asset, parse_material_json, parse_prefab_json,
+    AssetKind, BehaviorTreeDocument, BtNode, Component, FoliageAreaShape, GraphicsSettings,
+    IblPreset, MAX_TICK_RATE, MIN_TICK_RATE, PrefabDocument, ProjectManifest, RigidBodyKind,
+    RuleSeverity, SceneDocument, SceneSpace, SplineKind, StringsCatalog, find_rule,
+    is_builtin_asset, parse_behavior_tree_json, parse_material_json, parse_prefab_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -1280,6 +1281,28 @@ pub fn validate_scene(
                             Some(format!("/assets/{key}/path")),
                         );
                     }
+                }
+            } else if decl.kind == AssetKind::Behavior {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => match parse_behavior_tree_json(&raw) {
+                        Ok(bt) => {
+                            validate_behavior_tree_doc(&mut findings, key, &bt, None);
+                        }
+                        Err(err) => push_finding(
+                            &mut findings,
+                            "behavior-invalid",
+                            format!("invalid behavior tree '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        ),
+                    },
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "behavior-invalid",
+                        format!("failed to read behavior tree '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
                 }
             } else if decl.kind == AssetKind::Material {
                 match std::fs::read_to_string(&full) {
@@ -3455,6 +3478,353 @@ pub fn validate_scene(
                         );
                     }
                 }
+                Component::Behavior(bh) => {
+                    let base = format!("/entities/{idx}/components/behavior");
+                    if bh.tick_interval_ticks == 0 {
+                        push_finding(
+                            &mut findings,
+                            "behavior-invalid",
+                            "behavior tickIntervalTicks must be >= 1",
+                            Some(eid),
+                            Some(format!("{base}/tickIntervalTicks")),
+                        );
+                    }
+                    match doc.assets.get(&bh.tree) {
+                        None => push_finding(
+                            &mut findings,
+                            "behavior-invalid",
+                            format!("behavior tree '{}' is not declared in scene.assets", bh.tree),
+                            Some(eid),
+                            Some(format!("{base}/tree")),
+                        ),
+                        Some(decl) if decl.kind != AssetKind::Behavior => push_finding(
+                            &mut findings,
+                            "behavior-invalid",
+                            format!(
+                                "behavior asset '{}' must have kind 'behavior' (got {:?})",
+                                bh.tree, decl.kind
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/tree")),
+                        ),
+                        Some(_) => {}
+                    }
+                }
+                Component::NavObstacle(no) => {
+                    let base = format!("/entities/{idx}/components/navObstacle");
+                    if no.extents.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "nav-obstacle-invalid",
+                            format!("navObstacle extents {:?} must be finite and > 0", no.extents),
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !no.radius.is_finite() || no.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-obstacle-invalid",
+                            format!("navObstacle radius {} must be finite and > 0", no.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if !no.height.is_finite() || no.height <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-obstacle-invalid",
+                            format!("navObstacle height {} must be finite and > 0", no.height),
+                            Some(eid),
+                            Some(format!("{base}/height")),
+                        );
+                    }
+                }
+                Component::NavLink(nl) => {
+                    let base = format!("/entities/{idx}/components/navLink");
+                    if nl.start.iter().any(|v| !v.is_finite())
+                        || nl.end.iter().any(|v| !v.is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "nav-link-invalid",
+                            "navLink start/end coordinates must be finite",
+                            Some(eid),
+                            Some(base.clone()),
+                        );
+                    } else {
+                        let dx = nl.end[0] - nl.start[0];
+                        let dy = nl.end[1] - nl.start[1];
+                        let dz = nl.end[2] - nl.start[2];
+                        if dx * dx + dy * dy + dz * dz < 1e-6 {
+                            push_finding(
+                                &mut findings,
+                                "nav-link-invalid",
+                                "navLink start and end must be distinct points",
+                                Some(eid),
+                                Some(base.clone()),
+                            );
+                        }
+                    }
+                    if !nl.cost.is_finite() || nl.cost <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-link-invalid",
+                            format!("navLink cost {} must be finite and > 0", nl.cost),
+                            Some(eid),
+                            Some(format!("{base}/cost")),
+                        );
+                    }
+                }
+                Component::NavCostZone(nc) => {
+                    let base = format!("/entities/{idx}/components/navCostZone");
+                    if nc.extents.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "nav-link-invalid",
+                            format!("navCostZone extents {:?} must be finite and > 0", nc.extents),
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !nc.radius.is_finite() || nc.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-link-invalid",
+                            format!("navCostZone radius {} must be finite and > 0", nc.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if !nc.cost_multiplier.is_finite() || nc.cost_multiplier <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "nav-link-invalid",
+                            format!(
+                                "navCostZone costMultiplier {} must be finite and > 0",
+                                nc.cost_multiplier
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/costMultiplier")),
+                        );
+                    }
+                }
+                Component::Spline(sp) => {
+                    let base = format!("/entities/{idx}/components/spline");
+                    let min_pts = if sp.kind == SplineKind::Bezier { 4 } else { 2 };
+                    if sp.points.len() < min_pts {
+                        push_finding(
+                            &mut findings,
+                            "spline-invalid",
+                            format!(
+                                "spline ({:?}) requires at least {min_pts} control points (got {})",
+                                sp.kind,
+                                sp.points.len()
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/points")),
+                        );
+                    }
+                    if sp.points.iter().any(|p| p.iter().any(|v| !v.is_finite())) {
+                        push_finding(
+                            &mut findings,
+                            "spline-invalid",
+                            "spline control points must be finite",
+                            Some(eid),
+                            Some(format!("{base}/points")),
+                        );
+                    }
+                    if !(2..=64).contains(&sp.samples_per_segment) {
+                        push_finding(
+                            &mut findings,
+                            "spline-invalid",
+                            format!(
+                                "spline samplesPerSegment {} must be in 2..=64",
+                                sp.samples_per_segment
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/samplesPerSegment")),
+                        );
+                    }
+                }
+                Component::Foliage(fol) => {
+                    let base = format!("/entities/{idx}/components/foliage");
+                    if !is_builtin_asset(&fol.asset) {
+                        match doc.assets.get(&fol.asset) {
+                            None => push_finding(
+                                &mut findings,
+                                "foliage-invalid",
+                                format!("foliage asset '{}' is not declared in scene.assets", fol.asset),
+                                Some(eid),
+                                Some(format!("{base}/asset")),
+                            ),
+                            Some(decl)
+                                if !matches!(decl.kind, AssetKind::Mesh | AssetKind::Texture) =>
+                            {
+                                push_finding(
+                                    &mut findings,
+                                    "foliage-invalid",
+                                    format!(
+                                        "foliage asset '{}' must have kind 'mesh' or 'texture' (got {:?})",
+                                        fol.asset, decl.kind
+                                    ),
+                                    Some(eid),
+                                    Some(format!("{base}/asset")),
+                                );
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    if let Some(ref mat) = fol.material {
+                        match doc.assets.get(mat) {
+                            None => push_finding(
+                                &mut findings,
+                                "foliage-invalid",
+                                format!("foliage material '{mat}' is not declared in scene.assets"),
+                                Some(eid),
+                                Some(format!("{base}/material")),
+                            ),
+                            Some(decl) if decl.kind != AssetKind::Material => push_finding(
+                                &mut findings,
+                                "foliage-invalid",
+                                format!(
+                                    "foliage material '{mat}' must have kind 'material' (got {:?})",
+                                    decl.kind
+                                ),
+                                Some(eid),
+                                Some(format!("{base}/material")),
+                            ),
+                            Some(_) => {}
+                        }
+                    }
+                    if let Some(ref c) = fol.color
+                        && !is_valid_hex_color(c)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage color '{c}' is not a valid hex color"),
+                            Some(eid),
+                            Some(format!("{base}/color")),
+                        );
+                    }
+                    if fol.count > 4096 {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage count {} exceeds maximum 4096", fol.count),
+                            Some(eid),
+                            Some(format!("{base}/count")),
+                        );
+                    }
+                    if !fol.min_spacing.is_finite() || fol.min_spacing < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage minSpacing {} must be finite and >= 0", fol.min_spacing),
+                            Some(eid),
+                            Some(format!("{base}/minSpacing")),
+                        );
+                    }
+                    if fol.extents.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage extents {:?} must be finite and > 0", fol.extents),
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !fol.radius.is_finite() || fol.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage radius {} must be finite and > 0", fol.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if !fol.scale_range[0].is_finite()
+                        || !fol.scale_range[1].is_finite()
+                        || fol.scale_range[0] <= 0.0
+                        || fol.scale_range[1] < fol.scale_range[0]
+                    {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage scaleRange {:?} must be positive and ordered", fol.scale_range),
+                            Some(eid),
+                            Some(format!("{base}/scaleRange")),
+                        );
+                    }
+                    if !fol.slope_range_deg[0].is_finite()
+                        || !fol.slope_range_deg[1].is_finite()
+                        || fol.slope_range_deg[0] < 0.0
+                        || fol.slope_range_deg[1] > 90.0
+                        || fol.slope_range_deg[1] < fol.slope_range_deg[0]
+                    {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage slopeRangeDeg {:?} must be ordered inside [0, 90]", fol.slope_range_deg),
+                            Some(eid),
+                            Some(format!("{base}/slopeRangeDeg")),
+                        );
+                    }
+                    if let Some(hr) = fol.height_range
+                        && (!hr[0].is_finite() || !hr[1].is_finite() || hr[1] < hr[0])
+                    {
+                        push_finding(
+                            &mut findings,
+                            "foliage-invalid",
+                            format!("foliage heightRange {hr:?} must be finite and ordered"),
+                            Some(eid),
+                            Some(format!("{base}/heightRange")),
+                        );
+                    }
+                    if fol.area_shape == FoliageAreaShape::Spline {
+                        match fol.spline_entity.as_deref() {
+                            None => push_finding(
+                                &mut findings,
+                                "foliage-invalid",
+                                "foliage areaShape 'spline' requires splineEntity",
+                                Some(eid),
+                                Some(format!("{base}/splineEntity")),
+                            ),
+                            Some(se) => match doc.entity(se) {
+                                Some(ent) if ent.components.0.contains_key("spline") => {}
+                                _ => push_finding(
+                                    &mut findings,
+                                    "foliage-invalid",
+                                    format!("foliage splineEntity '{se}' must exist and have a 'spline' component"),
+                                    Some(eid),
+                                    Some(format!("{base}/splineEntity")),
+                                ),
+                            },
+                        }
+                    }
+                    if fol.area_shape == FoliageAreaShape::Terrain {
+                        match fol.terrain_entity.as_deref() {
+                            None => push_finding(
+                                &mut findings,
+                                "foliage-invalid",
+                                "foliage areaShape 'terrain' requires terrainEntity",
+                                Some(eid),
+                                Some(format!("{base}/terrainEntity")),
+                            ),
+                            Some(te) => match doc.entity(te) {
+                                Some(ent) if ent.components.0.contains_key("terrain") => {}
+                                _ => push_finding(
+                                    &mut findings,
+                                    "foliage-invalid",
+                                    format!("foliage terrainEntity '{te}' must exist and have a 'terrain' component"),
+                                    Some(eid),
+                                    Some(format!("{base}/terrainEntity")),
+                                ),
+                            },
+                        }
+                    }
+                }
             }
         }
 
@@ -4064,6 +4434,165 @@ fn validate_ktx2_bytes(findings: &mut Vec<Finding>, key: &str, path: &str, bytes
     }
 }
 
+fn validate_behavior_tree_doc(
+    findings: &mut Vec<Finding>,
+    asset_key: &str,
+    bt: &BehaviorTreeDocument,
+    eid: Option<&str>,
+) {
+    let base = format!("/assets/{asset_key}");
+    if bt.schema_version != zulvox_contract::SCHEMA_VERSION {
+        push_finding(
+            findings,
+            "behavior-invalid",
+            format!(
+                "behavior tree '{}' schemaVersion {} must equal {}",
+                asset_key,
+                bt.schema_version,
+                zulvox_contract::SCHEMA_VERSION
+            ),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    if bt.id.trim().is_empty() || bt.name.trim().is_empty() {
+        push_finding(
+            findings,
+            "behavior-invalid",
+            format!("behavior tree '{asset_key}' requires non-empty id and name"),
+            eid,
+            Some(base.clone()),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    fn visit_bt(
+        findings: &mut Vec<Finding>,
+        asset_key: &str,
+        base: &str,
+        eid: Option<&str>,
+        node: &BtNode,
+        seen: &mut BTreeSet<String>,
+    ) {
+        let nid = node.id();
+        if nid.trim().is_empty() {
+            push_finding(
+                findings,
+                "behavior-invalid",
+                format!("behavior tree '{asset_key}' contains a node with an empty id"),
+                eid,
+                Some(base.to_string()),
+            );
+        } else if !seen.insert(nid.to_string()) {
+            push_finding(
+                findings,
+                "behavior-invalid",
+                format!("behavior tree '{asset_key}' contains duplicate node id '{nid}'"),
+                eid,
+                Some(base.to_string()),
+            );
+        }
+        match node {
+            BtNode::Selector { children, .. } | BtNode::Sequence { children, .. } => {
+                if children.is_empty() {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{asset_key}' composite node '{nid}' must have >= 1 child"),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+                for ch in children {
+                    visit_bt(findings, asset_key, base, eid, ch, seen);
+                }
+            }
+            BtNode::Parallel {
+                success_threshold,
+                children,
+                ..
+            } => {
+                if children.is_empty()
+                    || *success_threshold == 0
+                    || *success_threshold as usize > children.len()
+                {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!(
+                            "behavior tree '{asset_key}' parallel node '{nid}' needs children and successThreshold in 1..={}",
+                            children.len()
+                        ),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+                for ch in children {
+                    visit_bt(findings, asset_key, base, eid, ch, seen);
+                }
+            }
+            BtNode::Inverter { child, .. } | BtNode::Repeat { child, .. } => {
+                visit_bt(findings, asset_key, base, eid, child, seen);
+            }
+            BtNode::Cooldown {
+                duration_s, child, ..
+            } => {
+                if !duration_s.is_finite() || *duration_s <= 0.0 {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{asset_key}' cooldown '{nid}' durationS must be > 0"),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+                visit_bt(findings, asset_key, base, eid, child, seen);
+            }
+            BtNode::Wait { duration_s, .. } => {
+                if !duration_s.is_finite() || *duration_s <= 0.0 {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{asset_key}' wait '{nid}' durationS must be > 0"),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+            }
+            BtNode::MoveTo {
+                stop_distance,
+                speed,
+                ..
+            } => {
+                if !stop_distance.is_finite() || *stop_distance < 0.0 {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{asset_key}' move-to '{nid}' stopDistance must be >= 0"),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+                if let Some(sp) = speed
+                    && (!sp.is_finite() || *sp <= 0.0)
+                {
+                    push_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{asset_key}' move-to '{nid}' speed must be > 0"),
+                        eid,
+                        Some(base.to_string()),
+                    );
+                }
+            }
+            BtNode::CheckBlackboard { .. }
+            | BtNode::SetBlackboard { .. }
+            | BtNode::EmitEvent { .. }
+            | BtNode::ScriptLeaf { .. } => {}
+        }
+    }
+    visit_bt(findings, asset_key, &base, eid, &bt.root, &mut seen);
+}
+
 fn validate_sequence_doc(
     findings: &mut Vec<Finding>,
     eid: &str,
@@ -4095,7 +4624,7 @@ fn validate_sequence_doc(
         }
         if !matches!(
             track.property.as_str(),
-            "position" | "rotation" | "scale" | "visible" | "fov"
+            "position" | "rotation" | "scale" | "visible" | "fov" | "splineProgress"
         ) {
             push_finding(
                 findings,
@@ -4107,6 +4636,33 @@ fn validate_sequence_doc(
                 Some(eid),
                 Some(format!("{path}/sequence")),
             );
+        }
+        if track.property == "splineProgress" {
+            match track.spline_entity.as_deref() {
+                None => push_finding(
+                    findings,
+                    "sequence-invalid",
+                    format!(
+                        "sequence '{}' track[{ti}] property 'splineProgress' requires splineEntity",
+                        seq.id
+                    ),
+                    Some(eid),
+                    Some(format!("{path}/sequence")),
+                ),
+                Some(se) => match scene.entity(se) {
+                    Some(ent) if ent.components.0.contains_key("spline") => {}
+                    _ => push_finding(
+                        findings,
+                        "sequence-invalid",
+                        format!(
+                            "sequence '{}' track[{ti}] splineEntity '{se}' must exist and have a 'spline' component",
+                            seq.id
+                        ),
+                        Some(eid),
+                        Some(format!("{path}/sequence")),
+                    ),
+                },
+            }
         }
         let mut prev_t = -1.0_f32;
         for (ki, kf) in track.keyframes.iter().enumerate() {

@@ -41,8 +41,10 @@ pub struct SequenceKeyframe {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SequenceTrack {
     pub target_entity: String,
-    /// Property path: `"position"`, `"rotation"`, `"scale"`, `"visible"`, or `"fov"`.
+    /// Property path: `"position"`, `"rotation"`, `"scale"`, `"visible"`, `"fov"`, or `"splineProgress"`.
     pub property: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_entity: Option<String>,
     #[serde(default)]
     pub keyframes: Vec<SequenceKeyframe>,
 }

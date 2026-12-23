@@ -225,6 +225,14 @@
     "sanctum_marble": {
       "kind": "material",
       "path": "assets/materials/sanctum_marble.mat.json"
+    },
+    "sentinel_bt": {
+      "kind": "behavior",
+      "path": "assets/ai/sentinel_patrol.bt.json"
+    },
+    "courier_spline_seq": {
+      "kind": "sequence",
+      "path": "assets/courier_spline.seq.json"
     }
   },
   "entities": [
@@ -1010,6 +1018,12 @@
           "gravityScale": 1.0,
           "kind": "static"
         },
+        "navObstacle": {
+          "shape": "box",
+          "extents": [2.0, 1.3, 0.3],
+          "carve": true,
+          "enabled": true
+        },
         "script": {
           "module": "scripts/observatory.ts",
           "props": {
@@ -1160,7 +1174,7 @@
         },
         "navAgent": {
           "loopPatrol": true,
-          "mode": "patrol",
+          "mode": "idle",
           "radius": 0.44999998807907104,
           "speed": 2.200000047683716,
           "stopDistance": 0.5,
@@ -1181,6 +1195,11 @@
               1.5
             ]
           ]
+        },
+        "behavior": {
+          "tree": "sentinel_bt",
+          "enabled": true,
+          "tickIntervalTicks": 1
         }
       }
     },
@@ -3450,6 +3469,171 @@
           "falloff": 0.45,
           "heightFade": 0.25,
           "priority": 0,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "terrace_hop_link",
+      "name": "Terrace Jump Link",
+      "tags": [
+        "nav"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "navLink": {
+          "start": [-4.0, 0.9, 1.5],
+          "end": [-1.5, 0.9, 1.5],
+          "kind": "jump",
+          "bidirectional": true,
+          "cost": 1.0,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "dais_cost_zone",
+      "name": "Central Dais Cost Zone",
+      "tags": [
+        "nav"
+      ],
+      "transform": {
+        "position": [0.0, 0.5, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "navCostZone": {
+          "shape": "sphere",
+          "radius": 2.2,
+          "costMultiplier": 2.5,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "skylift_rail",
+      "name": "Skylift Courier Rail",
+      "tags": [
+        "spline"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "spline": {
+          "kind": "catmull-rom",
+          "closed": true,
+          "worldSpace": true,
+          "samplesPerSegment": 16,
+          "points": [
+            [-9.2, 3.6, 8.8],
+            [9.2, 3.6, 8.8],
+            [9.2, 3.6, -8.8],
+            [-9.2, 3.6, -8.8]
+          ]
+        }
+      }
+    },
+    {
+      "id": "aether_courier",
+      "name": "Aether Courier Orb",
+      "tags": [
+        "decor",
+        "spline"
+      ],
+      "transform": {
+        "position": [-9.2, 3.6, 8.8],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [0.55, 0.55, 0.55]
+      },
+      "components": {
+        "mesh": {
+          "asset": "builtin:sphere",
+          "material": "observatory_brass",
+          "color": "#38bdf8",
+          "emissive": "#38bdf8",
+          "emissiveStrength": 2.4,
+          "castShadow": false,
+          "receiveShadow": false
+        },
+        "sequencer": {
+          "sequence": "courier_spline_seq",
+          "playing": true,
+          "loop": true,
+          "speed": 1.0
+        },
+        "trail": {
+          "widthStart": 0.24,
+          "widthEnd": 0.02,
+          "lifetimeS": 0.7,
+          "minVertexDistance": 0.08,
+          "maxPoints": 48,
+          "colorStart": "#38bdf8cc",
+          "colorEnd": "#0ea5e900",
+          "emitting": true
+        }
+      }
+    },
+    {
+      "id": "courtyard_flora_ring",
+      "name": "Courtyard Flora Ring Spline",
+      "tags": [
+        "spline",
+        "decor"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "spline": {
+          "kind": "catmull-rom",
+          "closed": true,
+          "worldSpace": true,
+          "samplesPerSegment": 16,
+          "points": [
+            [-9.8, 0.14, 9.8],
+            [9.8, 0.14, 9.8],
+            [9.8, 0.14, -9.8],
+            [-9.8, 0.14, -9.8]
+          ]
+        }
+      }
+    },
+    {
+      "id": "courtyard_foliage",
+      "name": "Courtyard Crystal Tufts",
+      "tags": [
+        "decor",
+        "foliage"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "foliage": {
+          "asset": "builtin:box",
+          "material": "observatory_brass",
+          "color": "#2dd4bf",
+          "areaShape": "spline",
+          "splineEntity": "courtyard_flora_ring",
+          "splineWidth": 1.4,
+          "count": 140,
+          "minSpacing": 0.45,
+          "scaleRange": [0.18, 0.36],
+          "randomYaw": true,
+          "castShadow": false,
+          "seed": 27,
           "enabled": true
         }
       }

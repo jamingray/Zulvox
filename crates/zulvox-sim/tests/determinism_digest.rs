@@ -846,3 +846,181 @@ fn v24_sequencer_and_moving_platform_carry_3d_and_2d() {
         "expected 2D hero carried with lift (lift={lx2}, hero={hx2})"
     );
 }
+
+#[test]
+fn v27_behavior_tree_navlinks_and_spline_determinism() {
+    use zulvox_contract::{
+        BehaviorComponent, BlackboardValue, ColliderComponent, ColliderShape, Component, EntityDoc,
+        NavLinkComponent, NavObstacleComponent, RigidBodyComponent, RigidBodyKind,
+        SequenceDocument, SequenceEasing, SequenceKeyframe, SequenceTrack, SequencerComponent,
+        SplineComponent, SplineKind, parse_behavior_tree_json,
+    };
+
+    let mut scene = parse_scene_json(
+        r##"{
+            "schemaVersion": 1,
+            "meta": {
+                "name": "V27Sim",
+                "space": "3d",
+                "bounds": { "min": [-8, -2, -8], "max": [8, 4, 8] }
+            },
+            "assets": {},
+            "entities": []
+        }"##,
+    )
+    .unwrap();
+    scene.entities.push(
+        EntityDoc::new("floor", "Floor")
+            .with_position([0.0, -0.5, 0.0])
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Static,
+                mass: None,
+                gravity_scale: 1.0,
+                friction: None,
+                restitution: None,
+                lock_axes: None,
+                ccd: false,
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([16.0, 1.0, 16.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("rail", "Rail").with_component(Component::Spline(SplineComponent {
+            kind: SplineKind::CatmullRom,
+            points: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 4.0]],
+            closed: false,
+            world_space: false,
+            samples_per_segment: 12,
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("cart", "Cart")
+            .with_position([0.0, 0.0, 0.0])
+            .with_component(Component::Sequencer(SequencerComponent {
+                sequence: "rail_seq".to_string(),
+                playing: true,
+                looped: false,
+                speed: 1.0,
+                start_time_s: 0.0,
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("wall_obs", "WallObs")
+            .with_position([0.0, 0.5, 0.0])
+            .with_component(Component::NavObstacle(NavObstacleComponent {
+                extents: [0.4, 2.0, 8.0],
+                carve: true,
+                enabled: true,
+                ..Default::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("jump_lnk", "JumpLnk").with_component(Component::NavLink(
+            NavLinkComponent {
+                start: [-2.0, 0.0, 0.0],
+                end: [2.0, 0.0, 0.0],
+                bidirectional: true,
+                cost: 1.0,
+                enabled: false,
+                ..Default::default()
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("guard", "Guard")
+            .with_position([-4.0, 0.0, 0.0])
+            .with_component(Component::Behavior(BehaviorComponent {
+                tree: "guard_bt".to_string(),
+                enabled: true,
+                tick_interval_ticks: 1,
+                blackboard_overrides: Default::default(),
+            })),
+    );
+
+    let bt_doc = parse_behavior_tree_json(
+        r##"{
+            "schemaVersion": 1,
+            "id": "guard_bt",
+            "name": "Guard BT",
+            "initialBlackboard": { "pings": 0.0 },
+            "root": {
+                "kind": "sequence",
+                "id": "seq",
+                "children": [
+                    { "kind": "wait", "id": "wait_a", "durationS": 0.25 },
+                    { "kind": "set-blackboard", "id": "flag", "key": "alerted", "value": true },
+                    { "kind": "emit-event", "id": "ev", "event": "guard-alert" }
+                ]
+            }
+        }"##,
+    )
+    .unwrap();
+    let seq_doc = SequenceDocument {
+        schema_version: 1,
+        id: "rail_seq".to_string(),
+        duration_s: 1.0,
+        looped: false,
+        tracks: vec![SequenceTrack {
+            target_entity: "cart".to_string(),
+            property: "splineProgress".to_string(),
+            spline_entity: Some("rail".to_string()),
+            keyframes: vec![
+                SequenceKeyframe {
+                    time_s: 0.0,
+                    vec3: None,
+                    quat: None,
+                    float: Some(0.0),
+                    bool_value: None,
+                    easing: SequenceEasing::Linear,
+                },
+                SequenceKeyframe {
+                    time_s: 1.0,
+                    vec3: None,
+                    quat: None,
+                    float: Some(1.0),
+                    bool_value: None,
+                    easing: SequenceEasing::Linear,
+                },
+            ],
+        }],
+        events: vec![],
+    };
+
+    let mut w1 = World::from_scene(scene.clone(), None, 7);
+    w1.register_behavior_tree("guard_bt".to_string(), bt_doc.clone());
+    w1.register_sequence("rail_seq".to_string(), seq_doc.clone());
+    w1.step_n(10);
+    let snap = w1.snapshot().unwrap();
+    w1.step_n(20);
+
+    let mut w2 = World::from_scene(scene, None, 7);
+    w2.register_behavior_tree("guard_bt".to_string(), bt_doc);
+    w2.register_sequence("rail_seq".to_string(), seq_doc);
+    w2.restore(&snap).unwrap();
+    w2.step_n(20);
+
+    assert_eq!(w1.digest(), w2.digest(), "BT + spline snapshot/restore must be bit-exact");
+    assert_eq!(
+        w1.ai_get_blackboard("guard", "alerted"),
+        Some(BlackboardValue::Bool(true))
+    );
+    assert!(w1.entities["cart"].transform.position[0] > 1.5);
+
+    // Dynamic obstacle & navLink toggling: blocked -> link enabled -> unblocked.
+    assert!(!w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+    assert!(w1.set_nav_link_enabled("jump_lnk", true));
+    assert!(w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+    assert!(w1.set_nav_link_enabled("jump_lnk", false));
+    assert!(w1.set_nav_obstacle_enabled("wall_obs", false));
+    assert!(w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+}

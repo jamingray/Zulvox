@@ -114,6 +114,7 @@ export function onEvent(
   ctx.state.unlocked = true;
   ctx.entity.visible = false;
   ctx.entity.setColliderEnabled(false);
+  ctx.world.setNavObstacleEnabled("vine_gate", false);
   if (ctx.props.audioAsset) {
     ctx.events.emit("audio-play", {
       asset: ctx.props.audioAsset,

@@ -1913,6 +1913,84 @@ export function init(ctx: ScriptContext): void {
 }
 
 #[test]
+fn v27_ai_nav_and_spline_script_api() {
+    let dir = std::env::temp_dir().join(format!("zulvox-v27-script-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::create_dir_all(dir.join("assets/ai")).unwrap();
+    fs::write(
+        dir.join("assets/ai/idle.bt.json"),
+        r##"{ "schemaVersion": 1, "id": "idle_bt", "name": "Idle", "initialBlackboard": { "mode": "patrol" }, "root": { "kind": "wait", "id": "w", "durationS": 1.0 } }"##,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("scripts/ai_nav.ts"),
+        r#"
+export default {
+  init(ctx: ScriptContext) {
+    ctx.ai.setBlackboard("guard", "mode", "chase");
+    ctx.world.setNavObstacleEnabled("gate_obs", false);
+    const pt = ctx.world.sampleSpline("rail", 0.5);
+    if (pt) {
+      ctx.ai.setBlackboard("guard", "midX", pt.position[0]);
+    }
+  }
+};
+"#,
+    )
+    .unwrap();
+
+    let scene = parse_scene_json(
+        r##"{
+            "schemaVersion": 1,
+            "meta": { "name": "V27Script", "space": "3d" },
+            "assets": {
+                "idle_bt": { "kind": "behavior", "path": "assets/ai/idle.bt.json" }
+            },
+            "entities": [
+                {
+                    "id": "guard",
+                    "name": "Guard",
+                    "components": {
+                        "behavior": { "tree": "idle_bt", "enabled": true },
+                        "script": { "module": "scripts/ai_nav.ts" }
+                    }
+                },
+                {
+                    "id": "gate_obs",
+                    "name": "GateObs",
+                    "components": { "navObstacle": { "extents": [1.0, 2.0, 0.4], "enabled": true } }
+                },
+                {
+                    "id": "rail",
+                    "name": "Rail",
+                    "components": { "spline": { "points": [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]] } }
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let mut w = World::from_scene(scene, None, 7);
+    w.set_project_save_root(Some(dir.clone()), false);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w.attach_script_engine(Box::new(eng)).unwrap();
+    w.step_tick();
+    assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
+    assert_eq!(
+        w.ai_get_blackboard("guard", "mode"),
+        Some(zulvox_contract::BlackboardValue::String("chase".to_string()))
+    );
+    match w.entities["gate_obs"].components.get("navObstacle") {
+        Some(Component::NavObstacle(no)) => assert!(!no.enabled),
+        other => panic!("expected navObstacle, got {other:?}"),
+    }
+    let mid_x = w.ai_get_blackboard("guard", "midX").and_then(|v| v.as_f32()).unwrap();
+    assert!((mid_x - 4.0).abs() < 0.25, "expected midX~4.0, got {mid_x}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn v26_entity_material_and_trail_script_api() {
     let dir = std::env::temp_dir().join(format!("zulvox-v26-script-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

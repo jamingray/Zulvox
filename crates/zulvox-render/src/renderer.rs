@@ -34,6 +34,7 @@ use crate::decal::{DecalDrawItem, DecalPass, GpuDecalUniform};
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
 use crate::dxr::{DxrMeshDraw, DxrPass};
 use crate::fog_volume::{FogVolumePass, FogVolumeUniforms, GpuFogVolume, MAX_FOG_VOLUMES};
+use crate::foliage::{FoliageInstance, foliage_cache_key, generate_foliage_instances};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
@@ -817,6 +818,7 @@ pub struct WgpuRenderer {
     decal: DecalPass,
     fog_volume: FogVolumePass,
     material_docs: HashMap<String, Option<MaterialDocument>>,
+    foliage_cache: HashMap<String, (u64, Vec<FoliageInstance>)>,
     probes: ReflectionProbeManager,
     upscaler: TemporalUpscaler,
     resample_blit: ResampleBlitPass,
@@ -1306,6 +1308,7 @@ impl WgpuRenderer {
             decal,
             fog_volume,
             material_docs: HashMap::new(),
+            foliage_cache: HashMap::new(),
             probes,
             upscaler,
             resample_blit,
@@ -1658,6 +1661,7 @@ impl WgpuRenderer {
         });
         self.material_bgs.clear();
         self.material_docs.clear();
+        self.foliage_cache.clear();
         self.group3_cache = None;
         self.glass_bg_cache = None;
         self.prev_view_proj = None;
@@ -4409,6 +4413,221 @@ impl WgpuRenderer {
                 }
             }
 
+            if let Some(Component::Foliage(fol)) = ent.components.get("foliage")
+                && fol.enabled
+                && fol.count > 0
+            {
+                let fkey = foliage_cache_key(fol, pos.to_array(), rot.to_array(), scale.to_array());
+                let instances = match self.foliage_cache.get(eid) {
+                    Some((k, list)) if *k == fkey => list.clone(),
+                    _ => {
+                        let generated = generate_foliage_instances(
+                            fol,
+                            world,
+                            pos.to_array(),
+                            rot.to_array(),
+                            scale.to_array(),
+                        );
+                        self.foliage_cache
+                            .insert(eid.clone(), (fkey, generated.clone()));
+                        generated
+                    }
+                };
+                if !instances.is_empty() {
+                    if world.scene.meta.space == SceneSpace::ThreeD {
+                        if let Some(MeshAssetRef::Static(mesh_key)) =
+                            self.ensure_mesh_asset(world, &fol.asset)
+                        {
+                            let temp_mesh: MeshComponent = serde_json::from_value(serde_json::json!({
+                                "asset": fol.asset,
+                                "material": fol.material,
+                                "color": fol.color,
+                                "castShadow": fol.cast_shadow,
+                                "receiveShadow": true
+                            }))
+                            .expect("foliage temp mesh");
+                            let eff = self.resolve_effective_mesh_material(world, &temp_mesh);
+                            let (
+                                mbc,
+                                m_met,
+                                m_rough,
+                                m_nscale,
+                                m_em,
+                                m_em_str,
+                                m_ds,
+                                emb_albedo,
+                                emb_normal,
+                                emb_mr,
+                                emb_em,
+                                emb_ao,
+                                local_aabb,
+                            ) = {
+                                let gm = &self.meshes[&mesh_key];
+                                (
+                                    gm.base_color,
+                                    gm.metallic,
+                                    gm.roughness,
+                                    gm.normal_scale,
+                                    gm.emissive_factor,
+                                    gm.emissive_strength,
+                                    gm.double_sided,
+                                    gm.texture_key.clone(),
+                                    gm.normal_key.clone(),
+                                    gm.mr_key.clone(),
+                                    gm.emissive_key.clone(),
+                                    gm.ao_key.clone(),
+                                    gm.local_aabb,
+                                )
+                            };
+                            let albedo_opt = self
+                                .resolve_mesh_map(world, eff.albedo_map.as_deref(), true)
+                                .or(emb_albedo);
+                            let normal_opt = self
+                                .resolve_mesh_map(world, eff.normal_map.as_deref(), false)
+                                .or(emb_normal);
+                            let mr_opt = self
+                                .resolve_mesh_map(
+                                    world,
+                                    eff.metallic_roughness_map.as_deref(),
+                                    false,
+                                )
+                                .or(emb_mr);
+                            let em_opt = self
+                                .resolve_mesh_map(world, eff.emissive_map.as_deref(), true)
+                                .or(emb_em);
+                            let ao_opt = self
+                                .resolve_mesh_map(world, eff.ao_map.as_deref(), false)
+                                .or(emb_ao);
+                            let base_color = eff
+                                .color
+                                .as_deref()
+                                .map(parse_hex_color_linear)
+                                .unwrap_or(mbc);
+                            let metallic = eff.metallic.unwrap_or(m_met).clamp(0.0, 1.0);
+                            let roughness = eff.roughness.unwrap_or(m_rough).clamp(0.05, 1.0);
+                            let normal_scale = eff.normal_scale.unwrap_or(m_nscale);
+                            let em_rgb = eff
+                                .emissive
+                                .as_deref()
+                                .map(|h| {
+                                    let c = parse_hex_color_linear(h);
+                                    [c[0], c[1], c[2]]
+                                })
+                                .unwrap_or(m_em);
+                            let em_strength = eff.emissive_strength.unwrap_or(m_em_str).max(0.0);
+                            let use_tex = if albedo_opt.is_some() { 1.0 } else { 0.0 };
+                            let double_sided = eff.double_sided.unwrap_or(m_ds);
+                            let (pad_z, pad_w) = pack_material_pad(0, 0.5, double_sided, 0.0, 1.5);
+                            let mat_key = MaterialKey {
+                                albedo: albedo_opt.unwrap_or_else(|| "__white".to_string()),
+                                normal: normal_opt.unwrap_or_else(|| "__flat_normal".to_string()),
+                                mr: mr_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                emissive: em_opt.unwrap_or_else(|| "__black".to_string()),
+                                ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
+                                nearest: false,
+                            };
+                            let map_flags = [
+                                if mat_key.normal != "__flat_normal" { 1.0 } else { 0.0 },
+                                if mat_key.mr != "__white_linear" { 1.0 } else { 0.0 },
+                                if mat_key.emissive != "__black" { 1.0 } else { 0.0 },
+                                if mat_key.ao != "__white_linear" { 1.0 } else { 0.0 },
+                            ];
+                            // Emit contiguously so build_instanced_cull_plan collapses into 1 indirect draw call.
+                            for (fi, inst) in instances.iter().enumerate() {
+                                let model = inst.model_matrix();
+                                let normal_mat = model.inverse().transpose();
+                                let world_aabb =
+                                    local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
+                                let in_camera_frustum = world_aabb
+                                    .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                                items.push(DrawItem {
+                                    uniform: DrawUniform {
+                                        model: model.to_cols_array_2d(),
+                                        normal_mat: normal_mat.to_cols_array_2d(),
+                                        base_color,
+                                        pbr_flags: [metallic, roughness, 0.0, use_tex],
+                                        entity_id_pad: [0, 1, pad_z, pad_w],
+                                        custom_params: [[0.0; 4]; 4],
+                                        emissive_factor: [
+                                            em_rgb[0] * em_strength,
+                                            em_rgb[1] * em_strength,
+                                            em_rgb[2] * em_strength,
+                                            normal_scale,
+                                        ],
+                                        map_flags,
+                                    },
+                                    buffer: DrawBuffer::Static(mesh_key.clone()),
+                                    material_key: mat_key.clone(),
+                                    custom_shader_key: None,
+                                    is_alpha_2d: false,
+                                    is_unlit_2d: false,
+                                    is_lit_2d: false,
+                                    is_translucent_3d: false,
+                                    double_sided,
+                                    transmission: 0.0,
+                                    cam_dist_sq: 0.0,
+                                    cast_shadow: fol.cast_shadow,
+                                    sort_key: (0, 0, format!("{eid}#fol#{fi:04}")),
+                                    world_aabb,
+                                    in_camera_frustum,
+                                });
+                            }
+                        }
+                    } else {
+                        let tex_opt = world
+                            .scene
+                            .assets
+                            .get(&fol.asset)
+                            .and_then(|decl| self.load_image_texture(&decl.path, true));
+                        let (tex_key, use_tex) = match tex_opt {
+                            Some((tk, _, _)) => (tk, 1.0),
+                            None => ("__white".to_string(), 0.0),
+                        };
+                        let base_color = fol
+                            .color
+                            .as_deref()
+                            .map(parse_hex_color_linear)
+                            .unwrap_or([0.2, 0.78, 0.42, 1.0]);
+                        let qkey = "builtin:quad".to_string();
+                        if !self.meshes.contains_key(&qkey) {
+                            let cpu = build_builtin_mesh("builtin:quad");
+                            let gm = self.upload_cpu_mesh(&qkey, &cpu, None);
+                            self.meshes.insert(qkey.clone(), gm);
+                        }
+                        let mat_key = MaterialKey::albedo_only(tex_key, true);
+                        for (fi, inst) in instances.iter().enumerate() {
+                            let model = inst.model_matrix_2d(pos.z + 0.02);
+                            items.push(DrawItem {
+                                uniform: DrawUniform {
+                                    model: model.to_cols_array_2d(),
+                                    normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                                    base_color,
+                                    pbr_flags: [0.0, 1.0, 1.0, use_tex],
+                                    entity_id_pad: [0, 0, 0, 0],
+                                    custom_params: [[0.0; 4]; 4],
+                                    emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                                    map_flags: [0.0; 4],
+                                },
+                                buffer: DrawBuffer::Static(qkey.clone()),
+                                material_key: mat_key.clone(),
+                                custom_shader_key: None,
+                                is_alpha_2d: true,
+                                is_unlit_2d: true,
+                                is_lit_2d: false,
+                                is_translucent_3d: false,
+                                double_sided: true,
+                                transmission: 0.0,
+                                cam_dist_sq: 0.0,
+                                cast_shadow: false,
+                                sort_key: (1, 10, format!("{eid}#fol#{fi:04}")),
+                                world_aabb: None,
+                                in_camera_frustum: true,
+                            });
+                        }
+                    }
+                }
+            }
+
             if let Some(Component::Tilemap(tm)) = ent.components.get("tilemap") {
                 if tm.occluders && occluders_2d.len() < MAX_OCCLUDERS_2D {
                     let mut occs = extract_tilemap_occluders(tm, pos, scale);
@@ -4852,6 +5071,7 @@ impl WgpuRenderer {
                 || item.is_unlit_2d
                 || item.is_lit_2d
                 || item.custom_shader_key.is_some()
+                || item.sort_key.2.contains("#fol#")
             {
                 selections.push(None);
                 continue;

@@ -1,7 +1,7 @@
 //! Deterministic 8-neighbor A* pathfinding with supercover string-pulling smoothing.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{SceneSpace, canonical_zero_f32, scrub_f32};
@@ -138,6 +138,22 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
     let mut g_score = vec![f32::INFINITY; total];
     let mut closed = vec![false; total];
     let mut came_from: Vec<Option<(usize, usize)>> = vec![None; total];
+    let mut via_link: Vec<bool> = vec![false; total];
+    // Pre-snap off-mesh links into deterministic adjacency lists per cell.
+    let mut link_adj: BTreeMap<(usize, usize), Vec<((usize, usize), f32)>> = BTreeMap::new();
+    for lnk in &grid.links {
+        if let (Some((sc, _)), Some((ec, _))) = (
+            snap_endpoint(grid, lnk.start, snap_radius_m, snap_cells),
+            snap_endpoint(grid, lnk.end, snap_radius_m, snap_cells),
+        ) && sc != ec
+        {
+            let cost = scrub_f32(lnk.cost).0.max(0.05);
+            link_adj.entry(sc).or_default().push((ec, cost));
+            if lnk.bidirectional {
+                link_adj.entry(ec).or_default().push((sc, cost));
+            }
+        }
+    }
     // Key: (f_bits, g_bits, row, col). Non-negative canonical f32 bits preserve numeric order.
     let mut open: BinaryHeap<Reverse<OpenNode2D>> = BinaryHeap::new();
 
@@ -194,13 +210,14 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
                 continue;
             }
 
-            let mut step_cost = step_scale * grid.cell_size;
+            let mut step_cost = step_scale * grid.cell_size * grid.cell_cost(n_idx);
             if grid.space == SceneSpace::ThreeD {
                 step_cost += (grid.heights[n_idx] - cur_h).abs() * 0.25;
             }
             let tentative_g = canonical_zero_f32(cur_g + step_cost);
             if tentative_g < g_score[n_idx] {
                 came_from[n_idx] = Some((col, row));
+                via_link[n_idx] = false;
                 g_score[n_idx] = tentative_g;
                 let h = octile_heuristic((nc, nr), goal_cell, grid.cell_size);
                 let f = canonical_zero_f32(tentative_g + h);
@@ -212,6 +229,28 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
                 }));
             }
         }
+        if let Some(edges) = link_adj.get(&(col, row)) {
+            for &(ec, link_cost) in edges {
+                let n_idx = grid.index(ec.0, ec.1);
+                if closed[n_idx] {
+                    continue;
+                }
+                let tentative_g = canonical_zero_f32(cur_g + link_cost);
+                if tentative_g < g_score[n_idx] {
+                    came_from[n_idx] = Some((col, row));
+                    via_link[n_idx] = true;
+                    g_score[n_idx] = tentative_g;
+                    let h = octile_heuristic(ec, goal_cell, grid.cell_size);
+                    let f = canonical_zero_f32(tentative_g + h);
+                    open.push(Reverse(OpenNode2D {
+                        f_bits: f.to_bits(),
+                        g_bits: tentative_g.to_bits(),
+                        row: ec.1,
+                        col: ec.0,
+                    }));
+                }
+            }
+        }
     }
 
     if !reached {
@@ -219,21 +258,31 @@ pub fn find_path(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPathResult 
     }
 
     let mut raw_cells = Vec::new();
+    let mut raw_links = Vec::new();
     let mut cur = goal_cell;
     raw_cells.push(cur);
+    raw_links.push(false);
     while cur != start_cell {
-        match came_from[grid.index(cur.0, cur.1)] {
+        let idx = grid.index(cur.0, cur.1);
+        match came_from[idx] {
             Some(prev) => {
+                *raw_links.last_mut().expect("non-empty") = via_link[idx];
                 raw_cells.push(prev);
+                raw_links.push(false);
                 cur = prev;
             }
             None => return NavPathResult::not_found(expanded),
         }
     }
     raw_cells.reverse();
+    raw_links.reverse();
 
     let raw_count = raw_cells.len();
-    let smoothed = smooth_path(grid, &raw_cells);
+    let smoothed = if grid.cell_costs.is_empty() && !raw_links.iter().any(|&v| v) {
+        smooth_path(grid, &raw_cells)
+    } else {
+        smooth_path_respecting_links_and_costs(grid, &raw_cells, &raw_links)
+    };
     let mut waypoints: Vec<[f32; 3]> = smoothed
         .iter()
         .map(|&cell| grid.cell_to_world(cell))
@@ -271,6 +320,102 @@ pub fn smooth_path(grid: &NavGrid, cells: &[(usize, usize)]) -> Vec<(usize, usiz
         let mut furthest = anchor + 1;
         for candidate in (anchor + 2..cells.len()).rev() {
             if grid.line_of_sight(cells[anchor], cells[candidate]) {
+                furthest = candidate;
+                break;
+            }
+        }
+        out.push(cells[furthest]);
+        anchor = furthest;
+    }
+    out
+}
+
+fn line_of_sight_cost_safe(grid: &NavGrid, a: (usize, usize), b: (usize, usize)) -> bool {
+    if !grid.line_of_sight(a, b) {
+        return false;
+    }
+    if grid.cell_costs.is_empty() {
+        return true;
+    }
+    let max_allowed = grid
+        .cell_cost(grid.index(a.0, a.1))
+        .max(grid.cell_cost(grid.index(b.0, b.1)))
+        + 1e-4;
+    let dx = b.0 as isize - a.0 as isize;
+    let dy = b.1 as isize - a.1 as isize;
+    let nx = dx.unsigned_abs();
+    let ny = dy.unsigned_abs();
+    let step_x: isize = if dx > 0 { 1 } else { -1 };
+    let step_y: isize = if dy > 0 { 1 } else { -1 };
+    let mut x = a.0 as isize;
+    let mut y = a.1 as isize;
+    let mut ix = 0usize;
+    let mut iy = 0usize;
+    while ix < nx || iy < ny {
+        let lhs = (2 * ix + 1) * ny;
+        let rhs = (2 * iy + 1) * nx;
+        if lhs == rhs {
+            x += step_x;
+            y += step_y;
+            ix += 1;
+            iy += 1;
+        } else if lhs < rhs {
+            x += step_x;
+            ix += 1;
+        } else {
+            y += step_y;
+            iy += 1;
+        }
+        if grid.cell_cost(grid.index(x as usize, y as usize)) > max_allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn smooth_path_respecting_links_and_costs(
+    grid: &NavGrid,
+    cells: &[(usize, usize)],
+    via_link: &[bool],
+) -> Vec<(usize, usize)> {
+    if cells.len() <= 2 {
+        return cells.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    for i in 1..cells.len() {
+        if via_link[i] {
+            let sub = &cells[seg_start..i];
+            let s = smooth_segment_cost_safe(grid, sub);
+            if out.is_empty() {
+                out.extend(s);
+            } else {
+                out.extend(s.into_iter().skip(1));
+            }
+            out.push(cells[i]);
+            seg_start = i;
+        }
+    }
+    let tail = smooth_segment_cost_safe(grid, &cells[seg_start..]);
+    if out.is_empty() {
+        out.extend(tail);
+    } else {
+        out.extend(tail.into_iter().skip(1));
+    }
+    out
+}
+
+fn smooth_segment_cost_safe(grid: &NavGrid, cells: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if cells.len() <= 2 {
+        return cells.to_vec();
+    }
+    let mut out = Vec::with_capacity(cells.len());
+    let mut anchor = 0usize;
+    out.push(cells[0]);
+    while anchor + 1 < cells.len() {
+        let mut furthest = anchor + 1;
+        for candidate in (anchor + 2..cells.len()).rev() {
+            if line_of_sight_cost_safe(grid, cells[anchor], cells[candidate]) {
                 furthest = candidate;
                 break;
             }
@@ -560,6 +705,21 @@ fn find_path_3d_layered(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPath
     let mut g_score = vec![f32::INFINITY; total_spans];
     let mut closed = vec![false; total_spans];
     let mut came_from: Vec<Option<Node3D>> = vec![None; total_spans];
+    let mut via_link_3d: Vec<bool> = vec![false; total_spans];
+    let mut link_adj_3d: BTreeMap<Node3D, Vec<(Node3D, f32)>> = BTreeMap::new();
+    for lnk in &grid.links {
+        if let (Some((sn, _)), Some((en, _))) = (
+            snap_endpoint_3d(grid, lnk.start, snap_radius_m, snap_cells),
+            snap_endpoint_3d(grid, lnk.end, snap_radius_m, snap_cells),
+        ) && sn != en
+        {
+            let cost = scrub_f32(lnk.cost).0.max(0.05);
+            link_adj_3d.entry(sn).or_default().push((en, cost));
+            if lnk.bidirectional {
+                link_adj_3d.entry(en).or_default().push((sn, cost));
+            }
+        }
+    }
     let mut open: BinaryHeap<Reverse<OpenNode3D>> = BinaryHeap::new();
 
     let start_span = cell_offset[grid.index(start.0, start.1)] + start.2;
@@ -625,10 +785,11 @@ fn find_path_3d_layered(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPath
                 if closed[next_span] {
                     continue;
                 }
-                let step_cost = step_scale * grid.cell_size + dy * 0.25;
+                let step_cost = step_scale * grid.cell_size * grid.cell_cost(n_cell) + dy * 0.25;
                 let tentative_g = canonical_zero_f32(cur_g + step_cost);
                 if tentative_g < g_score[next_span] {
                     came_from[next_span] = Some(cur);
+                    via_link_3d[next_span] = false;
                     g_score[next_span] = tentative_g;
                     let f = canonical_zero_f32(tentative_g + heur_y(nc, nr, n_sp.y));
                     open.push(Reverse(OpenNode3D {
@@ -641,6 +802,30 @@ fn find_path_3d_layered(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPath
                 }
             }
         }
+        if let Some(edges) = link_adj_3d.get(&cur) {
+            for &(en, link_cost) in edges {
+                let e_cell = grid.index(en.0, en.1);
+                let e_span = cell_offset[e_cell] + en.2;
+                if closed[e_span] {
+                    continue;
+                }
+                let e_y = grid.layers[e_cell][en.2].y;
+                let tentative_g = canonical_zero_f32(cur_g + link_cost);
+                if tentative_g < g_score[e_span] {
+                    came_from[e_span] = Some(cur);
+                    via_link_3d[e_span] = true;
+                    g_score[e_span] = tentative_g;
+                    let f = canonical_zero_f32(tentative_g + heur_y(en.0, en.1, e_y));
+                    open.push(Reverse(OpenNode3D {
+                        f_bits: f.to_bits(),
+                        g_bits: tentative_g.to_bits(),
+                        row: en.1,
+                        col: en.0,
+                        layer: en.2,
+                    }));
+                }
+            }
+        }
     }
 
     if !reached {
@@ -648,22 +833,31 @@ fn find_path_3d_layered(grid: &NavGrid, from: [f32; 3], to: [f32; 3]) -> NavPath
     }
 
     let mut raw_nodes = Vec::new();
+    let mut raw_links = Vec::new();
     let mut cur = goal;
     raw_nodes.push(cur);
+    raw_links.push(false);
     while cur != start {
         let span_idx = cell_offset[grid.index(cur.0, cur.1)] + cur.2;
         match came_from[span_idx] {
             Some(prev) => {
+                *raw_links.last_mut().expect("non-empty") = via_link_3d[span_idx];
                 raw_nodes.push(prev);
+                raw_links.push(false);
                 cur = prev;
             }
             None => return NavPathResult::not_found(expanded),
         }
     }
     raw_nodes.reverse();
+    raw_links.reverse();
 
     let raw_count = raw_nodes.len();
-    let smoothed = smooth_path_3d(grid, &raw_nodes, max_step);
+    let smoothed = if grid.cell_costs.is_empty() && !raw_links.iter().any(|&v| v) {
+        smooth_path_3d(grid, &raw_nodes, max_step)
+    } else {
+        raw_nodes.clone()
+    };
     let mut waypoints: Vec<[f32; 3]> = smoothed.iter().map(|&n| node3d_to_world(grid, n)).collect();
     if start_exact && let Some(first) = waypoints.first_mut() {
         let sy = grid.layers[grid.index(start.0, start.1)][start.2].y;
@@ -874,5 +1068,52 @@ mod tests {
                 path.waypoints
             );
         }
+    }
+
+    #[test]
+    fn v27_off_mesh_links_cost_zones_and_carving_obstacles() {
+        use crate::grid::{NavCostZone, NavOffMeshLink};
+
+        let bounds = Bounds3 {
+            min: [-8.0, -1.0, -8.0],
+            max: [8.0, 2.0, 8.0],
+        };
+        // Full wall dividing x < 0 from x > 0.
+        let wall = vec![NavObstacle::new([-0.4, -1.0, -8.0], [0.4, 2.0, 8.0])];
+        let mut grid = NavGrid::build(SceneSpace::ThreeD, &bounds, 0.5, 0.25, &wall, None, 40.0);
+        assert!(!find_path(&grid, [-4.0, 0.0, 0.0], [4.0, 0.0, 0.0]).found);
+
+        // One-way off-mesh link crosses from -2 to +2 only in forward direction.
+        grid.set_links(vec![NavOffMeshLink {
+            start: [-2.0, 0.0, 0.0],
+            end: [2.0, 0.0, 0.0],
+            cost: 1.5,
+            bidirectional: false,
+        }]);
+        let fwd = find_path(&grid, [-4.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        assert!(fwd.found, "one-way link should bridge -4 to +4");
+        assert!(
+            !find_path(&grid, [4.0, 0.0, 0.0], [-4.0, 0.0, 0.0]).found,
+            "one-way link must not allow reverse traversal"
+        );
+
+        // Cost zone spanning center strip forces path detour around z = 0.
+        let mut cost_grid =
+            NavGrid::build(SceneSpace::ThreeD, &bounds, 0.5, 0.0, &[], None, 40.0);
+        cost_grid.apply_cost_zones(&[NavCostZone {
+            min: [-1.5, -1.0, -2.5],
+            max: [1.5, 2.0, 2.5],
+            is_sphere: false,
+            center: [0.0, 0.0, 0.0],
+            radius: 2.0,
+            cost_multiplier: 12.0,
+        }]);
+        let detoured = find_path(&cost_grid, [-4.0, 0.0, 0.0], [4.0, 0.0, 0.0]);
+        assert!(detoured.found);
+        assert!(
+            detoured.waypoints.iter().any(|p| p[2].abs() >= 2.0),
+            "path should detour around 12x hazard zone, got {:?}",
+            detoured.waypoints
+        );
     }
 }

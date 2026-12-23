@@ -431,6 +431,35 @@ export class ZulvoxWebSim {
         all() {
           return sim.entities.filter((e) => e.alive).map((e) => sim._makeEntityHandle(e));
         },
+        setNavObstacleEnabled(id, enabled) {
+          const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id);
+          if (!t?.components?.navObstacle) return false;
+          t.components.navObstacle.enabled = Boolean(enabled);
+          return true;
+        },
+        setNavLinkEnabled(id, enabled) {
+          const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id);
+          if (!t?.components?.navLink) return false;
+          t.components.navLink.enabled = Boolean(enabled);
+          return true;
+        },
+        sampleSpline(id, tVal) {
+          const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id);
+          const sp = t?.components?.spline;
+          if (!sp || !Array.isArray(sp.points) || sp.points.length < 2) return null;
+          const n = sp.points.length;
+          const u = sp.closed ? (((Number(tVal) || 0) % 1) + 1) % 1 : Math.max(0, Math.min(1, Number(tVal) || 0));
+          const f = u * (sp.closed ? n : n - 1);
+          const i0 = Math.floor(f) % n;
+          const i1 = sp.closed ? (i0 + 1) % n : Math.min(i0 + 1, n - 1);
+          const a = f - Math.floor(f);
+          const p0 = sp.points[i0], p1 = sp.points[i1];
+          const off = sp.worldSpace ? [0, 0, 0] : t.pos;
+          const pos = [off[0] + p0[0] + (p1[0] - p0[0]) * a, off[1] + p0[1] + (p1[1] - p0[1]) * a, off[2] + p0[2] + (p1[2] - p0[2]) * a];
+          const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+          const dl = Math.hypot(dx, dy, dz) || 1;
+          return { position: pos, tangent: [dx / dl, dy / dl, dz / dl], length: dl };
+        },
         raycast(origin, dir, maxDist = 100, opts = {}) {
           const mask = (opts?.mask ?? 0xffffffff) >>> 0;
           const len = Math.hypot(dir[0] || 0, dir[1] || 0, dir[2] || 0) || 1;
@@ -484,6 +513,13 @@ export class ZulvoxWebSim {
         setIkTarget(id, chain, target, weight = 1) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; t.ikTargets[chain] = { target, weight }; return true; },
         clearIkTarget(id, chain) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; delete t.ikTargets[chain]; return true; },
         setIkWeight(id, chain, weight) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t || !t.ikTargets[chain]) return false; t.ikTargets[chain].weight = weight; return true; },
+      },
+      ai: {
+        getBlackboard(id, key) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); return t?.aiBlackboard?.[key] ?? null; },
+        setBlackboard(id, key, val) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; if (!t.aiBlackboard) t.aiBlackboard = {}; t.aiBlackboard[String(key)] = val; return true; },
+        runningNode() { return null; },
+        resetTree(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t) return false; t.aiBlackboard = {}; return true; },
+        setEnabled(id, enabled) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.behavior) return false; t.components.behavior.enabled = Boolean(enabled); return true; },
       },
       sequence: {
         play(id) { const t = typeof id === "string" ? sim.entityMap.get(id) : sim.entityMap.get(id?.id); if (!t?.components?.sequencer) return false; t.sequencePlaying = true; return true; },

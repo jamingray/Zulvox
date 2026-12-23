@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v2.6.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v2.7.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -288,6 +288,14 @@ Zulvox `v2.6.0` kicks off Wave 2 with pure-Rust production authoring and atmosph
 - **Reusable PBR Material Assets (`*.mat.json`, `mesh.material`):** Share `MaterialDocument` templates across meshes with clean per-entity inline overrides (`shaderParams` merges cleanly), rule #82 `material-invalid`, and `@zulvox/api` `ctx.entity.setMaterial(key)`.
 - **Native Pure-Rust `.fbx` Importer (`GAP-P4`):** Converts binary FBX v7100–v7700 (zlib-compressed via `flate2`) and ASCII FBX directly to `.glb` without requiring external Blender or Assimp.
 - **Deterministic Ribbon/Trail VFX (`trail`) & Volumetric Fog Volumes (`fogVolume`):** Tick-sampled camera-aligned 3D/2D ribbon trails inside `zulvox-vfx` (rule #83 `trail-invalid`, `setTrailEmitting`/`clearTrail`), plus Beer-Lambert depth-reconstructed atmospheric box/sphere fog volumes rendered strictly outside `StateDigest` (rule #84 `fog-volume-invalid`).
+
+## v2.7.0 Deterministic Behavior Trees, Dynamic NavObstacles/Links, Splines & Instanced Foliage
+
+Zulvox `v2.7.0` delivers Wave 2 AI, dynamic navigation, and GPU-instanced world authoring (`schemaVersion: 1` additive):
+
+- **Deterministic Behavior Trees (`*.bt.json`, `behavior`):** `BehaviorTreeDocument` (`kind: "behavior"`) with typed snapshotted blackboard (`Bool`/`Float`/`Vec3`/`String`), 12 node kinds (`selector`, `sequence`, `parallel`, `inverter`, `repeat`, `cooldown`, `check-blackboard`, `set-blackboard`, `move-to`, `wait`, `emit-event`, `script-leaf`), rule #85 `behavior-invalid`, and `@zulvox/api` `ctx.ai.*`.
+- **Dynamic Navigation (`navObstacle`, `navLink`, `navCostZone`):** Runtime-toggleable carving obstacles (rule #86 `nav-obstacle-invalid`), bidirectional/one-way off-mesh jump/drop/portal links and weighted A* hazard cost zones (rule #87 `nav-link-invalid`), and `@zulvox/api` `setNavObstacleEnabled`/`setNavLinkEnabled`.
+- **Splines & Seeded Instanced Foliage (`spline`, `foliage`):** Deterministic Catmull-Rom/cubic Bezier splines with arc-length LUTs (rule #88 `spline-invalid`), `SequenceTrack` `property: "splineProgress"` path following, `ctx.world.sampleSpline`, and ChaCha8-seeded GPU-instanced `foliage` scattering rendered strictly outside `StateDigest` (rule #89 `foliage-invalid`).
 
 ## Scene Components
 
@@ -804,9 +812,113 @@ Example:
 {"shape":"sphere","radius":5.8,"density":0.11,"color":"#bae6fd","emission":"#38bdf8","falloff":0.45}
 ```
 
+### `behavior` (both)
+
+Declarative deterministic Behavior Tree (`*.bt.json`) with snapshotted blackboard (`v2.7.0`).
+
+- `tree*`: `string` (default `""`) — Scene asset key referencing a `*.bt.json` asset (`kind: "behavior"`).
+- `enabled`: `boolean` (default `true`) — Toggle behavior tree ticking.
+- `tickIntervalTicks`: `u32` (default `1`) — Evaluate the tree every N simulation ticks.
+- `blackboardOverrides`: `Record<string, BlackboardValue>` (default `{}`) — Initial per-entity blackboard overrides.
+
+Example:
+```json
+{"tree":"sentinel_bt","enabled":true,"tickIntervalTicks":1}
+```
+
+### `navObstacle` (both)
+
+Runtime-toggleable dynamic carving navigation obstacle (`v2.7.0`).
+
+- `shape`: `"box" | "cylinder"` (default `"box"`) — Obstacle carving volume shape.
+- `extents`: `[number, number, number]` (default `[1,1,1]`) — Box half-extents in metres.
+- `radius`: `number` (default `1.0`) — Cylinder radius in metres.
+- `height`: `number` (default `2.0`) — Cylinder height in metres.
+- `carve`: `boolean` (default `true`) — Whether the obstacle carves walkability cells.
+- `enabled`: `boolean` (default `true`) — Runtime toggle for obstacle carving.
+
+Example:
+```json
+{"shape":"box","extents":[2.0,1.5,0.4],"carve":true,"enabled":true}
+```
+
+### `navLink` (both)
+
+Off-mesh navigation jump/drop/portal connection bridging disconnected areas (`v2.7.0`).
+
+- `start`: `[number, number, number]` (default `[0,0,0]`) — World-space link start coordinate.
+- `end`: `[number, number, number]` (default `[2,0,0]`) — World-space link end coordinate.
+- `kind`: `"jump" | "drop" | "portal"` (default `"jump"`) — Semantic link traversal kind.
+- `bidirectional`: `boolean` (default `true`) — Allow traversal in both directions.
+- `cost`: `number` (default `1.0`) — A* traversal cost (`> 0`).
+- `enabled`: `boolean` (default `true`) — Runtime toggle for link usability.
+
+Example:
+```json
+{"start":[0,0,-2],"end":[0,0,-6],"kind":"jump","bidirectional":true,"cost":1.2}
+```
+
+### `navCostZone` (both)
+
+Weighted navigation cost zone steering A* around hazards or rough terrain (`v2.7.0`).
+
+- `shape`: `"box" | "sphere"` (default `"box"`) — Influence volume shape.
+- `extents`: `[number, number, number]` (default `[3,2,3]`) — Box half-extents in metres.
+- `radius`: `number` (default `3.0`) — Sphere radius in metres.
+- `costMultiplier`: `number` (default `2.5`) — Step cost multiplier applied inside the zone (`> 0`).
+- `enabled`: `boolean` (default `true`) — Toggle cost zone influence.
+
+Example:
+```json
+{"shape":"sphere","radius":3.5,"costMultiplier":4.0,"enabled":true}
+```
+
+### `spline` (both)
+
+Deterministic Catmull-Rom or cubic Bezier path spline (`v2.7.0`).
+
+- `kind`: `"catmull-rom" | "bezier"` (default `"catmull-rom"`) — Curve interpolation algorithm.
+- `points`: `[number, number, number][]` (default `[]`) — Ordered control points (2+ for Catmull-Rom, 4+ for Bezier).
+- `closed`: `boolean` (default `false`) — Close the spline into a loop.
+- `worldSpace`: `boolean` (default `false`) — Treat control points directly as world coordinates.
+- `samplesPerSegment`: `u32` (default `12`) — Arc-length LUT subdivision per segment (`2..=64`).
+
+Example:
+```json
+{"kind":"catmull-rom","points":[[-4,0,-4],[4,0,-4],[4,0,4],[-4,0,4]],"closed":true,"samplesPerSegment":16}
+```
+
+### `foliage` (both)
+
+Deterministic ChaCha8-seeded GPU-instanced foliage scatter volume rendered outside `StateDigest` (`v2.7.0`).
+
+- `asset*`: `string` (default `"builtin:box"`) — Mesh (3D) or texture/sprite (2D) asset key or builtin primitive.
+- `material`: `string?` (default `null`) — Optional shared `*.mat.json` material key.
+- `color`: `string?` (default `"#22c55e"`) — Optional tint override (`#RRGGBB[AA]`).
+- `areaShape`: `"box" | "disc" | "spline" | "terrain"` (default `"box"`) — Scatter distribution domain.
+- `extents`: `[number, number]` (default `[8,8]`) — Box half-extents `(x, z/y)`.
+- `radius`: `number` (default `8.0`) — Disc radius.
+- `splineEntity`: `string?` (default `null`) — Target entity carrying a `spline` when `areaShape == "spline"`.
+- `splineWidth`: `number` (default `1.5`) — Half-width scatter corridor along spline.
+- `terrainEntity`: `string?` (default `null`) — Target entity carrying a `terrain` when `areaShape == "terrain"`.
+- `count`: `u32` (default `120`) — Target instance count (`0..=4096`).
+- `minSpacing`: `number` (default `0.45`) — Minimum Poisson-like spacing between instances.
+- `slopeRangeDeg`: `[number, number]` (default `[0,35]`) — Allowed terrain slope angle range in degrees.
+- `heightRange`: `[number, number]?` (default `null`) — Optional terrain elevation range filter.
+- `scaleRange`: `[number, number]` (default `[0.8,1.3]`) — Uniform random scale range.
+- `randomYaw`: `boolean` (default `true`) — Apply deterministic random yaw rotation.
+- `castShadow`: `boolean` (default `false`) — Allow scattered instances to cast shadows.
+- `seed`: `u64` (default `1`) — ChaCha8 deterministic scatter seed.
+- `enabled`: `boolean` (default `true`) — Toggle foliage rendering.
+
+Example:
+```json
+{"asset":"builtin:cylinder","material":"observatory_brass","areaShape":"disc","radius":11.0,"count":120,"seed":7}
+```
+
 ## Validation Rule Codes
 
-### Error (75)
+### Error (80)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -883,6 +995,11 @@ Example:
 - `material-invalid`: A reusable `*.mat.json` material asset or `mesh.material` reference is invalid, malformed, or references invalid PBR parameters or undeclared texture/shader assets. Fix: Declare valid `MaterialDocument` JSON (`schemaVersion: 1`, `id`, `name`, `metallic`/`roughness` in `[0, 1]`, valid `#RRGGBB[AA]` colors, declared texture/shader keys) and point `mesh.material` to an asset with `kind: "material"`.
 - `trail-invalid`: A `trail` ribbon VFX component has invalid widths, lifetime, minimum vertex distance, point cap, or hex colors. Fix: Set finite `widthStart >= 0`, `widthEnd >= 0`, `lifetimeS > 0`, `minVertexDistance > 0`, `maxPoints` in `2..=512`, and valid `#RRGGBB[AA]` colors.
 - `fog-volume-invalid`: A `fogVolume` component has non-positive dimensions, negative density/height fade, out-of-range falloff, or invalid hex colors. Fix: Set finite positive `extents`/`radius`, `density >= 0`, `falloff` in `[0, 1]`, `heightFade >= 0`, and valid `#RRGGBB[AA]` `color`/`emission`.
+- `behavior-invalid`: A `behavior` component or `*.bt.json` Behavior Tree asset is missing, malformed, has duplicate node IDs, empty composite children, or invalid wait/cooldown durations. Fix: Declare a valid `BehaviorTreeDocument` asset (`kind: "behavior"`) with unique non-empty node IDs, non-empty composite `children`, and finite positive `wait`/`cooldown` durations.
+- `nav-obstacle-invalid`: A `navObstacle` component specifies non-positive or non-finite box extents, cylinder radius, or height. Fix: Set finite positive `extents`, `radius`, and `height` values on `navObstacle`.
+- `nav-link-invalid`: A `navLink` or `navCostZone` component has non-finite coordinates, zero-length endpoints, non-positive cost/extents/radius, or `costMultiplier <= 0`. Fix: Ensure `navLink` has distinct finite `start`/`end` and `cost > 0`, and `navCostZone` has finite positive `extents`/`radius` and `costMultiplier > 0`.
+- `spline-invalid`: A `spline` component has fewer than 2 control points, non-finite coordinates, or invalid `samplesPerSegment`. Fix: Provide at least 2 finite `[x, y, z]` control points (4+ for Bezier segments) and `samplesPerSegment` in `2..=64`.
+- `foliage-invalid`: A `foliage` scatter component references a missing asset/material/spline/terrain or specifies invalid count, spacing, area, slope, height, or scale ranges. Fix: Reference valid `mesh`/`texture`/`builtin:*` assets and optional `material`/`splineEntity`/`terrainEntity`, and keep `count` in `0..=4096`, `minSpacing >= 0`, and ordered positive scale ranges.
 
 ### Warning (9)
 

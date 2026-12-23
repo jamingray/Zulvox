@@ -671,6 +671,12 @@ pub enum Component {
     AdaptiveMusic(AdaptiveMusicComponent),
     Trail(TrailComponent),
     FogVolume(FogVolumeComponent),
+    Behavior(BehaviorComponent),
+    NavObstacle(NavObstacleComponent),
+    NavLink(NavLinkComponent),
+    NavCostZone(NavCostZoneComponent),
+    Spline(SplineComponent),
+    Foliage(FoliageScatterComponent),
 }
 
 /// Deterministic ribbon/trail VFX component sampled per simulation tick (`v2.6.0`, `GAP-V1`).
@@ -757,6 +763,253 @@ impl Default for FogVolumeComponent {
             falloff: default_fog_falloff(),
             height_fade: 0.0,
             priority: 0,
+            enabled: true,
+        }
+    }
+}
+
+/// Declarative Behavior Tree component attached to an AI entity (`v2.7.0`, `GAP-AI1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BehaviorComponent {
+    pub tree: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_bt_tick_interval")]
+    pub tick_interval_ticks: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blackboard_overrides: BTreeMap<String, crate::behavior::BlackboardValue>,
+}
+
+impl Default for BehaviorComponent {
+    fn default() -> Self {
+        Self {
+            tree: String::new(),
+            enabled: true,
+            tick_interval_ticks: 1,
+            blackboard_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+/// Bounding shape for a dynamic carving [`NavObstacleComponent`] (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NavObstacleShape {
+    #[default]
+    Box,
+    Cylinder,
+}
+
+/// Runtime-toggleable navigation obstacle that carves out walkability cells (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NavObstacleComponent {
+    #[serde(default)]
+    pub shape: NavObstacleShape,
+    #[serde(default = "default_nav_obs_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_one")]
+    pub radius: f32,
+    #[serde(default = "default_two")]
+    pub height: f32,
+    #[serde(default = "default_true")]
+    pub carve: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NavObstacleComponent {
+    fn default() -> Self {
+        Self {
+            shape: NavObstacleShape::Box,
+            extents: default_nav_obs_extents(),
+            radius: 1.0,
+            height: 2.0,
+            carve: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Traversal kind for an off-mesh [`NavLinkComponent`] (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NavLinkKind {
+    #[default]
+    Jump,
+    Drop,
+    Portal,
+}
+
+/// Off-mesh navigation connection bridging separated ledges, gaps, or portals (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NavLinkComponent {
+    #[serde(default)]
+    pub start: [f32; 3],
+    #[serde(default = "default_nav_link_end")]
+    pub end: [f32; 3],
+    #[serde(default)]
+    pub kind: NavLinkKind,
+    #[serde(default = "default_true")]
+    pub bidirectional: bool,
+    #[serde(default = "default_one")]
+    pub cost: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NavLinkComponent {
+    fn default() -> Self {
+        Self {
+            start: [0.0, 0.0, 0.0],
+            end: default_nav_link_end(),
+            kind: NavLinkKind::Jump,
+            bidirectional: true,
+            cost: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Influence shape for a weighted [`NavCostZoneComponent`] (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NavCostZoneShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Area cost multiplier steering A* around hazards or rough terrain (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NavCostZoneComponent {
+    #[serde(default)]
+    pub shape: NavCostZoneShape,
+    #[serde(default = "default_cost_zone_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_three")]
+    pub radius: f32,
+    #[serde(default = "default_cost_multiplier")]
+    pub cost_multiplier: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for NavCostZoneComponent {
+    fn default() -> Self {
+        Self {
+            shape: NavCostZoneShape::Box,
+            extents: default_cost_zone_extents(),
+            radius: 3.0,
+            cost_multiplier: default_cost_multiplier(),
+            enabled: true,
+        }
+    }
+}
+
+/// Reusable Catmull-Rom or cubic Bezier path spline (`v2.7.0`, `GAP-W1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SplineComponent {
+    #[serde(default)]
+    pub kind: crate::spline::SplineKind,
+    #[serde(default)]
+    pub points: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub world_space: bool,
+    #[serde(default = "default_spline_samples")]
+    pub samples_per_segment: u32,
+}
+
+impl Default for SplineComponent {
+    fn default() -> Self {
+        Self {
+            kind: crate::spline::SplineKind::CatmullRom,
+            points: vec![[-2.0, 0.0, 0.0], [0.0, 0.0, -2.0], [2.0, 0.0, 0.0]],
+            closed: false,
+            world_space: false,
+            samples_per_segment: default_spline_samples(),
+        }
+    }
+}
+
+/// Scatter distribution shape for [`FoliageScatterComponent`] (`v2.7.0`, `GAP-W1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FoliageAreaShape {
+    #[default]
+    Box,
+    Disc,
+    Spline,
+    Terrain,
+}
+
+/// Deterministic ChaCha8-seeded GPU-instanced foliage scatter volume (`v2.7.0`, `GAP-W1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FoliageScatterComponent {
+    pub asset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub area_shape: FoliageAreaShape,
+    #[serde(default = "default_foliage_extents")]
+    pub extents: [f32; 2],
+    #[serde(default = "default_foliage_radius")]
+    pub radius: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline_entity: Option<String>,
+    #[serde(default = "default_foliage_spline_width")]
+    pub spline_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain_entity: Option<String>,
+    #[serde(default = "default_foliage_count")]
+    pub count: u32,
+    #[serde(default = "default_foliage_min_spacing")]
+    pub min_spacing: f32,
+    #[serde(default = "default_foliage_slope_range")]
+    pub slope_range_deg: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_range: Option<[f32; 2]>,
+    #[serde(default = "default_foliage_scale_range")]
+    pub scale_range: [f32; 2],
+    #[serde(default = "default_true")]
+    pub random_yaw: bool,
+    #[serde(default)]
+    pub cast_shadow: bool,
+    #[serde(default = "default_foliage_seed")]
+    pub seed: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for FoliageScatterComponent {
+    fn default() -> Self {
+        Self {
+            asset: "builtin:box".to_string(),
+            material: None,
+            color: Some("#22c55e".to_string()),
+            area_shape: FoliageAreaShape::Box,
+            extents: default_foliage_extents(),
+            radius: default_foliage_radius(),
+            spline_entity: None,
+            spline_width: default_foliage_spline_width(),
+            terrain_entity: None,
+            count: default_foliage_count(),
+            min_spacing: default_foliage_min_spacing(),
+            slope_range_deg: default_foliage_slope_range(),
+            height_range: None,
+            scale_range: default_foliage_scale_range(),
+            random_yaw: true,
+            cast_shadow: false,
+            seed: default_foliage_seed(),
             enabled: true,
         }
     }
@@ -1159,6 +1412,12 @@ impl Component {
             Self::AdaptiveMusic(_) => "adaptiveMusic",
             Self::Trail(_) => "trail",
             Self::FogVolume(_) => "fogVolume",
+            Self::Behavior(_) => "behavior",
+            Self::NavObstacle(_) => "navObstacle",
+            Self::NavLink(_) => "navLink",
+            Self::NavCostZone(_) => "navCostZone",
+            Self::Spline(_) => "spline",
+            Self::Foliage(_) => "foliage",
         }
     }
 
@@ -1200,6 +1459,12 @@ impl Component {
             Self::AdaptiveMusic(c) => serde_json::to_value(c),
             Self::Trail(c) => serde_json::to_value(c),
             Self::FogVolume(c) => serde_json::to_value(c),
+            Self::Behavior(c) => serde_json::to_value(c),
+            Self::NavObstacle(c) => serde_json::to_value(c),
+            Self::NavLink(c) => serde_json::to_value(c),
+            Self::NavCostZone(c) => serde_json::to_value(c),
+            Self::Spline(c) => serde_json::to_value(c),
+            Self::Foliage(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1311,6 +1576,70 @@ fn default_fog_color() -> String {
 
 fn default_fog_falloff() -> f32 {
     0.35
+}
+
+fn default_bt_tick_interval() -> u32 {
+    1
+}
+
+fn default_nav_obs_extents() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_two() -> f32 {
+    2.0
+}
+
+fn default_three() -> f32 {
+    3.0
+}
+
+fn default_nav_link_end() -> [f32; 3] {
+    [2.0, 0.0, 0.0]
+}
+
+fn default_cost_zone_extents() -> [f32; 3] {
+    [3.0, 2.0, 3.0]
+}
+
+fn default_cost_multiplier() -> f32 {
+    2.5
+}
+
+fn default_spline_samples() -> u32 {
+    12
+}
+
+fn default_foliage_extents() -> [f32; 2] {
+    [8.0, 8.0]
+}
+
+fn default_foliage_radius() -> f32 {
+    8.0
+}
+
+fn default_foliage_spline_width() -> f32 {
+    1.5
+}
+
+fn default_foliage_count() -> u32 {
+    120
+}
+
+fn default_foliage_min_spacing() -> f32 {
+    0.45
+}
+
+fn default_foliage_slope_range() -> [f32; 2] {
+    [0.0, 35.0]
+}
+
+fn default_foliage_scale_range() -> [f32; 2] {
+    [0.8, 1.3]
+}
+
+fn default_foliage_seed() -> u64 {
+    1
 }
 
 fn default_music_bus() -> AudioBus {

@@ -5,18 +5,20 @@ use std::collections::BTreeMap;
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use zulvox_contract::{
     AdaptiveMusicComponent, AnimatorComponent, AssetKind, AudioAttenuation, AudioBus,
-    AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BloomConfig,
-    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
-    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig, DxrConfig,
-    FogConfig, FogVolumeComponent, FogVolumeShape, GraphicsCapabilities, GraphicsQualityPreset,
-    GraphicsSettings, IblConfig,
-    IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind,
-    LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, OceanConfig,
-    Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
-    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
-    ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig,
-    SsrConfig, TrailComponent, TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent,
-    VirtualGeometryConfig, VolumetricCloudsConfig,
+    AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BehaviorComponent,
+    BloomConfig, CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape,
+    Component, ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig,
+    DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape, FoliageAreaShape,
+    FoliageScatterComponent, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
+    IblConfig, IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent,
+    LightKind, LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace,
+    NavCostZoneComponent, NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent,
+    NavObstacleShape, OceanConfig, Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode,
+    ReflectionProbeComponent, ReflectionProbeShape, ReverbPreset, RigidBodyComponent,
+    RigidBodyKind, RtGiConfig, ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality,
+    SplineComponent, SplineKind, SpriteComponent, SsaoConfig, SsrConfig, TrailComponent,
+    TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent, VirtualGeometryConfig,
+    VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
 
@@ -45,6 +47,12 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "adaptiveMusic",
     "trail",
     "fogVolume",
+    "behavior",
+    "navObstacle",
+    "navLink",
+    "navCostZone",
+    "spline",
+    "foliage",
     "collider",
     "rigidbody",
     "controller",
@@ -267,6 +275,12 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "adaptiveMusic" => Component::AdaptiveMusic(AdaptiveMusicComponent::default()),
         "trail" => Component::Trail(TrailComponent::default()),
         "fogVolume" => Component::FogVolume(FogVolumeComponent::default()),
+        "behavior" => Component::Behavior(BehaviorComponent::default()),
+        "navObstacle" => Component::NavObstacle(NavObstacleComponent::default()),
+        "navLink" => Component::NavLink(NavLinkComponent::default()),
+        "navCostZone" => Component::NavCostZone(NavCostZoneComponent::default()),
+        "spline" => Component::Spline(SplineComponent::default()),
+        "foliage" => Component::Foliage(FoliageScatterComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -348,20 +362,40 @@ impl EditorApp {
             BUILTIN_ASSETS.iter().map(|s| (*s).to_string()).collect();
         let mut tex_assets: Vec<String> = Vec::new();
         let mut material_assets: Vec<String> = Vec::new();
+        let mut behavior_assets: Vec<String> = Vec::new();
         let mut shader_assets: Vec<(String, String)> = Vec::new();
         for (k, decl) in &self.scene_doc.assets {
             match decl.kind {
                 AssetKind::Mesh => mesh_assets.push(k.clone()),
                 AssetKind::Texture => tex_assets.push(k.clone()),
                 AssetKind::Material => material_assets.push(k.clone()),
+                AssetKind::Behavior => behavior_assets.push(k.clone()),
                 AssetKind::Shader => shader_assets.push((k.clone(), decl.path.clone())),
                 _ => {}
             }
         }
+        let mut spline_entities: Vec<String> = self
+            .scene_doc
+            .entities
+            .iter()
+            .filter(|e| e.components.contains_key("spline"))
+            .map(|e| e.id.clone())
+            .collect();
         mesh_assets.sort();
         tex_assets.sort();
         material_assets.sort();
+        behavior_assets.sort();
+        spline_entities.sort();
         shader_assets.sort_by(|a, b| a.0.cmp(&b.0));
+        let live_bt_running = ent_snapshot
+            .behavior_state
+            .as_ref()
+            .and_then(|s| s.running_node.clone());
+        let live_bt_bb_len = ent_snapshot
+            .behavior_state
+            .as_ref()
+            .map(|s| s.blackboard.len())
+            .unwrap_or(0);
 
         let mut pending_commit: Option<(String, Component)> = None;
         let mut pending_remove: Option<String> = None;
@@ -653,6 +687,38 @@ impl EditorApp {
                                 }
                                 Component::FogVolume(fv) => {
                                     live_changed |= draw_fog_volume_editor(ui, &sel_id, fv);
+                                }
+                                Component::Behavior(b) => {
+                                    live_changed |= draw_behavior_editor(
+                                        ui,
+                                        &sel_id,
+                                        b,
+                                        &behavior_assets,
+                                        live_bt_running.as_deref(),
+                                        live_bt_bb_len,
+                                    );
+                                }
+                                Component::NavObstacle(o) => {
+                                    live_changed |= draw_nav_obstacle_editor(ui, &sel_id, o);
+                                }
+                                Component::NavLink(l) => {
+                                    live_changed |= draw_nav_link_editor(ui, &sel_id, l);
+                                }
+                                Component::NavCostZone(z) => {
+                                    live_changed |= draw_nav_cost_zone_editor(ui, &sel_id, z);
+                                }
+                                Component::Spline(sp) => {
+                                    live_changed |= draw_spline_editor(ui, &sel_id, sp);
+                                }
+                                Component::Foliage(f) => {
+                                    live_changed |= draw_foliage_editor(
+                                        ui,
+                                        &sel_id,
+                                        f,
+                                        &mesh_assets,
+                                        &material_assets,
+                                        &spline_entities,
+                                    );
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1625,6 +1691,12 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::AdaptiveMusic(_)
             | Component::Trail(_)
             | Component::FogVolume(_)
+            | Component::Behavior(_)
+            | Component::NavObstacle(_)
+            | Component::NavLink(_)
+            | Component::NavCostZone(_)
+            | Component::Spline(_)
+            | Component::Foliage(_)
     )
 }
 
@@ -2626,6 +2698,343 @@ fn draw_fog_volume_editor(ui: &mut Ui, sel_id: &str, fv: &mut FogVolumeComponent
     ui.horizontal(|ui| {
         ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
         changed |= ui.add(egui::DragValue::new(&mut fv.priority).speed(1)).changed();
+    });
+    changed
+}
+
+fn draw_behavior_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    b: &mut BehaviorComponent,
+    behavior_assets: &[String],
+    running_node: Option<&str>,
+    blackboard_len: usize,
+) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut b.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Tree").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add(TextEdit::singleline(&mut b.tree).desired_width(110.0))
+            .changed();
+        if !behavior_assets.is_empty() {
+            egui::ComboBox::from_id_salt(("bt_tree_asset", sel_id))
+                .selected_text(RichText::new("Pick").size(FONT_XS))
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    for k in behavior_assets {
+                        changed |= ui.selectable_value(&mut b.tree, k.clone(), k).changed();
+                    }
+                });
+        }
+    });
+    changed |= slider_u32_row(ui, "Tick Interval", &mut b.tick_interval_ticks, 1..=60);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Running Node:").color(TEXT_MUTED).size(FONT_XS));
+        if let Some(node_id) = running_node {
+            pill(ui, node_id, GREEN_BG, GREEN, GREEN);
+        } else {
+            pill(ui, "(idle)", BG_CARD, BORDER, TEXT_DIM);
+        }
+    });
+    ui.label(
+        RichText::new(format!("Blackboard: {blackboard_len} entries"))
+            .monospace()
+            .color(TEXT_DIM)
+            .size(FONT_XS),
+    );
+    changed
+}
+
+fn draw_nav_obstacle_editor(ui: &mut Ui, sel_id: &str, o: &mut NavObstacleComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut o.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut o.carve, "Carve").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("nav_obs_shape", sel_id))
+                .selected_text(format!("{:?}", o.shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [NavObstacleShape::Box, NavObstacleShape::Cylinder] {
+                        changed |= ui
+                            .selectable_value(&mut o.shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    if o.shape == NavObstacleShape::Box {
+        changed |= vec3_grid_row(ui, "Extents", &mut o.extents, 0.1);
+    } else {
+        changed |= slider_f32_row(ui, "Radius", &mut o.radius, 0.1..=32.0);
+        changed |= slider_f32_row(ui, "Height", &mut o.height, 0.1..=32.0);
+    }
+    changed
+}
+
+fn draw_nav_link_editor(ui: &mut Ui, sel_id: &str, l: &mut NavLinkComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut l.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut l.bidirectional, "Bidirectional").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("nav_link_kind", sel_id))
+                .selected_text(format!("{:?}", l.kind))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for k in [NavLinkKind::Jump, NavLinkKind::Drop, NavLinkKind::Portal] {
+                        changed |= ui
+                            .selectable_value(&mut l.kind, k, format!("{k:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    changed |= slider_f32_row(ui, "Cost", &mut l.cost, 0.05..=20.0);
+    egui::Grid::new(("nav_link_pts", sel_id))
+        .num_columns(4)
+        .spacing(Vec2::new(3.0, 3.0))
+        .show(ui, |ui| {
+            changed |= vec3_grid_row(ui, "Start", &mut l.start, 0.1);
+            changed |= vec3_grid_row(ui, "End", &mut l.end, 0.1);
+        });
+    changed
+}
+
+fn draw_nav_cost_zone_editor(ui: &mut Ui, sel_id: &str, z: &mut NavCostZoneComponent) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut z.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("nav_cost_shape", sel_id))
+                .selected_text(format!("{:?}", z.shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [NavCostZoneShape::Box, NavCostZoneShape::Sphere] {
+                        changed |= ui
+                            .selectable_value(&mut z.shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    if z.shape == NavCostZoneShape::Box {
+        changed |= vec3_grid_row(ui, "Extents", &mut z.extents, 0.1);
+    } else {
+        changed |= slider_f32_row(ui, "Radius", &mut z.radius, 0.2..=48.0);
+    }
+    changed |= slider_f32_row(ui, "Cost Mult", &mut z.cost_multiplier, 0.1..=20.0);
+    changed
+}
+
+fn draw_spline_editor(ui: &mut Ui, sel_id: &str, sp: &mut SplineComponent) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Kind").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("spline_kind", sel_id))
+                .selected_text(format!("{:?}", sp.kind))
+                .width(118.0)
+                .show_ui(ui, |ui| {
+                    for k in [SplineKind::CatmullRom, SplineKind::Bezier] {
+                        changed |= ui
+                            .selectable_value(&mut sp.kind, k, format!("{k:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut sp.closed, "Closed").changed();
+        changed |= ui.checkbox(&mut sp.world_space, "World Space").changed();
+    });
+    changed |= slider_u32_row(ui, "Samples/Seg", &mut sp.samples_per_segment, 2..=64);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Points ({})", sp.points.len()))
+                .color(ACCENT)
+                .size(FONT_XS),
+        );
+        if ui.small_button("+ Point").clicked() {
+            let next = sp
+                .points
+                .last()
+                .map(|p| [p[0] + 1.0, p[1], p[2]])
+                .unwrap_or([0.0, 0.0, 0.0]);
+            sp.points.push(next);
+            changed = true;
+        }
+    });
+    let points_len = sp.points.len();
+    let mut remove_idx: Option<usize> = None;
+    for (idx, pt) in sp.points.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("#{idx}"))
+                    .monospace()
+                    .color(TEXT_DIM)
+                    .size(FONT_XS),
+            );
+            for axis in pt.iter_mut() {
+                changed |= ui
+                    .add_sized(
+                        Vec2::new(42.0, 18.0),
+                        egui::DragValue::new(axis).speed(0.1).max_decimals(2),
+                    )
+                    .changed();
+            }
+            if points_len > 2
+                && ui
+                    .small_button(RichText::new("-").color(RED).size(FONT_XS))
+                    .clicked()
+            {
+                remove_idx = Some(idx);
+            }
+        });
+    }
+    if let Some(i) = remove_idx {
+        sp.points.remove(i);
+        changed = true;
+    }
+    changed
+}
+
+fn draw_foliage_editor(
+    ui: &mut Ui,
+    sel_id: &str,
+    f: &mut FoliageScatterComponent,
+    mesh_assets: &[String],
+    material_assets: &[String],
+    spline_entities: &[String],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut f.enabled, "Enabled").changed();
+        changed |= ui.checkbox(&mut f.random_yaw, "Random Yaw").changed();
+        changed |= ui.checkbox(&mut f.cast_shadow, "Shadow").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Asset").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("foliage_asset", sel_id))
+                .selected_text(RichText::new(&f.asset).monospace().size(FONT_XS))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for a in mesh_assets {
+                        changed |= ui.selectable_value(&mut f.asset, a.clone(), a).changed();
+                    }
+                });
+        });
+    });
+    changed |= opt_asset_combo(
+        ui,
+        ("foliage_mat", sel_id),
+        "Material",
+        &mut f.material,
+        material_assets,
+    );
+    changed |= opt_hex_color_row(ui, "Color", &mut f.color, "#22c55e");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Area Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("foliage_shape", sel_id))
+                .selected_text(format!("{:?}", f.area_shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [
+                        FoliageAreaShape::Box,
+                        FoliageAreaShape::Disc,
+                        FoliageAreaShape::Spline,
+                        FoliageAreaShape::Terrain,
+                    ] {
+                        changed |= ui
+                            .selectable_value(&mut f.area_shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    match f.area_shape {
+        FoliageAreaShape::Box => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Extents").color(TEXT_MUTED).size(FONT_XS));
+                changed |= ui
+                    .add_sized(
+                        Vec2::new(50.0, 18.0),
+                        egui::DragValue::new(&mut f.extents[0])
+                            .speed(0.2)
+                            .range(0.1..=200.0),
+                    )
+                    .changed();
+                changed |= ui
+                    .add_sized(
+                        Vec2::new(50.0, 18.0),
+                        egui::DragValue::new(&mut f.extents[1])
+                            .speed(0.2)
+                            .range(0.1..=200.0),
+                    )
+                    .changed();
+            });
+        }
+        FoliageAreaShape::Disc => {
+            changed |= slider_f32_row(ui, "Radius", &mut f.radius, 0.2..=200.0);
+        }
+        FoliageAreaShape::Spline => {
+            changed |= opt_asset_combo(
+                ui,
+                ("foliage_spline_ent", sel_id),
+                "Spline",
+                &mut f.spline_entity,
+                spline_entities,
+            );
+            changed |= slider_f32_row(ui, "Width", &mut f.spline_width, 0.05..=24.0);
+        }
+        FoliageAreaShape::Terrain => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Terrain").color(TEXT_MUTED).size(FONT_XS));
+                let mut t_str = f.terrain_entity.clone().unwrap_or_default();
+                if ui
+                    .add(TextEdit::singleline(&mut t_str).desired_width(120.0))
+                    .changed()
+                {
+                    f.terrain_entity = (!t_str.trim().is_empty()).then(|| t_str.trim().to_string());
+                    changed = true;
+                }
+            });
+        }
+    }
+    changed |= slider_u32_row(ui, "Count", &mut f.count, 0..=4096);
+    changed |= slider_f32_row(ui, "Min Spacing", &mut f.min_spacing, 0.0..=10.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Scale Range").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui
+            .add_sized(
+                Vec2::new(48.0, 18.0),
+                egui::DragValue::new(&mut f.scale_range[0])
+                    .speed(0.05)
+                    .range(0.05..=10.0),
+            )
+            .changed();
+        changed |= ui
+            .add_sized(
+                Vec2::new(48.0, 18.0),
+                egui::DragValue::new(&mut f.scale_range[1])
+                    .speed(0.05)
+                    .range(0.05..=10.0),
+            )
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Seed").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut f.seed).speed(1)).changed();
     });
     changed
 }

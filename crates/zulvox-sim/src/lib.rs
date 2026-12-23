@@ -4,6 +4,7 @@
 //! can run at unlocked refresh rates (60/120/144/240+ FPS) via interpolation
 //! while simulation stays bit-exact at the configured `meta.tickRate` (1..=240 Hz).
 
+pub mod behavior;
 pub mod digest;
 pub mod replay;
 pub mod rng;
@@ -11,6 +12,9 @@ pub mod script_api;
 pub mod sequence;
 pub mod world;
 
+pub use behavior::{
+    BehaviorRuntimeState, BtFiredEvent, BtMoveGoal, BtStatus, tick_behavior_tree,
+};
 pub use digest::{StateDigest, compute_digest, compute_digest_with_vfx};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,

@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "id": "sentinel_patrol",
+  "name": "Terrace Sentinel Patrol",
+  "initialBlackboard": {
+    "step": 0.0,
+    "wpA": [-6.5, 0.9, 4.5],
+    "wpB": [-6.5, 0.9, -1.5],
+    "wpC": [-4.2, 0.9, 1.5]
+  },
+  "root": {
+    "kind": "selector",
+    "id": "patrol_root",
+    "children": [
+      {
+        "kind": "sequence",
+        "id": "leg_a",
+        "children": [
+          {
+            "kind": "check-blackboard",
+            "id": "chk_a",
+            "key": "step",
+            "op": "eq",
+            "value": 0.0
+          },
+          {
+            "kind": "move-to",
+            "id": "move_a",
+            "targetKey": "wpA",
+            "speed": 2.2,
+            "stopDistance": 0.45
+          },
+          {
+            "kind": "wait",
+            "id": "wait_a",
+            "durationS": 0.35
+          },
+          {
+            "kind": "emit-event",
+            "id": "emit_scan",
+            "event": "sentinel-scan"
+          },
+          {
+            "kind": "set-blackboard",
+            "id": "to_b",
+            "key": "step",
+            "value": 1.0
+          }
+        ]
+      },
+      {
+        "kind": "sequence",
+        "id": "leg_b",
+        "children": [
+          {
+            "kind": "check-blackboard",
+            "id": "chk_b",
+            "key": "step",
+            "op": "eq",
+            "value": 1.0
+          },
+          {
+            "kind": "move-to",
+            "id": "move_b",
+            "targetKey": "wpB",
+            "speed": 2.2,
+            "stopDistance": 0.45
+          },
+          {
+            "kind": "wait",
+            "id": "wait_b",
+            "durationS": 0.35
+          },
+          {
+            "kind": "set-blackboard",
+            "id": "to_c",
+            "key": "step",
+            "value": 2.0
+          }
+        ]
+      },
+      {
+        "kind": "sequence",
+        "id": "leg_c",
+        "children": [
+          {
+            "kind": "move-to",
+            "id": "move_c",
+            "targetKey": "wpC",
+            "speed": 2.2,
+            "stopDistance": 0.45
+          },
+          {
+            "kind": "wait",
+            "id": "wait_c",
+            "durationS": 0.35
+          },
+          {
+            "kind": "set-blackboard",
+            "id": "to_a",
+            "key": "step",
+            "value": 0.0
+          }
+        ]
+      }
+    ]
+  }
+}

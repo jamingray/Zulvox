@@ -29,6 +29,7 @@ pub enum AssetCategory {
     Materials,
     Textures,
     Sequences,
+    Behaviors,
     Shaders,
     Scripts,
     Audio,
@@ -131,6 +132,21 @@ impl ThumbnailCache {
                             || (fy > 0.46 && fy < 0.58 && fx > 0.24 && fx < 0.90)
                             || (fy > 0.68 && fy < 0.80 && fx > 0.14 && fx < 0.64);
                         if bar { Some(0.95) } else { None }
+                    }
+                    AssetCategory::Behaviors => {
+                        let root_node = (fx - 0.5).abs() < 0.12 && (fy - 0.22).abs() < 0.09;
+                        let left_node = (fx - 0.26).abs() < 0.11 && (fy - 0.72).abs() < 0.09;
+                        let right_node = (fx - 0.74).abs() < 0.11 && (fy - 0.72).abs() < 0.09;
+                        let trunk = (fx - 0.5).abs() < 0.03 && fy > 0.30 && fy < 0.50;
+                        let branch = (fy - 0.50).abs() < 0.03 && fx > 0.26 && fx < 0.74;
+                        let stems = fy > 0.50
+                            && fy < 0.64
+                            && ((fx - 0.26).abs() < 0.03 || (fx - 0.74).abs() < 0.03);
+                        if root_node || left_node || right_node || trunk || branch || stems {
+                            Some(0.95)
+                        } else {
+                            None
+                        }
                     }
                     AssetCategory::Audio => {
                         let wave = (fx * 18.0).sin().abs() * 0.32;
@@ -241,6 +257,10 @@ pub enum BrowserDragPayload {
         rel_path: String,
         label: String,
     },
+    Behavior {
+        rel_path: String,
+        label: String,
+    },
     Script {
         rel_path: String,
         label: String,
@@ -255,6 +275,7 @@ impl BrowserDragPayload {
             | Self::Texture { label, .. }
             | Self::Material { label, .. }
             | Self::Shader { label, .. }
+            | Self::Behavior { label, .. }
             | Self::Script { label, .. } => label,
         }
     }
@@ -348,6 +369,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Materials => ("MAT", Color32::from_rgb(0xf5, 0x9e, 0x0b)),
         AssetCategory::Textures => ("TEX", PURPLE),
         AssetCategory::Sequences => ("SEQ", Color32::from_rgb(0xc0, 0x84, 0xfc)),
+        AssetCategory::Behaviors => ("BT", PURPLE),
         AssetCategory::Shaders => ("WGSL", ACCENT),
         AssetCategory::Scripts => ("TS", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         AssetCategory::Audio => ("AUD", GREEN),
@@ -516,6 +538,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: "sequence".to_string(),
+                    });
+                } else if lower.ends_with(".bt.json") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Behaviors,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "behavior".to_string(),
                     });
                 }
             }
@@ -950,6 +986,26 @@ impl EditorApp {
                     Err("selected entity has no mesh or sprite component".to_string())
                 }
             }
+            BrowserDragPayload::Behavior { rel_path, label } => {
+                let Some(sel_id) = self.selected_entity.clone() else {
+                    return Err("select an entity to assign behavior tree".to_string());
+                };
+                let Some(ent) = self.scene_doc.entity(&sel_id).cloned() else {
+                    return Err("selected entity missing".to_string());
+                };
+                let key = self.ensure_asset_decl(AssetKind::Behavior, &rel_path)?;
+                let mut beh = match ent.components.get("behavior").cloned() {
+                    Some(Component::Behavior(existing)) => existing,
+                    _ => zulvox_contract::BehaviorComponent::default(),
+                };
+                beh.tree = key;
+                self.commit_entity_component(&sel_id, "behavior", Component::Behavior(beh))?;
+                self.set_status(
+                    format!("Assigned behavior tree '{label}' to '{sel_id}'"),
+                    false,
+                );
+                Ok(sel_id)
+            }
             BrowserDragPayload::Script { rel_path, label } => {
                 let Some(sel_id) = self.selected_entity.clone() else {
                     self.open_code_file(&rel_path)?;
@@ -990,6 +1046,7 @@ impl EditorApp {
                 (AssetCategory::Materials, "Materials"),
                 (AssetCategory::Textures, "Textures"),
                 (AssetCategory::Sequences, "Sequences"),
+                (AssetCategory::Behaviors, "Behaviors"),
                 (AssetCategory::Shaders, "Shaders"),
                 (AssetCategory::Scripts, "Scripts"),
                 (AssetCategory::Audio, "Audio"),
@@ -1227,6 +1284,12 @@ impl EditorApp {
                                                     label: entry.label.clone(),
                                                 })
                                             }
+                                            AssetCategory::Behaviors => {
+                                                Some(BrowserDragPayload::Behavior {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
                                             AssetCategory::Scripts => {
                                                 Some(BrowserDragPayload::Script {
                                                     rel_path: entry.rel_path.clone(),
@@ -1315,6 +1378,12 @@ impl EditorApp {
                                             }
                                             AssetCategory::Shaders => {
                                                 Some(BrowserDragPayload::Shader {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Behaviors => {
+                                                Some(BrowserDragPayload::Behavior {
                                                     rel_path: entry.rel_path.clone(),
                                                     label: entry.label.clone(),
                                                 })

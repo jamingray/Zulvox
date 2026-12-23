@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "id": "beetle_patrol",
+  "name": "Scarab Drone Patrol",
+  "initialBlackboard": {
+    "step": 0.0,
+    "leftPt": [0.2, 0.45, 0.0],
+    "rightPt": [2.2, 0.45, 0.0]
+  },
+  "root": {
+    "kind": "selector",
+    "id": "beetle_root",
+    "children": [
+      {
+        "kind": "sequence",
+        "id": "leg_right",
+        "children": [
+          {
+            "kind": "check-blackboard",
+            "id": "chk_right",
+            "key": "step",
+            "op": "eq",
+            "value": 0.0
+          },
+          {
+            "kind": "move-to",
+            "id": "move_right",
+            "targetKey": "rightPt",
+            "speed": 2.0,
+            "stopDistance": 0.25
+          },
+          {
+            "kind": "wait",
+            "id": "wait_right",
+            "durationS": 0.3
+          },
+          {
+            "kind": "emit-event",
+            "id": "emit_chirp",
+            "event": "beetle-chirp"
+          },
+          {
+            "kind": "set-blackboard",
+            "id": "to_left",
+            "key": "step",
+            "value": 1.0
+          }
+        ]
+      },
+      {
+        "kind": "sequence",
+        "id": "leg_left",
+        "children": [
+          {
+            "kind": "move-to",
+            "id": "move_left",
+            "targetKey": "leftPt",
+            "speed": 2.0,
+            "stopDistance": 0.25
+          },
+          {
+            "kind": "wait",
+            "id": "wait_left",
+            "durationS": 0.3
+          },
+          {
+            "kind": "set-blackboard",
+            "id": "to_right",
+            "key": "step",
+            "value": 0.0
+          }
+        ]
+      }
+    ]
+  }
+}

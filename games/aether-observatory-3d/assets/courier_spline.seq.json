@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "courier_spline",
+  "durationS": 10.0,
+  "loop": true,
+  "tracks": [
+    {
+      "targetEntity": "aether_courier",
+      "property": "splineProgress",
+      "splineEntity": "skylift_rail",
+      "keyframes": [
+        {
+          "timeS": 0.0,
+          "float": 0.0,
+          "easing": "linear"
+        },
+        {
+          "timeS": 10.0,
+          "float": 1.0,
+          "easing": "linear"
+        }
+      ]
+    }
+  ]
+}

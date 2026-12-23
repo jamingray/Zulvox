@@ -57,6 +57,28 @@ impl NavSurface {
     }
 }
 
+/// Off-mesh jump, drop, or portal connection between two world-space positions (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavOffMeshLink {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub cost: f32,
+    pub bidirectional: bool,
+}
+
+/// Weighted cost zone multiplying A* step costs inside a box or sphere (`v2.7.0`, `GAP-AI2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavCostZone {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub is_sphere: bool,
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub cost_multiplier: f32,
+}
+
 /// Row-major walkability grid (`idx = row * cols + col`).
 ///
 /// `origin` stores the minimum world-space horizontal corner: `(x, z)` in 3D or `(x, y)` in 2D.
@@ -72,6 +94,10 @@ pub struct NavGrid {
     pub heights: Vec<f32>,
     #[serde(default)]
     pub layers: Vec<Vec<NavSpan>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cell_costs: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<NavOffMeshLink>,
 }
 
 impl NavGrid {
@@ -186,6 +212,8 @@ impl NavGrid {
             walkable,
             heights,
             layers: Vec::new(),
+            cell_costs: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -399,7 +427,69 @@ impl NavGrid {
             walkable,
             heights,
             layers,
+            cell_costs: Vec::new(),
+            links: Vec::new(),
         }
+    }
+
+    /// Returns the traversal cost multiplier for flat cell index `idx` (`1.0` when unset).
+    #[inline]
+    pub fn cell_cost(&self, idx: usize) -> f32 {
+        self.cell_costs.get(idx).copied().unwrap_or(1.0).max(0.05)
+    }
+
+    /// Applies weighted navigation cost zones across the grid (`v2.7.0`).
+    /// Leaves `cell_costs` empty when `zones` is empty so default scenes allocate zero extra memory.
+    pub fn apply_cost_zones(&mut self, zones: &[NavCostZone]) {
+        if zones.is_empty() {
+            self.cell_costs.clear();
+            return;
+        }
+        let total = self.cols * self.rows;
+        self.cell_costs = vec![1.0_f32; total];
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let idx = self.index(col, row);
+                let p = self.cell_to_world((col, row));
+                let mut mult = 1.0_f32;
+                for z in zones {
+                    let z_mult = scrub_f32(z.cost_multiplier).0.max(0.05);
+                    let inside = if z.is_sphere {
+                        let dx = p[0] - z.center[0];
+                        let dy = if self.space == SceneSpace::ThreeD {
+                            p[1] - z.center[1]
+                        } else {
+                            p[1] - z.center[1]
+                        };
+                        let dz = if self.space == SceneSpace::ThreeD {
+                            p[2] - z.center[2]
+                        } else {
+                            0.0
+                        };
+                        dx * dx + dy * dy + dz * dz <= z.radius * z.radius
+                    } else if self.space == SceneSpace::ThreeD {
+                        p[0] >= z.min[0]
+                            && p[0] <= z.max[0]
+                            && p[2] >= z.min[2]
+                            && p[2] <= z.max[2]
+                    } else {
+                        p[0] >= z.min[0]
+                            && p[0] <= z.max[0]
+                            && p[1] >= z.min[1]
+                            && p[1] <= z.max[1]
+                    };
+                    if inside {
+                        mult = mult.max(z_mult);
+                    }
+                }
+                self.cell_costs[idx] = canonical_zero_f32(mult);
+            }
+        }
+    }
+
+    /// Sets off-mesh jump/drop/portal connections for A* pathfinding (`v2.7.0`).
+    pub fn set_links(&mut self, links: Vec<NavOffMeshLink>) {
+        self.links = links;
     }
 
     /// Recomputes legacy flat `walkable` and `heights` arrays from `layers`.

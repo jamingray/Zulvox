@@ -2464,3 +2464,93 @@ fn v26_material_trail_and_fog_volume_rules_validate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v27_behavior_nav_spline_foliage_rules_validate() {
+    use zulvox_contract::{
+        BehaviorComponent, FoliageAreaShape, FoliageScatterComponent, NavCostZoneComponent,
+        NavLinkComponent, NavObstacleComponent, SplineComponent, SplineKind,
+    };
+
+    let dir = std::env::temp_dir().join(format!("zulvox-v27-critic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/ai")).unwrap();
+    std::fs::write(
+        dir.join("assets/ai/bad.bt.json"),
+        r##"{ "schemaVersion": 1, "id": "bad", "name": "Bad", "root": { "kind": "selector", "id": "s", "children": [] } }"##,
+    )
+    .unwrap();
+
+    let mut scene = zulvox_contract::parse_scene_json(
+        r##"{ "schemaVersion": 1, "meta": { "name": "V27Critic", "space": "3d" }, "assets": {}, "entities": [] }"##,
+    )
+    .unwrap();
+    scene.assets.insert(
+        "bad_bt".to_string(),
+        zulvox_contract::AssetDecl {
+            kind: AssetKind::Behavior,
+            path: "assets/ai/bad.bt.json".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("ai", "AI").with_component(Component::Behavior(BehaviorComponent {
+            tree: "bad_bt".to_string(),
+            enabled: true,
+            tick_interval_ticks: 0,
+            blackboard_overrides: Default::default(),
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("obs", "Obs").with_component(Component::NavObstacle(NavObstacleComponent {
+            extents: [0.0, 1.0, 1.0],
+            radius: -1.0,
+            height: 0.0,
+            ..NavObstacleComponent::default()
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("lnk", "Lnk")
+            .with_component(Component::NavLink(NavLinkComponent {
+                start: [1.0, 0.0, 1.0],
+                end: [1.0, 0.0, 1.0],
+                cost: 0.0,
+                ..NavLinkComponent::default()
+            }))
+            .with_component(Component::NavCostZone(NavCostZoneComponent {
+                cost_multiplier: -2.0,
+                ..NavCostZoneComponent::default()
+            })),
+    );
+    scene.entities.push(
+        EntityDoc::new("spl", "Spl").with_component(Component::Spline(SplineComponent {
+            kind: SplineKind::Bezier,
+            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            samples_per_segment: 1,
+            ..SplineComponent::default()
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("fol", "Fol").with_component(Component::Foliage(FoliageScatterComponent {
+            asset: "missing_mesh".to_string(),
+            area_shape: FoliageAreaShape::Spline,
+            spline_entity: None,
+            count: 5000,
+            min_spacing: -0.5,
+            scale_range: [2.0, 1.0],
+            ..FoliageScatterComponent::default()
+        })),
+    );
+
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    for code in [
+        "behavior-invalid",
+        "nav-obstacle-invalid",
+        "nav-link-invalid",
+        "spline-invalid",
+        "foliage-invalid",
+    ] {
+        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

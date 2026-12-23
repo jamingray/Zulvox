@@ -125,6 +125,10 @@
     "ruin_emerald": {
       "kind": "material",
       "path": "assets/materials/ruin_emerald.mat.json"
+    },
+    "beetle_bt": {
+      "kind": "behavior",
+      "path": "assets/ai/beetle_patrol.bt.json"
     }
   },
   "entities": [
@@ -572,6 +576,12 @@
           "gravityScale": 1.0,
           "kind": "static"
         },
+        "navObstacle": {
+          "shape": "box",
+          "extents": [0.5, 1.5, 0.5],
+          "carve": true,
+          "enabled": true
+        },
         "script": {
           "module": "scripts/spire.ts",
           "props": {
@@ -772,7 +782,7 @@
       "components": {
         "navAgent": {
           "loopPatrol": true,
-          "mode": "patrol",
+          "mode": "idle",
           "radius": 0.3499999940395355,
           "speed": 2.0,
           "stopDistance": 0.25,
@@ -788,6 +798,11 @@
               0.0
             ]
           ]
+        },
+        "behavior": {
+          "tree": "beetle_bt",
+          "enabled": true,
+          "tickIntervalTicks": 1
         },
         "sprite": {
           "anchor": [
@@ -1814,6 +1829,83 @@
           "falloff": 0.55,
           "heightFade": 0.2,
           "priority": 0,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "ledge_hop_link",
+      "name": "Ledge Jump Link",
+      "tags": [
+        "nav"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "navLink": {
+          "start": [-2.6, 0.5, 0.0],
+          "end": [-4.2, 2.2, 0.0],
+          "kind": "jump",
+          "bidirectional": true,
+          "cost": 1.0,
+          "enabled": true
+        }
+      }
+    },
+    {
+      "id": "ledge_moss_spline",
+      "name": "Ledge Moss Spline",
+      "tags": [
+        "spline",
+        "decor"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "spline": {
+          "kind": "catmull-rom",
+          "closed": false,
+          "worldSpace": true,
+          "samplesPerSegment": 12,
+          "points": [
+            [-7.8, 2.05, 0.1],
+            [-5.5, 2.05, 0.1],
+            [-3.2, 2.05, 0.1]
+          ]
+        }
+      }
+    },
+    {
+      "id": "cavern_foliage",
+      "name": "Ledge Emerald Moss Tufts",
+      "tags": [
+        "decor",
+        "foliage"
+      ],
+      "transform": {
+        "position": [0.0, 0.0, 0.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0]
+      },
+      "components": {
+        "foliage": {
+          "asset": "builtin:quad",
+          "color": "#34d399",
+          "areaShape": "spline",
+          "splineEntity": "ledge_moss_spline",
+          "splineWidth": 0.35,
+          "count": 36,
+          "minSpacing": 0.12,
+          "scaleRange": [0.16, 0.28],
+          "randomYaw": false,
+          "castShadow": false,
+          "seed": 27,
           "enabled": true
         }
       }

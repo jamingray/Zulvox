@@ -124,6 +124,7 @@ export function onEvent(
   ctx.state.unlocked = true;
   ctx.entity.visible = false;
   ctx.entity.setColliderEnabled(false);
+  ctx.world.setNavObstacleEnabled("sanctum_gate", false);
   const wing = ctx.world.find("brass_wing_gate");
   if (wing) {
     wing.setJointMotorPosition(1.45, 45.0, 8.0, 120.0);

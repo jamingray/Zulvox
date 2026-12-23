@@ -609,6 +609,41 @@ static RULES: &[RuleMeta] = &[
         remediation: "Set finite positive `extents`/`radius`, `density >= 0`, `falloff` in `[0, 1]`, `heightFade >= 0`, and valid `#RRGGBB[AA]` `color`/`emission`.",
         since: "2.6.0",
     },
+    RuleMeta {
+        code: "behavior-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `behavior` component or `*.bt.json` Behavior Tree asset is missing, malformed, has duplicate node IDs, empty composite children, or invalid wait/cooldown durations.",
+        remediation: "Declare a valid `BehaviorTreeDocument` asset (`kind: \"behavior\"`) with unique non-empty node IDs, non-empty composite `children`, and finite positive `wait`/`cooldown` durations.",
+        since: "2.7.0",
+    },
+    RuleMeta {
+        code: "nav-obstacle-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `navObstacle` component specifies non-positive or non-finite box extents, cylinder radius, or height.",
+        remediation: "Set finite positive `extents`, `radius`, and `height` values on `navObstacle`.",
+        since: "2.7.0",
+    },
+    RuleMeta {
+        code: "nav-link-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `navLink` or `navCostZone` component has non-finite coordinates, zero-length endpoints, non-positive cost/extents/radius, or `costMultiplier <= 0`.",
+        remediation: "Ensure `navLink` has distinct finite `start`/`end` and `cost > 0`, and `navCostZone` has finite positive `extents`/`radius` and `costMultiplier > 0`.",
+        since: "2.7.0",
+    },
+    RuleMeta {
+        code: "spline-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `spline` component has fewer than 2 control points, non-finite coordinates, or invalid `samplesPerSegment`.",
+        remediation: "Provide at least 2 finite `[x, y, z]` control points (4+ for Bezier segments) and `samplesPerSegment` in `2..=64`.",
+        since: "2.7.0",
+    },
+    RuleMeta {
+        code: "foliage-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `foliage` scatter component references a missing asset/material/spline/terrain or specifies invalid count, spacing, area, slope, height, or scale ranges.",
+        remediation: "Reference valid `mesh`/`texture`/`builtin:*` assets and optional `material`/`splineEntity`/`terrainEntity`, and keep `count` in `0..=4096`, `minSpacing >= 0`, and ordered positive scale ranges.",
+        since: "2.7.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

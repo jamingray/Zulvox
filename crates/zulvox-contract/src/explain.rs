@@ -1866,6 +1866,98 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r##"{"shape":"sphere","radius":5.8,"density":0.11,"color":"#bae6fd","emission":"#38bdf8","falloff":0.45}"##,
     },
+    ComponentMeta {
+        name: "behavior",
+        space: "both",
+        summary: "Declarative deterministic Behavior Tree (`*.bt.json`) with snapshotted blackboard (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "tree", field_type: "string", required: true, default: "\"\"", description: "Scene asset key referencing a `*.bt.json` asset (`kind: \"behavior\"`)." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle behavior tree ticking." },
+            ComponentFieldMeta { name: "tickIntervalTicks", field_type: "u32", required: false, default: "1", description: "Evaluate the tree every N simulation ticks." },
+            ComponentFieldMeta { name: "blackboardOverrides", field_type: "Record<string, BlackboardValue>", required: false, default: "{}", description: "Initial per-entity blackboard overrides." },
+        ],
+        example_json: r##"{"tree":"sentinel_bt","enabled":true,"tickIntervalTicks":1}"##,
+    },
+    ComponentMeta {
+        name: "navObstacle",
+        space: "both",
+        summary: "Runtime-toggleable dynamic carving navigation obstacle (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "\"box\" | \"cylinder\"", required: false, default: "\"box\"", description: "Obstacle carving volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[1,1,1]", description: "Box half-extents in metres." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "1.0", description: "Cylinder radius in metres." },
+            ComponentFieldMeta { name: "height", field_type: "number", required: false, default: "2.0", description: "Cylinder height in metres." },
+            ComponentFieldMeta { name: "carve", field_type: "boolean", required: false, default: "true", description: "Whether the obstacle carves walkability cells." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Runtime toggle for obstacle carving." },
+        ],
+        example_json: r##"{"shape":"box","extents":[2.0,1.5,0.4],"carve":true,"enabled":true}"##,
+    },
+    ComponentMeta {
+        name: "navLink",
+        space: "both",
+        summary: "Off-mesh navigation jump/drop/portal connection bridging disconnected areas (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "start", field_type: "[number, number, number]", required: false, default: "[0,0,0]", description: "World-space link start coordinate." },
+            ComponentFieldMeta { name: "end", field_type: "[number, number, number]", required: false, default: "[2,0,0]", description: "World-space link end coordinate." },
+            ComponentFieldMeta { name: "kind", field_type: "\"jump\" | \"drop\" | \"portal\"", required: false, default: "\"jump\"", description: "Semantic link traversal kind." },
+            ComponentFieldMeta { name: "bidirectional", field_type: "boolean", required: false, default: "true", description: "Allow traversal in both directions." },
+            ComponentFieldMeta { name: "cost", field_type: "number", required: false, default: "1.0", description: "A* traversal cost (`> 0`)." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Runtime toggle for link usability." },
+        ],
+        example_json: r##"{"start":[0,0,-2],"end":[0,0,-6],"kind":"jump","bidirectional":true,"cost":1.2}"##,
+    },
+    ComponentMeta {
+        name: "navCostZone",
+        space: "both",
+        summary: "Weighted navigation cost zone steering A* around hazards or rough terrain (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "shape", field_type: "\"box\" | \"sphere\"", required: false, default: "\"box\"", description: "Influence volume shape." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number, number]", required: false, default: "[3,2,3]", description: "Box half-extents in metres." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "3.0", description: "Sphere radius in metres." },
+            ComponentFieldMeta { name: "costMultiplier", field_type: "number", required: false, default: "2.5", description: "Step cost multiplier applied inside the zone (`> 0`)." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle cost zone influence." },
+        ],
+        example_json: r##"{"shape":"sphere","radius":3.5,"costMultiplier":4.0,"enabled":true}"##,
+    },
+    ComponentMeta {
+        name: "spline",
+        space: "both",
+        summary: "Deterministic Catmull-Rom or cubic Bezier path spline (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "kind", field_type: "\"catmull-rom\" | \"bezier\"", required: false, default: "\"catmull-rom\"", description: "Curve interpolation algorithm." },
+            ComponentFieldMeta { name: "points", field_type: "[number, number, number][]", required: false, default: "[]", description: "Ordered control points (2+ for Catmull-Rom, 4+ for Bezier)." },
+            ComponentFieldMeta { name: "closed", field_type: "boolean", required: false, default: "false", description: "Close the spline into a loop." },
+            ComponentFieldMeta { name: "worldSpace", field_type: "boolean", required: false, default: "false", description: "Treat control points directly as world coordinates." },
+            ComponentFieldMeta { name: "samplesPerSegment", field_type: "u32", required: false, default: "12", description: "Arc-length LUT subdivision per segment (`2..=64`)." },
+        ],
+        example_json: r##"{"kind":"catmull-rom","points":[[-4,0,-4],[4,0,-4],[4,0,4],[-4,0,4]],"closed":true,"samplesPerSegment":16}"##,
+    },
+    ComponentMeta {
+        name: "foliage",
+        space: "both",
+        summary: "Deterministic ChaCha8-seeded GPU-instanced foliage scatter volume rendered outside `StateDigest` (`v2.7.0`).",
+        fields: &[
+            ComponentFieldMeta { name: "asset", field_type: "string", required: true, default: "\"builtin:box\"", description: "Mesh (3D) or texture/sprite (2D) asset key or builtin primitive." },
+            ComponentFieldMeta { name: "material", field_type: "string?", required: false, default: "null", description: "Optional shared `*.mat.json` material key." },
+            ComponentFieldMeta { name: "color", field_type: "string?", required: false, default: "\"#22c55e\"", description: "Optional tint override (`#RRGGBB[AA]`)." },
+            ComponentFieldMeta { name: "areaShape", field_type: "\"box\" | \"disc\" | \"spline\" | \"terrain\"", required: false, default: "\"box\"", description: "Scatter distribution domain." },
+            ComponentFieldMeta { name: "extents", field_type: "[number, number]", required: false, default: "[8,8]", description: "Box half-extents `(x, z/y)`." },
+            ComponentFieldMeta { name: "radius", field_type: "number", required: false, default: "8.0", description: "Disc radius." },
+            ComponentFieldMeta { name: "splineEntity", field_type: "string?", required: false, default: "null", description: "Target entity carrying a `spline` when `areaShape == \"spline\"`." },
+            ComponentFieldMeta { name: "splineWidth", field_type: "number", required: false, default: "1.5", description: "Half-width scatter corridor along spline." },
+            ComponentFieldMeta { name: "terrainEntity", field_type: "string?", required: false, default: "null", description: "Target entity carrying a `terrain` when `areaShape == \"terrain\"`." },
+            ComponentFieldMeta { name: "count", field_type: "u32", required: false, default: "120", description: "Target instance count (`0..=4096`)." },
+            ComponentFieldMeta { name: "minSpacing", field_type: "number", required: false, default: "0.45", description: "Minimum Poisson-like spacing between instances." },
+            ComponentFieldMeta { name: "slopeRangeDeg", field_type: "[number, number]", required: false, default: "[0,35]", description: "Allowed terrain slope angle range in degrees." },
+            ComponentFieldMeta { name: "heightRange", field_type: "[number, number]?", required: false, default: "null", description: "Optional terrain elevation range filter." },
+            ComponentFieldMeta { name: "scaleRange", field_type: "[number, number]", required: false, default: "[0.8,1.3]", description: "Uniform random scale range." },
+            ComponentFieldMeta { name: "randomYaw", field_type: "boolean", required: false, default: "true", description: "Apply deterministic random yaw rotation." },
+            ComponentFieldMeta { name: "castShadow", field_type: "boolean", required: false, default: "false", description: "Allow scattered instances to cast shadows." },
+            ComponentFieldMeta { name: "seed", field_type: "u64", required: false, default: "1", description: "ChaCha8 deterministic scatter seed." },
+            ComponentFieldMeta { name: "enabled", field_type: "boolean", required: false, default: "true", description: "Toggle foliage rendering." },
+        ],
+        example_json: r##"{"asset":"builtin:cylinder","material":"observatory_brass","areaShape":"disc","radius":11.0,"count":120,"seed":7}"##,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2649,6 +2741,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **Reusable PBR Material Assets (`*.mat.json`, `mesh.material`):** Share `MaterialDocument` templates across meshes with clean per-entity inline overrides (`shaderParams` merges cleanly), rule #82 `material-invalid`, and `@zulvox/api` `ctx.entity.setMaterial(key)`.\n\
 - **Native Pure-Rust `.fbx` Importer (`GAP-P4`):** Converts binary FBX v7100–v7700 (zlib-compressed via `flate2`) and ASCII FBX directly to `.glb` without requiring external Blender or Assimp.\n\
 - **Deterministic Ribbon/Trail VFX (`trail`) & Volumetric Fog Volumes (`fogVolume`):** Tick-sampled camera-aligned 3D/2D ribbon trails inside `zulvox-vfx` (rule #83 `trail-invalid`, `setTrailEmitting`/`clearTrail`), plus Beer-Lambert depth-reconstructed atmospheric box/sphere fog volumes rendered strictly outside `StateDigest` (rule #84 `fog-volume-invalid`).\n\n",
+    );
+
+    out.push_str("## v2.7.0 Deterministic Behavior Trees, Dynamic NavObstacles/Links, Splines & Instanced Foliage\n\n");
+    out.push_str(
+        "Zulvox `v2.7.0` delivers Wave 2 AI, dynamic navigation, and GPU-instanced world authoring (`schemaVersion: 1` additive):\n\n\
+- **Deterministic Behavior Trees (`*.bt.json`, `behavior`):** `BehaviorTreeDocument` (`kind: \"behavior\"`) with typed snapshotted blackboard (`Bool`/`Float`/`Vec3`/`String`), 12 node kinds (`selector`, `sequence`, `parallel`, `inverter`, `repeat`, `cooldown`, `check-blackboard`, `set-blackboard`, `move-to`, `wait`, `emit-event`, `script-leaf`), rule #85 `behavior-invalid`, and `@zulvox/api` `ctx.ai.*`.\n\
+- **Dynamic Navigation (`navObstacle`, `navLink`, `navCostZone`):** Runtime-toggleable carving obstacles (rule #86 `nav-obstacle-invalid`), bidirectional/one-way off-mesh jump/drop/portal links and weighted A* hazard cost zones (rule #87 `nav-link-invalid`), and `@zulvox/api` `setNavObstacleEnabled`/`setNavLinkEnabled`.\n\
+- **Splines & Seeded Instanced Foliage (`spline`, `foliage`):** Deterministic Catmull-Rom/cubic Bezier splines with arc-length LUTs (rule #88 `spline-invalid`), `SequenceTrack` `property: \"splineProgress\"` path following, `ctx.world.sampleSpline`, and ChaCha8-seeded GPU-instanced `foliage` scattering rendered strictly outside `StateDigest` (rule #89 `foliage-invalid`).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");
