@@ -8,13 +8,14 @@ use zulvox_contract::{
     AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BloomConfig,
     CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
     ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DofConfig, DxrConfig,
-    FogConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig,
+    FogConfig, FogVolumeComponent, FogVolumeShape, GraphicsCapabilities, GraphicsQualityPreset,
+    GraphicsSettings, IblConfig,
     IblPreset, JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind,
     LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, OceanConfig,
     Parallax2dComponent, PostFxConfig, PresentMode, RayTracingMode, ReflectionProbeComponent,
     ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
     ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SpriteComponent, SsaoConfig,
-    SsrConfig, TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent,
+    SsrConfig, TrailComponent, TransformDoc, UpscalerMode, UpscalerQuality, VfxEmitterComponent,
     VirtualGeometryConfig, VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
@@ -42,6 +43,8 @@ pub const ADDABLE_COMPONENTS: &[&str] = &[
     "sequencer",
     "audioZone",
     "adaptiveMusic",
+    "trail",
+    "fogVolume",
     "collider",
     "rigidbody",
     "controller",
@@ -262,6 +265,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         }),
         "audioZone" => Component::AudioZone(AudioZoneComponent::default()),
         "adaptiveMusic" => Component::AdaptiveMusic(AdaptiveMusicComponent::default()),
+        "trail" => Component::Trail(TrailComponent::default()),
+        "fogVolume" => Component::FogVolume(FogVolumeComponent::default()),
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
@@ -342,17 +347,20 @@ impl EditorApp {
         let mut mesh_assets: Vec<String> =
             BUILTIN_ASSETS.iter().map(|s| (*s).to_string()).collect();
         let mut tex_assets: Vec<String> = Vec::new();
+        let mut material_assets: Vec<String> = Vec::new();
         let mut shader_assets: Vec<(String, String)> = Vec::new();
         for (k, decl) in &self.scene_doc.assets {
             match decl.kind {
                 AssetKind::Mesh => mesh_assets.push(k.clone()),
                 AssetKind::Texture => tex_assets.push(k.clone()),
+                AssetKind::Material => material_assets.push(k.clone()),
                 AssetKind::Shader => shader_assets.push((k.clone(), decl.path.clone())),
                 _ => {}
             }
         }
         mesh_assets.sort();
         tex_assets.sort();
+        material_assets.sort();
         shader_assets.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut pending_commit: Option<(String, Component)> = None;
@@ -571,6 +579,7 @@ impl EditorApp {
                                         &sel_id,
                                         m,
                                         &mesh_assets,
+                                        &material_assets,
                                         &tex_assets,
                                         &shader_assets,
                                         &mut pending_open_code,
@@ -638,6 +647,12 @@ impl EditorApp {
                                 }
                                 Component::AdaptiveMusic(am) => {
                                     live_changed |= draw_adaptive_music_editor(ui, &sel_id, am);
+                                }
+                                Component::Trail(t) => {
+                                    live_changed |= draw_trail_editor(ui, t);
+                                }
+                                Component::FogVolume(fv) => {
+                                    live_changed |= draw_fog_volume_editor(ui, &sel_id, fv);
                                 }
                                 other => render_readonly_component_summary(ui, other),
                             }
@@ -1608,6 +1623,8 @@ fn is_editable_component(comp: &Component) -> bool {
             | Component::Animator(_)
             | Component::AudioZone(_)
             | Component::AdaptiveMusic(_)
+            | Component::Trail(_)
+            | Component::FogVolume(_)
     )
 }
 
@@ -1617,6 +1634,7 @@ fn draw_mesh_editor(
     sel_id: &str,
     m: &mut MeshComponent,
     mesh_assets: &[String],
+    material_assets: &[String],
     tex_assets: &[String],
     shader_assets: &[(String, String)],
     pending_open_code: &mut Option<String>,
@@ -1643,6 +1661,13 @@ fn draw_mesh_editor(
                 });
         });
     });
+    changed |= opt_asset_combo(
+        ui,
+        ("mesh_material", sel_id),
+        "Material",
+        &mut m.material,
+        material_assets,
+    );
     changed |= opt_hex_color_row(ui, "Color", &mut m.color, "#cbd5e1");
     changed |= opt_slider_f32_row(ui, "Metallic", &mut m.metallic, 0.0, 0.0..=1.0);
     changed |= opt_slider_f32_row(ui, "Roughness", &mut m.roughness, 0.5, 0.04..=1.0);
@@ -2554,6 +2579,54 @@ fn draw_audio_zone_editor(ui: &mut Ui, sel_id: &str, az: &mut AudioZoneComponent
     changed |= opt_slider_f32_row(ui, "Low-Pass Hz", &mut az.low_pass_hz, 6500.0, 80.0..=20000.0);
     changed |= opt_slider_f32_row(ui, "High-Pass Hz", &mut az.high_pass_hz, 120.0, 20.0..=4000.0);
     changed |= opt_slider_f32_row(ui, "Ducking dB", &mut az.bus_ducking_db, -6.0, -24.0..=0.0);
+    changed
+}
+
+fn draw_trail_editor(ui: &mut Ui, t: &mut TrailComponent) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut t.emitting, "Emitting").changed();
+    changed |= slider_f32_row(ui, "Width Start", &mut t.width_start, 0.0..=4.0);
+    changed |= slider_f32_row(ui, "Width End", &mut t.width_end, 0.0..=4.0);
+    changed |= slider_f32_row(ui, "Lifetime (s)", &mut t.lifetime_s, 0.05..=5.0);
+    changed |= slider_f32_row(ui, "Min Dist", &mut t.min_vertex_distance, 0.0..=1.0);
+    changed |= slider_u32_row(ui, "Max Points", &mut t.max_points, 2..=256);
+    changed |= hex_color_row(ui, "Color Start", &mut t.color_start);
+    changed |= hex_color_row(ui, "Color End", &mut t.color_end);
+    changed
+}
+
+fn draw_fog_volume_editor(ui: &mut Ui, sel_id: &str, fv: &mut FogVolumeComponent) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut fv.enabled, "Enabled").changed();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shape").color(TEXT_MUTED).size(FONT_XS));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("fog_shape", sel_id))
+                .selected_text(format!("{:?}", fv.shape))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for s in [FogVolumeShape::Box, FogVolumeShape::Sphere] {
+                        changed |= ui
+                            .selectable_value(&mut fv.shape, s, format!("{s:?}"))
+                            .changed();
+                    }
+                });
+        });
+    });
+    if fv.shape == FogVolumeShape::Box {
+        changed |= vec3_grid_row(ui, "Extents", &mut fv.extents, 0.1);
+    } else {
+        changed |= slider_f32_row(ui, "Radius", &mut fv.radius, 0.2..=64.0);
+    }
+    changed |= slider_f32_row(ui, "Density", &mut fv.density, 0.0..=2.0);
+    changed |= hex_color_row(ui, "Color", &mut fv.color);
+    changed |= opt_hex_color_row(ui, "Emission", &mut fv.emission, "#38bdf8");
+    changed |= slider_f32_row(ui, "Falloff", &mut fv.falloff, 0.0..=1.0);
+    changed |= slider_f32_row(ui, "Height Fade", &mut fv.height_fade, 0.0..=1.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
+        changed |= ui.add(egui::DragValue::new(&mut fv.priority).speed(1)).changed();
+    });
     changed
 }
 

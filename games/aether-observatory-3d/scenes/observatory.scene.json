@@ -217,6 +217,14 @@
     "brass_medallion_ktx2": {
       "kind": "texture",
       "path": "assets/textures/brass_medallion.ktx2"
+    },
+    "observatory_brass": {
+      "kind": "material",
+      "path": "assets/materials/observatory_brass.mat.json"
+    },
+    "sanctum_marble": {
+      "kind": "material",
+      "path": "assets/materials/sanctum_marble.mat.json"
     }
   },
   "entities": [
@@ -942,6 +950,7 @@
       "components": {
         "mesh": {
           "asset": "archway_mesh",
+          "material": "sanctum_marble",
           "castShadow": true,
           "receiveShadow": true
         }
@@ -1097,6 +1106,16 @@
         },
         "spawn": {
           "for": "player"
+        },
+        "trail": {
+          "widthStart": 0.28,
+          "widthEnd": 0.02,
+          "lifetimeS": 0.55,
+          "minVertexDistance": 0.08,
+          "maxPoints": 48,
+          "colorStart": "#38bdf8cc",
+          "colorEnd": "#fbbf2400",
+          "emitting": true
         }
       }
     },
@@ -1448,6 +1467,7 @@
         },
         "mesh": {
           "asset": "obelisk_mesh",
+          "material": "sanctum_marble",
           "castShadow": true,
           "receiveShadow": true
         },
@@ -1664,6 +1684,7 @@
         },
         "mesh": {
           "asset": "obelisk_mesh",
+          "material": "sanctum_marble",
           "castShadow": true,
           "receiveShadow": true
         },
@@ -1880,6 +1901,7 @@
         },
         "mesh": {
           "asset": "obelisk_mesh",
+          "material": "sanctum_marble",
           "castShadow": true,
           "receiveShadow": true
         },
@@ -2096,6 +2118,7 @@
         },
         "mesh": {
           "asset": "obelisk_mesh",
+          "material": "sanctum_marble",
           "castShadow": true,
           "receiveShadow": true
         },
@@ -2354,9 +2377,7 @@
       "components": {
         "mesh": {
           "asset": "builtin:box",
-          "color": "#e0ac4c",
-          "metallic": 0.85,
-          "roughness": 0.28,
+          "material": "observatory_brass",
           "castShadow": true,
           "receiveShadow": true
         },
@@ -3242,6 +3263,16 @@
           "playing": true,
           "loop": true,
           "speed": 1
+        },
+        "trail": {
+          "widthStart": 0.24,
+          "widthEnd": 0.02,
+          "lifetimeS": 0.65,
+          "minVertexDistance": 0.08,
+          "maxPoints": 48,
+          "colorStart": "#38bdf8aa",
+          "colorEnd": "#fbbf2400",
+          "emitting": true
         }
       }
     },
@@ -3273,6 +3304,7 @@
       "components": {
         "mesh": {
           "asset": "builtin:cylinder",
+          "material": "observatory_brass",
           "albedoMap": "brass_medallion_ktx2",
           "metallic": 0.82,
           "roughness": 0.28,
@@ -3375,6 +3407,50 @@
               }
             }
           ]
+        }
+      }
+    },
+    {
+      "id": "sanctum_fog",
+      "name": "Sanctum Volumetric Mist",
+      "tags": [
+        "vfx",
+        "atmosphere"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.4,
+          -7.2
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "fogVolume": {
+          "shape": "sphere",
+          "extents": [
+            5.8,
+            3.5,
+            5.8
+          ],
+          "radius": 5.8,
+          "density": 0.11,
+          "color": "#bae6fd",
+          "emission": "#38bdf8",
+          "falloff": 0.45,
+          "heightFade": 0.25,
+          "priority": 0,
+          "enabled": true
         }
       }
     }

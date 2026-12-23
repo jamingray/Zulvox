@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -13,9 +14,10 @@ use wgpu::util::DeviceExt;
 use zulvox_contract::{
     AlphaMode, AntiAliasingMode, AssetKind, BUILTIN_ASSETS, ColliderShape, Component, DxrConfig,
     GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig, LightKind,
-    LowLatencyMode, OceanConfig, PostFxConfig, RayTracingMode, RtGiConfig, SceneSpace,
-    ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument, UpscalerMode, UpscalerQuality,
-    VirtualGeometryConfig, VolumetricCloudsConfig, compose_custom_pbr_wgsl, pack_shader_params,
+    LowLatencyMode, MaterialDocument, MeshComponent, OceanConfig, PostFxConfig, RayTracingMode,
+    RtGiConfig, SceneSpace, ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument,
+    UpscalerMode, UpscalerQuality, VirtualGeometryConfig, VolumetricCloudsConfig,
+    compose_custom_pbr_wgsl, pack_shader_params, parse_material_json,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
@@ -31,6 +33,7 @@ use crate::clouds::VolumetricCloudsPass;
 use crate::decal::{DecalDrawItem, DecalPass, GpuDecalUniform};
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
 use crate::dxr::{DxrMeshDraw, DxrPass};
+use crate::fog_volume::{FogVolumePass, FogVolumeUniforms, GpuFogVolume, MAX_FOG_VOLUMES};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad, build_tilemap_mesh,
     collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
@@ -812,6 +815,8 @@ pub struct WgpuRenderer {
     light2d: Light2dPass,
     gpu_cull: GpuCullPass,
     decal: DecalPass,
+    fog_volume: FogVolumePass,
+    material_docs: HashMap<String, Option<MaterialDocument>>,
     probes: ReflectionProbeManager,
     upscaler: TemporalUpscaler,
     resample_blit: ResampleBlitPass,
@@ -1106,6 +1111,7 @@ impl WgpuRenderer {
         };
         let gpu_cull = GpuCullPass::new(&device, &draws_bgl);
         let decal = DecalPass::new(&device);
+        let fog_volume = FogVolumePass::new(&device);
         let probes = ReflectionProbeManager::new(&device);
         let upscaler = TemporalUpscaler::new(&device);
         let streamline =
@@ -1298,6 +1304,8 @@ impl WgpuRenderer {
             light2d,
             gpu_cull,
             decal,
+            fog_volume,
+            material_docs: HashMap::new(),
             probes,
             upscaler,
             resample_blit,
@@ -1649,6 +1657,7 @@ impl WgpuRenderer {
             )
         });
         self.material_bgs.clear();
+        self.material_docs.clear();
         self.group3_cache = None;
         self.glass_bg_cache = None;
         self.prev_view_proj = None;
@@ -2860,13 +2869,119 @@ impl WgpuRenderer {
         self.glass_bg_cache.as_ref().expect("glass bg").1.clone()
     }
 
-    fn upload_vfx_billboards(&mut self, world: &World, cam_forward: Vec3) -> bool {
-        if world.vfx.total_particles() == 0 {
+    fn load_material_doc(&mut self, world: &World, key: &str) -> Option<MaterialDocument> {
+        if let Some(cached) = self.material_docs.get(key) {
+            return cached.clone();
+        }
+        let doc = (|| {
+            let decl = world.scene.assets.get(key)?;
+            if decl.kind != AssetKind::Material {
+                return None;
+            }
+            let root = self.project_root.as_ref()?;
+            let text = std::fs::read_to_string(root.join(&decl.path)).ok()?;
+            parse_material_json(&text).ok()
+        })();
+        self.material_docs.insert(key.to_string(), doc.clone());
+        doc
+    }
+
+    fn resolve_effective_mesh_material<'a>(
+        &mut self,
+        world: &World,
+        mesh: &'a MeshComponent,
+    ) -> Cow<'a, MeshComponent> {
+        let Some(ref mat_key) = mesh.material else {
+            return Cow::Borrowed(mesh);
+        };
+        let Some(mat) = self.load_material_doc(world, mat_key) else {
+            return Cow::Borrowed(mesh);
+        };
+        let mut eff = mesh.clone();
+        if eff.color.is_none() {
+            eff.color = mat.base_color;
+        }
+        if eff.metallic.is_none() {
+            eff.metallic = mat.metallic;
+        }
+        if eff.roughness.is_none() {
+            eff.roughness = mat.roughness;
+        }
+        if eff.normal_scale.is_none() {
+            eff.normal_scale = mat.normal_scale;
+        }
+        if eff.emissive.is_none() {
+            eff.emissive = mat.emissive;
+        }
+        if eff.emissive_strength.is_none() {
+            eff.emissive_strength = mat.emissive_strength;
+        }
+        if eff.albedo_map.is_none() {
+            eff.albedo_map = mat.albedo_map;
+        }
+        if eff.normal_map.is_none() {
+            eff.normal_map = mat.normal_map;
+        }
+        if eff.metallic_roughness_map.is_none() {
+            eff.metallic_roughness_map = mat.metallic_roughness_map;
+        }
+        if eff.emissive_map.is_none() {
+            eff.emissive_map = mat.emissive_map;
+        }
+        if eff.ao_map.is_none() {
+            eff.ao_map = mat.ao_map;
+        }
+        if eff.alpha_mode.is_none() {
+            eff.alpha_mode = mat.alpha_mode;
+        }
+        if eff.alpha_cutoff.is_none() {
+            eff.alpha_cutoff = mat.alpha_cutoff;
+        }
+        if eff.opacity.is_none() {
+            eff.opacity = mat.opacity;
+        }
+        if eff.transmission.is_none() {
+            eff.transmission = mat.transmission;
+        }
+        if eff.ior.is_none() {
+            eff.ior = mat.ior;
+        }
+        if eff.double_sided.is_none() {
+            eff.double_sided = mat.double_sided;
+        }
+        if eff.shader.is_none() {
+            eff.shader = mat.shader;
+        }
+        if !mat.shader_params.is_empty() {
+            let mut merged = mat.shader_params;
+            for (k, v) in eff.shader_params {
+                merged.insert(k, v);
+            }
+            eff.shader_params = merged;
+        }
+        Cow::Owned(eff)
+    }
+
+    fn upload_vfx_billboards(
+        &mut self,
+        world: &World,
+        cam_eye: Vec3,
+        cam_forward: Vec3,
+        is_3d: bool,
+    ) -> bool {
+        if world.vfx.total_particles() == 0 && world.vfx.total_trail_points() < 2 {
             return false;
         }
         let right = cam_forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(cam_forward).normalize_or(Vec3::Y);
-        let (bb_verts, bb_indices) = world.vfx.build_billboards(right.to_array(), up.to_array());
+        let (mut bb_verts, mut bb_indices) =
+            world.vfx.build_billboards(right.to_array(), up.to_array());
+        let (tr_verts, tr_indices) = world.vfx.build_trail_quads(cam_eye.to_array(), !is_3d);
+        if !tr_verts.is_empty() && !tr_indices.is_empty() {
+            let offset = bb_verts.len() as u32;
+            bb_verts.extend(tr_verts);
+            bb_indices.extend(tr_indices.into_iter().map(|i| i + offset));
+        }
         if bb_verts.is_empty() || bb_indices.is_empty() {
             return false;
         }
@@ -3650,9 +3765,10 @@ impl WgpuRenderer {
                 next
             };
 
-            if let Some(Component::Mesh(mesh)) = ent.components.get("mesh")
-                && let Some(asset_ref) = self.ensure_mesh_asset(world, &mesh.asset)
+            if let Some(Component::Mesh(raw_mesh)) = ent.components.get("mesh")
+                && let Some(asset_ref) = self.ensure_mesh_asset(world, &raw_mesh.asset)
             {
+                let mesh = self.resolve_effective_mesh_material(world, raw_mesh);
                 let vis_scale = collider_visual_scale(&mesh.asset, col_comp, local_scale);
                 let model = parent_mat
                     * Mat4::from_scale_rotation_translation(vis_scale, local_rot, local_pos);
@@ -4543,7 +4659,13 @@ impl WgpuRenderer {
         self.light2d
             .upload(&self.queue, ambient_2d, &lights_2d, &occluders_2d);
 
-        if self.upload_vfx_billboards(world, cam.forward) {
+        let is_3d_space = world.scene.meta.space == SceneSpace::ThreeD;
+        if self.upload_vfx_billboards(
+            world,
+            Vec3::from_array(cam.basis.eye),
+            cam.forward,
+            is_3d_space,
+        ) {
             items.push(DrawItem {
                 uniform: DrawUniform {
                     model: Mat4::IDENTITY.to_cols_array_2d(),
@@ -6093,6 +6215,56 @@ impl WgpuRenderer {
         (inputs, slots)
     }
 
+    fn collect_fog_volumes(
+        &self,
+        world: &World,
+        setup: &FrameSetup,
+        width: u32,
+        height: u32,
+        apply_tonemap: bool,
+    ) -> Option<FogVolumeUniforms> {
+        let mut entries: Vec<(i32, &str, &zulvox_sim::EntityState, &zulvox_contract::FogVolumeComponent)> =
+            Vec::new();
+        for (eid, ent) in &world.entities {
+            if !ent.alive || !ent.visible {
+                continue;
+            }
+            if let Some(Component::FogVolume(fv)) = ent.components.get("fogVolume")
+                && fv.enabled
+                && fv.density > 1e-5
+            {
+                entries.push((fv.priority, eid.as_str(), ent, fv));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        entries.truncate(MAX_FOG_VOLUMES);
+        let is_2d = world.scene.meta.space == SceneSpace::TwoD;
+        let mut uniforms = FogVolumeUniforms {
+            inv_view_proj: setup.view_proj.inverse().to_cols_array_2d(),
+            camera_pos: [
+                setup.camera_pos[0],
+                setup.camera_pos[1],
+                setup.camera_pos[2],
+                1.0,
+            ],
+            params: [
+                width.max(1) as f32,
+                height.max(1) as f32,
+                if is_2d { 1.0 } else { 0.0 },
+                entries.len() as f32,
+            ],
+            flags: [if apply_tonemap { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            volumes: [GpuFogVolume::default(); MAX_FOG_VOLUMES],
+        };
+        for (i, (_, _, ent, fv)) in entries.iter().enumerate() {
+            uniforms.volumes[i] = GpuFogVolume::from_component(ent, fv);
+        }
+        Some(uniforms)
+    }
+
     fn collect_decal_draws(
         &self,
         world: &World,
@@ -6324,6 +6496,18 @@ impl WgpuRenderer {
                         .encode_hiz_build(&self.device, encoder, depth_view, width, height);
                 }
             }
+            if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+                self.fog_volume.ensure_pipeline(&self.device, format);
+                self.fog_volume.encode(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    color_view,
+                    depth_view,
+                    format,
+                    &fog_u,
+                );
+            }
             self.last_batch_stats = batch_stats;
             return;
         }
@@ -6381,6 +6565,19 @@ impl WgpuRenderer {
                             height,
                         );
                     }
+                }
+                if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+                    self.fog_volume
+                        .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
+                    self.fog_volume.encode(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        &targets.hdr_color_view,
+                        &targets.hdr_depth_view,
+                        HDR_COLOR_FORMAT,
+                        &fog_u,
+                    );
                 }
             }
             self.last_batch_stats = batch_stats;
@@ -6926,6 +7123,20 @@ impl WgpuRenderer {
                 items,
                 |i| i.is_alpha_2d,
                 None,
+            );
+        }
+        if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+            self.fog_volume
+                .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
+            let pfx_t = self.postfx.targets();
+            self.fog_volume.encode(
+                &self.device,
+                &self.queue,
+                encoder,
+                &pfx_t.hdr_color_view,
+                &pfx_t.hdr_depth_view,
+                HDR_COLOR_FORMAT,
+                &fog_u,
             );
         }
 

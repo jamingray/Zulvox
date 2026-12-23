@@ -123,6 +123,8 @@ pub fn component_badge(key: &str) -> (&'static str, Color32) {
         "animator" => ("ANM", PURPLE),
         "navAgent" => ("NAV", TEAL),
         "vfx" => ("VFX", Color32::from_rgb(0xfb, 0x92, 0x3c)),
+        "trail" => ("TRL", Color32::from_rgb(0x38, 0xbd, 0xf8)),
+        "fogVolume" => ("FOG", Color32::from_rgb(0x94, 0xb8, 0xd8)),
         "script" => ("SCR", Color32::from_rgb(0xf4, 0x72, 0xb6)),
         "hud" => ("UI", ACCENT),
         "mesh" => ("MSH", Color32::from_rgb(0x94, 0xa3, 0xb8)),

@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zulvox_audio::inspect_audio_file;
 use zulvox_contract::{AssetDecl, AssetKind};
-use zulvox_procgen::{ObjImportOptions, convert_obj_file_to_glb};
+use zulvox_procgen::{
+    FbxImportOptions, ObjImportOptions, convert_fbx_file_to_glb, convert_obj_file_to_glb,
+};
 
 use crate::{Workspace, WorkspaceError, normalize_rel_path, write_atomic};
 
@@ -469,10 +471,10 @@ pub fn probe_import_tools() -> ImportToolsStatus {
     let fbx2gltf = probe_tool(fbx2gltf_cands, "--version");
 
     ImportToolsStatus {
-        native_mesh_formats: vec!["glb".into(), "gltf".into(), "obj".into()],
+        native_mesh_formats: vec!["glb".into(), "gltf".into(), "obj".into(), "fbx".into()],
         native_audio_formats: vec!["wav".into(), "ogg".into(), "oga".into(), "mp3".into()],
         native_texture_formats: vec!["png".into(), "jpg".into(), "jpeg".into(), "hdr".into(), "ktx2".into()],
-        bridge_mesh_formats: vec!["fbx".into(), "blend".into()],
+        bridge_mesh_formats: vec!["blend".into()],
         blender,
         assimp,
         fbx2gltf,
@@ -900,41 +902,66 @@ impl Workspace {
                 let default_out = format!("assets/{stem}.glb");
                 match opts.backend {
                     ImportBackend::Auto => {
-                        if let Some(bin) = tools.blender.path {
-                            let (bytes, details) =
-                                run_blender_bridge(&bin, "fbx", &opts.source_path, opts)?;
-                            (
-                                AssetKind::Mesh,
-                                default_out,
-                                "blender".to_string(),
-                                bytes,
-                                details,
-                            )
-                        } else if let Some(bin) = tools.assimp.path {
-                            let (bytes, details) =
-                                run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
-                            (
-                                AssetKind::Mesh,
-                                default_out,
-                                "assimp".to_string(),
-                                bytes,
-                                details,
-                            )
-                        } else if let Some(bin) = tools.fbx2gltf.path {
-                            let (bytes, details) =
-                                run_fbx2gltf_bridge(&bin, &opts.source_path, opts.timeout_s)?;
-                            (
-                                AssetKind::Mesh,
-                                default_out,
-                                "fbx2gltf".to_string(),
-                                bytes,
-                                details,
-                            )
-                        } else {
-                            return Err(WorkspaceError::ImportToolMissing(
-                                "importing .fbx files requires Blender (ZULVOX_BLENDER_BIN), Assimp (ZULVOX_ASSIMP_BIN), or FBX2glTF (ZULVOX_FBX2GLTF_BIN)"
-                                    .into(),
-                            ));
+                        let fbx_opts = FbxImportOptions {
+                            scale: opts.scale,
+                            ground_y: opts.ground_y,
+                            center_xz: opts.center_xz,
+                        };
+                        match convert_fbx_file_to_glb(&opts.source_path, fbx_opts) {
+                            Ok(rep) => {
+                                let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
+                                details["fbxFormat"] = serde_json::json!(rep.fbx_format);
+                                details["fbxVersion"] = serde_json::json!(rep.fbx_version);
+                                details["vertexCount"] = serde_json::json!(rep.vertex_count);
+                                details["triangleCount"] = serde_json::json!(rep.triangle_count);
+                                (
+                                    AssetKind::Mesh,
+                                    default_out,
+                                    "native-fbx".to_string(),
+                                    rep.glb_bytes,
+                                    details,
+                                )
+                            }
+                            Err(native_err) => {
+                                if let Some(bin) = tools.blender.path {
+                                    let (bytes, details) =
+                                        run_blender_bridge(&bin, "fbx", &opts.source_path, opts)?;
+                                    (
+                                        AssetKind::Mesh,
+                                        default_out,
+                                        "blender".to_string(),
+                                        bytes,
+                                        details,
+                                    )
+                                } else if let Some(bin) = tools.assimp.path {
+                                    let (bytes, details) =
+                                        run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
+                                    (
+                                        AssetKind::Mesh,
+                                        default_out,
+                                        "assimp".to_string(),
+                                        bytes,
+                                        details,
+                                    )
+                                } else if let Some(bin) = tools.fbx2gltf.path {
+                                    let (bytes, details) = run_fbx2gltf_bridge(
+                                        &bin,
+                                        &opts.source_path,
+                                        opts.timeout_s,
+                                    )?;
+                                    (
+                                        AssetKind::Mesh,
+                                        default_out,
+                                        "fbx2gltf".to_string(),
+                                        bytes,
+                                        details,
+                                    )
+                                } else {
+                                    return Err(WorkspaceError::ImportFailed(format!(
+                                        "native FBX import failed: {native_err}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     ImportBackend::Blender => {
@@ -988,10 +1015,25 @@ impl Workspace {
                         )
                     }
                     ImportBackend::Native => {
-                        return Err(WorkspaceError::ImportToolMissing(
-                            ".fbx has no pure-Rust native decoder; use backend auto/blender/assimp/fbx2gltf"
-                                .into(),
-                        ));
+                        let fbx_opts = FbxImportOptions {
+                            scale: opts.scale,
+                            ground_y: opts.ground_y,
+                            center_xz: opts.center_xz,
+                        };
+                        let rep = convert_fbx_file_to_glb(&opts.source_path, fbx_opts)
+                            .map_err(|e| WorkspaceError::ImportFailed(e.to_string()))?;
+                        let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
+                        details["fbxFormat"] = serde_json::json!(rep.fbx_format);
+                        details["fbxVersion"] = serde_json::json!(rep.fbx_version);
+                        details["vertexCount"] = serde_json::json!(rep.vertex_count);
+                        details["triangleCount"] = serde_json::json!(rep.triangle_count);
+                        (
+                            AssetKind::Mesh,
+                            default_out,
+                            "native-fbx".to_string(),
+                            rep.glb_bytes,
+                            details,
+                        )
                     }
                 }
             }

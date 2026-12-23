@@ -62,7 +62,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 2500) errors.push(`api_version() expected 2500, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 2600) errors.push(`api_version() expected 2600, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);

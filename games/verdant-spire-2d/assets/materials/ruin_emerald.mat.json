@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "ruin_emerald",
+  "name": "Ruin Emerald",
+  "baseColor": "#10b981",
+  "metallic": 0.15,
+  "roughness": 0.38,
+  "emissive": "#059669",
+  "emissiveStrength": 0.25
+}

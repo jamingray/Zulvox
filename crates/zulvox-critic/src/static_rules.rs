@@ -4,7 +4,7 @@ use std::path::Path;
 use zulvox_contract::{
     AssetKind, Component, GraphicsSettings, IblPreset, MAX_TICK_RATE, MIN_TICK_RATE,
     PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument, SceneSpace,
-    StringsCatalog, find_rule, is_builtin_asset, parse_prefab_json,
+    StringsCatalog, find_rule, is_builtin_asset, parse_material_json, parse_prefab_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -1281,6 +1281,28 @@ pub fn validate_scene(
                         );
                     }
                 }
+            } else if decl.kind == AssetKind::Material {
+                match std::fs::read_to_string(&full) {
+                    Ok(raw) => match parse_material_json(&raw) {
+                        Ok(mat) => {
+                            validate_material_doc(&mut findings, key, &mat, doc);
+                        }
+                        Err(err) => push_finding(
+                            &mut findings,
+                            "material-invalid",
+                            format!("invalid material '{}': {err}", decl.path),
+                            None,
+                            Some(format!("/assets/{key}/path")),
+                        ),
+                    },
+                    Err(err) => push_finding(
+                        &mut findings,
+                        "material-invalid",
+                        format!("failed to read material '{}': {err}", decl.path),
+                        None,
+                        Some(format!("/assets/{key}/path")),
+                    ),
+                }
             }
         }
     }
@@ -1546,13 +1568,25 @@ pub fn validate_scene(
                         &format!("/entities/{idx}/components/mesh/asset"),
                     );
                     if let Some(ref mat) = mesh.material {
-                        check_asset_ref(
-                            &mut findings,
-                            doc,
-                            mat,
-                            Some(eid),
-                            &format!("/entities/{idx}/components/mesh/material"),
-                        );
+                        match doc.assets.get(mat) {
+                            Some(decl) if decl.kind != AssetKind::Material => push_finding(
+                                &mut findings,
+                                "material-invalid",
+                                format!(
+                                    "mesh.material '{mat}' must reference an asset with kind 'material' (got {:?})",
+                                    decl.kind
+                                ),
+                                Some(eid),
+                                Some(format!("/entities/{idx}/components/mesh/material")),
+                            ),
+                            _ => check_asset_ref(
+                                &mut findings,
+                                doc,
+                                mat,
+                                Some(eid),
+                                &format!("/entities/{idx}/components/mesh/material"),
+                            ),
+                        }
                     }
                     for (field, map_opt) in [
                         ("albedoMap", &mesh.albedo_map),
@@ -3281,6 +3315,146 @@ pub fn validate_scene(
                         }
                     }
                 }
+                Component::Trail(t) => {
+                    let base = format!("/entities/{idx}/components/trail");
+                    if !t.width_start.is_finite() || t.width_start < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail widthStart {} must be finite and >= 0", t.width_start),
+                            Some(eid),
+                            Some(format!("{base}/widthStart")),
+                        );
+                    }
+                    if !t.width_end.is_finite() || t.width_end < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail widthEnd {} must be finite and >= 0", t.width_end),
+                            Some(eid),
+                            Some(format!("{base}/widthEnd")),
+                        );
+                    }
+                    if !t.lifetime_s.is_finite() || t.lifetime_s <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail lifetimeS {} must be finite and > 0", t.lifetime_s),
+                            Some(eid),
+                            Some(format!("{base}/lifetimeS")),
+                        );
+                    }
+                    if !t.min_vertex_distance.is_finite() || t.min_vertex_distance <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!(
+                                "trail minVertexDistance {} must be finite and > 0",
+                                t.min_vertex_distance
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/minVertexDistance")),
+                        );
+                    }
+                    if !(2..=512).contains(&t.max_points) {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail maxPoints {} must be in 2..=512", t.max_points),
+                            Some(eid),
+                            Some(format!("{base}/maxPoints")),
+                        );
+                    }
+                    if !is_valid_hex_color(&t.color_start) {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail colorStart '{}' is not a valid hex color", t.color_start),
+                            Some(eid),
+                            Some(format!("{base}/colorStart")),
+                        );
+                    }
+                    if !is_valid_hex_color(&t.color_end) {
+                        push_finding(
+                            &mut findings,
+                            "trail-invalid",
+                            format!("trail colorEnd '{}' is not a valid hex color", t.color_end),
+                            Some(eid),
+                            Some(format!("{base}/colorEnd")),
+                        );
+                    }
+                }
+                Component::FogVolume(fv) => {
+                    let base = format!("/entities/{idx}/components/fogVolume");
+                    if !fv.radius.is_finite() || fv.radius <= 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume radius {} must be finite and > 0", fv.radius),
+                            Some(eid),
+                            Some(format!("{base}/radius")),
+                        );
+                    }
+                    if fv.extents.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume extents {:?} must be finite and > 0", fv.extents),
+                            Some(eid),
+                            Some(format!("{base}/extents")),
+                        );
+                    }
+                    if !fv.density.is_finite() || fv.density < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume density {} must be finite and >= 0", fv.density),
+                            Some(eid),
+                            Some(format!("{base}/density")),
+                        );
+                    }
+                    if !fv.falloff.is_finite() || !(0.0..=1.0).contains(&fv.falloff) {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume falloff {} must be in [0, 1]", fv.falloff),
+                            Some(eid),
+                            Some(format!("{base}/falloff")),
+                        );
+                    }
+                    if !fv.height_fade.is_finite() || fv.height_fade < 0.0 {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!(
+                                "fogVolume heightFade {} must be finite and >= 0",
+                                fv.height_fade
+                            ),
+                            Some(eid),
+                            Some(format!("{base}/heightFade")),
+                        );
+                    }
+                    if !is_valid_hex_color(&fv.color) {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume color '{}' is not a valid hex color", fv.color),
+                            Some(eid),
+                            Some(format!("{base}/color")),
+                        );
+                    }
+                    if let Some(ref em) = fv.emission
+                        && !is_valid_hex_color(em)
+                    {
+                        push_finding(
+                            &mut findings,
+                            "fog-volume-invalid",
+                            format!("fogVolume emission '{em}' is not a valid hex color"),
+                            Some(eid),
+                            Some(format!("{base}/emission")),
+                        );
+                    }
+                }
             }
         }
 
@@ -3732,6 +3906,121 @@ pub fn validate_graphics_settings(settings: &GraphicsSettings) -> ValidationRepo
         );
     }
     ValidationReport::from_findings(findings)
+}
+
+fn validate_material_doc(
+    findings: &mut Vec<Finding>,
+    key: &str,
+    mat: &zulvox_contract::MaterialDocument,
+    doc: &SceneDocument,
+) {
+    let base = format!("/assets/{key}");
+    if mat.id.trim().is_empty() || mat.name.trim().is_empty() {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' requires non-empty id and name"),
+            None,
+            Some(base.clone()),
+        );
+    }
+    if let Some(ref col) = mat.base_color
+        && !is_valid_hex_color(col)
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' baseColor '{col}' is not a valid hex color"),
+            None,
+            Some(format!("{base}/baseColor")),
+        );
+    }
+    if let Some(ref em) = mat.emissive
+        && !is_valid_hex_color(em)
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' emissive '{em}' is not a valid hex color"),
+            None,
+            Some(format!("{base}/emissive")),
+        );
+    }
+    if let Some(m) = mat.metallic
+        && (!m.is_finite() || !(0.0..=1.0).contains(&m))
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' metallic {m} must be in [0, 1]"),
+            None,
+            Some(format!("{base}/metallic")),
+        );
+    }
+    if let Some(r) = mat.roughness
+        && (!r.is_finite() || !(0.0..=1.0).contains(&r))
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' roughness {r} must be in [0, 1]"),
+            None,
+            Some(format!("{base}/roughness")),
+        );
+    }
+    if let Some(s) = mat.emissive_strength
+        && (!s.is_finite() || s < 0.0)
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' emissiveStrength {s} must be finite and >= 0"),
+            None,
+            Some(format!("{base}/emissiveStrength")),
+        );
+    }
+    if let Some(op) = mat.opacity
+        && (!op.is_finite() || !(0.0..=1.0).contains(&op))
+    {
+        push_finding(
+            findings,
+            "material-invalid",
+            format!("material '{key}' opacity {op} must be in [0, 1]"),
+            None,
+            Some(format!("{base}/opacity")),
+        );
+    }
+    for (field, opt) in [
+        ("albedoMap", &mat.albedo_map),
+        ("normalMap", &mat.normal_map),
+        ("metallicRoughnessMap", &mat.metallic_roughness_map),
+        ("emissiveMap", &mat.emissive_map),
+        ("aoMap", &mat.ao_map),
+    ] {
+        if let Some(tex_key) = opt
+            && !doc.assets.contains_key(tex_key)
+        {
+            push_finding(
+                findings,
+                "material-invalid",
+                format!("material '{key}' {field} references undeclared asset '{tex_key}'"),
+                None,
+                Some(format!("{base}/{field}")),
+            );
+        }
+    }
+    if let Some(ref sh_key) = mat.shader {
+        match doc.assets.get(sh_key) {
+            Some(decl) if decl.kind == AssetKind::Shader => {}
+            _ => push_finding(
+                findings,
+                "material-invalid",
+                format!("material '{key}' shader references invalid or undeclared shader asset '{sh_key}'"),
+                None,
+                Some(format!("{base}/shader")),
+            ),
+        }
+    }
 }
 
 fn validate_ktx2_bytes(findings: &mut Vec<Finding>, key: &str, path: &str, bytes: &[u8]) {

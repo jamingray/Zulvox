@@ -26,6 +26,7 @@ pub enum AssetCategory {
     Scenes,
     Prefabs,
     Meshes,
+    Materials,
     Textures,
     Sequences,
     Shaders,
@@ -95,6 +96,17 @@ impl ThumbnailCache {
                             let nz = (0.30 * 0.30 - dx * dx - dy * dy).max(0.0).sqrt() / 0.30;
                             let shade = (0.35 + 0.65 * (dx * -0.5 + dy * -0.6 + nz * 0.9)).clamp(0.15, 1.2);
                             Some(shade)
+                        } else {
+                            None
+                        }
+                    }
+                    AssetCategory::Materials => {
+                        let rad = (dx * dx + dy * dy).sqrt();
+                        if rad < 0.30 {
+                            let nz = (0.30 * 0.30 - dx * dx - dy * dy).max(0.0).sqrt() / 0.30;
+                            let rim = (1.0 - nz).powf(2.0) * 0.45;
+                            let spec = (dx * -0.5 + dy * -0.6 + nz * 0.9).max(0.0).powf(4.0);
+                            Some((0.35 + spec * 0.95 + rim).clamp(0.15, 1.25))
                         } else {
                             None
                         }
@@ -221,6 +233,10 @@ pub enum BrowserDragPayload {
         rel_path: String,
         label: String,
     },
+    Material {
+        rel_path: String,
+        label: String,
+    },
     Shader {
         rel_path: String,
         label: String,
@@ -237,6 +253,7 @@ impl BrowserDragPayload {
             Self::Prefab { label, .. }
             | Self::Mesh { label, .. }
             | Self::Texture { label, .. }
+            | Self::Material { label, .. }
             | Self::Shader { label, .. }
             | Self::Script { label, .. } => label,
         }
@@ -328,6 +345,7 @@ fn category_style(kind: AssetCategory) -> (&'static str, Color32) {
         AssetCategory::Scenes => ("SCN", Color32::from_rgb(0x60, 0xa5, 0xfa)),
         AssetCategory::Prefabs => ("PFB", AMBER),
         AssetCategory::Meshes => ("GLB", TEAL),
+        AssetCategory::Materials => ("MAT", Color32::from_rgb(0xf5, 0x9e, 0x0b)),
         AssetCategory::Textures => ("TEX", PURPLE),
         AssetCategory::Sequences => ("SEQ", Color32::from_rgb(0xc0, 0x84, 0xfc)),
         AssetCategory::Shaders => ("WGSL", ACCENT),
@@ -426,6 +444,20 @@ impl EditorApp {
                         rel_path: rel,
                         asset_key: key,
                         detail: "mesh".to_string(),
+                    });
+                } else if lower.ends_with(".mat.json") {
+                    let key = self
+                        .scene_doc
+                        .assets
+                        .iter()
+                        .find(|(_, d)| d.path == rel)
+                        .map(|(k, _)| k.clone());
+                    entries.push(AssetCatalogEntry {
+                        kind: AssetCategory::Materials,
+                        label: file_stem_label(&rel),
+                        rel_path: rel,
+                        asset_key: key,
+                        detail: "material".to_string(),
                     });
                 } else if lower.ends_with(".png")
                     || lower.ends_with(".jpg")
@@ -877,6 +909,23 @@ impl EditorApp {
                 self.set_status(format!("Assigned shader '{label}' to '{sel_id}'"), false);
                 Ok(sel_id)
             }
+            BrowserDragPayload::Material { rel_path, label } => {
+                let Some(sel_id) = self.selected_entity.clone() else {
+                    return Err("select a mesh entity to assign material".to_string());
+                };
+                let Some(ent) = self.scene_doc.entity(&sel_id).cloned() else {
+                    return Err("selected entity missing".to_string());
+                };
+                let Some(Component::Mesh(mut mesh)) = ent.components.get("mesh").cloned() else {
+                    return Err("selected entity has no mesh component".to_string());
+                };
+                let key = self.ensure_asset_decl(AssetKind::Material, &rel_path)?;
+                mesh.material = Some(key);
+                self.commit_entity_component(&sel_id, "mesh", Component::Mesh(mesh))?;
+                self.dirty_temporal_reset = true;
+                self.set_status(format!("Assigned material '{label}' to '{sel_id}'"), false);
+                Ok(sel_id)
+            }
             BrowserDragPayload::Texture { rel_path, label } => {
                 let Some(sel_id) = self.selected_entity.clone() else {
                     return Err("select a mesh or sprite entity to assign texture".to_string());
@@ -938,6 +987,7 @@ impl EditorApp {
                 (AssetCategory::Scenes, "Scenes"),
                 (AssetCategory::Prefabs, "Prefabs"),
                 (AssetCategory::Meshes, "Meshes"),
+                (AssetCategory::Materials, "Materials"),
                 (AssetCategory::Textures, "Textures"),
                 (AssetCategory::Sequences, "Sequences"),
                 (AssetCategory::Shaders, "Shaders"),
@@ -1159,6 +1209,12 @@ impl EditorApp {
                                                     label: entry.label.clone(),
                                                 })
                                             }
+                                            AssetCategory::Materials => {
+                                                Some(BrowserDragPayload::Material {
+                                                    rel_path: entry.rel_path.clone(),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
                                             AssetCategory::Textures => {
                                                 Some(BrowserDragPayload::Texture {
                                                     rel_path: entry.rel_path.clone(),
@@ -1242,6 +1298,12 @@ impl EditorApp {
                                                         .unwrap_or_else(|| entry.rel_path.clone()),
                                                     rel_path: (!is_builtin)
                                                         .then(|| entry.rel_path.clone()),
+                                                    label: entry.label.clone(),
+                                                })
+                                            }
+                                            AssetCategory::Materials => {
+                                                Some(BrowserDragPayload::Material {
+                                                    rel_path: entry.rel_path.clone(),
                                                     label: entry.label.clone(),
                                                 })
                                             }

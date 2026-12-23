@@ -1724,6 +1724,148 @@ static COMPONENTS: &[ComponentMeta] = &[
         ],
         example_json: r#"{"bpm":96,"beatsPerBar":4,"crossfadeBeats":2,"activeState":"explore","stems":[{"name":"explore","asset":"music_explore","states":{"explore":1.0,"sanctum":0.0}}]}"#,
     },
+    ComponentMeta {
+        name: "trail",
+        space: "both",
+        summary: "Deterministic tick-sampled ribbon/trail VFX strip with tapered width and color gradient (`v2.6.0`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "widthStart",
+                field_type: "number",
+                required: false,
+                default: "0.35",
+                description: "Ribbon width at the newest head sample.",
+            },
+            ComponentFieldMeta {
+                name: "widthEnd",
+                field_type: "number",
+                required: false,
+                default: "0.02",
+                description: "Ribbon width at the oldest tail sample.",
+            },
+            ComponentFieldMeta {
+                name: "lifetimeS",
+                field_type: "number",
+                required: false,
+                default: "0.45",
+                description: "Trail sample lifetime in seconds (`> 0`).",
+            },
+            ComponentFieldMeta {
+                name: "minVertexDistance",
+                field_type: "number",
+                required: false,
+                default: "0.08",
+                description: "Minimum movement distance before appending a new point.",
+            },
+            ComponentFieldMeta {
+                name: "maxPoints",
+                field_type: "integer",
+                required: false,
+                default: "48",
+                description: "Maximum stored ribbon points (`2..=512`).",
+            },
+            ComponentFieldMeta {
+                name: "colorStart",
+                field_type: "string",
+                required: false,
+                default: "\"#38bdf8cc\"",
+                description: "Hex RGBA color at the head of the trail.",
+            },
+            ComponentFieldMeta {
+                name: "colorEnd",
+                field_type: "string",
+                required: false,
+                default: "\"#38bdf800\"",
+                description: "Hex RGBA color at the tail of the trail.",
+            },
+            ComponentFieldMeta {
+                name: "emitting",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Whether new ribbon samples are emitted as the entity moves.",
+            },
+        ],
+        example_json: r##"{"widthStart":0.32,"widthEnd":0.02,"lifetimeS":0.45,"colorStart":"#38bdf8cc","colorEnd":"#fbbf2400","emitting":true}"##,
+    },
+    ComponentMeta {
+        name: "fogVolume",
+        space: "both",
+        summary: "Localized volumetric fog/mist box or sphere blended over the scene depth outside `StateDigest` (`v2.6.0`).",
+        fields: &[
+            ComponentFieldMeta {
+                name: "shape",
+                field_type: "\"box\" | \"sphere\"",
+                required: false,
+                default: "\"box\"",
+                description: "Bounding shape of the atmospheric fog volume.",
+            },
+            ComponentFieldMeta {
+                name: "extents",
+                field_type: "[number, number, number]",
+                required: false,
+                default: "[6,3,6]",
+                description: "Box half-extents in metres.",
+            },
+            ComponentFieldMeta {
+                name: "radius",
+                field_type: "number",
+                required: false,
+                default: "6.0",
+                description: "Sphere radius in metres.",
+            },
+            ComponentFieldMeta {
+                name: "density",
+                field_type: "number",
+                required: false,
+                default: "0.18",
+                description: "Beer-Lambert optical fog density (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "color",
+                field_type: "string",
+                required: false,
+                default: "\"#94b8d8\"",
+                description: "Base scattering color (`#RRGGBB[AA]`).",
+            },
+            ComponentFieldMeta {
+                name: "emission",
+                field_type: "string?",
+                required: false,
+                default: "null",
+                description: "Optional emissive tint added inside dense fog.",
+            },
+            ComponentFieldMeta {
+                name: "falloff",
+                field_type: "number",
+                required: false,
+                default: "0.35",
+                description: "Edge softness falloff factor in `[0, 1]`.",
+            },
+            ComponentFieldMeta {
+                name: "heightFade",
+                field_type: "number",
+                required: false,
+                default: "0.0",
+                description: "Vertical height attenuation rate (`>= 0`).",
+            },
+            ComponentFieldMeta {
+                name: "priority",
+                field_type: "integer",
+                required: false,
+                default: "0",
+                description: "Volume sort priority (higher values take precedence).",
+            },
+            ComponentFieldMeta {
+                name: "enabled",
+                field_type: "boolean",
+                required: false,
+                default: "true",
+                description: "Toggle fog volume visibility.",
+            },
+        ],
+        example_json: r##"{"shape":"sphere","radius":5.8,"density":0.11,"color":"#bae6fd","emission":"#38bdf8","falloff":0.45}"##,
+    },
 ];
 
 pub fn list_components() -> &'static [ComponentMeta] {
@@ -2499,6 +2641,14 @@ Every generated `export-manifest.json` includes a `featureParity` block describi
 - **KTX2 / BC7 / ASTC Textures & Async Streaming:** Pure-Rust KTX2 parser/encoder (`zulvox assets pack-ktx2 --bc7`) with native `TEXTURE_COMPRESSION_BC`/`ASTC` uploads, Mode-6 CPU fallback decode, and non-blocking `AssetStreamQueue` background loading (rule #81 `texture-ktx2-invalid`).\n\
 - **UI Polish (`UiStyle.slice`, Unicode Font Paging):** 9-slice `Image`/`Panel` borders and dynamic `ab_glyph` Unicode font atlas paging in `UiPass`.\n\
 - **WebGPU Gameplay & UI Parity (`zulvox export --target web`):** Transpiles TypeScript scripts and bundles `zulvox-sim-web.js` + `zulvox-ui-web.js` so exported web builds execute gameplay scripts, triggers, goals, `SceneDocument.ui` overlays, and `selftest/solve.json` verification in both browser and Node.\n\n",
+    );
+
+    out.push_str("## v2.6.0 Reusable PBR Materials, Native Pure-Rust FBX Importer, Ribbon Trails & Fog Volumes\n\n");
+    out.push_str(
+        "Zulvox `v2.6.0` kicks off Wave 2 with pure-Rust production authoring and atmospheric VFX features (`schemaVersion: 1` additive):\n\n\
+- **Reusable PBR Material Assets (`*.mat.json`, `mesh.material`):** Share `MaterialDocument` templates across meshes with clean per-entity inline overrides (`shaderParams` merges cleanly), rule #82 `material-invalid`, and `@zulvox/api` `ctx.entity.setMaterial(key)`.\n\
+- **Native Pure-Rust `.fbx` Importer (`GAP-P4`):** Converts binary FBX v7100–v7700 (zlib-compressed via `flate2`) and ASCII FBX directly to `.glb` without requiring external Blender or Assimp.\n\
+- **Deterministic Ribbon/Trail VFX (`trail`) & Volumetric Fog Volumes (`fogVolume`):** Tick-sampled camera-aligned 3D/2D ribbon trails inside `zulvox-vfx` (rule #83 `trail-invalid`, `setTrailEmitting`/`clearTrail`), plus Beer-Lambert depth-reconstructed atmospheric box/sphere fog volumes rendered strictly outside `StateDigest` (rule #84 `fog-volume-invalid`).\n\n",
     );
 
     out.push_str("## Scene Components\n\n");

@@ -1,6 +1,6 @@
-# Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v2.5.0`)
+# Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.0.0`)
 
-**Status:** Complete — All 5 Modern Engine Parity Milestones Shipped (Current: Zulvox `v2.5.0`)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 In Progress (Milestone 6 `v2.6.0` Complete; Milestones 7–8 Planned)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -346,3 +346,102 @@ To ensure every milestone ships real, playable proof—not isolated unit tests�
 2. **`games/verdant-spire-2d` ("Verdant Spire 2D")** — Side-scrolling botanical ancient ruin platformer (`character2d`, pixel-art tilemap + sprites, patrolling 2D `navAgent` beetle, lantern prefab, QuickJS `spire.ts`, `@zulvox/ui` TSX/CSS HUD, `en`/`es` strings):
    - **`v2.1.0` (M1):** Live HUD controls for `Windowed` / `Borderless` / `720p` / `900p` render resolution (exercising the SDR bilinear `BlitPass` without unwanted HDR/ACES color shifts) and `ambient` / `sfx` / `ui` audio buses with `linear` distance attenuation.
    - **`v2.2.0`–`v2.5.0`:** Incrementally gains 2D torch dynamic lighting + normal-mapped tiles + `Parallax2D` canopy + physics vine joints (M2), sprite/bone animation state machine (M3), `Slider`/`Dropdown` pause menu + moving stone platforms (M4), and cavern low-pass/reverb zones + adaptive music + WebGPU Canvas2D/WebGL2 playable export (M5).
+
+---
+
+## 6. Wave 2 Modern Engine Parity Roadmap (`v2.6.0` → `v3.0.0`, Milestones 6–8)
+
+Wave 1 (`v2.1.0`–`v2.5.0`, Milestones 1–5) closed all 20 core gaps across display modes, decoupled render resolution, 2D dynamic lighting, physics joints & collision layers, animation state machines & 2-bone IK, GPU indirect culling, decals, reflection probes, rich UI widgets, Studio Editor tools, audio DSP & adaptive music, KTX2/BC7 & async streaming, 9-slice/Unicode UI, and WebGPU gameplay parity.
+
+Wave 2 pushes Zulvox from **feature-complete core parity** to **production authoring craft, smart AI/world building, and narrative/cinematic polish (`v3.0.0`)**. Every Wave 2 feature is **100% pure-Rust and offline-buildable** with zero new external toolchains, preserving `schemaVersion: 1` additive compatibility, strict `StateDigest` isolation for presentation-only systems, and clean `zulvox-player --no-default-features` headless compilation.
+
+### 6.1 Wave 2 Prioritized Gap Matrix
+
+| Gap ID | Pillar | Capability / Feature | UE 5.5 / Godot 4.3–4.4 / Unity 6 Reference | Importance | Feasibility | Assigned Milestone |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`GAP-M1`** | Asset Pipeline & Rendering | Reusable PBR Material Assets (`*.mat.json`, `"kind": "material"`, `MeshComponent.material`, per-entity overrides, Material Browser/Inspector, `ctx.entity.setMaterial`) | UE5 Material Instances / Godot `StandardMaterial3D` (`.tres`) / Unity `.mat` | **High** | **High** | **Milestone 6 (`v2.6.0`)** |
+| **`GAP-P4`** | Asset Pipeline | Pure-Rust native `.fbx` importer (binary FBX v7100–v7700 via vendored `flate2` + ASCII FBX → watertight `.glb`) removing external Blender/Assimp requirement | Godot 4.3 built-in `ufbx` importer | **Medium** | **High** | **Milestone 6 (`v2.6.0`)** |
+| **`GAP-V1`** | Rendering & VFX | Deterministic Ribbon/Trail VFX (`trail` component, 3D & 2D quad strips) + Localized Volumetric Fog Volumes (`fogVolume` box/sphere atmospheric mist) | UE5 Niagara Ribbons & Local Fog Volumes / Godot `FogVolume` / Unity `TrailRenderer` | **High** | **High** | **Milestone 6 (`v2.6.0`)** |
+| **`GAP-AI1`** | Gameplay & AI | Declarative Deterministic Behavior Trees (`*.bt.json`, `behavior` component, snapshotted blackboard, `Selector`/`Sequence`/`Parallel`/`Inverter`/`Cooldown` + action leaves, `ctx.ai.*`) | UE5 Behavior Tree + Blackboard / Unity Behavior / Godot BT addons | **High** | **High** | **Milestone 7 (`v2.7.0`)** |
+| **`GAP-AI2`** | Gameplay & AI | Dynamic `NavObstacle` carving, Off-Mesh `navLink` (jump/drop/portal connections) & weighted navigation surface cost zones | UE5 Nav Links & Area Classes / Unity `NavMeshLink` & `NavMeshObstacle` / Godot `NavigationLink3D` | **High** | **Medium** | **Milestone 7 (`v2.7.0`)** |
+| **`GAP-W1`** | World Authoring | Catmull-Rom / Cubic Bezier `spline` paths (rails, patrols, `sequencer` path-follow) + ChaCha8-seeded instanced `foliage` scattering | UE5 Spline & Foliage Mode / Godot `Path3D` & `MultiMeshInstance3D` / Unity Splines | **Medium** | **High** | **Milestone 7 (`v2.7.0`)** |
+| **`GAP-N1`** | Narrative & UI | Declarative localized Dialogue & Quest/Flag Graphs (`*.dialogue.json`, `@stringKey`, choice guards, `EventBus` effects, `ctx.dialogue.*`, `{dialogue.*}` bindings) | UE5 Data Assets / Ink / Yarn Spinner integrations | **High** | **High** | **Milestone 8 (`v3.0.0`)** |
+| **`GAP-C1`** | Cameras & Feel | Priority-ranked `virtualCamera` rig (follow/orbit/rail/dolly), smooth cubic cross-camera blending, deadzone/look-ahead & trauma-based `cameraShake` (`ctx.camera.*`) | Unity Cinemachine / Godot `PhantomCamera` / UE5 Camera Rig | **High** | **High** | **Milestone 8 (`v3.0.0`)** |
+| **`GAP-G4`** | Animation & Gameplay | Skeletal `boneSocket` attachments (`hand_r`, `head`, `back` glTF joint transforms for weapons/lanterns/trails) + deterministic impulse hit-reactions | UE5 Skeletal Sockets / Godot `BoneAttachment3D` / Unity Bone Transforms | **Medium** | **Medium** | **Milestone 8 (`v3.0.0`)** |
+| **`GAP-P5`** | Web Export & Tooling | WebGPU export upgrades: browser KTX2/BC7/RGBA8 decoding in `zulvox-gpu.js`, Web parity for `material`/`trail`/`spline`/`dialogue`, and in-browser `[F10]` Graphics/Audio/Debug drawer | Godot WebGPU/WASM / Unity WebGPU Player | **Medium** | **Medium** | **Milestone 8 (`v3.0.0`)** |
+
+---
+
+### Milestone 6 (`v2.6.0`) — Reusable PBR Materials, Native Pure-Rust FBX Importer, Ribbon Trails & Fog Volumes *(Complete — see [M25](milestones/M25-v2.6-materials-fbx-trails-fog-volumes.md))*
+
+**Target Version:** `2.6.0`  
+**Priority:** Importance `High` · Feasibility `High`  
+**Gaps Addressed:** `GAP-M1`, `GAP-P4`, `GAP-V1`  
+**Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-workspace`, `zulvox-vfx`, `zulvox-sim`, `zulvox-script`, `zulvox-render`, `zulvox-editor`, `zulvox-runtime`, `zulvox-mcp`
+
+#### Scope & Design
+1. **Reusable PBR Material Assets (`GAP-M1`):**
+   - Introduce `MaterialDocument` (`*.mat.json`, `"kind": "material"`) defining reusable PBR properties (`baseColor`, `metallic`, `roughness`, `emissive`, `emissiveStrength`, `albedoMap`, `normalMap`, `metallicRoughnessMap`, `emissiveMap`, `occlusionMap`, `alphaMode`, `doubleSided`, optional `shader` + `shaderParams`).
+   - Add optional `MeshComponent.material` referencing a material asset key with clean per-entity override precedence (inline entity fields override the `.mat.json` template), static rule `#82 material-invalid`, `prefab.rs` dependency collection, `@zulvox/api` `ctx.entity.setMaterial(key)`, and Material Browser + live Inspector editor in `zulvox-editor`.
+2. **Pure-Rust Native `.fbx` Importer (`GAP-P4`):**
+   - Add a pure-Rust FBX parser in `zulvox-workspace` supporting **binary FBX v7100–v7700** (zlib-compressed arrays decoded via already-vendored `flate2`) and **ASCII FBX**, converting geometry, triangulated polygons, normals, UVs, and PBR material colors directly into watertight `.glb` assets with zero external Blender/Assimp dependency.
+   - Preserve existing Blender/Assimp/FBX2glTF fallback for `.blend` files and advanced rigged FBX assets when available.
+3. **Deterministic Ribbon/Trail VFX & Localized Volumetric Fog Volumes (`GAP-V1`):**
+   - Add `TrailComponent` (`trail`) sampled deterministically inside `zulvox-vfx` (3D & 2D tick-ring history, width taper curve, start→end color gradient, min vertex distance, `emitting` toggle, `WorldSnapshot`/`StateDigest` deterministic).
+   - Add `FogVolumeComponent` (`fogVolume`, `box`/`sphere` volume with `density`, `color`, `emission`, `falloff`, `heightFade`, `priority`) evaluated in `zulvox-render` strictly outside `StateDigest` for sunlit shafts, sanctum haze, and cavern mist.
+
+#### Milestone 6 Exit Gates
+- `*.mat.json` round-trips through `zulvox-contract`, `zulvox-critic`, `zulvox-workspace` (`rename_asset` safe), `zulvox-render`, and `zulvox-editor` with zero regressions to inline `MeshComponent` materials.
+- Pure-Rust `.fbx` importer converts generated binary + ASCII `.fbx` fixtures into valid `.glb` meshes verified by `gltf` parsing and offscreen rendering with zero external CLI tools required.
+- `trail` history matches bit-exact across `WorldSnapshot`/`restore` and replay; `fogVolume` renders smoothly with zero `wgpu` validation errors and zero `StateDigest` bleed.
+- Showcased in `games/aether-observatory-3d` (shared `*.mat.json` brass/marble materials, Sanctum `fogVolume` haze, comet ribbon `trail` on the Aether Prism / hero jump) and `games/verdant-spire-2d` (cavern mist `fogVolume`, glowing explorer ribbon `trail`, shared ruin material presets).
+
+---
+
+### Milestone 7 (`v2.7.0`) — Deterministic Behavior Trees, Dynamic NavLinks/Obstacles, Splines & Foliage Scattering
+
+**Target Version:** `2.7.0`  
+**Priority:** Importance `High` (AI) / `Medium` (World Authoring) · Feasibility `High`–`Medium`  
+**Gaps Addressed:** `GAP-AI1`, `GAP-AI2`, `GAP-W1`  
+**Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-nav`, `zulvox-sim`, `zulvox-script`, `zulvox-render`, `zulvox-editor`, `zulvox-mcp`
+
+#### Scope & Design
+1. **Declarative Deterministic Behavior Trees (`GAP-AI1`):**
+   - Add `BehaviorTreeDocument` (`*.bt.json`, `"kind": "behavior"`) and `BehaviorComponent` (`behavior`) with a typed, snapshotted blackboard (`bool`, `float`, `string`, `vec3`) included inside `WorldSnapshot` and `StateDigest`.
+   - Core deterministic node library: `Selector`, `Sequence`, `Parallel`, `Inverter`, `Repeat`, `Cooldown`, `CheckBlackboard`, `SetBlackboard`, `MoveTo`, `Wait`, `EmitEvent`, and script leaf hooks. Expose `@zulvox/api` `ctx.ai.*` and live running-node debug state in `zulvox-editor`.
+2. **Dynamic NavObstacles, Off-Mesh `navLink` & Surface Costs (`GAP-AI2`):**
+   - Extend `zulvox-nav` with runtime-toggleable `NavObstacle` carving (doors, fallen gates, moving crates), directional/bidirectional off-mesh `navLink` components (`jump`, `drop`, `portal`, traversal cost), and weighted surface cost zones so A* routes intelligently around hazards and uses vertical shortcuts.
+3. **Splines & Seeded Instanced Foliage Scattering (`GAP-W1`):**
+   - Add `SplineComponent` (`spline`: Catmull-Rom / cubic Bezier control points, closed loop flag, arc-length parameterization) reusable for patrol routes, camera rails, and `sequencer` path-following tracks.
+   - Add `FoliageScatterComponent` (`foliage`: deterministic ChaCha8 scatter over terrain heightfields, meshes, or along splines with density, min spacing, slope/height range, random yaw/scale) feeding directly into Milestone 3's GPU instancing & indirect culling pipeline (strictly outside `StateDigest`).
+
+#### Milestone 7 Exit Gates
+- Behavior tree ticks, blackboard mutations, and dynamic `navLink`/obstacle reroutes are 100% replay-deterministic across `WorldSnapshot`/`restore`.
+- GPU-instanced `foliage` scatters 1,000+ decorative instances with zero `StateDigest` impact and measurable draw-call batching.
+- Showcased in `games/aether-observatory-3d` (BT-driven Sentinel Guardian using patrol/investigate/salute behaviors, `navLink` step hop, spline-guided Sky-Lift rail, scattered brass/grass courtyard foliage) and `games/verdant-spire-2d` (BT beetle AI, cavern moss/fern scatter along ledges).
+
+---
+
+### Milestone 8 (`v3.0.0`) — Dialogue & Quest Graphs, Virtual Cameras & Shake, Bone Sockets, and WebGPU Polish
+
+**Target Version:** `3.0.0`  
+**Priority:** Importance `High` (Narrative/Cameras) / `Medium` (Sockets/Web Polish) · Feasibility `High`–`Medium`  
+**Gaps Addressed:** `GAP-N1`, `GAP-C1`, `GAP-G4`, `GAP-P5`  
+**Primary Crates:** `zulvox-contract`, `zulvox-critic`, `zulvox-anim`, `zulvox-sim`, `zulvox-script`, `zulvox-ui`, `zulvox-render`, `zulvox-export`, `zulvox-editor`, `zulvox-mcp`
+
+#### Scope & Design
+1. **Declarative Localized Dialogue & Quest/Flag Graphs (`GAP-N1`):**
+   - Add `DialogueDocument` (`*.dialogue.json`, `"kind": "dialogue"`) with speaker IDs, `@stringKey` localized lines, guarded player choices (`flag`/`counter` expressions), quest flag updates, and `EventBus` side effects.
+   - Expose `@zulvox/api` `ctx.dialogue.*` and `{dialogue.speaker}` / `{dialogue.line}` / `{dialogue.active}` UI bindings, plus static reachability/dead-end/missing-string rules in `zulvox-critic`.
+2. **Virtual Camera Rig & Trauma Camera Shake (`GAP-C1`):**
+   - Add `VirtualCameraComponent` (`virtualCamera`: priority, follow/orbit/rail/dolly mode, deadzone, look-ahead, blend curve & duration) and trauma-based `cameraShake` triggered via `ctx.camera.{setPriority, activate, shake}` (strictly outside `StateDigest`).
+3. **Skeletal `boneSocket` Attachments & Hit-Reactions (`GAP-G4`):**
+   - Add `BoneSocketComponent` (`boneSocket`: attaches child entities—weapons, lanterns, trails—to live glTF joint transforms such as `hand_r`, `head`, or `back`) plus additive deterministic impulse hit-reactions in `zulvox-anim`.
+4. **WebGPU Export Upgrades & `v3.0.0` Freeze (`GAP-P5`):**
+   - Add browser-side KTX2/BC7/RGBA8 texture decoding in `zulvox-gpu.js`, extend `zulvox-sim-web.js` + `zulvox-ui-web.js` with parity for `material`, `trail`, `spline`, and `dialogue`, and ship a collapsible in-browser `[F10]` Graphics/Audio/Debug drawer matching native player controls.
+
+#### Milestone 8 Exit Gates
+- Dialogue graph static critic catches dead ends, unreachable nodes, and missing localization keys across `en`/`es`; runtime dialogue flags round-trip cleanly in `WorldSnapshot` and save slots.
+- Virtual camera blends and trauma shake produce smooth unlocked-FPS framing without touching `StateDigest`.
+- `boneSocket` props track animated hero limbs seamlessly across idle/walk/jump/IK states.
+- Both `games/aether-observatory-3d` and `games/verdant-spire-2d` feature interactive NPC/shrine dialogue, blended virtual camera transitions + goal shake, socketed lantern/staff props, and full `v3.0.0` WebGPU exports passing `export-verify` and `selftest-web.mjs`.

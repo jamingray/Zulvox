@@ -10,6 +10,7 @@ pub mod components;
 pub mod explain;
 pub mod freeze;
 pub mod manifest;
+pub mod material;
 pub mod patch;
 pub mod persistence;
 pub mod prefab;
@@ -33,12 +34,13 @@ pub use components::{
     AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
     AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, CameraComponent,
     CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
-    ControllerKind, DecalComponent, GoalComponent, HudComponent, IkChainSpec, JointComponent,
-    JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LockAxes, MeshComponent,
-    MovementSpace, NavAgentComponent, NavAgentMode, Parallax2dComponent, ReflectionProbeComponent,
-    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent,
-    SequencerComponent, SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp,
-    TilemapComponent, TilemapLayer, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
+    ControllerKind, DecalComponent, FogVolumeComponent, FogVolumeShape, GoalComponent,
+    HudComponent, IkChainSpec, JointComponent, JointKind, Light2dComponent, Light2dKind,
+    LightComponent, LightKind, LockAxes, MeshComponent, MovementSpace, NavAgentComponent,
+    NavAgentMode, Parallax2dComponent, ReflectionProbeComponent, ReflectionProbeShape,
+    ReverbPreset, RigidBodyComponent, RigidBodyKind, ScriptComponent, SequencerComponent,
+    SpawnComponent, SpriteComponent, TerrainComponent, TerrainOp, TilemapComponent, TilemapLayer,
+    TrailComponent, TriggerComponent, VfxEmitterComponent, is_builtin_asset,
 };
 pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
@@ -52,6 +54,7 @@ pub use manifest::{
     ProjectRenderConfig, ProjectUiConfig, ProjectWindowConfig, UiScaleMode, WebBackendPreference,
     WindowMode, default_input_map_2d, default_input_map_3d,
 };
+pub use material::{MaterialDocument, parse_material_json};
 pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
 pub use persistence::{
     AntiAliasingMode, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
@@ -91,7 +94,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "2.5.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "2.6.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

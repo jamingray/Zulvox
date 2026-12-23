@@ -588,6 +588,27 @@ static RULES: &[RuleMeta] = &[
         remediation: "Repack the texture via `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7]` using RGBA8 (`37`/`43`), BC7 (`145`/`146`), or ASTC 4x4 (`157`/`158`).",
         since: "2.5.0",
     },
+    RuleMeta {
+        code: "material-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A reusable `*.mat.json` material asset or `mesh.material` reference is invalid, malformed, or references invalid PBR parameters or undeclared texture/shader assets.",
+        remediation: "Declare valid `MaterialDocument` JSON (`schemaVersion: 1`, `id`, `name`, `metallic`/`roughness` in `[0, 1]`, valid `#RRGGBB[AA]` colors, declared texture/shader keys) and point `mesh.material` to an asset with `kind: \"material\"`.",
+        since: "2.6.0",
+    },
+    RuleMeta {
+        code: "trail-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `trail` ribbon VFX component has invalid widths, lifetime, minimum vertex distance, point cap, or hex colors.",
+        remediation: "Set finite `widthStart >= 0`, `widthEnd >= 0`, `lifetimeS > 0`, `minVertexDistance > 0`, `maxPoints` in `2..=512`, and valid `#RRGGBB[AA]` colors.",
+        since: "2.6.0",
+    },
+    RuleMeta {
+        code: "fog-volume-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `fogVolume` component has non-positive dimensions, negative density/height fade, out-of-range falloff, or invalid hex colors.",
+        remediation: "Set finite positive `extents`/`radius`, `density >= 0`, `falloff` in `[0, 1]`, `heightFade >= 0`, and valid `#RRGGBB[AA]` `color`/`emission`.",
+        since: "2.6.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

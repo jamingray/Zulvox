@@ -121,6 +121,10 @@
     "spire_shrine": {
       "kind": "audio",
       "path": "assets/audio/spire_shrine.wav"
+    },
+    "ruin_emerald": {
+      "kind": "material",
+      "path": "assets/materials/ruin_emerald.mat.json"
     }
   },
   "entities": [
@@ -663,6 +667,16 @@
           "visible": true,
           "normalMap": "explorer_normal",
           "lit": true
+        },
+        "trail": {
+          "widthStart": 0.24,
+          "widthEnd": 0.02,
+          "lifetimeS": 0.45,
+          "minVertexDistance": 0.06,
+          "maxPoints": 40,
+          "colorStart": "#34d399cc",
+          "colorEnd": "#fbbf2400",
+          "emitting": true
         }
       }
     },
@@ -1757,6 +1771,50 @@
               }
             }
           ]
+        }
+      }
+    },
+    {
+      "id": "cavern_mist",
+      "name": "Cavern Volumetric Mist",
+      "tags": [
+        "vfx",
+        "atmosphere"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.8,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "components": {
+        "fogVolume": {
+          "shape": "box",
+          "extents": [
+            9.5,
+            2.6,
+            2.0
+          ],
+          "radius": 6.0,
+          "density": 0.09,
+          "color": "#14532d",
+          "emission": "#10b981",
+          "falloff": 0.55,
+          "heightFade": 0.2,
+          "priority": 0,
+          "enabled": true
         }
       }
     }

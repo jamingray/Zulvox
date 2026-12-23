@@ -139,10 +139,64 @@ fn rejects_unsupported_backend_for_blend_and_fbx_honestly() {
             },
             "test",
         )
-        .expect_err("native backend rejected for .fbx");
-    assert!(matches!(err_fbx, WorkspaceError::ImportToolMissing(_)));
+        .expect_err("corrupt fbx rejected by native decoder");
+    assert!(matches!(err_fbx, WorkspaceError::ImportFailed(_)));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imports_native_ascii_fbx_without_external_tools() {
+    let (dir, mut ws) = make_temp_project("native-fbx");
+    let src_dir = std::env::temp_dir().join(format!("zulvox-src-fbx-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    let fbx_path = src_dir.join("pedestal_native.fbx");
+    std::fs::write(
+        &fbx_path,
+        r#"
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+    FBXVersion: 7400
+}
+Objects:  {
+    Geometry: 1, "Geometry::Pedestal", "Mesh" {
+        Vertices: *12 {
+            a: -1,1,0, 1,1,0, 1,3,0, -1,3,0
+        }
+        PolygonVertexIndex: *4 {
+            a: 0,1,2,-4
+        }
+    }
+    Material: 2, "Material::Brass", "" {
+        Properties70:  {
+            P: "DiffuseColor", "Color", "", "A",0.85,0.68,0.28
+        }
+    }
+}
+"#,
+    )
+    .expect("write ascii fbx");
+
+    let res = ws
+        .import_asset(
+            &ImportAssetOptions {
+                source_path: fbx_path,
+                backend: ImportBackend::Native,
+                ground_y: true,
+                register_asset_key: Some("pedestal_native".into()),
+                ..Default::default()
+            },
+            "test",
+        )
+        .expect("import native ascii fbx");
+    assert!(res.ok);
+    assert_eq!(res.backend_used, "native-fbx");
+    assert_eq!(res.details["fbxFormat"], "ascii-fbx");
+    assert_eq!(res.details["triangleCount"], 2);
+    assert!(dir.join(&res.out_path).is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&src_dir);
 }
 
 #[test]

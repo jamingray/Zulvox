@@ -1911,3 +1911,71 @@ export function init(ctx: ScriptContext): void {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v26_entity_material_and_trail_script_api() {
+    let dir = std::env::temp_dir().join(format!("zulvox-v26-script-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::create_dir_all(dir.join("assets/materials")).unwrap();
+    fs::write(
+        dir.join("assets/materials/gold.mat.json"),
+        r##"{ "schemaVersion": 1, "id": "gold", "name": "Gold", "baseColor": "#fbbf24", "metallic": 0.9, "roughness": 0.2 }"##,
+    )
+    .unwrap();
+    let src = r#"
+export default {
+  init(ctx: ScriptContext) {
+    ctx.entity.setMaterial("gold_mat");
+    ctx.entity.setTrailEmitting(false);
+    ctx.entity.clearTrail();
+  },
+  update(ctx: ScriptContext) {
+    if (ctx.time.tick === 2) {
+      ctx.entity.setTrailEmitting(true);
+    }
+  }
+};
+"#;
+    fs::write(dir.join("scripts/mat_trail.ts"), src).unwrap();
+
+    let scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "V26Script", "space": "3d" },
+            "assets": {
+                "gold_mat": { "kind": "material", "path": "assets/materials/gold.mat.json" }
+            },
+            "entities": [
+                {
+                    "id": "hero",
+                    "name": "Hero",
+                    "transform": { "position": [0.0, 0.0, 0.0] },
+                    "components": {
+                        "mesh": { "asset": "builtin:cube" },
+                        "trail": { "widthStart": 0.3, "widthEnd": 0.05, "lifetimeS": 0.5, "emitting": true },
+                        "script": { "module": "scripts/mat_trail.ts" }
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut w = World::from_scene(scene, None, 9);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w.attach_script_engine(Box::new(eng)).unwrap();
+    w.step_tick();
+    assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
+    let hero = &w.entities["hero"];
+    match hero.components.get("mesh") {
+        Some(Component::Mesh(m)) => assert_eq!(m.material.as_deref(), Some("gold_mat")),
+        other => panic!("expected mesh, got {other:?}"),
+    }
+    assert!(!w.vfx.trail("hero").unwrap().config.emitting);
+    assert_eq!(w.vfx.trail("hero").unwrap().points.len(), 0);
+    w.step_n(3);
+    assert!(w.vfx.trail("hero").unwrap().config.emitting);
+    assert!(w.vfx.trail("hero").unwrap().points.len() >= 1);
+    let _ = fs::remove_dir_all(&dir);
+}

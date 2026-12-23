@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "sanctum_marble",
+  "name": "Sanctum Marble",
+  "baseColor": "#dde4ee",
+  "metallic": 0.05,
+  "roughness": 0.42
+}

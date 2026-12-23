@@ -482,6 +482,37 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         )?,
     )?;
     host.set(
+        "entitySetMaterial",
+        Function::new(
+            ctx.clone(),
+            |id: String, mat_key: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let key = if mat_key.is_empty() {
+                        None
+                    } else {
+                        Some(mat_key)
+                    };
+                    w.set_entity_material(&id, key)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "entitySetTrailEmitting",
+        Function::new(
+            ctx.clone(),
+            |id: String, emitting: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_trail_emitting(&id, emitting))
+            },
+        )?,
+    )?;
+    host.set(
+        "entityClearTrail",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.clear_trail(&id))
+        })?,
+    )?;
+    host.set(
         "entityTeleport",
         Function::new(
             ctx.clone(),
@@ -1658,6 +1689,15 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
           damping === undefined ? -1 : Number(damping),
           maxForce === undefined ? -1 : Number(maxForce)
         );
+      },
+      setMaterial(materialKey) {
+        return host.entitySetMaterial(id, materialKey == null ? "" : String(materialKey));
+      },
+      setTrailEmitting(emitting) {
+        return host.entitySetTrailEmitting(id, !!emitting);
+      },
+      clearTrail() {
+        return host.entityClearTrail(id);
       },
       despawn() { return host.despawn(id); },
     };

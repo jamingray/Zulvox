@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "observatory_brass",
+  "name": "Observatory Brass",
+  "baseColor": "#d49b3b",
+  "metallic": 0.9,
+  "roughness": 0.24
+}

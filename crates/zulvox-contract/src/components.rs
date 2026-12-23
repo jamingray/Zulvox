@@ -669,6 +669,97 @@ pub enum Component {
     Sequencer(SequencerComponent),
     AudioZone(AudioZoneComponent),
     AdaptiveMusic(AdaptiveMusicComponent),
+    Trail(TrailComponent),
+    FogVolume(FogVolumeComponent),
+}
+
+/// Deterministic ribbon/trail VFX component sampled per simulation tick (`v2.6.0`, `GAP-V1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrailComponent {
+    #[serde(default = "default_trail_width_start")]
+    pub width_start: f32,
+    #[serde(default = "default_trail_width_end")]
+    pub width_end: f32,
+    #[serde(default = "default_trail_lifetime")]
+    pub lifetime_s: f32,
+    #[serde(default = "default_trail_min_dist")]
+    pub min_vertex_distance: f32,
+    #[serde(default = "default_trail_max_points")]
+    pub max_points: u32,
+    #[serde(default = "default_trail_color_start")]
+    pub color_start: String,
+    #[serde(default = "default_trail_color_end")]
+    pub color_end: String,
+    #[serde(default = "default_true")]
+    pub emitting: bool,
+}
+
+impl Default for TrailComponent {
+    fn default() -> Self {
+        Self {
+            width_start: default_trail_width_start(),
+            width_end: default_trail_width_end(),
+            lifetime_s: default_trail_lifetime(),
+            min_vertex_distance: default_trail_min_dist(),
+            max_points: default_trail_max_points(),
+            color_start: default_trail_color_start(),
+            color_end: default_trail_color_end(),
+            emitting: true,
+        }
+    }
+}
+
+/// Bounding shape for a localized volumetric fog volume (`v2.6.0`, `GAP-V1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FogVolumeShape {
+    #[default]
+    Box,
+    Sphere,
+}
+
+/// Localized volumetric fog/mist volume rendered outside `StateDigest` (`v2.6.0`, `GAP-V1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FogVolumeComponent {
+    #[serde(default)]
+    pub shape: FogVolumeShape,
+    #[serde(default = "default_fog_extents")]
+    pub extents: [f32; 3],
+    #[serde(default = "default_fog_radius")]
+    pub radius: f32,
+    #[serde(default = "default_fog_density")]
+    pub density: f32,
+    #[serde(default = "default_fog_color")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emission: Option<String>,
+    #[serde(default = "default_fog_falloff")]
+    pub falloff: f32,
+    #[serde(default)]
+    pub height_fade: f32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for FogVolumeComponent {
+    fn default() -> Self {
+        Self {
+            shape: FogVolumeShape::Box,
+            extents: default_fog_extents(),
+            radius: default_fog_radius(),
+            density: default_fog_density(),
+            color: default_fog_color(),
+            emission: None,
+            falloff: default_fog_falloff(),
+            height_fade: 0.0,
+            priority: 0,
+            enabled: true,
+        }
+    }
 }
 
 /// Reverb acoustics preset for spatial [`AudioZoneComponent`] volumes and DSP buses (`v2.5.0`).
@@ -1066,6 +1157,8 @@ impl Component {
             Self::Sequencer(_) => "sequencer",
             Self::AudioZone(_) => "audioZone",
             Self::AdaptiveMusic(_) => "adaptiveMusic",
+            Self::Trail(_) => "trail",
+            Self::FogVolume(_) => "fogVolume",
         }
     }
 
@@ -1105,6 +1198,8 @@ impl Component {
             Self::Sequencer(c) => serde_json::to_value(c),
             Self::AudioZone(c) => serde_json::to_value(c),
             Self::AdaptiveMusic(c) => serde_json::to_value(c),
+            Self::Trail(c) => serde_json::to_value(c),
+            Self::FogVolume(c) => serde_json::to_value(c),
         }
         .expect("component serialization cannot fail")
     }
@@ -1168,6 +1263,54 @@ fn default_probe_blend() -> f32 {
 
 fn default_audio_zone_radius() -> f32 {
     8.0
+}
+
+fn default_trail_width_start() -> f32 {
+    0.35
+}
+
+fn default_trail_width_end() -> f32 {
+    0.02
+}
+
+fn default_trail_lifetime() -> f32 {
+    0.45
+}
+
+fn default_trail_min_dist() -> f32 {
+    0.08
+}
+
+fn default_trail_max_points() -> u32 {
+    48
+}
+
+fn default_trail_color_start() -> String {
+    "#38bdf8cc".to_string()
+}
+
+fn default_trail_color_end() -> String {
+    "#38bdf800".to_string()
+}
+
+fn default_fog_extents() -> [f32; 3] {
+    [6.0, 3.0, 6.0]
+}
+
+fn default_fog_radius() -> f32 {
+    6.0
+}
+
+fn default_fog_density() -> f32 {
+    0.18
+}
+
+fn default_fog_color() -> String {
+    "#94b8d8".to_string()
+}
+
+fn default_fog_falloff() -> f32 {
+    0.35
 }
 
 fn default_music_bus() -> AudioBus {

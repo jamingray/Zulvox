@@ -96,6 +96,9 @@ declare module "@zulvox/api" {
       damping?: number,
       maxForce?: number
     ): boolean;
+    setMaterial(materialKey: string | null): boolean;
+    setTrailEmitting(emitting: boolean): boolean;
+    clearTrail(): boolean;
     despawn(): boolean;
   }
 

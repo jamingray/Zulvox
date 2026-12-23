@@ -395,6 +395,19 @@ export class ZulvoxWebSim {
       setIkTarget(chain, target, weight = 1) { ent.ikTargets[String(chain)] = { target, weight }; return true; },
       clearIkTarget(chain) { delete ent.ikTargets[String(chain)]; return true; },
       setIkWeight(chain, weight) { if (ent.ikTargets[chain]) ent.ikTargets[chain].weight = weight; return true; },
+      setMaterial(materialKey) {
+        if (!ent.components?.mesh) return false;
+        ent.components.mesh.material = materialKey ? String(materialKey) : undefined;
+        return true;
+      },
+      setTrailEmitting(emitting) {
+        if (!ent.components?.trail) return false;
+        ent.components.trail.emitting = Boolean(emitting);
+        return true;
+      },
+      clearTrail() {
+        return Boolean(ent.components?.trail);
+      },
       despawn() { ent.alive = false; ent.visible = false; ent.colliderEnabled = false; return true; },
     };
   }

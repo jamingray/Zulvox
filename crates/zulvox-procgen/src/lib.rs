@@ -1,5 +1,6 @@
 //! Deterministic seeded procedural meshes, textures, and room layouts for Zulvox (Milestone 4).
 
+pub mod fbx;
 pub mod mesh;
 pub mod obj;
 pub mod room;
@@ -9,6 +10,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::Rng;
 use thiserror::Error;
 
+pub use fbx::{FbxImportOptions, FbxImportReport, convert_fbx_bytes_to_glb, convert_fbx_file_to_glb};
 pub use mesh::{
     GeneratedMesh, MESH_KINDS, MeshGenSpec, generate_mesh, list_mesh_kinds, write_mesh_glb,
 };
@@ -37,6 +39,8 @@ pub enum ProcgenError {
     InvalidParameter { field: &'static str, reason: String },
     #[error("OBJ parse error: {0}")]
     ObjParse(String),
+    #[error("FBX parse error: {0}")]
+    FbxParse(String),
     #[error("image encoding error: {0}")]
     Image(#[from] image::ImageError),
     #[error("JSON serialization error: {0}")]

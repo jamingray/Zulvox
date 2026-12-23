@@ -2394,3 +2394,73 @@ fn v25_audio_zone_adaptive_music_and_ktx2_rules_validate() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v26_material_trail_and_fog_volume_rules_validate() {
+    use zulvox_contract::{FogVolumeComponent, FogVolumeShape, TrailComponent};
+
+    let dir = std::env::temp_dir().join(format!("zulvox-v26-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/materials")).unwrap();
+    std::fs::write(
+        dir.join("assets/materials/bad.mat.json"),
+        r##"{ "schemaVersion": 1, "id": "bad", "name": "Bad Mat", "metallic": 1.8, "albedoMap": "nope" }"##,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("assets/materials/good.mat.json"),
+        r##"{ "schemaVersion": 1, "id": "good", "name": "Good Mat", "baseColor": "#d4a64a", "metallic": 0.9, "roughness": 0.25 }"##,
+    )
+    .unwrap();
+
+    let mut scene = base_3d();
+    scene.assets.insert(
+        "bad_mat".to_string(),
+        AssetDecl {
+            kind: AssetKind::Material,
+            path: "assets/materials/bad.mat.json".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "good_mat".to_string(),
+        AssetDecl {
+            kind: AssetKind::Material,
+            path: "assets/materials/good.mat.json".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_trail", "Bad Trail").with_component(Component::Trail(TrailComponent {
+            width_start: -1.0,
+            width_end: 0.0,
+            lifetime_s: 0.0,
+            min_vertex_distance: 0.0,
+            max_points: 1,
+            color_start: "nope".to_string(),
+            color_end: "#ffffff00".to_string(),
+            emitting: true,
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("bad_fog", "Bad Fog").with_component(Component::FogVolume(
+            FogVolumeComponent {
+                shape: FogVolumeShape::Sphere,
+                extents: [1.0, 1.0, 1.0],
+                radius: -2.0,
+                density: -0.5,
+                color: "badcolor".to_string(),
+                emission: None,
+                falloff: 2.0,
+                height_fade: -1.0,
+                priority: 0,
+                enabled: true,
+            },
+        )),
+    );
+    let rep = validate_scene(&scene, Some(&dir), None);
+    assert!(!rep.ok);
+    assert!(rep.has_code("material-invalid"));
+    assert!(rep.has_code("trail-invalid"));
+    assert!(rep.has_code("fog-volume-invalid"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

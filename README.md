@@ -1,6 +1,6 @@
-# Zulvox (`v2.5.0`)
+# Zulvox (`v2.6.0`)
 
-**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v2.5.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
+**Zulvox** is a Rust-native, AI-first and human-supervised **3D + 2D deterministic game engine**. Every game is defined by a canonical, validated `schemaVersion: 1` JSON contract (`docs/contract/v2.6.0-freeze.json`) so AI coding agents can build, test, visually inspect, profile, and export games reliably through MCP—while humans supervise, sculpt, inspect, and revert edits live in the native visual editor.
 
 ---
 
@@ -8,14 +8,15 @@
 
 - **Deterministic Simulation + Unlocked Rendering:** Fixed-tick simulation is configurable per game (`1..=240` Hz, default `60` Hz) with Rapier 3D/2D `enhanced-determinism`, `WorldSnapshot`, and SHA-256 `StateDigest` verification. GPU rendering runs independently with interpolated transforms and unlocked frame pacing (`vsync`, `mailbox`, `immediate`, or optional FPS cap).
 - **Agent-Native MCP + Human Supervision:** Coding agents work through the native `zulvox-mcp` server (MCP `2025-03-26`) over `stdio` or Streamable HTTP. Humans work in the native `zulvox-editor` GUI. Both share the loopback Workspace Service (`.zulvox/service.json`) so every edit is atomic, validated, visible live, and revertible.
-- **Canonical Contract & Cross-Platform Export:** A single project validates against 81 static rules, 26 components, and 8 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
+- **Canonical Contract & Cross-Platform Export:** A single project validates against 84 static rules, 28 components, and 9 frozen schemas, then exports to **6 targets** (`windows`, `linux`, `macos`, `android`, `ios`, `web`) with deterministic `.zpak` archives and `SHA256SUMS.txt`.
 
 ---
 
-## Features (`v2.5.0`)
+## Features (`v2.6.0`)
 
 ### 3D & 2D Rendering, Display Modes, HD Tier & NVIDIA RTX / Streamline
 - Unified `wgpu` renderer (DX12 on Windows, Metal on macOS, Vulkan on Linux) covering **3D PBR meshes** and **2D sprites/tilemaps**.
+- **Reusable PBR Materials, Native FBX, Trails & Fog Volumes (`v2.6.0`):** Shared `*.mat.json` material assets (`"kind": "material"`, `MaterialDocument`, `MeshComponent.material` with inline overrides & merged `shaderParams`, `ctx.entity.setMaterial`, Material Browser/Inspector, rule `#82`); pure-Rust native `.fbx` importer (binary v7100–v7700 zlib via `flate2` + ASCII FBX → watertight `.glb`); deterministic ribbon/trail VFX (`trail`, 3D & 2D quad strips, `setTrailEmitting`/`clearTrail`, rule `#83`); and localized volumetric fog volumes (`fogVolume`, box/sphere analytical haze rendered outside `StateDigest`, rule `#84`).
 - **Audio DSP, Adaptive Music, KTX2/BC7, Streaming, UI Polish & WebGPU Parity (`v2.5.0`):** Per-bus biquad `LowPass`/`HighPass` filters, Schroeder/comb-allpass `StereoReverb` presets (`off`/`room`/`hall`/`cavern`/`sanctum`/`cathedral`), sidechain ducking, chunked PCM16 WAV streaming, `audioZone` & beat-quantized `adaptiveMusic` components, `@zulvox/api` `ctx.audio.*` (outside `StateDigest`); pure-Rust mipmapped KTX2 parser/encoder (`RGBA8` + `BC7` Mode-6 with CPU fallback), `zulvox assets pack-ktx2`, opportunistic `TEXTURE_COMPRESSION_BC`/`ASTC`, and off-thread `AssetStreamQueue`; 9-slice `Panel`/`Image` borders (`UiStyle.slice`, `UiNode.imageAsset`) and dynamic paged Unicode `ab_glyph` font atlas; full WebGPU export gameplay & `SceneDocument.ui` parity (`zulvox-sim-web.js`, `zulvox-ui-web.js`, transpiled `scripts/**/*.ts`, bundled `*.seq.json`, verified `solve.json` in `selftest-web.mjs`).
 - **Rich Runtime UI, Studio Editor, Moving Platforms & Sequencer (`v2.4.0`):** `Slider`, `Toggle`, `ScrollView`, `Dropdown`, and `TextInput` widgets with generalized keyboard/gamepad focus navigation (`focusNeighbors`), CSS `transition` interpolation, `ui-audio-bus:*` controls, `controller.carryOnMovingPlatforms`, deterministic `*.seq.json` keyframe tracks (`ctx.sequence`), plus Studio Editor multi-scene tabs, isolated Prefab Stage, Terrain/TileMap brush painters, `Ctrl+Z`/`Ctrl+Y` revision-backed Undo/Redo, `48×48` asset thumbnails, and safe `rename_asset` refactoring.
 - **GPU-Driven Culling, Projected Decals & Reflection Probes (`v2.3.0`):** Compute frustum + Hi-Z occlusion culling into `draw_indexed_indirect` buffers with hardware instancing for static `(mesh, material)` batches and `VirtualMesh` clusters; depth-reconstructed `decal` projection boxes across forward and deferred-hybrid paths; localized `reflectionProbe` (`box`/`sphere`, parallax box projection) `texture_cube_array` blending over global IBL.
@@ -38,7 +39,7 @@
 - Reusable prefabs (`prefabs/**/*.prefab.json`), localization string catalogs (`strings/<locale>.strings.json`), and SHA-256 tamper-checked save slots and settings.
 
 ### External Assets, Audio & Procedural Generation
-- **3D Meshes:** Native `.glb`/`.gltf` loading (including `KHR_materials_emissive_strength` and rigged/skinned skeletal animation), native `.obj`+`.mtl` → `.glb` conversion, and `.fbx`/`.blend` → `.glb` conversion via local Blender, Assimp, or FBX2glTF.
+- **3D Meshes:** Native `.glb`/`.gltf` loading (including `KHR_materials_emissive_strength` and rigged/skinned skeletal animation), pure-Rust native `.obj`+`.mtl` and `.fbx` (binary v7100–v7700 + ASCII) → `.glb` conversion, and `.blend`/rigged FBX → `.glb` fallback via local Blender, Assimp, or FBX2glTF.
 - **Textures & Audio:** External `.png`/`.jpeg`/`.hdr` textures and `.wav`/`.ogg`/`.oga`/`.mp3` audio decoded with pure-Rust `symphonia` (kept outside `StateDigest`). Audio mixing supports 5 hierarchical buses (`master`, `music`, `sfx`, `ambient`, `ui`) with persisted per-bus volumes and selectable spatial distance attenuation curves (`linear`, `inverse`, `exponential` with `refDistance` and `rolloff`).
 - **Deterministic Procgen:** Built-in procedural generators for meshes (`.glb`), rigged characters (`.glb`), PBR textures (`.png`), room layouts (`.json`), and synthesized WAV sound effects.
 - **World Systems:** Skeletal animation playback/blending, A* navmesh/grid pathfinding, heightfield terrain, and VFX particle systems.
@@ -49,12 +50,12 @@
 
 ### Cross-Platform Export & Signing
 - **6 export targets:** `windows`, `linux`, `macos`, `android`, `ios`, and `web`, all producing checksummed `.zpak` bundles and `SHA256SUMS.txt`.
-- **WebGPU / WebGL2 / Canvas2D Player:** Browser PBR player featuring `.glb` loading (`KHR_materials_emissive_strength`), transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, `SceneDocument.ui` 9-slice HUD overlays & live widget dispatch, Web Audio DSP zone filtering, shadows, split-screen layouts, mobile touch controls, W3C SHA-384 SRI, and an 8-export `zulvox_core.wasm` (`api_version() == 2500`).
+- **WebGPU / WebGL2 / Canvas2D Player:** Browser PBR player featuring `.glb` loading (`KHR_materials_emissive_strength`), transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, bundled `*.mat.json` materials, `SceneDocument.ui` 9-slice HUD overlays & live widget dispatch, Web Audio DSP zone filtering, shadows, split-screen layouts, mobile touch controls, W3C SHA-384 SRI, and an 8-export `zulvox_core.wasm` (`api_version() == 2600`).
 - **Apple & Mobile Pipelines:** Native macOS Metal `.app` bundles with notarization scripts, Android Gradle Kotlin DSL projects with APK signing scripts, and iOS XcodeGen Metal projects with `ExportOptions.plist`.
 - **Signing Helpers:** `zulvox export-sign` probes host signing toolchains, generates dry-run signing/notarization plans by default (opt in with `--execute`), and verifies release checksums.
 
 ### Automated QA, Critics & Profiling
-- 81-rule static contract validator and UI layout auditor.
+- 84-rule static contract validator and UI layout auditor.
 - Headless deterministic playtesting (`zulvox playtest`), character-feel probes (`zulvox feel`), and `StateDigest` self-tests.
 - Offscreen GPU rendering with `R32Uint` entity ID + linearized `R32Float` depth inspection buffers for automated visual QA.
 - Deterministic tick profiler with spike diagnostics, baseline diffing, and Chrome Trace export.

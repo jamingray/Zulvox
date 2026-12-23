@@ -8,6 +8,7 @@ pub mod clouds;
 pub mod decal;
 pub mod deferred;
 pub mod dxr;
+pub mod fog_volume;
 pub mod geometry;
 pub mod gpu_cull;
 pub mod graphics_ui;

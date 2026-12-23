@@ -7,7 +7,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zulvox_contract::{VfxEmitterComponent, scrub_f32, scrub_vec3};
+use zulvox_contract::{TrailComponent, VfxEmitterComponent, scrub_f32, scrub_vec3};
 
 use crate::presets::{parse_hex_rgba_linear, preset_emitter, resolve_emitter};
 
@@ -69,10 +69,28 @@ pub struct VfxBillboardVertex {
     pub color: [f32; 4],
 }
 
-/// Deterministic CPU-only particle emitter manager.
+/// Single sampled point along a deterministic ribbon trail (`v2.6.0`, `GAP-V1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrailPoint {
+    pub pos: [f32; 3],
+    pub age: f32,
+    pub life: f32,
+}
+
+/// Live runtime state for one registered ribbon trail (`v2.6.0`, `GAP-V1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrailRuntime {
+    pub id: String,
+    pub config: TrailComponent,
+    pub points: Vec<TrailPoint>,
+}
+
+/// Deterministic CPU-only particle emitter and ribbon trail manager.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VfxSystem {
     emitters: BTreeMap<String, EmitterRuntime>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    trails: BTreeMap<String, TrailRuntime>,
 }
 
 impl VfxSystem {
@@ -122,6 +140,119 @@ impl VfxSystem {
     /// Removes an emitter and all of its active particles.
     pub fn remove_emitter(&mut self, id: &str) {
         self.emitters.remove(id);
+    }
+
+    /// Returns a read-only view of all registered ribbon trails in deterministic ID order.
+    pub fn trails(&self) -> &BTreeMap<String, TrailRuntime> {
+        &self.trails
+    }
+
+    /// Returns a read-only reference to a ribbon trail by ID.
+    pub fn trail(&self, id: &str) -> Option<&TrailRuntime> {
+        self.trails.get(id)
+    }
+
+    /// Registers (or replaces) a deterministic ribbon trail sampled at `position`.
+    pub fn register_trail(&mut self, id: &str, position: [f32; 3], comp: &TrailComponent) {
+        let config = sanitize_trail_config(comp.clone());
+        let pos = scrub_vec3(position).0;
+        let mut points = Vec::new();
+        if config.emitting && config.max_points > 0 && config.lifetime_s > 0.0 {
+            points.push(TrailPoint {
+                pos,
+                age: 0.0,
+                life: config.lifetime_s,
+            });
+        }
+        self.trails.insert(
+            id.to_string(),
+            TrailRuntime {
+                id: id.to_string(),
+                config,
+                points,
+            },
+        );
+    }
+
+    /// Removes a ribbon trail and all of its sampled points.
+    pub fn remove_trail(&mut self, id: &str) {
+        self.trails.remove(id);
+    }
+
+    /// Enables or disables sampling new trail points without clearing existing segments.
+    pub fn set_trail_emitting(&mut self, id: &str, emitting: bool) -> bool {
+        let Some(trail) = self.trails.get_mut(id) else {
+            return false;
+        };
+        trail.config.emitting = emitting;
+        true
+    }
+
+    /// Clears all sampled ribbon trail points for `id`.
+    pub fn clear_trail(&mut self, id: &str) -> bool {
+        let Some(trail) = self.trails.get_mut(id) else {
+            return false;
+        };
+        trail.points.clear();
+        true
+    }
+
+    /// Advances a ribbon trail's point ages by `dt` seconds and samples `position` when emitting.
+    pub fn step_trail_pose(&mut self, id: &str, position: [f32; 3], dt: f32) {
+        let Some(trail) = self.trails.get_mut(id) else {
+            return;
+        };
+        let (dt, bad_dt) = scrub_f32(dt);
+        if !bad_dt && dt > 0.0 {
+            trail.points.retain_mut(|pt| {
+                pt.age = scrub_f32(pt.age + dt).0;
+                pt.life = scrub_f32(pt.life).0;
+                pt.life > 0.0 && pt.age < pt.life
+            });
+        }
+        let max_pts = trail.config.max_points as usize;
+        if !trail.config.emitting || max_pts == 0 || trail.config.lifetime_s <= 0.0 {
+            return;
+        }
+        let pos = scrub_vec3(position).0;
+        let min_dist = scrub_f32(trail.config.min_vertex_distance).0.max(0.0);
+        match trail.points.last() {
+            None => {
+                trail.points.push(TrailPoint {
+                    pos,
+                    age: 0.0,
+                    life: trail.config.lifetime_s,
+                });
+            }
+            Some(last) => {
+                let dx = pos[0] - last.pos[0];
+                let dy = pos[1] - last.pos[1];
+                let dz = pos[2] - last.pos[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq >= min_dist * min_dist {
+                    trail.points.push(TrailPoint {
+                        pos,
+                        age: 0.0,
+                        life: trail.config.lifetime_s,
+                    });
+                } else if trail.points.len() >= 2
+                    && let Some(head) = trail.points.last_mut()
+                {
+                    // Keep head anchored to entity smoothly without growing point count while nearly still.
+                    head.pos = pos;
+                    head.age = 0.0;
+                }
+            }
+        }
+        if trail.points.len() > max_pts {
+            let excess = trail.points.len() - max_pts;
+            trail.points.drain(0..excess);
+        }
+    }
+
+    /// Returns the total number of live ribbon trail sample points across all trails.
+    pub fn total_trail_points(&self) -> usize {
+        self.trails.values().map(|t| t.points.len()).sum()
     }
 
     /// Spawns an immediate burst of up to `count` particles (capped by `max_particles`).
@@ -271,6 +402,22 @@ impl VfxSystem {
                 hash_f32(&mut hasher, p.gravity);
             }
         }
+        // Only fold trails when present so scenes/benchmarks without trails preserve bit-exact v2.5 digests.
+        if !self.trails.is_empty() {
+            hasher.update(b"ZLVX_TRL");
+            hasher.update((self.trails.len() as u64).to_le_bytes());
+            for trail in self.trails.values() {
+                hasher.update((trail.id.len() as u64).to_le_bytes());
+                hasher.update(trail.id.as_bytes());
+                hasher.update([u8::from(trail.config.emitting)]);
+                hasher.update((trail.points.len() as u64).to_le_bytes());
+                for pt in &trail.points {
+                    hash_vec3(&mut hasher, pt.pos);
+                    hash_f32(&mut hasher, pt.age);
+                    hash_f32(&mut hasher, pt.life);
+                }
+            }
+        }
         hex::encode(hasher.finalize())
     }
 
@@ -395,6 +542,113 @@ impl VfxSystem {
 
         (vertices, indices)
     }
+
+    /// Builds camera-facing (3D) or XY-planar (2D) ribbon quad strips for all active trails.
+    ///
+    /// Emits 2 vertices per sample point and 6 double-sided-friendly CCW indices per segment.
+    pub fn build_trail_quads(
+        &self,
+        camera_pos: [f32; 3],
+        is_2d: bool,
+    ) -> (Vec<VfxBillboardVertex>, Vec<u32>) {
+        let cam = scrub_vec3(camera_pos).0;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        for trail in self.trails.values() {
+            let n = trail.points.len();
+            if n < 2 {
+                continue;
+            }
+            let Ok(base) = u32::try_from(vertices.len()) else {
+                break;
+            };
+            if base.checked_add((n as u32).saturating_mul(2)).is_none() {
+                break;
+            }
+            let color_start = scrub_rgba(parse_hex_rgba_linear(&trail.config.color_start));
+            let color_end = scrub_rgba(parse_hex_rgba_linear(&trail.config.color_end));
+            let w_start = scrub_f32(trail.config.width_start).0.max(0.0);
+            let w_end = scrub_f32(trail.config.width_end).0.max(0.0);
+
+            for i in 0..n {
+                let p = &trail.points[i];
+                let prev = &trail.points[i.saturating_sub(1)].pos;
+                let next = &trail.points[(i + 1).min(n - 1)].pos;
+                let tangent = normalize_or_default(
+                    [next[0] - prev[0], next[1] - prev[1], next[2] - prev[2]],
+                    if is_2d {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    },
+                );
+                let side = if is_2d {
+                    normalize_or_default([-tangent[1], tangent[0], 0.0], [0.0, 1.0, 0.0])
+                } else {
+                    let to_cam = [cam[0] - p.pos[0], cam[1] - p.pos[1], cam[2] - p.pos[2]];
+                    let c = [
+                        tangent[1] * to_cam[2] - tangent[2] * to_cam[1],
+                        tangent[2] * to_cam[0] - tangent[0] * to_cam[2],
+                        tangent[0] * to_cam[1] - tangent[1] * to_cam[0],
+                    ];
+                    let len_sq = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                    if len_sq > 1e-10 && len_sq.is_finite() {
+                        let inv = len_sq.sqrt().recip();
+                        scrub_vec3([c[0] * inv, c[1] * inv, c[2] * inv]).0
+                    } else {
+                        let up_cross = [tangent[2], 0.0, -tangent[0]];
+                        normalize_or_default(up_cross, [1.0, 0.0, 0.0])
+                    }
+                };
+                let t = if p.life > 0.0 && p.life.is_finite() {
+                    scrub_f32(p.age / p.life).0.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let half = lerp_f32(w_start, w_end, t).max(0.0) * 0.5;
+                let color = [
+                    lerp_f32(color_start[0], color_end[0], t),
+                    lerp_f32(color_start[1], color_end[1], t),
+                    lerp_f32(color_start[2], color_end[2], t),
+                    lerp_f32(color_start[3], color_end[3], t),
+                ];
+                let u = scrub_f32(i as f32 / (n - 1) as f32).0;
+                let left = scrub_vec3([
+                    p.pos[0] - side[0] * half,
+                    p.pos[1] - side[1] * half,
+                    p.pos[2] - side[2] * half,
+                ])
+                .0;
+                let right = scrub_vec3([
+                    p.pos[0] + side[0] * half,
+                    p.pos[1] + side[1] * half,
+                    p.pos[2] + side[2] * half,
+                ])
+                .0;
+                vertices.push(VfxBillboardVertex {
+                    pos: left,
+                    uv: [u, 0.0],
+                    color,
+                });
+                vertices.push(VfxBillboardVertex {
+                    pos: right,
+                    uv: [u, 1.0],
+                    color,
+                });
+            }
+
+            for i in 0..(n - 1) {
+                let a = base + (i as u32) * 2;
+                let b = a + 1;
+                let c = a + 2;
+                let d = a + 3;
+                indices.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+
+        (vertices, indices)
+    }
 }
 
 fn spawn_particles(
@@ -452,6 +706,15 @@ fn spawn_particles(
             gravity,
         });
     }
+}
+
+fn sanitize_trail_config(mut config: TrailComponent) -> TrailComponent {
+    config.width_start = scrub_f32(config.width_start).0.max(0.0);
+    config.width_end = scrub_f32(config.width_end).0.max(0.0);
+    config.lifetime_s = scrub_f32(config.lifetime_s).0.max(MIN_LIFETIME_S);
+    config.min_vertex_distance = scrub_f32(config.min_vertex_distance).0.max(0.0);
+    config.max_points = config.max_points.min(512);
+    config
 }
 
 fn sanitize_config(mut config: VfxEmitterComponent) -> VfxEmitterComponent {
@@ -536,4 +799,65 @@ fn hash_rgba(hasher: &mut Sha256, c: [f32; 4]) {
     hash_f32(hasher, c[1]);
     hash_f32(hasher, c[2]);
     hash_f32(hasher, c[3]);
+}
+
+#[cfg(test)]
+mod trail_tests {
+    use super::*;
+
+    #[test]
+    fn trail_sampling_digest_and_quads_are_deterministic() {
+        let empty = VfxSystem::new();
+        let mut with_emitter = VfxSystem::new();
+        with_emitter.register_emitter("e", [0.0, 0.0, 0.0], &VfxEmitterComponent {
+            preset: Some("spark".to_string()),
+            rate: 0.0,
+            burst: 2,
+            lifetime_s: [1.0, 1.0],
+            speed: [1.0, 1.0],
+            size: [0.2, 0.1],
+            gravity: 0.0,
+            spread_deg: 20.0,
+            color_start: "#ffffff".to_string(),
+            color_end: "#00000000".to_string(),
+            max_particles: 16,
+            looped: false,
+            playing: true,
+            seed: 42,
+        });
+        assert!(empty.trails().is_empty());
+        assert!(with_emitter.trails().is_empty());
+
+        let cfg = TrailComponent {
+            width_start: 0.4,
+            width_end: 0.05,
+            lifetime_s: 0.5,
+            min_vertex_distance: 0.1,
+            max_points: 4,
+            color_start: "#38bdf8cc".to_string(),
+            color_end: "#fbbf2400".to_string(),
+            emitting: true,
+        };
+        let mut a = VfxSystem::new();
+        let mut b = VfxSystem::new();
+        a.register_trail("hero", [0.0, 0.0, 0.0], &cfg);
+        b.register_trail("hero", [0.0, 0.0, 0.0], &cfg);
+        for i in 1..=6 {
+            let p = [i as f32 * 0.25, 0.0, 0.0];
+            a.step_trail_pose("hero", p, 1.0 / 60.0);
+            b.step_trail_pose("hero", p, 1.0 / 60.0);
+        }
+        assert_eq!(a.digest_hex(), b.digest_hex());
+        assert_eq!(a.trail("hero").unwrap().points.len(), 4);
+        let (v3, i3) = a.build_trail_quads([0.0, 3.0, 5.0], false);
+        let (v2, i2) = a.build_trail_quads([0.0, 0.0, 10.0], true);
+        assert_eq!(v3.len(), 8);
+        assert_eq!(i3.len(), 18);
+        assert_eq!(v2.len(), 8);
+        assert_eq!(i2.len(), 18);
+        assert!(a.set_trail_emitting("hero", false));
+        assert!(a.clear_trail("hero"));
+        assert_eq!(a.total_trail_points(), 0);
+        assert_ne!(a.digest_hex(), b.digest_hex());
+    }
 }

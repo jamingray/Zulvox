@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v2.5.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v2.6.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -280,6 +280,14 @@ Zulvox `v2.5.0` completes the 5-milestone Modern Engine Parity Roadmap while kee
 - **KTX2 / BC7 / ASTC Textures & Async Streaming:** Pure-Rust KTX2 parser/encoder (`zulvox assets pack-ktx2 --bc7`) with native `TEXTURE_COMPRESSION_BC`/`ASTC` uploads, Mode-6 CPU fallback decode, and non-blocking `AssetStreamQueue` background loading (rule #81 `texture-ktx2-invalid`).
 - **UI Polish (`UiStyle.slice`, Unicode Font Paging):** 9-slice `Image`/`Panel` borders and dynamic `ab_glyph` Unicode font atlas paging in `UiPass`.
 - **WebGPU Gameplay & UI Parity (`zulvox export --target web`):** Transpiles TypeScript scripts and bundles `zulvox-sim-web.js` + `zulvox-ui-web.js` so exported web builds execute gameplay scripts, triggers, goals, `SceneDocument.ui` overlays, and `selftest/solve.json` verification in both browser and Node.
+
+## v2.6.0 Reusable PBR Materials, Native Pure-Rust FBX Importer, Ribbon Trails & Fog Volumes
+
+Zulvox `v2.6.0` kicks off Wave 2 with pure-Rust production authoring and atmospheric VFX features (`schemaVersion: 1` additive):
+
+- **Reusable PBR Material Assets (`*.mat.json`, `mesh.material`):** Share `MaterialDocument` templates across meshes with clean per-entity inline overrides (`shaderParams` merges cleanly), rule #82 `material-invalid`, and `@zulvox/api` `ctx.entity.setMaterial(key)`.
+- **Native Pure-Rust `.fbx` Importer (`GAP-P4`):** Converts binary FBX v7100–v7700 (zlib-compressed via `flate2`) and ASCII FBX directly to `.glb` without requiring external Blender or Assimp.
+- **Deterministic Ribbon/Trail VFX (`trail`) & Volumetric Fog Volumes (`fogVolume`):** Tick-sampled camera-aligned 3D/2D ribbon trails inside `zulvox-vfx` (rule #83 `trail-invalid`, `setTrailEmitting`/`clearTrail`), plus Beer-Lambert depth-reconstructed atmospheric box/sphere fog volumes rendered strictly outside `StateDigest` (rule #84 `fog-volume-invalid`).
 
 ## Scene Components
 
@@ -758,9 +766,47 @@ Example:
 {"bpm":96,"beatsPerBar":4,"crossfadeBeats":2,"activeState":"explore","stems":[{"name":"explore","asset":"music_explore","states":{"explore":1.0,"sanctum":0.0}}]}
 ```
 
+### `trail` (both)
+
+Deterministic tick-sampled ribbon/trail VFX strip with tapered width and color gradient (`v2.6.0`).
+
+- `widthStart`: `number` (default `0.35`) — Ribbon width at the newest head sample.
+- `widthEnd`: `number` (default `0.02`) — Ribbon width at the oldest tail sample.
+- `lifetimeS`: `number` (default `0.45`) — Trail sample lifetime in seconds (`> 0`).
+- `minVertexDistance`: `number` (default `0.08`) — Minimum movement distance before appending a new point.
+- `maxPoints`: `integer` (default `48`) — Maximum stored ribbon points (`2..=512`).
+- `colorStart`: `string` (default `"#38bdf8cc"`) — Hex RGBA color at the head of the trail.
+- `colorEnd`: `string` (default `"#38bdf800"`) — Hex RGBA color at the tail of the trail.
+- `emitting`: `boolean` (default `true`) — Whether new ribbon samples are emitted as the entity moves.
+
+Example:
+```json
+{"widthStart":0.32,"widthEnd":0.02,"lifetimeS":0.45,"colorStart":"#38bdf8cc","colorEnd":"#fbbf2400","emitting":true}
+```
+
+### `fogVolume` (both)
+
+Localized volumetric fog/mist box or sphere blended over the scene depth outside `StateDigest` (`v2.6.0`).
+
+- `shape`: `"box" | "sphere"` (default `"box"`) — Bounding shape of the atmospheric fog volume.
+- `extents`: `[number, number, number]` (default `[6,3,6]`) — Box half-extents in metres.
+- `radius`: `number` (default `6.0`) — Sphere radius in metres.
+- `density`: `number` (default `0.18`) — Beer-Lambert optical fog density (`>= 0`).
+- `color`: `string` (default `"#94b8d8"`) — Base scattering color (`#RRGGBB[AA]`).
+- `emission`: `string?` (default `null`) — Optional emissive tint added inside dense fog.
+- `falloff`: `number` (default `0.35`) — Edge softness falloff factor in `[0, 1]`.
+- `heightFade`: `number` (default `0.0`) — Vertical height attenuation rate (`>= 0`).
+- `priority`: `integer` (default `0`) — Volume sort priority (higher values take precedence).
+- `enabled`: `boolean` (default `true`) — Toggle fog volume visibility.
+
+Example:
+```json
+{"shape":"sphere","radius":5.8,"density":0.11,"color":"#bae6fd","emission":"#38bdf8","falloff":0.45}
+```
+
 ## Validation Rule Codes
 
-### Error (72)
+### Error (75)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -834,6 +880,9 @@ Example:
 - `audio-zone-invalid`: An `audioZone` component specifies invalid volume dimensions, blend distance, reverb wet mix, or filter cutoff frequencies. Fix: Ensure `radius > 0` / positive `extents`, `blendDistance >= 0`, `reverbWet` in `[0, 1]`, and `lowPassHz`/`highPassHz` in `[20, 22000]` with `highPassHz < lowPassHz`.
 - `adaptive-music-invalid`: An `adaptiveMusic` component specifies invalid BPM/meter/crossfade, empty stems, missing audio assets, or out-of-range stem state gains. Fix: Set `bpm` in `[20, 300]`, `beatsPerBar` in `1..=16`, `crossfadeBeats >= 0`, declare at least one stem referencing an `audio` asset, and keep stem state gains in `[0, 1]`.
 - `texture-ktx2-invalid`: A declared `.ktx2` texture asset is missing the KTX2 header magic, has zero dimensions, or uses an unsupported `vkFormat`. Fix: Repack the texture via `zulvox assets pack-ktx2 <src> --out <dst.ktx2> [--bc7]` using RGBA8 (`37`/`43`), BC7 (`145`/`146`), or ASTC 4x4 (`157`/`158`).
+- `material-invalid`: A reusable `*.mat.json` material asset or `mesh.material` reference is invalid, malformed, or references invalid PBR parameters or undeclared texture/shader assets. Fix: Declare valid `MaterialDocument` JSON (`schemaVersion: 1`, `id`, `name`, `metallic`/`roughness` in `[0, 1]`, valid `#RRGGBB[AA]` colors, declared texture/shader keys) and point `mesh.material` to an asset with `kind: "material"`.
+- `trail-invalid`: A `trail` ribbon VFX component has invalid widths, lifetime, minimum vertex distance, point cap, or hex colors. Fix: Set finite `widthStart >= 0`, `widthEnd >= 0`, `lifetimeS > 0`, `minVertexDistance > 0`, `maxPoints` in `2..=512`, and valid `#RRGGBB[AA]` colors.
+- `fog-volume-invalid`: A `fogVolume` component has non-positive dimensions, negative density/height fade, out-of-range falloff, or invalid hex colors. Fix: Set finite positive `extents`/`radius`, `density >= 0`, `falloff` in `[0, 1]`, `heightFade >= 0`, and valid `#RRGGBB[AA]` `color`/`emission`.
 
 ### Warning (9)
 

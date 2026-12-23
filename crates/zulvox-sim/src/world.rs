@@ -600,6 +600,9 @@ impl World {
             if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
                 vfx.register_emitter(&ent.id, ent.transform.position, vc);
             }
+            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
+                vfx.register_trail(&ent.id, ent.transform.position, tc);
+            }
             if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
                 has_nav_agent = true;
                 let r = if nav.radius.is_finite() {
@@ -1492,6 +1495,49 @@ impl World {
         Ok(())
     }
 
+    /// Updates an entity's `mesh.material` asset reference (`None` clears it) (`v2.6.0`).
+    pub fn set_entity_material(&mut self, id: &str, material_key: Option<String>) -> bool {
+        let Some(ent) = self.entities.get_mut(id) else {
+            return false;
+        };
+        let Some(Component::Mesh(mesh)) = ent.components.get_mut("mesh") else {
+            return false;
+        };
+        mesh.material = material_key.and_then(|k| {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.state_revision += 1;
+        true
+    }
+
+    /// Enables or disables emission on an entity's deterministic ribbon trail (`v2.6.0`).
+    pub fn set_trail_emitting(&mut self, id: &str, emitting: bool) -> bool {
+        let ok = self.vfx.set_trail_emitting(id, emitting);
+        if ok {
+            if let Some(ent) = self.entities.get_mut(id)
+                && let Some(Component::Trail(tc)) = ent.components.get_mut("trail")
+            {
+                tc.emitting = emitting;
+            }
+            self.state_revision += 1;
+        }
+        ok
+    }
+
+    /// Clears all sampled ribbon trail vertices on an entity (`v2.6.0`).
+    pub fn clear_trail(&mut self, id: &str) -> bool {
+        let ok = self.vfx.clear_trail(id);
+        if ok {
+            self.state_revision += 1;
+        }
+        ok
+    }
+
     pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
         let ok = self.physics.set_collider_enabled(id, enabled);
         if let Some(ent) = self.entities.get_mut(id) {
@@ -1714,6 +1760,10 @@ impl World {
             self.vfx
                 .register_emitter(&doc.id, doc.transform.position, vc);
         }
+        if let Some(Component::Trail(tc)) = doc.components.get("trail") {
+            self.vfx
+                .register_trail(&doc.id, doc.transform.position, tc);
+        }
         if self.scene.meta.space == SceneSpace::ThreeD
             && let Some(Component::Terrain(tc)) = doc.components.get("terrain")
         {
@@ -1788,6 +1838,7 @@ impl World {
         ent.collider_enabled = false;
         self.physics.remove_entity(id);
         self.vfx.remove_emitter(id);
+        self.vfx.remove_trail(id);
         self.nav_agent_states.remove(id);
         self.camera_orbit.remove(id);
         self.script_rotated_entities.remove(id);
@@ -3657,7 +3708,7 @@ impl World {
         }
         let anim_us = t_anim.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
-        // 5d. Sync alive VFX emitter poses and step particles (skipped when no emitters exist).
+        // 5d. Sync alive VFX emitter poses, ribbon trail poses, and step particles.
         let t_vfx = std::time::Instant::now();
         if !self.vfx.emitters().is_empty() {
             for (id, ent) in &self.entities {
@@ -3666,6 +3717,14 @@ impl World {
                 }
             }
             self.vfx.step(dt);
+        }
+        if !self.vfx.trails().is_empty() {
+            for (id, ent) in &self.entities {
+                if ent.alive && ent.components.contains_key("trail") {
+                    self.vfx
+                        .step_trail_pose(id, ent.world_transform.position, dt);
+                }
+            }
         }
         let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
@@ -3887,7 +3946,7 @@ impl World {
     }
 
     pub fn digest(&self) -> StateDigest {
-        let vfx_hex = if self.vfx.emitters().is_empty() {
+        let vfx_hex = if self.vfx.emitters().is_empty() && self.vfx.trails().is_empty() {
             None
         } else {
             Some(self.vfx.digest_hex())
@@ -3903,7 +3962,7 @@ impl World {
 
     pub fn snapshot(&self) -> Result<WorldSnapshot, SimError> {
         let physics = self.physics.snapshot()?;
-        let vfx = if self.vfx.emitters().is_empty() {
+        let vfx = if self.vfx.emitters().is_empty() && self.vfx.trails().is_empty() {
             None
         } else {
             Some(self.vfx.clone())
@@ -4019,6 +4078,9 @@ impl World {
             }
             if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
                 next_vfx.register_emitter(&ent.id, ent.transform.position, vc);
+            }
+            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
+                next_vfx.register_trail(&ent.id, ent.transform.position, tc);
             }
             if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
                 has_nav_agent = true;

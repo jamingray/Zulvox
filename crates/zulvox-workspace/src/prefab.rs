@@ -115,7 +115,9 @@ fn collect_entity_asset_keys(entity: &EntityDoc, out: &mut BTreeSet<String>) {
             | Component::Light2d(_)
             | Component::Parallax2d(_)
             | Component::Joint(_)
-            | Component::ReflectionProbe(_) => {}
+            | Component::ReflectionProbe(_)
+            | Component::Trail(_)
+            | Component::FogVolume(_) => {}
         }
     }
 }

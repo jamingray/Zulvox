@@ -10,6 +10,7 @@ use crate::asset_gen::AssetGenHooksConfig;
 use crate::components::BUILTIN_ASSETS;
 use crate::explain::list_components;
 use crate::manifest::ProjectManifest;
+use crate::material::MaterialDocument;
 use crate::persistence::{SaveSlotDocument, SettingsDocument, StringsCatalog};
 use crate::prefab::PrefabDocument;
 use crate::rules::all_rules;
@@ -47,6 +48,7 @@ pub fn build_contract_freeze_snapshot() -> ContractFreezeSnapshot {
 
     let mut schemas = BTreeMap::new();
     insert_schema::<ProjectManifest>(&mut schemas, "ProjectManifest");
+    insert_schema::<MaterialDocument>(&mut schemas, "MaterialDocument");
     insert_schema::<SceneDocument>(&mut schemas, "SceneDocument");
     insert_schema::<PrefabDocument>(&mut schemas, "PrefabDocument");
     insert_schema::<SaveSlotDocument>(&mut schemas, "SaveSlotDocument");
