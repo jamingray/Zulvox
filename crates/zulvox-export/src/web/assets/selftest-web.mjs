@@ -37,6 +37,7 @@ let spritesheetsVerifiedCount = 0;
 let itemDatabasesVerifiedCount = 0;
 let lutsVerifiedCount = 0;
 let f10DrawerPresent = false;
+let wsRelayClientPresent = false;
 let entryCount = 0;
 let archiveSha256 = "";
 let wasmRawExports = null;
@@ -68,7 +69,7 @@ try {
 
     const expectedFnv = Math.imul((0x811c9dc5 | 0) ^ 0x41, 16777619) | 0;
     if (wasmExports.version !== 800) errors.push(`version() expected 800, got ${wasmExports.version}`);
-    if (wasmExports.apiVersion !== 3300) errors.push(`api_version() expected 3300, got ${wasmExports.apiVersion}`);
+    if (wasmExports.apiVersion !== 3400) errors.push(`api_version() expected 3400, got ${wasmExports.apiVersion}`);
     if (wasmExports.stepAccumulator !== 2) errors.push(`step_accumulator(0,32,16) expected 2, got ${wasmExports.stepAccumulator}`);
     if (wasmExports.stepAccumulatorCap !== 8) errors.push(`step_accumulator(0,500,16) expected 8, got ${wasmExports.stepAccumulatorCap}`);
     if (wasmExports.stepAccumulatorZeroFixed !== 0) errors.push(`step_accumulator(0,16,0) expected 0, got ${wasmExports.stepAccumulatorZeroFixed}`);
@@ -178,6 +179,17 @@ try {
       f10DrawerPresent = true;
     } else {
       errors.push('index.html missing id="f10-drawer"');
+    }
+  }
+  const webJsPath = path.join(here, "zulvox-web.js");
+  if (!fs.existsSync(webJsPath)) {
+    errors.push("zulvox-web.js missing from web bundle");
+  } else {
+    const webJs = fs.readFileSync(webJsPath, "utf8");
+    if (webJs.includes("export class ZulvoxWsRelayClient") && webJs.includes("/ws/relay")) {
+      wsRelayClientPresent = true;
+    } else {
+      errors.push("zulvox-web.js missing ZulvoxWsRelayClient relay transport");
     }
   }
   for (const rel of bundle.assets ?? []) {
@@ -310,6 +322,7 @@ console.log(JSON.stringify({
   itemDatabasesVerifiedCount,
   lutsVerifiedCount,
   f10DrawerPresent,
+  wsRelayClientPresent,
   entryCount,
   archiveSha256,
   wasmExports,

@@ -3588,9 +3588,10 @@ mod imp {
             }
 
             if dlss_fg_supported
-                && let Some(set_dlssg) = get_feature_fn::<
-                    unsafe extern "C" fn(*const SlViewportHandle, *const SlDlssgOptions) -> i32,
-                >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGSetOptions\0")
+                && let Some(set_dlssg) =
+                    get_feature_fn::<
+                        unsafe extern "C" fn(*const SlViewportHandle, *const SlDlssgOptions) -> i32,
+                    >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGSetOptions\0")
             {
                 let opts = SlDlssgOptions {
                     mode: if want_fg { 1 } else { 0 }, // eOn / eOff
@@ -3770,13 +3771,14 @@ mod imp {
                 present(self.swapchain, u32::from(vsync), 0)
             };
             if dlss_fg_supported
-                && let Some(get_state) = get_feature_fn::<
-                    unsafe extern "C" fn(
-                        *const SlViewportHandle,
-                        *mut SlDlssgState,
-                        *const SlDlssgOptions,
-                    ) -> i32,
-                >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGGetState\0")
+                && let Some(get_state) =
+                    get_feature_fn::<
+                        unsafe extern "C" fn(
+                            *const SlViewportHandle,
+                            *mut SlDlssgState,
+                            *const SlDlssgOptions,
+                        ) -> i32,
+                    >(&syms, SL_FEATURE_DLSS_G, b"slDLSSGGetState\0")
             {
                 let mut st = SlDlssgState::default();
                 if unsafe { get_state(&vp, &mut st, core::ptr::null()) } == 0 {

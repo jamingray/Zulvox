@@ -468,15 +468,9 @@ impl NavGrid {
                         };
                         dx * dx + dy * dy + dz * dz <= z.radius * z.radius
                     } else if self.space == SceneSpace::ThreeD {
-                        p[0] >= z.min[0]
-                            && p[0] <= z.max[0]
-                            && p[2] >= z.min[2]
-                            && p[2] <= z.max[2]
+                        p[0] >= z.min[0] && p[0] <= z.max[0] && p[2] >= z.min[2] && p[2] <= z.max[2]
                     } else {
-                        p[0] >= z.min[0]
-                            && p[0] <= z.max[0]
-                            && p[1] >= z.min[1]
-                            && p[1] <= z.max[1]
+                        p[0] >= z.min[0] && p[0] <= z.max[0] && p[1] >= z.min[1] && p[1] <= z.max[1]
                     };
                     if inside {
                         mult = mult.max(z_mult);

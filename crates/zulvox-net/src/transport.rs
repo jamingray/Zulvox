@@ -97,7 +97,14 @@ impl NetTransport for UdpTransport {
                             | NetPacket::Checksum { player_index, .. }
                             | NetPacket::Disconnect { player_index } => Some(*player_index),
                             NetPacket::HandshakeAck { host_player, .. } => Some(*host_player),
-                            NetPacket::Ping { .. } | NetPacket::Pong { .. } => None,
+                            NetPacket::Ping { .. }
+                            | NetPacket::Pong { .. }
+                            | NetPacket::LobbyAnnounce { .. }
+                            | NetPacket::LobbyJoin { .. }
+                            | NetPacket::LobbyState { .. }
+                            | NetPacket::LobbyReady { .. }
+                            | NetPacket::SnapshotRequest { .. }
+                            | NetPacket::SnapshotChunk { .. } => None,
                         };
                         if let Some(pid) = pid_opt {
                             self.add_peer(pid, src);

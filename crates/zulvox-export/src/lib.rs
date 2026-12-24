@@ -903,11 +903,7 @@ fn resolve_manifest_artifact_path(dir: &Path, raw: &str) -> Option<PathBuf> {
 fn ambiguous_dir_error(dir: &Path, candidates: &[PathBuf]) -> ExportError {
     let names: Vec<String> = candidates
         .iter()
-        .filter_map(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        })
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .collect();
     ExportError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -979,7 +975,11 @@ fn resolve_bundle_artifact_in_dir(dir: &Path) -> Result<(PathBuf, Option<String>
             && !slug.trim().is_empty()
         {
             let mut slug_matches = Vec::new();
-            for name in [format!("{slug}.exe"), slug.to_string(), format!("{slug}.zpak")] {
+            for name in [
+                format!("{slug}.exe"),
+                slug.to_string(),
+                format!("{slug}.zpak"),
+            ] {
                 let p = dir.join(&name);
                 if p.is_file() && !slug_matches.contains(&p) {
                     slug_matches.push(p);
@@ -1155,7 +1155,10 @@ mod tests {
         }
         let verified_moved =
             verify_export_target(&moved_dir).expect("verify moved windows export directory");
-        assert_eq!(verified_moved["ok"], true, "verified_moved={verified_moved}");
+        assert_eq!(
+            verified_moved["ok"], true,
+            "verified_moved={verified_moved}"
+        );
         assert_eq!(
             PathBuf::from(verified_moved["artifactPath"].as_str().unwrap()),
             moved_dir.join("aether-demo.exe")
@@ -1216,7 +1219,10 @@ mod tests {
 
         let verified_entry =
             verify_export_target(&disambig_dir).expect("disambiguate via entrypoint");
-        assert_eq!(verified_entry["ok"], true, "verified_entry={verified_entry}");
+        assert_eq!(
+            verified_entry["ok"], true,
+            "verified_entry={verified_entry}"
+        );
         assert_eq!(verified_entry["type"], "windows");
         assert_eq!(verified_entry["pakValid"], true);
 
@@ -1225,8 +1231,7 @@ mod tests {
         fs::create_dir_all(&linux_elf_dir).unwrap();
         let elf_stub = tmp.path().join("zulvox-player-elf");
         fs::write(&elf_stub, b"\x7fELF\x02\x01\x01\x00FAKE_LINUX_ELF").unwrap();
-        embed_pak_into_executable(&elf_stub, &pak_bytes, &linux_elf_dir.join("scan-demo"))
-            .unwrap();
+        embed_pak_into_executable(&elf_stub, &pak_bytes, &linux_elf_dir.join("scan-demo")).unwrap();
         let verified_elf = verify_export_target(&linux_elf_dir).expect("scan ELF binary in dir");
         assert_eq!(verified_elf["ok"], true, "verified_elf={verified_elf}");
         assert_eq!(verified_elf["type"], "linux");

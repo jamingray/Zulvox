@@ -103,7 +103,8 @@ fn v24_all_new_ui_widgets_focus_ring_dropdown_popup_and_transitions_render() {
         }
     });
 
-    let scene = parse_scene_json(&serde_json::to_string(&scene_json).unwrap()).expect("parse scene");
+    let scene =
+        parse_scene_json(&serde_json::to_string(&scene_json).unwrap()).expect("parse scene");
     let world = World::from_scene(scene, None, 1);
 
     let Ok(mut renderer) = WgpuRenderer::new_offscreen(None) else {
@@ -150,5 +151,8 @@ fn v24_all_new_ui_widgets_focus_ring_dropdown_popup_and_transitions_render() {
         .sum::<f32>()
         / n)
         .sqrt();
-    assert!(stddev > 12.0, "expected rich widget rendering variance, got stddev={stddev}");
+    assert!(
+        stddev > 12.0,
+        "expected rich widget rendering variance, got stddev={stddev}"
+    );
 }

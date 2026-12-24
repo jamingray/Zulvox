@@ -346,7 +346,8 @@ fn build_tool_list_canonical(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "scenario": { "type": "string", "default": "smoke" },
-                    "seed": { "type": "integer", "default": 0 }
+                    "seed": { "type": "integer", "default": 0 },
+                    "scene": { "type": "string", "description": "Optional project-relative .scene.json override." }
                 }
             }),
         ),
@@ -1394,4 +1395,40 @@ fn build_tool_list_canonical(enabled_toolsets: &HashSet<String>) -> Vec<Tool> {
     }
 
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn critic_selftest_schema_accepts_scene_and_rejects_unknown_keys() {
+        let tools = build_tool_list(&HashSet::new());
+        let st = tools
+            .iter()
+            .find(|t| t.name == "critic_selftest")
+            .expect("critic_selftest tool present");
+        let props = st
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties object");
+        assert!(props.contains_key("scenario"));
+        assert!(props.contains_key("seed"));
+        assert!(props.contains_key("scene"));
+        assert_eq!(
+            props["scene"].get("type").and_then(Value::as_str),
+            Some("string")
+        );
+
+        validate_tool_args(
+            "critic_selftest",
+            &json!({ "scenario": "smoke", "seed": 1, "scene": "scenes/alt.scene.json" }),
+        )
+        .expect("scene arg should validate");
+        assert!(
+            validate_tool_args("critic_selftest", &json!({ "bogus": true })).is_err(),
+            "unknown arg should be rejected"
+        );
+    }
 }

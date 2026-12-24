@@ -7,7 +7,7 @@ use zulvox_contract::{AudioAttenuation, AudioBus};
 
 use crate::adaptive::AdaptiveMusicController;
 use crate::dsp::{BusDspConfig, BusDspState, SidechainDuckConfig, SidechainState};
-use crate::stream::AudioStreamSource;
+use crate::stream::{AudioStreamSource, resolve_loop_frames};
 use crate::wav::AudioClip;
 
 /// Default stereo output sample rate used by [`AudioEngine`] and synth presets.
@@ -51,13 +51,19 @@ pub struct PlayRequest {
     pub max_distance: f32,
 }
 
-/// Bus routing and spatial attenuation options for [`AudioEngine::play_with_options`].
+/// Bus routing, spatial attenuation, loop points, and cross-scene persistence options for
+/// [`AudioEngine::play_with_options`] and [`AudioEngine::play_stream_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioPlayOptions {
     pub bus: AudioBus,
     pub attenuation: AudioAttenuation,
     pub ref_distance: f32,
     pub rolloff: f32,
+    pub loop_start_s: Option<f32>,
+    pub loop_end_s: Option<f32>,
+    pub loop_start_sample: Option<u64>,
+    pub loop_end_sample: Option<u64>,
+    pub persistent: bool,
 }
 
 impl Default for AudioPlayOptions {
@@ -67,6 +73,11 @@ impl Default for AudioPlayOptions {
             attenuation: AudioAttenuation::Linear,
             ref_distance: 1.0,
             rolloff: 1.0,
+            loop_start_s: None,
+            loop_end_s: None,
+            loop_start_sample: None,
+            loop_end_sample: None,
+            persistent: false,
         }
     }
 }
@@ -98,6 +109,9 @@ struct Voice {
     volume: f32,
     spatial: bool,
     looped: bool,
+    loop_start_frame: u64,
+    loop_end_frame: Option<u64>,
+    persistent: bool,
     max_distance: f32,
     bus: AudioBus,
     attenuation: AudioAttenuation,
@@ -174,13 +188,15 @@ impl AudioEngine {
 
     /// Adds or replaces a sidechain ducking rule (`source_bus` attenuating `target_bus`).
     pub fn set_sidechain_duck(&mut self, cfg: SidechainDuckConfig) {
-        self.sidechains
-            .retain(|s| !(s.config.source_bus == cfg.source_bus && s.config.target_bus == cfg.target_bus));
+        self.sidechains.retain(|s| {
+            !(s.config.source_bus == cfg.source_bus && s.config.target_bus == cfg.target_bus)
+        });
         self.sidechains.push(SidechainState::new(cfg));
     }
 
     pub fn clear_sidechain_duck(&mut self, target_bus: AudioBus) {
-        self.sidechains.retain(|s| s.config.target_bus != target_bus);
+        self.sidechains
+            .retain(|s| s.config.target_bus != target_bus);
     }
 
     pub fn set_adaptive_music(&mut self, ctrl: Option<AdaptiveMusicController>) {
@@ -193,13 +209,34 @@ impl AudioEngine {
         }
     }
 
-    /// Opens a chunked disk-streamed PCM16 WAV voice on `bus`.
+    /// Opens a chunked disk-streamed PCM16 WAV voice on `bus` with default options.
     pub fn play_stream(
         &mut self,
         source: AudioStreamSource,
         label: impl Into<String>,
         volume: f32,
         bus: AudioBus,
+    ) -> u64 {
+        self.play_stream_with_options(
+            source,
+            label,
+            volume,
+            bus,
+            AudioPlayOptions {
+                bus,
+                ..AudioPlayOptions::default()
+            },
+        )
+    }
+
+    /// Opens a chunked disk-streamed PCM16 WAV voice on `bus` with loop points and persistence options.
+    pub fn play_stream_with_options(
+        &mut self,
+        mut source: AudioStreamSource,
+        label: impl Into<String>,
+        volume: f32,
+        bus: AudioBus,
+        opts: AudioPlayOptions,
     ) -> u64 {
         let id = self.next_voice_id;
         self.next_voice_id = self.next_voice_id.saturating_add(1);
@@ -208,6 +245,15 @@ impl AudioEngine {
             self.recent_labels.pop_front();
         }
         self.recent_labels.push_back(label.into());
+        source.set_loop_points(
+            opts.loop_start_s,
+            opts.loop_end_s,
+            opts.loop_start_sample,
+            opts.loop_end_sample,
+        );
+        if opts.persistent {
+            source.persistent = true;
+        }
         self.stream_voices.insert(
             id,
             StreamVoice {
@@ -225,7 +271,7 @@ impl AudioEngine {
         self.play_with_options(req, AudioPlayOptions::default())
     }
 
-    /// Starts playing a clip with explicit bus and spatial attenuation options and returns its voice ID.
+    /// Starts playing a clip with explicit bus, spatial attenuation, loop points, and persistence options.
     pub fn play_with_options(&mut self, req: PlayRequest, opts: AudioPlayOptions) -> u64 {
         let id = self.next_voice_id;
         self.next_voice_id = self.next_voice_id.saturating_add(1);
@@ -237,6 +283,13 @@ impl AudioEngine {
         self.recent_labels.push_back(req.label);
 
         if !req.clip.samples.is_empty() && req.clip.channels > 0 && req.clip.sample_rate > 0 {
+            let (loop_start_frame, loop_end_frame) = resolve_loop_frames(
+                req.clip.sample_rate,
+                opts.loop_start_s,
+                opts.loop_end_s,
+                opts.loop_start_sample,
+                opts.loop_end_sample,
+            );
             self.voices.insert(
                 id,
                 Voice {
@@ -246,6 +299,9 @@ impl AudioEngine {
                     volume: sanitize_non_neg(req.volume),
                     spatial: req.spatial,
                     looped: req.looped,
+                    loop_start_frame,
+                    loop_end_frame,
+                    persistent: opts.persistent,
                     max_distance: req.max_distance,
                     bus: opts.bus,
                     attenuation: opts.attenuation,
@@ -265,10 +321,73 @@ impl AudioEngine {
         a || b
     }
 
+    /// Stops all active voices routed to `bus`. Clearing [`AudioBus::Music`] also clears `adaptive_music`.
+    pub fn stop_bus(&mut self, bus: AudioBus) {
+        self.voices.retain(|_, v| v.bus != bus);
+        self.stream_voices.retain(|_, sv| sv.bus != bus);
+        if bus == AudioBus::Music {
+            self.adaptive_music = None;
+        }
+    }
+
+    /// Stops all non-persistent voices and clears non-persistent adaptive music across scene transitions.
+    pub fn stop_non_persistent(&mut self) {
+        self.voices.retain(|_, v| v.persistent);
+        self.stream_voices.retain(|_, sv| sv.source.persistent);
+        if let Some(ref am) = self.adaptive_music
+            && !am.persistent
+        {
+            self.adaptive_music = None;
+        }
+    }
+
+    /// Resets an active voice or stream back to its `loop_start_frame` (default `0`).
+    pub fn restart_voice(&mut self, voice_id: u64) {
+        if let Some(voice) = self.voices.get_mut(&voice_id) {
+            let channels = usize::from(voice.clip.channels).max(1);
+            let clip_frames = voice.clip.samples.len() / channels;
+            if clip_frames == 0 {
+                voice.frame_pos = 0.0;
+            } else {
+                let eff_end = voice
+                    .loop_end_frame
+                    .unwrap_or(clip_frames as u64)
+                    .min(clip_frames as u64)
+                    .max(1);
+                let target = voice.loop_start_frame.min(eff_end.saturating_sub(1));
+                voice.frame_pos = target as f64;
+            }
+            return;
+        }
+        if let Some(sv) = self.stream_voices.get_mut(&voice_id) {
+            let target = if sv.source.total_frames == 0 {
+                0
+            } else {
+                sv.source.effective_loop_bounds().0
+            };
+            let _ = sv.source.seek_frame(target);
+        }
+    }
+
+    /// Restarts a named stem in the active [`AdaptiveMusicController`] from its `loop_start_frame` (or `0`).
+    pub fn restart_adaptive_stem(&mut self, stem_name: &str) -> bool {
+        let voice_id = self
+            .adaptive_music
+            .as_ref()
+            .and_then(|am| am.voice_id_for_stem(stem_name));
+        if let Some(vid) = voice_id {
+            self.restart_voice(vid);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Stops all currently active voices.
     pub fn stop_all(&mut self) {
         self.voices.clear();
         self.stream_voices.clear();
+        self.adaptive_music = None;
     }
 
     /// Updates the listener pose for subsequent rendered blocks.
@@ -337,10 +456,7 @@ impl AudioEngine {
             recent_labels: self.recent_labels.iter().cloned().collect(),
             bus_volumes: self.bus_volumes.clone(),
             bus_muted: self.bus_muted.clone(),
-            adaptive_music_state: self
-                .adaptive_music
-                .as_ref()
-                .map(|m| m.active_state.clone()),
+            adaptive_music_state: self.adaptive_music.as_ref().map(|m| m.active_state.clone()),
         }
     }
 
@@ -352,8 +468,14 @@ impl AudioEngine {
         if frames == 0 {
             return;
         }
-        if let Some(ref mut am) = self.adaptive_music {
+        let pending_restarts = if let Some(ref mut am) = self.adaptive_music {
             am.advance(frames, self.sample_rate);
+            am.drain_pending_restarts()
+        } else {
+            Vec::new()
+        };
+        for vid in pending_restarts {
+            self.restart_voice(vid);
         }
         if self.voices.is_empty() && self.stream_voices.is_empty() {
             return;
@@ -399,11 +521,27 @@ impl AudioEngine {
             let (gl_raw, gr_raw) = compute_gains(1.0, bus_gain * stem_gain, voice, &listener);
             let step = f64::from(voice.clip.sample_rate) / output_sr;
             let dst = &mut bus_bufs[bus_idx(voice.bus)];
+            let eff_end = if voice.looped {
+                voice
+                    .loop_end_frame
+                    .unwrap_or(clip_frames as u64)
+                    .min(clip_frames as u64)
+                    .max(1) as usize
+            } else {
+                clip_frames
+            };
+            let eff_start = if voice.looped {
+                (voice.loop_start_frame as usize).min(eff_end.saturating_sub(1))
+            } else {
+                0
+            };
+            let loop_len = (eff_end - eff_start).max(1) as f64;
 
             for f in 0..frames {
-                if voice.frame_pos >= clip_frames as f64 {
+                if voice.frame_pos >= eff_end as f64 {
                     if voice.looped {
-                        voice.frame_pos = voice.frame_pos.rem_euclid(clip_frames as f64);
+                        voice.frame_pos = eff_start as f64
+                            + (voice.frame_pos - eff_end as f64).rem_euclid(loop_len);
                     } else {
                         finished.push(id);
                         break;
@@ -411,10 +549,14 @@ impl AudioEngine {
                 }
                 let idx0 = voice.frame_pos.floor() as usize;
                 let frac = (voice.frame_pos - idx0 as f64) as f32;
-                let idx1 = if idx0 + 1 < clip_frames {
+                let idx1 = if voice.looped {
+                    if idx0 + 1 >= eff_end {
+                        eff_start
+                    } else {
+                        idx0 + 1
+                    }
+                } else if idx0 + 1 < clip_frames {
                     idx0 + 1
-                } else if voice.looped {
-                    0
                 } else {
                     idx0
                 };

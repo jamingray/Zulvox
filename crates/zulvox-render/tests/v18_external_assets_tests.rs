@@ -380,11 +380,8 @@ fn build_skinned_textured_glb() -> Vec<u8> {
     // 1x1 bright green PNG encoded via `image`.
     let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 230, 40, 255]));
     let mut png = Vec::new();
-    img.write_to(
-        &mut std::io::Cursor::new(&mut png),
-        image::ImageFormat::Png,
-    )
-    .unwrap();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
 
     let positions: &[[f32; 3]] = &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0]];
     let normals: &[[f32; 3]] = &[[0.0, 0.0, 1.0]; 3];
@@ -526,16 +523,31 @@ fn phase3_multimat_glb_skinned_embedded_tex_and_glass_pbr() {
     let req = RenderFrameRequest {
         width: Some(128),
         height: Some(64),
-        camera: Some(CameraOverride { eye: [0.0, 0.0, 2.5], target: [0.0, 0.0, 0.0], fov_deg: Some(50.0), ortho_size: None }),
+        camera: Some(CameraOverride {
+            eye: [0.0, 0.0, 2.5],
+            target: [0.0, 0.0, 0.0],
+            fov_deg: Some(50.0),
+            ortho_size: None,
+        }),
         alpha: Some(0.0),
         ..Default::default()
     };
-    let mm_frame = renderer.render_png(&World::from_scene(mm_scene, None, 1), &req).unwrap();
-    let mm_img = image::load_from_memory(&mm_frame.png_bytes).unwrap().to_rgba8();
+    let mm_frame = renderer
+        .render_png(&World::from_scene(mm_scene, None, 1), &req)
+        .unwrap();
+    let mm_img = image::load_from_memory(&mm_frame.png_bytes)
+        .unwrap()
+        .to_rgba8();
     let left = mm_img.get_pixel(50, 32).0;
     let right = mm_img.get_pixel(78, 32).0;
-    assert!(left[0] > left[2] + 60, "expected red left submesh, got {left:?}");
-    assert!(right[2] > right[0] + 60, "expected blue right submesh, got {right:?}");
+    assert!(
+        left[0] > left[2] + 60,
+        "expected red left submesh, got {left:?}"
+    );
+    assert!(
+        right[2] > right[0] + 60,
+        "expected blue right submesh, got {right:?}"
+    );
 
     // 3. Glass/transmissive cube lets red backdrop show through instead of opaque white/black.
     let glass_scene = parse_scene_json(
@@ -567,15 +579,25 @@ fn phase3_multimat_glb_skinned_embedded_tex_and_glass_pbr() {
             &RenderFrameRequest {
                 width: Some(128),
                 height: Some(128),
-                camera: Some(CameraOverride { eye: [0.0, 0.0, 4.0], target: [0.0, 0.0, 0.0], fov_deg: Some(50.0), ortho_size: None }),
+                camera: Some(CameraOverride {
+                    eye: [0.0, 0.0, 4.0],
+                    target: [0.0, 0.0, 0.0],
+                    fov_deg: Some(50.0),
+                    ortho_size: None,
+                }),
                 alpha: Some(0.0),
                 ..Default::default()
             },
         )
         .unwrap();
-    let g_img = image::load_from_memory(&g_frame.png_bytes).unwrap().to_rgba8();
+    let g_img = image::load_from_memory(&g_frame.png_bytes)
+        .unwrap()
+        .to_rgba8();
     let center = g_img.get_pixel(64, 64).0;
-    assert!(center[0] > 60, "expected red backdrop transmitted through glass pane, got {center:?}");
+    assert!(
+        center[0] > 60,
+        "expected red backdrop transmitted through glass pane, got {center:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

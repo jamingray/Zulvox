@@ -809,22 +809,26 @@ mod trail_tests {
     fn trail_sampling_digest_and_quads_are_deterministic() {
         let empty = VfxSystem::new();
         let mut with_emitter = VfxSystem::new();
-        with_emitter.register_emitter("e", [0.0, 0.0, 0.0], &VfxEmitterComponent {
-            preset: Some("spark".to_string()),
-            rate: 0.0,
-            burst: 2,
-            lifetime_s: [1.0, 1.0],
-            speed: [1.0, 1.0],
-            size: [0.2, 0.1],
-            gravity: 0.0,
-            spread_deg: 20.0,
-            color_start: "#ffffff".to_string(),
-            color_end: "#00000000".to_string(),
-            max_particles: 16,
-            looped: false,
-            playing: true,
-            seed: 42,
-        });
+        with_emitter.register_emitter(
+            "e",
+            [0.0, 0.0, 0.0],
+            &VfxEmitterComponent {
+                preset: Some("spark".to_string()),
+                rate: 0.0,
+                burst: 2,
+                lifetime_s: [1.0, 1.0],
+                speed: [1.0, 1.0],
+                size: [0.2, 0.1],
+                gravity: 0.0,
+                spread_deg: 20.0,
+                color_start: "#ffffff".to_string(),
+                color_end: "#00000000".to_string(),
+                max_particles: 16,
+                looped: false,
+                playing: true,
+                seed: 42,
+            },
+        );
         assert!(empty.trails().is_empty());
         assert!(with_emitter.trails().is_empty());
 

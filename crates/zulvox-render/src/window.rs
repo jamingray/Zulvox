@@ -8,15 +8,18 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 use zulvox_audio::{
-    AdaptiveMusicController, AdaptiveStemState, AudioAttenuation, AudioBackend, AudioBus,
-    AudioClip, AudioPlayOptions, AudioStreamSource, BusDspConfig, CpalAudioBackend, Listener,
-    PlayRequest, ReverbPreset, SidechainDuckConfig, load_audio_file, preset_spec, synthesize,
+    AdaptiveMusicController, AdaptiveStemState, AdaptiveStemSyncMode, AudioAttenuation,
+    AudioBackend, AudioBus, AudioClip, AudioPlayOptions, AudioStreamSource, BusDspConfig,
+    CpalAudioBackend, Listener, PlayRequest, ReverbPreset, SidechainDuckConfig, load_audio_file,
+    preset_spec, synthesize,
 };
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, CameraComponent, CameraKind, Component, GraphicsCapabilities,
@@ -28,7 +31,12 @@ use zulvox_net::{
     BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
 };
 use zulvox_sim::{AudioDspCommand, GraphicsCommand, InputCommand, ResolvedAudioZone, World};
-use zulvox_ui::{UiFocusNavDir, UiFocusState, hit_test_ui, layout_ui, move_focus};
+use zulvox_ui::{
+    UiFocusNavDir, UiFocusState, UiLayoutOptions, UiLayoutResult, hit_test_ui, layout_ui,
+    layout_ui_with_options, move_focus,
+};
+
+use crate::ui_pass::UiFontLibrary;
 
 use crate::camera::resolve_camera;
 use crate::graphics_ui::{
@@ -350,7 +358,12 @@ pub fn select_exclusive_video_mode(
         .iter()
         .map(|m| {
             let s = m.size();
-            (s.width, s.height, m.refresh_rate_millihertz(), m.bit_depth())
+            (
+                s.width,
+                s.height,
+                m.refresh_rate_millihertz(),
+                m.bit_depth(),
+            )
         })
         .collect();
     let best_idx = select_best_video_mode_index(&summary, target_w, target_h)?;
@@ -589,6 +602,7 @@ struct PlayApp {
     hovered_ui: Option<String>,
     active_ui: Option<String>,
     ui_focus: UiFocusState,
+    ui_font_lib: UiFontLibrary,
     dragging_slider_id: Option<String>,
     overlay_state: GraphicsOverlayState,
     overlay_hovered: Option<String>,
@@ -602,6 +616,9 @@ struct PlayApp {
     event_clips: BTreeMap<String, Arc<AudioClip>>,
     manual_bus_dsp: BTreeMap<AudioBus, BusDspConfig>,
     last_audio_zone: Option<ResolvedAudioZone>,
+    last_scene_generation: u64,
+    persistent_autoplay_assets: BTreeSet<String>,
+    active_adaptive_stem_assets: Vec<String>,
     last_event_seq: u64,
     accum_s: f64,
     last_frame: Instant,
@@ -737,6 +754,40 @@ struct AutoplayAudio {
     attenuation: AudioAttenuation,
     ref_distance: Option<f32>,
     rolloff: Option<f32>,
+    loop_start_s: Option<f32>,
+    loop_end_s: Option<f32>,
+    loop_start_sample: Option<u64>,
+    loop_end_sample: Option<u64>,
+    persistent: bool,
+}
+
+struct AdaptiveStemInit {
+    name: String,
+    asset: String,
+    resolved_path: Option<String>,
+    states: BTreeMap<String, f32>,
+    sync_mode: AdaptiveStemSyncMode,
+    loop_start_s: Option<f32>,
+    loop_end_s: Option<f32>,
+    loop_start_sample: Option<u64>,
+    loop_end_sample: Option<u64>,
+}
+
+fn layout_world_ui(
+    world: &World,
+    vw: f32,
+    vh: f32,
+    font_lib: &UiFontLibrary,
+) -> Option<UiLayoutResult> {
+    font_lib.sync_assets(&world.scene.assets);
+    let raw_doc = world.scene.ui.as_ref()?;
+    let doc = world.apply_ui_overrides(raw_doc);
+    let bindings = world.ui_bindings();
+    let opts = UiLayoutOptions {
+        default_font_asset: world.ui_config.default_font_asset.as_deref(),
+        font_metrics: Some(font_lib),
+    };
+    layout_ui_with_options(&doc, vw, vh, &world.scene.meta.strings, &bindings, &opts).ok()
 }
 
 impl PlayApp {
@@ -828,6 +879,10 @@ impl PlayApp {
         if let Some(v) = self.settings_doc.audio_ui {
             self.audio.set_bus_volume(AudioBus::Ui, v);
         }
+        self.sync_scene_audio(false);
+    }
+
+    fn sync_scene_audio(&mut self, is_scene_transition: bool) {
         let autoplay_items: Vec<AutoplayAudio> = {
             let w = self.world.blocking_lock();
             w.entities
@@ -845,18 +900,32 @@ impl PlayApp {
                         attenuation: a.attenuation,
                         ref_distance: a.ref_distance,
                         rolloff: a.rolloff,
+                        loop_start_s: a.loop_start_s,
+                        loop_end_s: a.loop_end_s,
+                        loop_start_sample: a.loop_start_sample,
+                        loop_end_sample: a.loop_end_sample,
+                        persistent: a.persistent,
                     }),
                     _ => None,
                 })
                 .collect()
         };
         for item in autoplay_items {
+            if is_scene_transition
+                && item.persistent
+                && self.persistent_autoplay_assets.contains(&item.asset)
+            {
+                continue;
+            }
             if let Some(clip) = load_audio_clip(
                 self.project_root.as_deref(),
                 &mut self.audio_clips,
                 &item.asset,
                 item.resolved_path.as_deref(),
             ) {
+                if item.persistent {
+                    self.persistent_autoplay_assets.insert(item.asset.clone());
+                }
                 self.audio.play_with_options(
                     PlayRequest {
                         clip,
@@ -872,85 +941,127 @@ impl PlayApp {
                         attenuation: item.attenuation,
                         ref_distance: item.ref_distance.unwrap_or(1.0),
                         rolloff: item.rolloff.unwrap_or(1.0),
+                        loop_start_s: item.loop_start_s,
+                        loop_end_s: item.loop_end_s,
+                        loop_start_sample: item.loop_start_sample,
+                        loop_end_sample: item.loop_end_sample,
+                        persistent: item.persistent,
                     },
                 );
             }
         }
         let adaptive_init = {
             let w = self.world.blocking_lock();
-            w.entities.values().find_map(|ent| match ent.components.get("adaptiveMusic") {
-                Some(Component::AdaptiveMusic(am)) if ent.alive && am.playing && !am.stems.is_empty() => {
-                    let stems: Vec<(String, String, Option<String>, BTreeMap<String, f32>)> = am
-                        .stems
-                        .iter()
-                        .map(|s| {
-                            let resolved = w.scene.assets.get(&s.asset).map(|d| d.path.clone());
-                            (s.name.clone(), s.asset.clone(), resolved, s.states.clone())
-                        })
-                        .collect();
-                    Some((
-                        am.bus,
-                        am.bpm,
-                        am.beats_per_bar,
-                        am.crossfade_beats,
-                        am.volume,
-                        am.active_state.clone(),
-                        stems,
-                    ))
-                }
-                _ => None,
-            })
+            w.entities
+                .values()
+                .find_map(|ent| match ent.components.get("adaptiveMusic") {
+                    Some(Component::AdaptiveMusic(am))
+                        if ent.alive && am.playing && !am.stems.is_empty() =>
+                    {
+                        let stems: Vec<AdaptiveStemInit> = am
+                            .stems
+                            .iter()
+                            .map(|s| AdaptiveStemInit {
+                                name: s.name.clone(),
+                                asset: s.asset.clone(),
+                                resolved_path: w.scene.assets.get(&s.asset).map(|d| d.path.clone()),
+                                states: s.states.clone(),
+                                sync_mode: s.sync_mode,
+                                loop_start_s: s.loop_start_s,
+                                loop_end_s: s.loop_end_s,
+                                loop_start_sample: s.loop_start_sample,
+                                loop_end_sample: s.loop_end_sample,
+                            })
+                            .collect();
+                        Some((
+                            am.bus,
+                            am.bpm,
+                            am.beats_per_bar,
+                            am.crossfade_beats,
+                            am.volume,
+                            am.active_state.clone(),
+                            am.persistent,
+                            stems,
+                        ))
+                    }
+                    _ => None,
+                })
         };
-        if let Some((bus, bpm, beats_per_bar, crossfade_beats, volume, initial_state, stems)) =
-            adaptive_init
+        if let Some((
+            bus,
+            bpm,
+            beats_per_bar,
+            crossfade_beats,
+            volume,
+            initial_state,
+            persistent,
+            stems,
+        )) = adaptive_init
         {
+            let stem_assets: Vec<String> = stems.iter().map(|s| s.asset.clone()).collect();
+            if is_scene_transition
+                && self.audio.status().adaptive_music_state.is_some()
+                && self.active_adaptive_stem_assets == stem_assets
+            {
+                return;
+            }
+            if is_scene_transition && self.audio.status().adaptive_music_state.is_some() {
+                self.audio.stop_bus(bus);
+            }
             let mut stem_states = Vec::new();
-            for (name, asset, resolved_path, states) in stems {
-                let rel = resolved_path.as_deref().unwrap_or(&asset);
+            for s in stems {
+                let rel = s.resolved_path.as_deref().unwrap_or(&s.asset);
                 let full_path = self.project_root.as_ref().map(|r| r.join(rel));
+                let opts = AudioPlayOptions {
+                    bus,
+                    loop_start_s: s.loop_start_s,
+                    loop_end_s: s.loop_end_s,
+                    loop_start_sample: s.loop_start_sample,
+                    loop_end_sample: s.loop_end_sample,
+                    persistent,
+                    ..AudioPlayOptions::default()
+                };
                 let voice_id = if let Some(ref p) = full_path
                     && p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
                     && let Ok(src) = AudioStreamSource::open_wav(p, true)
                 {
-                    self.audio.play_stream(src, &name, volume, bus)
+                    self.audio
+                        .play_stream_with_options(src, &s.name, volume, bus, opts)
                 } else if let Some(clip) = load_audio_clip(
                     self.project_root.as_deref(),
                     &mut self.audio_clips,
-                    &asset,
-                    resolved_path.as_deref(),
+                    &s.asset,
+                    s.resolved_path.as_deref(),
                 ) {
                     self.audio.play_with_options(
                         PlayRequest {
                             clip,
-                            label: name.clone(),
+                            label: s.name.clone(),
                             position: None,
                             volume,
                             spatial: false,
                             looped: true,
                             max_distance: 20.0,
                         },
-                        AudioPlayOptions {
-                            bus,
-                            ..AudioPlayOptions::default()
-                        },
+                        opts,
                     )
                 } else {
                     0
                 };
                 if voice_id != 0 {
                     stem_states.push(AdaptiveStemState {
-                        name,
+                        name: s.name,
                         voice_id,
-                        states,
-                        current_gain: 0.0,
-                        start_gain: 0.0,
-                        target_gain: 0.0,
+                        states: s.states,
+                        sync_mode: s.sync_mode,
+                        ..AdaptiveStemState::default()
                     });
                 }
             }
             if !stem_states.is_empty() {
+                self.active_adaptive_stem_assets = stem_assets;
                 let ctrl = AdaptiveMusicController::new(
                     bpm,
                     beats_per_bar,
@@ -958,7 +1069,8 @@ impl PlayApp {
                     volume,
                     initial_state,
                     stem_states,
-                );
+                )
+                .with_persistent(persistent);
                 self.audio.set_adaptive_music(Some(ctrl));
             }
         }
@@ -1333,21 +1445,14 @@ impl PlayApp {
             return;
         }
         let w = self.world.blocking_lock();
-        self.hovered_ui = w.scene.ui.as_ref().and_then(|raw_doc| {
-            let doc = w.apply_ui_overrides(raw_doc);
-            let bindings = w.ui_bindings();
-            let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
-            hit_test_ui(&layout, cx, cy).map(|n| n.id.clone())
-        });
+        self.hovered_ui = layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+            .and_then(|layout| hit_test_ui(&layout, cx, cy).map(|n| n.id.clone()));
     }
 
     fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
         let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
-        let raw_doc = w.scene.ui.as_ref()?;
-        let doc = w.apply_ui_overrides(raw_doc);
-        let bindings = w.ui_bindings();
-        let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+        let layout = layout_world_ui(&w, vw, vh, &self.ui_font_lib)?;
         let hit = hit_test_ui(&layout, cx, cy)?;
         Some((hit.id.clone(), hit.action.clone()))
     }
@@ -1356,10 +1461,7 @@ impl PlayApp {
         let open_id = self.ui_focus.open_dropdown_id.as_deref()?;
         let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
-        let raw_doc = w.scene.ui.as_ref()?;
-        let doc = w.apply_ui_overrides(raw_doc);
-        let bindings = w.ui_bindings();
-        let layout = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings).ok()?;
+        let layout = layout_world_ui(&w, vw, vh, &self.ui_font_lib)?;
         let dd = layout
             .nodes
             .iter()
@@ -1402,12 +1504,7 @@ impl PlayApp {
         };
         let (gfx_cmds, audio_vols) = {
             let mut w = self.world.blocking_lock();
-            let Some(raw_doc) = w.scene.ui.as_ref() else {
-                return;
-            };
-            let doc = w.apply_ui_overrides(raw_doc);
-            let bindings = w.ui_bindings();
-            let Ok(layout) = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings) else {
+            let Some(layout) = layout_world_ui(&w, vw, vh, &self.ui_font_lib) else {
                 return;
             };
             let Some(node) = layout.nodes.iter().find(|n| n.id == slider_id) else {
@@ -1647,18 +1744,29 @@ impl PlayApp {
         self.last_frame = now;
         self.accum_s += frame_dt;
 
-        let (alpha, tick_rate, tick, listener, new_events, cues, gfx_cmds, audio_vols, audio_dsp_cmds, audio_zone) = {
+        let (
+            alpha,
+            tick_rate,
+            tick,
+            listener,
+            new_events,
+            cues,
+            gfx_cmds,
+            audio_vols,
+            audio_dsp_cmds,
+            audio_zone,
+            scene_generation,
+            pending_ui_focus,
+        ) = {
             let mut w = self.world.blocking_lock();
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
-            let audio_dsp_cmds = w.drain_audio_dsp_commands();
             let _rumble_cmds = w.drain_rumble_commands();
             let fixed_dt = w.clock.fixed_dt;
             if !w.clock.paused {
                 let mut applied_look = false;
                 if self.mouse_policy.mouse_look_enabled && self.accum_s >= fixed_dt {
-                    applied_look =
-                        submit_look_delta_to_world(&mut w, &mut self.pending_look_delta);
+                    applied_look = submit_look_delta_to_world(&mut w, &mut self.pending_look_delta);
                 }
                 while self.accum_s >= fixed_dt {
                     if self.net_session.is_some() {
@@ -1682,6 +1790,21 @@ impl PlayApp {
                     self.accum_s -= fixed_dt;
                 }
             }
+            let audio_dsp_cmds: Vec<(AudioDspCommand, Option<String>)> = w
+                .drain_audio_dsp_commands()
+                .into_iter()
+                .map(|cmd| {
+                    let resolved = match &cmd {
+                        AudioDspCommand::PlayMusic { asset, .. } => {
+                            w.scene.assets.get(asset).map(|d| d.path.clone())
+                        }
+                        _ => None,
+                    };
+                    (cmd, resolved)
+                })
+                .collect();
+            let scene_generation = w.scene_generation;
+            let pending_ui_focus = w.take_pending_ui_focus();
             let alpha = (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
             let (vw, vh) = match self.gpu {
                 Some(ref gpu) => gpu.dims(),
@@ -1723,15 +1846,34 @@ impl PlayApp {
                 audio_vols,
                 audio_dsp_cmds,
                 audio_zone,
+                scene_generation,
+                pending_ui_focus,
             )
         };
+        if let Some(focus_req) = pending_ui_focus {
+            if self.ui_focus.open_dropdown_id != focus_req {
+                self.ui_focus.open_dropdown_id = None;
+            }
+            if self.ui_focus.active_text_input_id != focus_req {
+                self.ui_focus.active_text_input_id = None;
+            }
+            self.ui_focus.focused_id = focus_req;
+        }
+        if scene_generation != self.last_scene_generation {
+            self.last_scene_generation = scene_generation;
+            self.audio.stop_non_persistent();
+            if self.audio.status().adaptive_music_state.is_none() {
+                self.active_adaptive_stem_assets.clear();
+            }
+            self.sync_scene_audio(true);
+        }
         if !gfx_cmds.is_empty() {
             self.apply_queued_graphics_commands(gfx_cmds);
         }
         for (bus, vol) in audio_vols {
             self.audio.set_bus_volume(bus, vol);
         }
-        for cmd in audio_dsp_cmds {
+        for (cmd, resolved_path) in audio_dsp_cmds {
             match cmd {
                 AudioDspCommand::SetMusicState { state } => {
                     self.audio.set_adaptive_music_state(&state);
@@ -1769,6 +1911,66 @@ impl PlayApp {
                         threshold,
                     });
                 }
+                AudioDspCommand::PlayMusic {
+                    asset,
+                    bus,
+                    volume,
+                    looped,
+                    loop_start_s,
+                    loop_end_s,
+                    persistent,
+                } => {
+                    let rel = resolved_path.as_deref().unwrap_or(&asset);
+                    let full_path = self.project_root.as_ref().map(|r| r.join(rel));
+                    let opts = AudioPlayOptions {
+                        bus,
+                        loop_start_s,
+                        loop_end_s,
+                        persistent,
+                        ..AudioPlayOptions::default()
+                    };
+                    if persistent {
+                        self.persistent_autoplay_assets.insert(asset.clone());
+                    }
+                    if let Some(ref p) = full_path
+                        && p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                        && let Ok(src) = AudioStreamSource::open_wav(p, looped)
+                    {
+                        self.audio
+                            .play_stream_with_options(src, &asset, volume, bus, opts);
+                    } else if let Some(clip) = load_audio_clip(
+                        self.project_root.as_deref(),
+                        &mut self.audio_clips,
+                        &asset,
+                        resolved_path.as_deref(),
+                    ) {
+                        self.audio.play_with_options(
+                            PlayRequest {
+                                clip,
+                                label: asset,
+                                position: None,
+                                volume,
+                                spatial: false,
+                                looped,
+                                max_distance: 20.0,
+                            },
+                            opts,
+                        );
+                    }
+                }
+                AudioDspCommand::StopBus { bus } => {
+                    self.audio.stop_bus(bus);
+                    if bus == AudioBus::Music {
+                        self.persistent_autoplay_assets.clear();
+                        self.active_adaptive_stem_assets.clear();
+                    }
+                }
+                AudioDspCommand::RestartStem { stem } => {
+                    self.audio.restart_adaptive_stem(&stem);
+                }
             }
         }
         let zone_changed = self.last_audio_zone != Some(audio_zone);
@@ -1793,14 +1995,14 @@ impl PlayApp {
                     });
                 }
             } else {
-                let sfx_cfg = self
-                    .manual_bus_dsp
-                    .get(&AudioBus::Sfx)
-                    .copied()
-                    .unwrap_or(BusDspConfig {
-                        reverb_preset: ReverbPreset::Off,
-                        ..BusDspConfig::default()
-                    });
+                let sfx_cfg =
+                    self.manual_bus_dsp
+                        .get(&AudioBus::Sfx)
+                        .copied()
+                        .unwrap_or(BusDspConfig {
+                            reverb_preset: ReverbPreset::Off,
+                            ..BusDspConfig::default()
+                        });
                 let amb_cfg = self
                     .manual_bus_dsp
                     .get(&AudioBus::Ambient)
@@ -1860,6 +2062,7 @@ impl PlayApp {
                         attenuation: cue.attenuation,
                         ref_distance: cue.ref_distance.unwrap_or(1.0),
                         rolloff: cue.rolloff.unwrap_or(1.0),
+                        ..AudioPlayOptions::default()
                     },
                 );
             }
@@ -1999,22 +2202,24 @@ impl PlayApp {
                     );
                     if *configured {
                         let depth_tex =
-                            gpu.renderer.device.create_texture(&wgpu::TextureDescriptor {
-                                label: Some("zulvox-window-depth"),
-                                size: wgpu::Extent3d {
-                                    width: config.width.max(1),
-                                    height: config.height.max(1),
-                                    depth_or_array_layers: 1,
-                                },
-                                mip_level_count: 1,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: wgpu::TextureFormat::Depth32Float,
-                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                                view_formats: &[],
-                                texture_binding_view_dimension: None,
-                            });
+                            gpu.renderer
+                                .device
+                                .create_texture(&wgpu::TextureDescriptor {
+                                    label: Some("zulvox-window-depth"),
+                                    size: wgpu::Extent3d {
+                                        width: config.width.max(1),
+                                        height: config.height.max(1),
+                                        depth_or_array_layers: 1,
+                                    },
+                                    mip_level_count: 1,
+                                    sample_count: 1,
+                                    dimension: wgpu::TextureDimension::D2,
+                                    format: wgpu::TextureFormat::Depth32Float,
+                                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                                    view_formats: &[],
+                                    texture_binding_view_dimension: None,
+                                });
                         gpu.depth_view =
                             depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
                     }
@@ -2629,30 +2834,26 @@ impl ApplicationHandler for PlayApp {
                     return;
                 };
                 let mut w = self.world.blocking_lock();
-                if let Some(raw_doc) = w.scene.ui.as_ref() {
-                    let doc = w.apply_ui_overrides(raw_doc);
-                    let bindings = w.ui_bindings();
-                    if let Ok(layout) = layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings)
-                        && let Some(sv) = layout.nodes.iter().rev().find(|n| {
-                            n.kind == UiNodeKind::ScrollView
-                                && n.visible
-                                && cx >= n.x
-                                && cx <= n.x + n.width
-                                && cy >= n.y
-                                && cy <= n.y + n.height
-                        })
-                    {
-                        let sv_id = sv.id.clone();
-                        let cur = w
-                            .ui_overrides
-                            .scroll_y
-                            .get(&sv_id)
-                            .copied()
-                            .or(sv.scroll_y)
-                            .unwrap_or(0.0);
-                        let next = (cur - dy).max(0.0);
-                        w.ui_overrides.scroll_y.insert(sv_id, next);
-                    }
+                if let Some(layout) = layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+                    && let Some(sv) = layout.nodes.iter().rev().find(|n| {
+                        n.kind == UiNodeKind::ScrollView
+                            && n.visible
+                            && cx >= n.x
+                            && cx <= n.x + n.width
+                            && cy >= n.y
+                            && cy <= n.y + n.height
+                    })
+                {
+                    let sv_id = sv.id.clone();
+                    let cur = w
+                        .ui_overrides
+                        .scroll_y
+                        .get(&sv_id)
+                        .copied()
+                        .or(sv.scroll_y)
+                        .unwrap_or(0.0);
+                    let next = (cur - dy).max(0.0);
+                    w.ui_overrides.scroll_y.insert(sv_id, next);
                 }
             }
             WindowEvent::MouseInput {
@@ -2726,12 +2927,7 @@ impl ApplicationHandler for PlayApp {
                                 return;
                             };
                             let w = self.world.blocking_lock();
-                            w.scene.ui.as_ref().and_then(|raw_doc| {
-                                let doc = w.apply_ui_overrides(raw_doc);
-                                let bindings = w.ui_bindings();
-                                let layout =
-                                    layout_ui(&doc, vw, vh, &w.scene.meta.strings, &bindings)
-                                        .ok()?;
+                            layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(|layout| {
                                 layout
                                     .nodes
                                     .iter()
@@ -2880,25 +3076,23 @@ impl ApplicationHandler for PlayApp {
                                 }
                                 let gfx_cmds = {
                                     let mut w = self.world.blocking_lock();
-                                    let (cur_text, action, max_len) =
-                                        if let Some(raw_doc) = w.scene.ui.as_ref() {
-                                            let doc = w.apply_ui_overrides(raw_doc);
-                                            let bindings = w.ui_bindings();
-                                            layout_ui(&doc, 1280.0, 720.0, &w.scene.meta.strings, &bindings)
-                                                .ok()
-                                                .and_then(|l| {
-                                                    l.nodes.iter().find(|n| n.id == txt_id).map(|n| {
-                                                        (
-                                                            n.text.clone().unwrap_or_default(),
-                                                            n.action.clone(),
-                                                            n.max_length,
-                                                        )
-                                                    })
-                                                })
-                                                .unwrap_or_default()
-                                        } else {
-                                            (String::new(), None, None)
-                                        };
+                                    let (cur_text, action, max_len) = if let Some(l) =
+                                        layout_world_ui(&w, 1280.0, 720.0, &self.ui_font_lib)
+                                    {
+                                        l.nodes
+                                            .iter()
+                                            .find(|n| n.id == txt_id)
+                                            .map(|n| {
+                                                (
+                                                    n.text.clone().unwrap_or_default(),
+                                                    n.action.clone(),
+                                                    n.max_length,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        (String::new(), None, None)
+                                    };
                                     let mut next = cur_text;
                                     let mut changed = false;
                                     if code == KeyCode::Backspace {
@@ -2947,23 +3141,15 @@ impl ApplicationHandler for PlayApp {
                                         .map(|(w, h, _, _)| (w, h))
                                         .unwrap_or((1280.0, 720.0));
                                     let w = self.world.blocking_lock();
-                                    w.scene.ui.as_ref().and_then(|raw_doc| {
-                                        let doc = w.apply_ui_overrides(raw_doc);
-                                        let bindings = w.ui_bindings();
-                                        let layout = layout_ui(
-                                            &doc,
-                                            vw,
-                                            vh,
-                                            &w.scene.meta.strings,
-                                            &bindings,
-                                        )
-                                        .ok()?;
-                                        move_focus(
-                                            &layout,
-                                            self.ui_focus.focused_id.as_deref(),
-                                            dir,
-                                        )
-                                    })
+                                    layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
+                                        |layout| {
+                                            move_focus(
+                                                &layout,
+                                                self.ui_focus.focused_id.as_deref(),
+                                                dir,
+                                            )
+                                        },
+                                    )
                                 };
                                 if next_focus.is_some() {
                                     self.ui_focus.focused_id = next_focus;
@@ -2998,82 +3184,74 @@ impl ApplicationHandler for PlayApp {
                                         let mut out_cmds = Vec::new();
                                         let mut out_focus: Option<String> = None;
                                         let mut consumed = false;
-                                        if let Some(raw_doc) = w.scene.ui.as_ref() {
-                                            let doc = w.apply_ui_overrides(raw_doc);
-                                            let bindings = w.ui_bindings();
-                                            if let Ok(layout) = layout_ui(
-                                                &doc,
-                                                vw,
-                                                vh,
-                                                &w.scene.meta.strings,
-                                                &bindings,
-                                            ) && let Some(cur) =
+                                        if let Some(layout) =
+                                            layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+                                            && let Some(cur) =
                                                 layout.nodes.iter().find(|n| n.id == focused_id)
+                                        {
+                                            if cur.kind == UiNodeKind::Slider
+                                                && matches!(
+                                                    dir,
+                                                    UiFocusNavDir::Left | UiFocusNavDir::Right
+                                                )
                                             {
-                                                if cur.kind == UiNodeKind::Slider
-                                                    && matches!(
-                                                        dir,
-                                                        UiFocusNavDir::Left | UiFocusNavDir::Right
-                                                    )
-                                                {
-                                                    let min = cur.min.unwrap_or(0.0);
-                                                    let max = cur.max.unwrap_or(1.0);
-                                                    let step = cur
-                                                        .step
-                                                        .filter(|s| s.is_finite() && *s > 0.0)
-                                                        .unwrap_or((max - min) * 0.05);
-                                                    let cur_val = cur.value.unwrap_or(min);
-                                                    let delta = if dir == UiFocusNavDir::Right {
-                                                        step
-                                                    } else {
-                                                        -step
-                                                    };
-                                                    let next_val = (cur_val + delta).clamp(min, max);
-                                                    w.dispatch_ui_widget_change(
-                                                        &cur.id,
-                                                        cur.action.as_deref(),
-                                                        Some(next_val),
-                                                        None,
-                                                        None,
-                                                        None,
-                                                        None,
-                                                    );
-                                                    out_cmds = w.drain_graphics_commands();
-                                                    consumed = true;
-                                                } else if cur.kind == UiNodeKind::Dropdown
-                                                    && matches!(
-                                                        dir,
-                                                        UiFocusNavDir::Up | UiFocusNavDir::Down
-                                                    )
-                                                    && self.ui_focus.open_dropdown_id.as_deref()
-                                                        == Some(cur.id.as_str())
-                                                    && !cur.options.is_empty()
-                                                {
-                                                    let nopt = cur.options.len();
-                                                    let idx = cur.selected_index.unwrap_or(0);
-                                                    let next_idx = if dir == UiFocusNavDir::Down {
-                                                        (idx + 1) % nopt
-                                                    } else {
-                                                        (idx + nopt - 1) % nopt
-                                                    };
-                                                    let opt = cur.options[next_idx].clone();
-                                                    w.dispatch_ui_widget_change(
-                                                        &cur.id,
-                                                        cur.action.as_deref(),
-                                                        None,
-                                                        None,
-                                                        Some(next_idx),
-                                                        Some(&opt),
-                                                        None,
-                                                    );
-                                                    out_cmds = w.drain_graphics_commands();
-                                                    consumed = true;
-                                                } else if let Some(next_id) =
-                                                    move_focus(&layout, Some(&focused_id), dir)
-                                                {
-                                                    out_focus = Some(next_id);
-                                                    consumed = true;
-                                                }
+                                                let min = cur.min.unwrap_or(0.0);
+                                                let max = cur.max.unwrap_or(1.0);
+                                                let step = cur
+                                                    .step
+                                                    .filter(|s| s.is_finite() && *s > 0.0)
+                                                    .unwrap_or((max - min) * 0.05);
+                                                let cur_val = cur.value.unwrap_or(min);
+                                                let delta = if dir == UiFocusNavDir::Right {
+                                                    step
+                                                } else {
+                                                    -step
+                                                };
+                                                let next_val = (cur_val + delta).clamp(min, max);
+                                                w.dispatch_ui_widget_change(
+                                                    &cur.id,
+                                                    cur.action.as_deref(),
+                                                    Some(next_val),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                                out_cmds = w.drain_graphics_commands();
+                                                consumed = true;
+                                            } else if cur.kind == UiNodeKind::Dropdown
+                                                && matches!(
+                                                    dir,
+                                                    UiFocusNavDir::Up | UiFocusNavDir::Down
+                                                )
+                                                && self.ui_focus.open_dropdown_id.as_deref()
+                                                    == Some(cur.id.as_str())
+                                                && !cur.options.is_empty()
+                                            {
+                                                let nopt = cur.options.len();
+                                                let idx = cur.selected_index.unwrap_or(0);
+                                                let next_idx = if dir == UiFocusNavDir::Down {
+                                                    (idx + 1) % nopt
+                                                } else {
+                                                    (idx + nopt - 1) % nopt
+                                                };
+                                                let opt = cur.options[next_idx].clone();
+                                                w.dispatch_ui_widget_change(
+                                                    &cur.id,
+                                                    cur.action.as_deref(),
+                                                    None,
+                                                    None,
+                                                    Some(next_idx),
+                                                    Some(&opt),
+                                                    None,
+                                                );
+                                                out_cmds = w.drain_graphics_commands();
+                                                consumed = true;
+                                            } else if let Some(next_id) =
+                                                move_focus(&layout, Some(&focused_id), dir)
+                                            {
+                                                out_focus = Some(next_id);
+                                                consumed = true;
                                             }
                                         }
                                         (consumed, out_focus, out_cmds)
@@ -3091,28 +3269,22 @@ impl ApplicationHandler for PlayApp {
                                 } else if matches!(code, KeyCode::Enter | KeyCode::Space) {
                                     let activated = {
                                         let w = self.world.blocking_lock();
-                                        w.scene.ui.as_ref().and_then(|raw_doc| {
-                                            let doc = w.apply_ui_overrides(raw_doc);
-                                            let bindings = w.ui_bindings();
-                                            let layout = layout_ui(
-                                                &doc,
-                                                vw,
-                                                vh,
-                                                &w.scene.meta.strings,
-                                                &bindings,
-                                            )
-                                            .ok()?;
-                                            layout.nodes.iter().find(|n| n.id == focused_id).map(
-                                                |n| {
-                                                    (
-                                                        n.id.clone(),
-                                                        n.kind,
-                                                        n.action.clone(),
-                                                        n.checked.unwrap_or(false),
-                                                    )
-                                                },
-                                            )
-                                        })
+                                        layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
+                                            |layout| {
+                                                layout
+                                                    .nodes
+                                                    .iter()
+                                                    .find(|n| n.id == focused_id)
+                                                    .map(|n| {
+                                                        (
+                                                            n.id.clone(),
+                                                            n.kind,
+                                                            n.action.clone(),
+                                                            n.checked.unwrap_or(false),
+                                                        )
+                                                    })
+                                            },
+                                        )
                                     };
                                     if let Some((aid, kind, act, cur_chk)) = activated {
                                         match kind {
@@ -3362,6 +3534,7 @@ pub fn run_play_window(
     event_loop.set_control_flow(ControlFlow::Poll);
     let (
         last_event_seq,
+        last_scene_generation,
         scene_graphics,
         ui_config,
         local_split_players,
@@ -3379,10 +3552,13 @@ pub fn run_play_window(
                 _ => None,
             })
             .or_else(|| {
-                w.scene.entities.iter().find_map(|e| match e.components.get("camera") {
-                    Some(Component::Camera(cam)) => Some(cam.clone()),
-                    _ => None,
-                })
+                w.scene
+                    .entities
+                    .iter()
+                    .find_map(|e| match e.components.get("camera") {
+                        Some(Component::Camera(cam)) => Some(cam.clone()),
+                        _ => None,
+                    })
             });
         let split_players = opts
             .split_screen
@@ -3442,6 +3618,7 @@ pub fn run_play_window(
         };
         (
             w.latest_event_seq(),
+            w.scene_generation,
             graphics_settings_from_scene_with_profile(&w.scene, w.render_profile.as_deref()),
             w.ui_config.clone(),
             split_players,
@@ -3454,7 +3631,8 @@ pub fn run_play_window(
         .get(&input_map.default_context)
         .is_some_and(|ctx| ctx.contains_key("look"));
     let mouse_policy = resolve_camera_mouse_policy(primary_cam.as_ref(), has_look_action);
-    let (settings_doc, settings_present) = load_project_settings_with_presence(project_root.as_deref());
+    let (settings_doc, settings_present) =
+        load_project_settings_with_presence(project_root.as_deref());
     let manifest_resizable = project_root
         .as_deref()
         .and_then(|root| std::fs::read_to_string(root.join("zulvox.project.json")).ok())
@@ -3480,6 +3658,7 @@ pub fn run_play_window(
     let effective_w = overlay_state.window_width;
     let effective_h = overlay_state.window_height;
     let initial_rebinds = settings_doc.input_bindings.clone();
+    let ui_font_lib = UiFontLibrary::new(project_root.clone());
     let mut app = PlayApp {
         world,
         project_root,
@@ -3492,6 +3671,7 @@ pub fn run_play_window(
         hovered_ui: None,
         active_ui: None,
         ui_focus: UiFocusState::default(),
+        ui_font_lib,
         dragging_slider_id: None,
         overlay_state,
         overlay_hovered: None,
@@ -3505,6 +3685,9 @@ pub fn run_play_window(
         event_clips: build_event_fallback_clips(),
         manual_bus_dsp: BTreeMap::new(),
         last_audio_zone: None,
+        last_scene_generation,
+        persistent_autoplay_assets: BTreeSet::new(),
+        active_adaptive_stem_assets: Vec::new(),
         last_event_seq,
         accum_s: 0.0,
         last_frame: Instant::now(),
@@ -3569,7 +3752,11 @@ mod tests {
             }
         );
 
-        for kind in [CameraKind::ThirdPerson, CameraKind::Orbit, CameraKind::Follow] {
+        for kind in [
+            CameraKind::ThirdPerson,
+            CameraKind::Orbit,
+            CameraKind::Follow,
+        ] {
             let cam = CameraComponent {
                 kind,
                 ..CameraComponent::default()

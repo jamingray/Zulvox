@@ -6,7 +6,7 @@ use std::path::Path;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use zulvox_contract::{
     CameraComponent, CameraKind, CameraProjection, Component, EntityDoc, EnvironmentConfig,
-    LightComponent, LightKind, PrefabDocument, SceneDocument, SceneMeta, SceneSpace,
+    LightComponent, LightKind, PrefabDocument, SceneDocument, SceneKind, SceneMeta, SceneSpace,
 };
 use zulvox_workspace::Workspace;
 
@@ -91,11 +91,9 @@ impl EditorTabsState {
     }
 
     pub fn open_scene_tab(&mut self, rel_path: &str) -> usize {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t, EditorDocumentTab::Scene { rel_path: p, .. } if p == rel_path))
-        {
+        if let Some(idx) = self.tabs.iter().position(
+            |t| matches!(t, EditorDocumentTab::Scene { rel_path: p, .. } if p == rel_path),
+        ) {
             self.active_index = idx;
             return idx;
         }
@@ -149,9 +147,12 @@ impl EditorTabsState {
     /// a preview camera & key light only when the prefab itself does not define them.
     pub fn build_prefab_preview_scene(prefab: &PrefabDocument, is_2d: bool) -> SceneDocument {
         let mut entities = prefab.entities.clone();
-        let has_camera = entities
-            .iter()
-            .any(|e| e.components.0.values().any(|c| matches!(c, Component::Camera(_))));
+        let has_camera = entities.iter().any(|e| {
+            e.components
+                .0
+                .values()
+                .any(|c| matches!(c, Component::Camera(_)))
+        });
         if !has_camera {
             let mut cam = EntityDoc::new("__prefab_stage_cam", "Stage Camera");
             cam.transform.position = if is_2d {
@@ -193,9 +194,12 @@ impl EditorTabsState {
             entities.push(cam);
         }
 
-        let has_light = entities
-            .iter()
-            .any(|e| e.components.0.values().any(|c| matches!(c, Component::Light(_))));
+        let has_light = entities.iter().any(|e| {
+            e.components
+                .0
+                .values()
+                .any(|c| matches!(c, Component::Light(_)))
+        });
         if !has_light && !is_2d {
             let mut sun = EntityDoc::new("__prefab_stage_sun", "Stage Light");
             sun.transform.position = [4.0, 8.0, 5.0];
@@ -219,6 +223,7 @@ impl EditorTabsState {
                 } else {
                     SceneSpace::ThreeD
                 },
+                scene_kind: SceneKind::Gameplay,
                 tick_rate: Some(60),
                 bounds: None,
                 gravity: None,
@@ -258,7 +263,12 @@ impl EditorTabsState {
         prefab_doc.entities = stage_entities;
         prefab_doc.assets = edited_scene.assets.clone();
         let outcome = ws
-            .write_prefab(rel_path, prefab_doc, "human", &format!("Saved prefab '{rel_path}'"))
+            .write_prefab(
+                rel_path,
+                prefab_doc,
+                "human",
+                &format!("Saved prefab '{rel_path}'"),
+            )
             .map_err(|e| e.to_string())?;
         *dirty = false;
         Ok((rel_path.clone(), outcome.revision_id))
@@ -290,11 +300,7 @@ pub fn draw_document_tabs(ui: &mut Ui, state: &EditorTabsState) -> TabBarAction 
                     } else {
                         BORDER
                     };
-                    let fg = if active {
-                        Color32::WHITE
-                    } else {
-                        TEXT_MUTED
-                    };
+                    let fg = if active { Color32::WHITE } else { TEXT_MUTED };
                     Frame::new()
                         .fill(bg)
                         .stroke(Stroke::new(1.0, border))
@@ -307,8 +313,10 @@ pub fn draw_document_tabs(ui: &mut Ui, state: &EditorTabsState) -> TabBarAction 
                                 let text = format!("{prefix}{}{dirty_mark}", tab.label());
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new(text).color(fg).size(FONT_XS))
-                                            .frame(false),
+                                        egui::Button::new(
+                                            RichText::new(text).color(fg).size(FONT_XS),
+                                        )
+                                        .frame(false),
                                     )
                                     .clicked()
                                 {

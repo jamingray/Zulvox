@@ -16,7 +16,7 @@ use glam::{EulerRot, Quat, Vec3};
 use zulvox_contract::{
     AssetKind, CameraComponent, CameraKind, CameraProjection, Component, EntityDoc,
     EnvironmentConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
-    LightComponent, LightKind, MeshComponent, SceneDocument, SceneMeta, SceneSpace,
+    LightComponent, LightKind, MeshComponent, SceneDocument, SceneKind, SceneMeta, SceneSpace,
     ScriptComponent, TransformDoc, TriggerComponent,
 };
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
@@ -34,6 +34,7 @@ use crate::browser::{
     AssetCatalogEntry, AssetCategory, BrowserDragPayload, ThumbnailCache, viewport_uv_to_world_pos,
 };
 use crate::code_editor::CodeEditorState;
+use crate::debug_draw::{DebugShowFlags, draw_debug_wireframes};
 use crate::dialogs::{FileDialogProvider, NativeFileDialogProvider};
 use crate::egui_wgpu::EguiWgpuPainter;
 use crate::gizmo::{
@@ -41,6 +42,7 @@ use crate::gizmo::{
     project_gizmo,
 };
 use crate::menus::{EntityCreateKind, HelpModalKind, NewProjectModalState};
+use crate::node_graph::NodeGraphState;
 use crate::painter::{
     PainterState, ViewportToolMode, apply_terrain_brush_op, apply_tilemap_brush_cell,
     draw_painter_toolbar,
@@ -50,10 +52,11 @@ use crate::tabs::{EditorDocumentTab, EditorTabsState, TabBarAction, draw_documen
 pub use crate::theme::apply_studio_theme;
 use crate::theme::{
     ACCENT, ACCENT_DIM, AMBER, BG_BASE, BG_CARD, BG_CARD_ALT, BG_ELEVATED, BG_INPUT, BG_OVERLAY,
-    BG_PANEL, BORDER, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS, GREEN, GREEN_BG, RED, RED_BG,
-    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, actor_style, card_frame, component_badge,
-    finding_row, pill, pill_button, pill_with_tooltip, toolbar_toggle,
+    BG_PANEL, BORDER, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS, GREEN, GREEN_BG, PURPLE, RED,
+    RED_BG, TEAL, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, actor_style, card_frame,
+    component_badge, finding_row, pill, pill_button, pill_with_tooltip, toolbar_toggle,
 };
+use crate::timeline::TimelineState;
 
 pub const VIEWPORT_TEX_ID: TextureId = TextureId::User(1);
 pub const EDITOR_BG_COLOR: wgpu::Color = wgpu::Color {
@@ -84,6 +87,9 @@ pub enum SupervisorTab {
     Diagnostics,
     AssetsPrefabs,
     CodeEditor,
+    NodeGraph,
+    Timeline,
+    WatchConsole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +286,12 @@ pub struct EditorApp {
     pub(crate) import_ground: bool,
     pub(crate) import_tools_status: zulvox_workspace::ImportToolsStatus,
     pub code_editor: CodeEditorState,
+    pub node_graph: NodeGraphState,
+    pub timeline: TimelineState,
+    pub debug_show: DebugShowFlags,
+    pub watch_entities: Vec<String>,
+    pub repl_input: String,
+    pub repl_history: Vec<(String, String, bool)>,
 
     // Orbit camera (Edit mode).
     pub(crate) orbit_target: Vec3,
@@ -340,6 +352,7 @@ fn empty_scene_doc() -> SceneDocument {
         meta: SceneMeta {
             name: "No Project".to_string(),
             space: SceneSpace::ThreeD,
+            scene_kind: SceneKind::Gameplay,
             tick_rate: None,
             bounds: None,
             gravity: None,
@@ -554,6 +567,12 @@ impl EditorApp {
             import_ground: false,
             import_tools_status: zulvox_workspace::probe_import_tools(),
             code_editor: CodeEditorState::default(),
+            node_graph: NodeGraphState::default(),
+            timeline: TimelineState::default(),
+            debug_show: DebugShowFlags::default(),
+            watch_entities: Vec::new(),
+            repl_input: String::new(),
+            repl_history: Vec::new(),
             orbit_target: Vec3::ZERO,
             orbit_yaw: 0.4,
             orbit_pitch: 0.35,
@@ -748,9 +767,7 @@ impl EditorApp {
                 let project_dir = if path.is_dir() {
                     path
                 } else {
-                    path.parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or(path)
+                    path.parent().map(Path::to_path_buf).unwrap_or(path)
                 };
                 if let Err(e) = self.open_workspace(&project_dir) {
                     self.set_status(e, true);
@@ -788,6 +805,7 @@ impl EditorApp {
                                 let comp = Component::Script(ScriptComponent {
                                     module: rel_path,
                                     props: BTreeMap::new(),
+                                    run_while_paused: false,
                                 });
                                 let _ = self.commit_entity_component(&sel_id, "script", comp);
                             }
@@ -826,8 +844,8 @@ impl EditorApp {
     ) -> Result<(), String> {
         self.shutdown_service();
 
-        let workspace = Workspace::open(project_dir)
-            .map_err(|e| format!("failed to open workspace: {e}"))?;
+        let workspace =
+            Workspace::open(project_dir).map_err(|e| format!("failed to open workspace: {e}"))?;
         let scene_doc = workspace
             .read_scene(None)
             .map_err(|e| format!("failed to read active scene: {e}"))?;
@@ -1372,7 +1390,8 @@ impl EditorApp {
             }
             EntityCreateKind::Sphere => {
                 ent.tags.push("prop".to_string());
-                ent.components.insert(make_mesh("builtin:sphere", "#a855f7"));
+                ent.components
+                    .insert(make_mesh("builtin:sphere", "#a855f7"));
             }
             EntityCreateKind::Capsule => {
                 ent.tags.push("prop".to_string());
@@ -1659,7 +1678,8 @@ impl EditorApp {
                     ent.transform = transform;
                 }
                 if let Some(ws_ref) = self.workspace.as_ref() {
-                    self.validation_report = compute_validation(&self.scene_doc, ws_ref, &self.world);
+                    self.validation_report =
+                        compute_validation(&self.scene_doc, ws_ref, &self.world);
                 }
                 self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
@@ -1832,7 +1852,8 @@ impl EditorApp {
                                     self.is_2d,
                                 );
                                 self.world = build_world(ws, &self.scene_doc);
-                                self.selected_entity = pick_default_selection(&self.scene_doc, None);
+                                self.selected_entity =
+                                    pick_default_selection(&self.scene_doc, None);
                                 self.draft_entity_id = None;
                                 self.sync_inspector_draft();
                                 self.dirty_temporal_reset = true;
@@ -2242,6 +2263,17 @@ impl EditorApp {
         self.sync_inspector_draft();
         self.panel_rects = EditorPanelRects::default();
 
+        // Sync live AI running nodes and advance timeline scrubber preview outside StateDigest.
+        self.node_graph.live_running_nodes.clear();
+        for id in self.world.entities.keys() {
+            if let Some(node_id) = self.world.ai_running_node(id) {
+                self.node_graph.live_running_nodes.insert(node_id);
+            }
+        }
+        if self.timeline.playing {
+            self.timeline.advance(1.0 / 60.0);
+        }
+
         // Top Menu Bar.
         let menu_resp = egui::Panel::top("zulvox_menu_bar")
             .resizable(false)
@@ -2346,7 +2378,21 @@ impl EditorApp {
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            draw_painter_toolbar(ui, &mut self.painter);
+                            ui.horizontal_wrapped(|ui| {
+                                draw_painter_toolbar(ui, &mut self.painter);
+                                ui.separator();
+                                self.debug_show.draw_dropdown(ui);
+                            });
+                        });
+                } else {
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                self.debug_show.draw_dropdown(ui);
+                            });
                         });
                 }
                 self.draw_viewport_panel(ui);
@@ -2463,7 +2509,11 @@ impl EditorApp {
                 pill(ui, head, BG_CARD, BORDER, TEXT_PRIMARY);
 
                 if ui
-                    .button(RichText::new("Playtest").color(Color32::WHITE).size(FONT_SM))
+                    .button(
+                        RichText::new("Playtest")
+                            .color(Color32::WHITE)
+                            .size(FONT_SM),
+                    )
                     .clicked()
                 {
                     self.run_scene_playtest();
@@ -2554,7 +2604,10 @@ impl EditorApp {
             let text_ok = query.is_empty()
                 || ent.id.to_ascii_lowercase().contains(&query)
                 || ent.name.to_ascii_lowercase().contains(&query)
-                || ent.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
+                || ent
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(&query))
                 || ent
                     .components
                     .0
@@ -2581,52 +2634,58 @@ impl EditorApp {
         };
 
         // Build flattened indented tree order when not filtering, or flat filtered list.
-        let ordered_rows: Vec<(EntityDoc, usize)> = if query.is_empty() && flt == HierarchyFilter::All {
-            let mut by_parent: BTreeMap<Option<String>, Vec<EntityDoc>> = BTreeMap::new();
-            let all_ids: HashSet<&str> = self.scene_doc.entities.iter().map(|e| e.id.as_str()).collect();
-            for ent in &self.scene_doc.entities {
-                let valid_parent = ent
-                    .parent
-                    .as_ref()
-                    .filter(|p| all_ids.contains(p.as_str()) && p.as_str() != ent.id.as_str())
-                    .cloned();
-                by_parent.entry(valid_parent).or_default().push(ent.clone());
-            }
-            let mut out = Vec::with_capacity(self.scene_doc.entities.len());
-            let mut visited = HashSet::new();
-            fn walk_tree(
-                parent: Option<&str>,
-                depth: usize,
-                by_parent: &BTreeMap<Option<String>, Vec<EntityDoc>>,
-                visited: &mut HashSet<String>,
-                out: &mut Vec<(EntityDoc, usize)>,
-            ) {
-                let key = parent.map(ToOwned::to_owned);
-                if let Some(children) = by_parent.get(&key) {
-                    for child in children {
-                        if visited.insert(child.id.clone()) {
-                            out.push((child.clone(), depth));
-                            walk_tree(Some(&child.id), depth + 1, by_parent, visited, out);
+        let ordered_rows: Vec<(EntityDoc, usize)> =
+            if query.is_empty() && flt == HierarchyFilter::All {
+                let mut by_parent: BTreeMap<Option<String>, Vec<EntityDoc>> = BTreeMap::new();
+                let all_ids: HashSet<&str> = self
+                    .scene_doc
+                    .entities
+                    .iter()
+                    .map(|e| e.id.as_str())
+                    .collect();
+                for ent in &self.scene_doc.entities {
+                    let valid_parent = ent
+                        .parent
+                        .as_ref()
+                        .filter(|p| all_ids.contains(p.as_str()) && p.as_str() != ent.id.as_str())
+                        .cloned();
+                    by_parent.entry(valid_parent).or_default().push(ent.clone());
+                }
+                let mut out = Vec::with_capacity(self.scene_doc.entities.len());
+                let mut visited = HashSet::new();
+                fn walk_tree(
+                    parent: Option<&str>,
+                    depth: usize,
+                    by_parent: &BTreeMap<Option<String>, Vec<EntityDoc>>,
+                    visited: &mut HashSet<String>,
+                    out: &mut Vec<(EntityDoc, usize)>,
+                ) {
+                    let key = parent.map(ToOwned::to_owned);
+                    if let Some(children) = by_parent.get(&key) {
+                        for child in children {
+                            if visited.insert(child.id.clone()) {
+                                out.push((child.clone(), depth));
+                                walk_tree(Some(&child.id), depth + 1, by_parent, visited, out);
+                            }
                         }
                     }
                 }
-            }
-            walk_tree(None, 0, &by_parent, &mut visited, &mut out);
-            for ent in &self.scene_doc.entities {
-                if visited.insert(ent.id.clone()) {
-                    out.push((ent.clone(), 0));
+                walk_tree(None, 0, &by_parent, &mut visited, &mut out);
+                for ent in &self.scene_doc.entities {
+                    if visited.insert(ent.id.clone()) {
+                        out.push((ent.clone(), 0));
+                    }
                 }
-            }
-            out
-        } else {
-            self.scene_doc
-                .entities
-                .iter()
-                .filter(|e| matches_filter(e))
-                .cloned()
-                .map(|e| (e, 0))
-                .collect()
-        };
+                out
+            } else {
+                self.scene_doc
+                    .entities
+                    .iter()
+                    .filter(|e| matches_filter(e))
+                    .cloned()
+                    .map(|e| (e, 0))
+                    .collect()
+            };
 
         let footer_h = 34.0;
         let list_h = (ui.available_height() - footer_h).max(60.0);
@@ -2661,7 +2720,12 @@ impl EditorApp {
                             ui.horizontal(|ui| {
                                 if indent_px > 0.0 {
                                     ui.add_space(indent_px);
-                                    ui.label(RichText::new("|-").monospace().color(TEXT_DIM).size(FONT_XS));
+                                    ui.label(
+                                        RichText::new("|-")
+                                            .monospace()
+                                            .color(TEXT_DIM)
+                                            .size(FONT_XS),
+                                    );
                                 }
                                 if self.renaming_entity.as_deref() == Some(ent.id.as_str()) {
                                     let edit_resp = ui.add(
@@ -2827,10 +2891,16 @@ impl EditorApp {
         let cam_basis = resolve_camera_basis(&self.world, 1.0, cam_override.as_ref());
         let vp_painter = ui.painter().with_clip_rect(rect);
 
-        if self.mode == EditorMode::Edit && self.prefs.show_grid && !self.is_2d && rect.width() > 32.0 {
+        if self.mode == EditorMode::Edit
+            && self.prefs.show_grid
+            && !self.is_2d
+            && rect.width() > 32.0
+        {
             draw_viewport_grid(&vp_painter, &cam_basis, rect);
         }
-        if self.mode == EditorMode::Edit && self.prefs.show_bounds && rect.width() > 32.0
+        if self.mode == EditorMode::Edit
+            && self.prefs.show_bounds
+            && rect.width() > 32.0
             && let Some(ref sel) = self.selected_entity
             && let Some(ent) = self.world.entities.get(sel)
         {
@@ -2991,12 +3061,7 @@ impl EditorApp {
                         x /= len;
                         y /= len;
                     }
-                    (
-                        x,
-                        y,
-                        i.key_pressed(Key::Space),
-                        i.key_pressed(Key::E),
-                    )
+                    (x, y, i.key_pressed(Key::Space), i.key_pressed(Key::E))
                 });
                 self.world.apply_player_input(
                     0,
@@ -3042,6 +3107,7 @@ impl EditorApp {
                 Some(label),
             );
         }
+        draw_debug_wireframes(&vp_painter, &self.world, &cam_basis, rect, &self.debug_show);
 
         // Viewport drag-and-drop highlight + ghost crosshair + drop dispatch.
         if let Some(payload) = self.active_drag.clone() {
@@ -3156,7 +3222,11 @@ impl EditorApp {
                             ) {
                                 self.gizmo_mode = GizmoMode::Scale;
                             }
-                            let space_lbl = if self.gizmo_local_space { "Local" } else { "World" };
+                            let space_lbl = if self.gizmo_local_space {
+                                "Local"
+                            } else {
+                                "World"
+                            };
                             if toolbar_toggle(ui, space_lbl, self.gizmo_local_space, TEAL_OR_ACCENT)
                             {
                                 self.gizmo_local_space = !self.gizmo_local_space;
@@ -3166,14 +3236,18 @@ impl EditorApp {
                                 self.prefs.grid_snap = self.snap_enabled;
                             }
                             if ui
-                                .small_button(RichText::new("Focus").color(TEXT_MUTED).size(FONT_XS))
+                                .small_button(
+                                    RichText::new("Focus").color(TEXT_MUTED).size(FONT_XS),
+                                )
                                 .on_hover_text("Focus selected entity (F)")
                                 .clicked()
                             {
                                 self.focus_selected_entity();
                             }
                             if ui
-                                .small_button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
+                                .small_button(
+                                    RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS),
+                                )
                                 .on_hover_text("Reset viewport camera")
                                 .clicked()
                             {
@@ -3325,7 +3399,7 @@ impl EditorApp {
     }
 
     fn draw_supervisor_panel(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("SUPERVISOR")
                     .color(TEXT_MUTED)
@@ -3386,6 +3460,33 @@ impl EditorApp {
                 self.supervisor_tab = SupervisorTab::CodeEditor;
                 self.bottom_panel_expanded = true;
             }
+            if toolbar_toggle(
+                ui,
+                "Node Graph",
+                self.supervisor_tab == SupervisorTab::NodeGraph,
+                PURPLE,
+            ) {
+                self.supervisor_tab = SupervisorTab::NodeGraph;
+                self.bottom_panel_expanded = true;
+            }
+            if toolbar_toggle(
+                ui,
+                "Timeline",
+                self.supervisor_tab == SupervisorTab::Timeline,
+                TEAL,
+            ) {
+                self.supervisor_tab = SupervisorTab::Timeline;
+                self.bottom_panel_expanded = true;
+            }
+            if toolbar_toggle(
+                ui,
+                "Watch & Console",
+                self.supervisor_tab == SupervisorTab::WatchConsole,
+                YELLOW,
+            ) {
+                self.supervisor_tab = SupervisorTab::WatchConsole;
+                self.bottom_panel_expanded = true;
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let sz_lbl = if self.bottom_panel_expanded {
@@ -3418,7 +3519,251 @@ impl EditorApp {
             SupervisorTab::Diagnostics => self.draw_diagnostics_tab(ui),
             SupervisorTab::AssetsPrefabs => self.draw_assets_prefabs_tab(ui),
             SupervisorTab::CodeEditor => self.draw_code_editor_tab(ui),
+            SupervisorTab::NodeGraph => {
+                if let Some((rel, json_text)) = self.node_graph.draw(ui) {
+                    let summary = format!("Save node graph {rel}");
+                    match self.save_json_asset_from_dock(&rel, &json_text, &summary) {
+                        Ok(rev) => {
+                            if let Some(doc) = self.node_graph.doc.as_mut() {
+                                doc.dirty = false;
+                            }
+                            self.node_graph.status_msg = Some((format!("Saved ({rev})"), false));
+                        }
+                        Err(e) => {
+                            self.node_graph.status_msg = Some((e, true));
+                        }
+                    }
+                }
+            }
+            SupervisorTab::Timeline => {
+                if let Some((rel, json_text)) = self.timeline.draw(ui) {
+                    let summary = format!("Save sequence timeline {rel}");
+                    match self.save_json_asset_from_dock(&rel, &json_text, &summary) {
+                        Ok(rev) => {
+                            self.timeline.dirty = false;
+                            self.timeline.status_msg = Some((format!("Saved ({rev})"), false));
+                        }
+                        Err(e) => {
+                            self.timeline.status_msg = Some((e, true));
+                        }
+                    }
+                }
+            }
+            SupervisorTab::WatchConsole => self.draw_watch_console_tab(ui),
         }
+    }
+
+    pub fn open_node_graph_file(&mut self, rel_path: &str) -> Result<(), String> {
+        let root = self
+            .workspace
+            .as_ref()
+            .map(|w| w.root().to_path_buf())
+            .ok_or_else(|| "no workspace open".to_string())?;
+        let raw = std::fs::read_to_string(root.join(rel_path))
+            .map_err(|e| format!("failed to read '{rel_path}': {e}"))?;
+        self.node_graph.load_json(rel_path, &raw)?;
+        self.supervisor_tab = SupervisorTab::NodeGraph;
+        self.bottom_panel_expanded = true;
+        Ok(())
+    }
+
+    pub fn open_timeline_file(&mut self, rel_path: &str) -> Result<(), String> {
+        let root = self
+            .workspace
+            .as_ref()
+            .map(|w| w.root().to_path_buf())
+            .ok_or_else(|| "no workspace open".to_string())?;
+        let raw = std::fs::read_to_string(root.join(rel_path))
+            .map_err(|e| format!("failed to read '{rel_path}': {e}"))?;
+        self.timeline.load_json(rel_path, &raw)?;
+        self.supervisor_tab = SupervisorTab::Timeline;
+        self.bottom_panel_expanded = true;
+        Ok(())
+    }
+
+    pub fn save_json_asset_from_dock(
+        &mut self,
+        rel_path: &str,
+        json_text: &str,
+        summary: &str,
+    ) -> Result<String, String> {
+        let ws = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| "no workspace open".to_string())?;
+        let out = ws
+            .write_json_asset(rel_path, json_text, "human", summary)
+            .map_err(|e| e.to_string())?;
+        self.record_undo_rev(out.revision_id.clone());
+        self.selected_revision = Some(out.revision_id.clone());
+        self.set_status(format!("Saved {rel_path} ({})", out.revision_id), false);
+        Ok(out.revision_id)
+    }
+
+    pub fn eval_repl(&mut self, expr: &str) -> Result<String, String> {
+        let trimmed = expr.trim();
+        let res = match self.world.eval_debug_expr(trimmed) {
+            Err(e) if e == "no script engine attached" => {
+                let root = self.workspace.as_ref().map(|w| w.root().to_path_buf());
+                match QuickJsScriptEngine::new(root, ScriptConfig::default()) {
+                    Ok(mut temp) => {
+                        use zulvox_sim::ScriptEngine;
+                        temp.eval_debug(&mut self.world, trimmed)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
+        };
+        match &res {
+            Ok(out) => self
+                .repl_history
+                .push((trimmed.to_string(), out.clone(), false)),
+            Err(err) => self
+                .repl_history
+                .push((trimmed.to_string(), err.clone(), true)),
+        }
+        if self.repl_history.len() > 64 {
+            let drain = self.repl_history.len() - 64;
+            self.repl_history.drain(0..drain);
+        }
+        res
+    }
+
+    fn draw_watch_console_tab(&mut self, ui: &mut Ui) {
+        let h = ui.available_height().max(80.0);
+        ui.columns(3, |cols| {
+            // Column 1: Live Entity Watch.
+            cols[0].horizontal(|ui| {
+                ui.label(
+                    RichText::new("ENTITY WATCH")
+                        .color(TEXT_MUTED)
+                        .strong()
+                        .size(FONT_XS),
+                );
+                if let Some(sel) = self.selected_entity.clone() {
+                    if let Some(pos) = self.watch_entities.iter().position(|id| id == &sel) {
+                        if ui.small_button("Unpin").clicked() {
+                            self.watch_entities.remove(pos);
+                        }
+                    } else if ui.small_button("Pin Selected").clicked() {
+                        self.watch_entities.push(sel);
+                    }
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("watch_entities_scroll")
+                .max_height((h - 24.0).max(40.0))
+                .auto_shrink([false, false])
+                .show(&mut cols[0], |ui| {
+                    if self.watch_entities.is_empty() {
+                        ui.label(
+                            RichText::new("Select an entity and click Pin Selected.")
+                                .color(TEXT_DIM)
+                                .size(FONT_XS),
+                        );
+                    }
+                    for eid in &self.watch_entities {
+                        if let Some(ent) = self.world.entities.get(eid) {
+                            let p = ent.world_transform.position;
+                            let ai = self
+                                .world
+                                .ai_running_node(eid)
+                                .unwrap_or_else(|| "-".to_string());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{eid}: [{:.2}, {:.2}, {:.2}] ai={ai}",
+                                    p[0], p[1], p[2]
+                                ))
+                                .monospace()
+                                .color(TEXT_PRIMARY)
+                                .size(FONT_XS),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("{eid}: <missing>"))
+                                    .monospace()
+                                    .color(TEXT_DIM)
+                                    .size(FONT_XS),
+                            );
+                        }
+                    }
+                });
+
+            // Column 2: EventBus Stream (last 20 events).
+            cols[1].label(
+                RichText::new("EVENTBUS STREAM")
+                    .color(TEXT_MUTED)
+                    .strong()
+                    .size(FONT_XS),
+            );
+            ScrollArea::vertical()
+                .id_salt("event_bus_scroll")
+                .max_height((h - 24.0).max(40.0))
+                .auto_shrink([false, false])
+                .show(&mut cols[1], |ui| {
+                    let recent_events = self.world.events_since(0, None, 200);
+                    if recent_events.is_empty() {
+                        ui.label(
+                            RichText::new("No events emitted yet.")
+                                .color(TEXT_DIM)
+                                .size(FONT_XS),
+                        );
+                    }
+                    for ev in recent_events.iter().rev().take(20) {
+                        ui.label(
+                            RichText::new(format!(
+                                "t{} {} ({})",
+                                ev.tick,
+                                ev.name,
+                                ev.source.as_deref().unwrap_or("world")
+                            ))
+                            .monospace()
+                            .color(TEAL)
+                            .size(FONT_XS),
+                        );
+                    }
+                });
+
+            // Column 3: Sandboxed QuickJS REPL.
+            cols[2].label(
+                RichText::new("QUICKJS REPL (read-only ctx)")
+                    .color(TEXT_MUTED)
+                    .strong()
+                    .size(FONT_XS),
+            );
+            let mut run_expr: Option<String> = None;
+            cols[2].horizontal(|ui| {
+                let te = egui::TextEdit::singleline(&mut self.repl_input)
+                    .hint_text("ctx.world.entityCount")
+                    .desired_width((ui.available_width() - 52.0).max(80.0));
+                let resp = ui.add(te);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.small_button("Run").clicked() || enter {
+                    run_expr = Some(self.repl_input.clone());
+                    self.repl_input.clear();
+                }
+            });
+            if let Some(expr) = run_expr
+                && !expr.trim().is_empty()
+            {
+                let _ = self.eval_repl(&expr);
+            }
+            ScrollArea::vertical()
+                .id_salt("repl_hist_scroll")
+                .max_height((h - 46.0).max(32.0))
+                .auto_shrink([false, false])
+                .show(&mut cols[2], |ui| {
+                    for (expr, out, is_err) in self.repl_history.iter().rev().take(20) {
+                        ui.label(
+                            RichText::new(format!("> {expr}\n{out}"))
+                                .monospace()
+                                .color(if *is_err { RED } else { GREEN })
+                                .size(FONT_XS),
+                        );
+                    }
+                });
+        });
     }
 
     fn draw_activity_diff_tab(&mut self, ui: &mut Ui) {
@@ -3825,9 +4170,18 @@ fn draw_entity_bounds(
         }
     }
     let edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
     ];
     for (a, b) in edges {
         if let (Some(pa), Some(pb)) = (pts[a], pts[b]) {

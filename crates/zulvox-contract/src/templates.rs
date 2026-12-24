@@ -7,7 +7,9 @@ use crate::components::{
     RigidBodyComponent, RigidBodyKind, SpawnComponent, SpriteComponent, TriggerComponent,
 };
 use crate::manifest::{ProjectKind, ProjectManifest};
-use crate::scene::{Bounds3, EntityDoc, EnvironmentConfig, SceneDocument, SceneMeta, SceneSpace};
+use crate::scene::{
+    Bounds3, EntityDoc, EnvironmentConfig, SceneDocument, SceneKind, SceneMeta, SceneSpace,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectTemplate {
@@ -62,6 +64,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                 meta: SceneMeta {
                     name: format!("{name} Main"),
                     space: SceneSpace::ThreeD,
+                    scene_kind: SceneKind::Gameplay,
                     tick_rate: None,
                     bounds: Some(Bounds3 {
                         min: [-50.0, -20.0, -50.0],
@@ -148,6 +151,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                 meta: SceneMeta {
                     name: format!("{name} Main"),
                     space: SceneSpace::TwoD,
+                    scene_kind: SceneKind::Gameplay,
                     tick_rate: None,
                     bounds: Some(Bounds3 {
                         min: [-50.0, -20.0, -10.0],
@@ -222,6 +226,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                 meta: SceneMeta {
                     name: format!("{name} Main"),
                     space: SceneSpace::ThreeD,
+                    scene_kind: SceneKind::Gameplay,
                     tick_rate: None,
                     bounds: Some(Bounds3 {
                         min: [-50.0, -20.0, -50.0],
@@ -294,6 +299,7 @@ pub fn generate_template(template: ProjectTemplate, name: &str) -> GeneratedProj
                 meta: SceneMeta {
                     name: format!("{name} Main"),
                     space: SceneSpace::TwoD,
+                    scene_kind: SceneKind::Gameplay,
                     tick_rate: None,
                     bounds: Some(Bounds3 {
                         min: [-50.0, -20.0, -10.0],
@@ -596,6 +602,7 @@ fn floor_2d() -> EntityDoc {
             lit: false,
             occluder: false,
             outline: None,
+            ..SpriteComponent::default()
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -644,6 +651,7 @@ fn player_2d(pos: [f32; 3]) -> EntityDoc {
             lit: false,
             occluder: false,
             outline: None,
+            ..SpriteComponent::default()
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Capsule2d,
@@ -697,6 +705,7 @@ fn crate_2d(id: &str, pos: [f32; 3]) -> EntityDoc {
             lit: false,
             occluder: false,
             outline: None,
+            ..SpriteComponent::default()
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Dynamic,
@@ -741,6 +750,7 @@ fn goal_2d(entity_id: &str, goal_id: &str, label_key: &str, pos: [f32; 3]) -> En
             lit: false,
             occluder: false,
             outline: None,
+            ..SpriteComponent::default()
         }))
         .with_component(Component::Collider(ColliderComponent {
             shape: ColliderShape::Rect2d,

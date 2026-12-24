@@ -494,7 +494,13 @@ fn max_step_for_grid(grid: &NavGrid) -> f32 {
     0.75 * (grid.cell_size / 0.5).max(1.0)
 }
 
-fn find_reachable_layer(grid: &NavGrid, col: usize, row: usize, ref_y: f32, max_step: f32) -> Option<usize> {
+fn find_reachable_layer(
+    grid: &NavGrid,
+    col: usize,
+    row: usize,
+    ref_y: f32,
+    max_step: f32,
+) -> Option<usize> {
     if !grid.in_bounds(col, row) {
         return None;
     }
@@ -913,7 +919,10 @@ mod tests {
         for step in 1..=8 {
             let y_top = step as f32 * 0.5;
             let z0 = -4.0 + (step - 1) as f32 * 1.0;
-            surfaces.push(NavSurface::new([3.0, y_top - 0.5, z0], [5.0, y_top, z0 + 1.1]));
+            surfaces.push(NavSurface::new(
+                [3.0, y_top - 0.5, z0],
+                [5.0, y_top, z0 + 1.1],
+            ));
         }
         let obstacles = vec![
             // Bridge slabs themselves as 3D obstacles (must NOT block their own tops or underpasses).
@@ -922,7 +931,8 @@ mod tests {
             // Wall across only the lower bridge at z = 0 (y = 4.0..7.0).
             NavObstacle::new([-3.5, 4.0, -0.4], [3.5, 7.0, 0.4]),
         ];
-        let grid = NavGrid::build_3d_layered(&bounds, 0.5, 0.3, 1.75, &surfaces, &obstacles, None, 40.0);
+        let grid =
+            NavGrid::build_3d_layered(&bounds, 0.5, 0.3, 1.75, &surfaces, &obstacles, None, 40.0);
 
         // Upper bridge path stays unobstructed at y ≈ 7.5.
         let upper = find_path(&grid, [0.0, 7.6, -6.0], [0.0, 7.6, 6.0]);
@@ -945,7 +955,10 @@ mod tests {
         let lower_seg = find_path(&grid, [0.0, 4.1, -8.0], [0.0, 4.1, -3.0]);
         assert!(lower_seg.found, "expected lower bridge south segment path");
         assert!(
-            lower_seg.waypoints.iter().all(|p| (p[1] - 4.0).abs() < 0.05),
+            lower_seg
+                .waypoints
+                .iter()
+                .all(|p| (p[1] - 4.0).abs() < 0.05),
             "lower bridge waypoints should stay at y=4.0, got {:?}",
             lower_seg.waypoints
         );
@@ -971,11 +984,17 @@ mod tests {
                 // Bottom landing
                 NavSurface::new([-3.0, -0.5, -4.0], [3.0, 0.0, 0.0]),
                 // Top landing
-                NavSurface::new([-3.0, top_y - 0.5, stairs_end_z], [3.0, top_y, stairs_end_z + 4.0]),
+                NavSurface::new(
+                    [-3.0, top_y - 0.5, stairs_end_z],
+                    [3.0, top_y, stairs_end_z + 4.0],
+                ),
             ];
             let mut obstacles = vec![
                 NavObstacle::new([-3.0, -0.5, -4.0], [3.0, 0.0, 0.0]),
-                NavObstacle::new([-3.0, top_y - 0.5, stairs_end_z], [3.0, top_y, stairs_end_z + 4.0]),
+                NavObstacle::new(
+                    [-3.0, top_y - 0.5, stairs_end_z],
+                    [3.0, top_y, stairs_end_z + 4.0],
+                ),
             ];
             for s in 1..=steps {
                 let y = s as f32 * riser;
@@ -986,14 +1005,7 @@ mod tests {
             }
 
             let grid = NavGrid::build_3d_layered(
-                &bounds,
-                0.5,
-                0.5,
-                1.75,
-                &surfaces,
-                &obstacles,
-                None,
-                40.0,
+                &bounds, 0.5, 0.5, 1.75, &surfaces, &obstacles, None, 40.0,
             );
 
             let path = find_path(&grid, [0.0, 0.0, -2.0], [0.0, top_y, stairs_end_z + 2.0]);
@@ -1020,8 +1032,11 @@ mod tests {
                 None,
                 40.0,
             );
-            let blocked_path =
-                find_path(&blocked_grid, [0.0, 0.0, -2.5], [0.0, top_y, stairs_end_z + 2.0]);
+            let blocked_path = find_path(
+                &blocked_grid,
+                [0.0, 0.0, -2.5],
+                [0.0, top_y, stairs_end_z + 2.0],
+            );
             assert!(
                 !blocked_path.found,
                 "1.0m wall barrier across landing must still block path"
@@ -1048,14 +1063,7 @@ mod tests {
                 NavObstacle::new([-3.0, -0.5, 2.0], [3.0, 0.0, 5.5]),
             ];
             let grid = NavGrid::build_3d_layered(
-                &bounds,
-                0.5,
-                0.5,
-                1.75,
-                &surfaces,
-                &obstacles,
-                None,
-                40.0,
+                &bounds, 0.5, 0.5, 1.75, &surfaces, &obstacles, None, 40.0,
             );
             let path = find_path(&grid, [0.0, 0.0, -4.0], [0.0, 0.0, 4.0]);
             assert!(
@@ -1098,8 +1106,7 @@ mod tests {
         );
 
         // Cost zone spanning center strip forces path detour around z = 0.
-        let mut cost_grid =
-            NavGrid::build(SceneSpace::ThreeD, &bounds, 0.5, 0.0, &[], None, 40.0);
+        let mut cost_grid = NavGrid::build(SceneSpace::ThreeD, &bounds, 0.5, 0.0, &[], None, 40.0);
         cost_grid.apply_cost_zones(&[NavCostZone {
             min: [-1.5, -1.0, -2.5],
             max: [1.5, 2.0, 2.5],

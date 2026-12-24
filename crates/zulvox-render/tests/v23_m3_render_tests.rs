@@ -10,7 +10,9 @@ use zulvox_render::WgpuRenderer;
 use zulvox_sim::World;
 
 fn mean_rgb_in_rect(png_bytes: &[u8], x0: u32, y0: u32, x1: u32, y1: u32) -> [f32; 3] {
-    let img = image::load_from_memory(png_bytes).expect("decode png").to_rgba8();
+    let img = image::load_from_memory(png_bytes)
+        .expect("decode png")
+        .to_rgba8();
     let mut sum = [0.0_f64; 3];
     let mut n = 0.0_f64;
     for y in y0..y1.min(img.height()) {
@@ -25,7 +27,11 @@ fn mean_rgb_in_rect(png_bytes: &[u8], x0: u32, y0: u32, x1: u32, y1: u32) -> [f3
     if n == 0.0 {
         [0.0; 3]
     } else {
-        [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32]
+        [
+            (sum[0] / n) as f32,
+            (sum[1] / n) as f32,
+            (sum[2] / n) as f32,
+        ]
     }
 }
 
@@ -74,9 +80,9 @@ fn cam_override(eye: [f32; 3], target: [f32; 3], fov: f32) -> CameraOverride {
 #[test]
 fn v23_gpu_indirect_instancing_collapses_1024_draws() {
     let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "GPU Cull 1024").scene;
-    scene.entities.retain(|e| {
-        e.components.contains_key("camera") || e.components.contains_key("light")
-    });
+    scene
+        .entities
+        .retain(|e| e.components.contains_key("camera") || e.components.contains_key("light"));
     if let Some(cam) = scene
         .entities
         .iter_mut()
@@ -115,7 +121,10 @@ fn v23_gpu_indirect_instancing_collapses_1024_draws() {
         )
         .expect("render 1024 instanced boxes");
     let st = renderer.last_batch_stats;
-    assert!(st.gpu_cull_active, "expected gpu_cull_active = true: {st:?}");
+    assert!(
+        st.gpu_cull_active,
+        "expected gpu_cull_active = true: {st:?}"
+    );
     assert!(
         st.instanced_batches >= 1,
         "expected >= 1 instanced batch: {st:?}"
@@ -136,9 +145,9 @@ fn v23_gpu_indirect_instancing_collapses_1024_draws() {
 fn v23_projected_decal_stamps_forward_and_deferred() {
     let build_scene = |deferred: bool| {
         let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "Decal Test").scene;
-        scene.entities.retain(|e| {
-            e.components.contains_key("camera") || e.components.contains_key("light")
-        });
+        scene
+            .entities
+            .retain(|e| e.components.contains_key("camera") || e.components.contains_key("light"));
         if let Some(env) = scene.meta.environment.as_mut() {
             env.sky_color = Some("#1e293b".to_string());
             env.ambient_intensity = Some(0.9);
@@ -218,7 +227,9 @@ fn v23_projected_decal_stamps_forward_and_deferred() {
 #[test]
 fn v23_localized_reflection_probe_tints_only_inside_volume() {
     let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "Probe Test").scene;
-    scene.entities.retain(|e| e.components.contains_key("camera"));
+    scene
+        .entities
+        .retain(|e| e.components.contains_key("camera"));
     if let Some(env) = scene.meta.environment.as_mut() {
         env.sky_color = Some("#1f2937".to_string());
         env.ambient_color = Some("#1f2937".to_string());
@@ -277,7 +288,7 @@ fn v23_localized_reflection_probe_tints_only_inside_volume() {
                 alpha_mode: None,
                 alpha_cutoff: None,
                 double_sided: None,
-            outline: None,
+                outline: None,
                 transmission: None,
                 ior: None,
                 cast_shadow: false,

@@ -425,3 +425,174 @@ fn error_handling_invalid_tsx_css_and_unknown_tags() {
     let err = compile_tsx_ui("export const answer: number = 42;", None, "n", "N");
     assert!(matches!(err, Err(TsxUiError::NoJsxRoot)), "got {err:?}");
 }
+
+#[test]
+fn gap3_tsx_css_dts_parity_segmented_progressbar_bindings_and_9slice_button() {
+    use zulvox_contract::{UiImageRendering, UiProgressOrientation};
+
+    let dts = render_ui_dts();
+    for symbol in [
+        "slice?: number | [number, number, number, number];",
+        "fontAsset?: string;",
+        "fontAntiAlias?: boolean;",
+        "imageRendering?: \"auto\" | \"pixelated\";",
+        "sliceInsetsContent?: boolean;",
+        "imageAsset?: string;",
+        "src?: string;",
+        "segments?: number;",
+        "segmentGapPx?: number;",
+        "orientation?: \"horizontal\" | \"vertical\";",
+        "segmentColor?: string;",
+        "bindings?: Record<string, string>;",
+        "visible?: boolean | string;",
+        "value?: number | string;",
+    ] {
+        assert!(dts.contains(symbol), "missing '{symbol}' in ZULVOX_UI_DTS");
+    }
+
+    let css = r##"
+        .pixel-btn {
+            font-asset: "pixel_font";
+            font-anti-alias: false;
+            image-rendering: pixelated;
+            slice: 12px;
+            slice-insets-content: true;
+            background: #1e293b;
+            color: #f8fafc;
+            width: 140px;
+            height: 44px;
+        }
+    "##;
+    let tsx = r##"
+        import { Container, Panel, Button, ProgressBar } from "@zulvox/ui";
+        export default function Hud() {
+            return (
+                <Container id="root" style={{ direction: "column", gap: 12, padding: 16 }}>
+                    <Panel
+                        id="pause_panel"
+                        bindings={{ visible: "{state.pause.open}" }}
+                        style={{
+                            width: 240,
+                            height: 120,
+                            fontAsset: "hud_font",
+                            fontAntiAlias: false,
+                            imageRendering: "pixelated",
+                            sliceInsetsContent: true,
+                        }}
+                    />
+                    <ProgressBar
+                        id="mana_bar"
+                        segments={28}
+                        segmentGapPx={2}
+                        orientation="vertical"
+                        segmentColor="#38bdf8"
+                        value="{state.hero.mana}"
+                        max={100}
+                        visible="{state.hud.showMana}"
+                        style={{ width: 24, height: 140, background: "#0f172a" }}
+                    />
+                    <Button
+                        id="play_btn"
+                        className="pixel-btn"
+                        imageAsset="btn_bg"
+                        slice={[12, 12, 12, 12]}
+                        action="ui-reset"
+                    >
+                        Play
+                    </Button>
+                </Container>
+            );
+        }
+    "##;
+
+    let doc = compile_tsx_ui(tsx, Some(css), "gap3", "GAP-3 HUD").unwrap();
+
+    let pause = find_node(&doc.root, "pause_panel").unwrap();
+    assert_eq!(
+        pause.bindings.get("visible").map(String::as_str),
+        Some("{state.pause.open}")
+    );
+    assert_eq!(pause.style.font_asset.as_deref(), Some("hud_font"));
+    assert_eq!(pause.style.font_anti_alias, Some(false));
+    assert_eq!(
+        pause.style.image_rendering,
+        Some(UiImageRendering::Pixelated)
+    );
+    assert_eq!(pause.style.slice_insets_content, Some(true));
+
+    let mana = find_node(&doc.root, "mana_bar").unwrap();
+    assert_eq!(mana.kind, UiNodeKind::ProgressBar);
+    assert_eq!(mana.segments, Some(28));
+    assert_eq!(mana.segment_gap_px, Some(2.0));
+    assert_eq!(mana.orientation, Some(UiProgressOrientation::Vertical));
+    assert_eq!(mana.segment_color.as_deref(), Some("#38bdf8"));
+    assert_eq!(
+        mana.bindings.get("value").map(String::as_str),
+        Some("{state.hero.mana}")
+    );
+    assert_eq!(
+        mana.bindings.get("visible").map(String::as_str),
+        Some("{state.hud.showMana}")
+    );
+
+    let btn = find_node(&doc.root, "play_btn").unwrap();
+    assert_eq!(btn.kind, UiNodeKind::Button);
+    assert_eq!(btn.image_asset.as_deref(), Some("btn_bg"));
+    assert_eq!(btn.style.slice, Some([12.0, 12.0, 12.0, 12.0]));
+    assert_eq!(btn.style.font_asset.as_deref(), Some("pixel_font"));
+    assert_eq!(btn.style.font_anti_alias, Some(false));
+    assert_eq!(btn.style.image_rendering, Some(UiImageRendering::Pixelated));
+    assert_eq!(btn.style.slice_insets_content, Some(true));
+    assert_eq!(btn.text.as_deref(), Some("Play"));
+
+    // Verify CSS merge_inline_style overrides CSS rule properties.
+    let sheet = parse_stylesheet(css).unwrap();
+    let overridden = resolve_node_style(
+        &sheet,
+        "Button",
+        None,
+        &["pixel-btn"],
+        &UiStyle {
+            font_asset: Some("override_font".to_string()),
+            font_anti_alias: Some(true),
+            image_rendering: Some(UiImageRendering::Auto),
+            slice_insets_content: Some(false),
+            ..UiStyle::default()
+        },
+    );
+    assert_eq!(overridden.font_asset.as_deref(), Some("override_font"));
+    assert_eq!(overridden.font_anti_alias, Some(true));
+    assert_eq!(overridden.image_rendering, Some(UiImageRendering::Auto));
+    assert_eq!(overridden.slice_insets_content, Some(false));
+
+    // Natively compiled <Button imageAsset="btn_bg" slice={[12,12,12,12]}> passes audit cleanly.
+    let mut bindings = BTreeMap::new();
+    bindings.insert("state.pause.open".to_string(), "true".to_string());
+    bindings.insert("state.hero.mana".to_string(), "65".to_string());
+    bindings.insert("state.hud.showMana".to_string(), "true".to_string());
+    let findings = audit_ui_layout(&doc, &BTreeMap::new(), &bindings, DEFAULT_VIEWPORTS);
+    assert!(
+        findings.is_empty(),
+        "expected clean GAP-3 audit without ui-zero-size or ui-slice-overlap, got {findings:?}"
+    );
+}
+
+#[test]
+fn gap3_slice_prop_before_style_prop_is_preserved() {
+    let tsx = r##"
+        import { Panel } from "@zulvox/ui";
+        export default function Hud() {
+            return (
+                <Panel
+                    id="pause_panel"
+                    slice={[12, 12, 12, 12]}
+                    style={{ width: 200, height: 100, sliceInsetsContent: true }}
+                />
+            );
+        }
+    "##;
+    let doc = compile_tsx_ui(tsx, None, "slice_order", "SliceOrder").unwrap();
+    assert_eq!(doc.root.style.slice, Some([12.0, 12.0, 12.0, 12.0]));
+    assert_eq!(doc.root.style.slice_insets_content, Some(true));
+    assert_eq!(doc.root.style.width, Some(200.0));
+}

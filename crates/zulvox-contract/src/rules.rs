@@ -749,6 +749,34 @@ static RULES: &[RuleMeta] = &[
         remediation: "Set finite positive `extents`/`radius`, `blendDistance >= 0`, `lutIntensity` in `0..=1`, valid Adobe `.cube` LUT (`LUT_3D_SIZE` `2..=65` with `N^3` finite RGB entries), and outline `widthPx` in `0.5..=16.0` with valid hex color.",
         since: "3.3.0",
     },
+    RuleMeta {
+        code: "net-lobby-config-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A `multiplayer.lobby` configuration specifies an invalid LAN discovery port, out-of-range `maxSpectators`, malformed `relayUrl`, or invalid `roomCode`.",
+        remediation: "Set `lanDiscoveryPort` to `0` (disabled) or `1024..=65535`, `maxSpectators` in `0..=16`, `relayUrl` starting with `ws://` or `wss://`, and `roomCode` to 1..=32 ASCII alphanumeric/`-`/`_` characters.",
+        since: "3.4.0",
+    },
+    RuleMeta {
+        code: "font-invalid",
+        severity: RuleSeverity::Error,
+        summary: "A declared `font` asset (`.ttf`/`.otf`/`.font.json`/`.fnt`) or `defaultFontAsset`/`fontAsset` reference is missing, unsafe, or malformed.",
+        remediation: "Register a valid `.ttf`, `.otf`, `*.font.json` (`FontDocument`), or BMFont `.fnt` asset (`kind: \"font\"`) with a valid texture reference inside the project root.",
+        since: "3.4.0",
+    },
+    RuleMeta {
+        code: "sprite-hidden-with-script",
+        severity: RuleSeverity::Warning,
+        summary: "An entity has `sprite.visible: false` alongside a `script` component whose source never calls `setSpriteVisible`.",
+        remediation: "Keep `sprite.visible: true` (or toggle `entity.visible`), or call `entity.setSpriteVisible(true)` inside the attached script.",
+        since: "3.4.0",
+    },
+    RuleMeta {
+        code: "ui-slice-overlap",
+        severity: RuleSeverity::Warning,
+        summary: "A 9-slice UI node (`style.slice`) contains text or child nodes while `padding < slice` or dimensions are smaller than the slice borders without `sliceInsetsContent: true`.",
+        remediation: "Increase `style.padding` to at least `[slice[0], slice[1], slice[2], slice[3]]`, widen/heighten the node past `left+right`/`top+bottom`, or set `style.sliceInsetsContent: true`.",
+        since: "3.4.0",
+    },
 ];
 
 pub fn all_rules() -> &'static [RuleMeta] {

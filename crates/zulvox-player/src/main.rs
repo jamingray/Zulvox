@@ -8,7 +8,7 @@ use zulvox_contract::{
     parse_scene_json,
 };
 use zulvox_export::{extract_embedded_to_cache, extract_pak_file_to_cache, verify_pak_file};
-use zulvox_playtest::selftest::{execute_self_test, load_scenario};
+use zulvox_playtest::selftest::{execute_self_test, load_scenario, seed_world_from_scenario};
 use zulvox_playtest::{PlaytestConfig, run_playtest};
 use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
 use zulvox_sim::World;
@@ -40,6 +40,9 @@ struct Cli {
     /// Explicit project directory containing zulvox.project.json (useful for dev/tests).
     #[arg(long)]
     project: Option<PathBuf>,
+    /// Optional project-relative `.scene.json` override (takes precedence over `startupScene` and `scenario.scene`).
+    #[arg(long)]
+    scene: Option<String>,
     /// Verify the embedded pak (or --pak path), print PakVerifyReport JSON to stdout, and exit 0/1.
     #[arg(long)]
     verify_pak: bool,
@@ -186,7 +189,22 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 
     let project_root = resolve_project_root(cli.pak.as_deref(), cli.project.as_deref())?;
-    let (manifest, scene_path) = load_manifest(&project_root)?;
+    let (manifest, default_scene_path) = load_manifest(&project_root)?;
+    let loaded_scenario = cli
+        .self_test
+        .as_deref()
+        .map(|arg| load_scenario(arg, Some(&project_root)))
+        .transpose()?;
+    let eff_scene_override = cli.scene.as_deref().or_else(|| {
+        loaded_scenario
+            .as_ref()
+            .and_then(|(_, s)| s.scene.as_deref())
+    });
+    let scene_path = if let Some(rel_scene) = eff_scene_override {
+        resolve_safe_scene_override(&project_root, rel_scene)?
+    } else {
+        default_scene_path
+    };
     let raw_scene = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw_scene)
@@ -239,10 +257,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| manifest.startup_scene.replace('\\', "/"));
     world.set_active_scene_path(scene_rel);
-    world.set_project_save_root(Some(project_root.clone()), true);
+    let autoload_saves = cli.self_test.is_none();
+    world.set_project_save_root(Some(project_root.clone()), autoload_saves);
+    if let Some((_, ref scenario)) = loaded_scenario {
+        seed_world_from_scenario(&mut world, scenario)?;
+    }
     if has_scripts {
         let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
         world.attach_script_engine(Box::new(engine))?;
+    }
+    if loaded_scenario.is_some() && !world.has_initial_snapshot() {
+        world
+            .capture_initial_snapshot()
+            .map_err(|e| e.to_string())?;
     }
 
     #[cfg(feature = "window")]
@@ -331,8 +358,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         })
         .max(64);
 
-    if let Some(ref scenario_arg) = cli.self_test {
-        let (sc_name, scenario) = load_scenario(scenario_arg, Some(&project_root))?;
+    if let Some((sc_name, scenario)) = loaded_scenario {
         let report = execute_self_test(&mut world, sc_name, &scenario);
         let json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize SelfTestReport: {e}"))?;
@@ -559,6 +585,61 @@ fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<Pa
             )
         }
     }
+}
+
+fn resolve_safe_scene_override(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component as PathComp;
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("scene override path must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err(format!(
+            "scene override '{rel}' contains invalid NUL character"
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "scene override '{rel}' must be a project-relative path"
+        ));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(format!(
+            "scene override '{rel}' must be a project-relative path"
+        ));
+    }
+    let mut has_normal = false;
+    for c in p.components() {
+        match c {
+            PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_) => {
+                return Err(format!(
+                    "scene override '{rel}' must stay inside the project workspace"
+                ));
+            }
+            PathComp::Normal(_) => has_normal = true,
+            PathComp::CurDir => {}
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "scene override '{rel}' must point to a scene file inside the project workspace"
+        ));
+    }
+    let joined = base.join(p);
+    if let (Ok(canon_base), Ok(canon_target)) = (fs::canonicalize(base), fs::canonicalize(&joined))
+        && !canon_target.starts_with(&canon_base)
+    {
+        return Err(format!(
+            "scene override '{rel}' escapes the project workspace"
+        ));
+    }
+    Ok(joined)
 }
 
 fn load_manifest(project_root: &Path) -> Result<(ProjectManifest, PathBuf), String> {
@@ -934,5 +1015,96 @@ mod tests {
         assert_eq!(parsed.resizable, None);
         assert_eq!(parsed.render_width, None);
         assert_eq!(parsed.render_height, None);
+    }
+
+    #[test]
+    fn scene_override_rejects_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-player-scene-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.join("selftest")).unwrap();
+        let generated = zulvox_contract::generate_template(
+            zulvox_contract::ProjectTemplate::TwoDEmpty,
+            "PlayerSec",
+        );
+        std::fs::write(
+            dir.join("zulvox.project.json"),
+            serde_json::to_string_pretty(&generated.manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(&generated.scene_path),
+            generated.scene.to_canonical_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("selftest/bad_scene.json"),
+            r#"{ "selfTest": 1, "scene": "../outside.scene.json", "steps": [{ "frames": 1 }] }"#,
+        )
+        .unwrap();
+
+        for bad in [
+            "../outside.scene.json",
+            "/abs/scene.scene.json",
+            "C:\\abs\\scene.scene.json",
+            "",
+            ".",
+        ] {
+            assert!(
+                resolve_safe_scene_override(&dir, bad).is_err(),
+                "expected resolve_safe_scene_override to reject '{bad}'"
+            );
+        }
+        assert!(resolve_safe_scene_override(&dir, "scenes/main.scene.json").is_ok());
+
+        for argv in [
+            vec![
+                "zulvox-player",
+                "--project",
+                dir.to_str().unwrap(),
+                "--scene",
+                "../outside.scene.json",
+                "--frames",
+                "1",
+            ],
+            vec![
+                "zulvox-player",
+                "--project",
+                dir.to_str().unwrap(),
+                "--scene",
+                "/abs/scene.scene.json",
+                "--frames",
+                "1",
+            ],
+            vec![
+                "zulvox-player",
+                "--project",
+                dir.to_str().unwrap(),
+                "--scene",
+                "C:\\abs\\scene.scene.json",
+                "--frames",
+                "1",
+            ],
+            vec![
+                "zulvox-player",
+                "--project",
+                dir.to_str().unwrap(),
+                "--self-test",
+                "bad_scene",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parse player cli");
+            assert!(
+                run(cli).is_err(),
+                "expected zulvox-player run() to reject unsafe scene override"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

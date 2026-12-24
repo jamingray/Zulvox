@@ -140,7 +140,10 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn read_fbx_array_raw(cur: &mut Cursor<'_>, elem_size: usize) -> Result<(usize, Vec<u8>), ProcgenError> {
+fn read_fbx_array_raw(
+    cur: &mut Cursor<'_>,
+    elem_size: usize,
+) -> Result<(usize, Vec<u8>), ProcgenError> {
     let array_len = cur.read_u32()? as usize;
     let encoding = cur.read_u32()?;
     let compressed_len = cur.read_u32()? as usize;
@@ -200,7 +203,12 @@ fn read_fbx_prop(cur: &mut Cursor<'_>) -> Result<FbxProp, ProcgenError> {
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let o = i * 4;
-                out.push(f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]));
+                out.push(f32::from_le_bytes([
+                    raw[o],
+                    raw[o + 1],
+                    raw[o + 2],
+                    raw[o + 3],
+                ]));
             }
             Ok(FbxProp::F32Array(out))
         }
@@ -227,7 +235,12 @@ fn read_fbx_prop(cur: &mut Cursor<'_>) -> Result<FbxProp, ProcgenError> {
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let o = i * 4;
-                out.push(i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]));
+                out.push(i32::from_le_bytes([
+                    raw[o],
+                    raw[o + 1],
+                    raw[o + 2],
+                    raw[o + 3],
+                ]));
             }
             Ok(FbxProp::I32Array(out))
         }
@@ -245,18 +258,32 @@ fn read_fbx_prop(cur: &mut Cursor<'_>) -> Result<FbxProp, ProcgenError> {
     }
 }
 
-fn read_fbx_node(cur: &mut Cursor<'_>, version: u32, depth: usize) -> Result<Option<FbxNode>, ProcgenError> {
+fn read_fbx_node(
+    cur: &mut Cursor<'_>,
+    version: u32,
+    depth: usize,
+) -> Result<Option<FbxNode>, ProcgenError> {
     if depth > 64 {
-        return Err(ProcgenError::FbxParse("FBX nesting depth exceeded 64".into()));
+        return Err(ProcgenError::FbxParse(
+            "FBX nesting depth exceeded 64".into(),
+        ));
     }
     let sentinel_size = if version >= 7500 { 25 } else { 13 };
     if cur.pos + sentinel_size > cur.data.len() {
         return Ok(None);
     }
     let (end_offset, num_props, _prop_list_len) = if version >= 7500 {
-        (cur.read_u64()? as usize, cur.read_u64()? as usize, cur.read_u64()? as usize)
+        (
+            cur.read_u64()? as usize,
+            cur.read_u64()? as usize,
+            cur.read_u64()? as usize,
+        )
     } else {
-        (cur.read_u32()? as usize, cur.read_u32()? as usize, cur.read_u32()? as usize)
+        (
+            cur.read_u32()? as usize,
+            cur.read_u32()? as usize,
+            cur.read_u32()? as usize,
+        )
     };
     let name_len = cur.read_u8()? as usize;
     if end_offset == 0 {
@@ -304,8 +331,13 @@ fn prop_to_f64(p: &FbxProp) -> Option<f64> {
         FbxProp::I64(v) => Some(*v as f64),
         FbxProp::I16(v) => Some(f64::from(*v)),
         FbxProp::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
-        FbxProp::Str(_) | FbxProp::Raw | FbxProp::F32Array(_) | FbxProp::F64Array(_)
-        | FbxProp::I32Array(_) | FbxProp::I64Array | FbxProp::BoolArray => None,
+        FbxProp::Str(_)
+        | FbxProp::Raw
+        | FbxProp::F32Array(_)
+        | FbxProp::F64Array(_)
+        | FbxProp::I32Array(_)
+        | FbxProp::I64Array
+        | FbxProp::BoolArray => None,
     }
 }
 
@@ -317,7 +349,9 @@ fn prop_as_f32_vec(p: &FbxProp) -> Option<Vec<f32>> {
     }
 }
 
-fn parse_binary_fbx(bytes: &[u8]) -> Result<(u32, Vec<RawGeometry>, [f32; 4], [f32; 3], f32), ProcgenError> {
+fn parse_binary_fbx(
+    bytes: &[u8],
+) -> Result<(u32, Vec<RawGeometry>, [f32; 4], [f32; 3], f32), ProcgenError> {
     if bytes.len() < 27 {
         return Err(ProcgenError::FbxParse("binary FBX header truncated".into()));
     }
@@ -435,7 +469,9 @@ fn parse_ascii_i32s(block: &str) -> Vec<i32> {
         .collect()
 }
 
-fn parse_ascii_fbx(text: &str) -> Result<(u32, Vec<RawGeometry>, [f32; 4], [f32; 3], f32), ProcgenError> {
+fn parse_ascii_fbx(
+    text: &str,
+) -> Result<(u32, Vec<RawGeometry>, [f32; 4], [f32; 3], f32), ProcgenError> {
     let mut version = 7400u32;
     if let Some(vp) = text.find("FBXVersion:") {
         let num: String = text[vp + 11..]
@@ -448,7 +484,9 @@ fn parse_ascii_fbx(text: &str) -> Result<(u32, Vec<RawGeometry>, [f32; 4], [f32;
         }
     }
     let Some(verts_blk) = extract_ascii_array_block(text, "Vertices:") else {
-        return Err(ProcgenError::FbxParse("ASCII FBX missing Vertices block".into()));
+        return Err(ProcgenError::FbxParse(
+            "ASCII FBX missing Vertices block".into(),
+        ));
     };
     let Some(idx_blk) = extract_ascii_array_block(text, "PolygonVertexIndex:") else {
         return Err(ProcgenError::FbxParse(
@@ -644,13 +682,15 @@ pub fn convert_fbx_bytes_to_glb(
     bytes: &[u8],
     opts: FbxImportOptions,
 ) -> Result<FbxImportReport, ProcgenError> {
-    let is_binary = bytes.len() >= FBX_BINARY_MAGIC.len() && &bytes[..FBX_BINARY_MAGIC.len()] == FBX_BINARY_MAGIC;
+    let is_binary = bytes.len() >= FBX_BINARY_MAGIC.len()
+        && &bytes[..FBX_BINARY_MAGIC.len()] == FBX_BINARY_MAGIC;
     let (fbx_format, fbx_version, geoms, base_color, emissive, emissive_strength) = if is_binary {
         let (v, g, bc, em, es) = parse_binary_fbx(bytes)?;
         ("binary-fbx", v, g, bc, em, es)
     } else {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| ProcgenError::FbxParse("FBX is neither valid binary FBX nor UTF-8 ASCII FBX".into()))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            ProcgenError::FbxParse("FBX is neither valid binary FBX nor UTF-8 ASCII FBX".into())
+        })?;
         let (v, g, bc, em, es) = parse_ascii_fbx(text)?;
         ("ascii-fbx", v, g, bc, em, es)
     };
@@ -884,37 +924,54 @@ mod tests {
         let _ = objects_start;
         let mut objects_children = Vec::new();
         let mut geom_children = Vec::new();
-        let verts = prop_zlib_f64_array(&[
-            -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 3.0, 0.0, -1.0, 3.0, 0.0,
-        ]);
+        let verts =
+            prop_zlib_f64_array(&[-1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 3.0, 0.0, -1.0, 3.0, 0.0]);
         let poly = prop_i32_array(&[0, 1, 2, -4]); // quad with negated end index (-4 => ~(-4) == 3)
         // Build via fixed-offset helper by using a relative base offset!
-        let write_at = |buf: &mut Vec<u8>, base: usize, name: &str, props: &[Vec<u8>], ch: &[u8]| {
-            let mut pb = Vec::new();
-            for p in props {
-                pb.extend_from_slice(p);
-            }
-            let end_off = (base + buf.len() + 13 + name.len() + pb.len() + ch.len()
-                + if ch.is_empty() { 0 } else { 13 }) as u32;
-            buf.extend_from_slice(&end_off.to_le_bytes());
-            buf.extend_from_slice(&(props.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
-            buf.push(name.len() as u8);
-            buf.extend_from_slice(name.as_bytes());
-            buf.extend_from_slice(&pb);
-            if !ch.is_empty() {
-                buf.extend_from_slice(ch);
-                buf.extend_from_slice(&[0u8; 13]);
-            }
-        };
+        let write_at =
+            |buf: &mut Vec<u8>, base: usize, name: &str, props: &[Vec<u8>], ch: &[u8]| {
+                let mut pb = Vec::new();
+                for p in props {
+                    pb.extend_from_slice(p);
+                }
+                let end_off = (base
+                    + buf.len()
+                    + 13
+                    + name.len()
+                    + pb.len()
+                    + ch.len()
+                    + if ch.is_empty() { 0 } else { 13 }) as u32;
+                buf.extend_from_slice(&end_off.to_le_bytes());
+                buf.extend_from_slice(&(props.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+                buf.push(name.len() as u8);
+                buf.extend_from_slice(name.as_bytes());
+                buf.extend_from_slice(&pb);
+                if !ch.is_empty() {
+                    buf.extend_from_slice(ch);
+                    buf.extend_from_slice(&[0u8; 13]);
+                }
+            };
 
         let obj_hdr = 13 + "Objects".len();
         let geom_base = out.len() + obj_hdr;
         let geom_hdr = 13 + "Geometry".len();
         let gch_base = geom_base + geom_hdr;
         write_at(&mut geom_children, gch_base, "Vertices", &[verts], &[]);
-        write_at(&mut geom_children, gch_base, "PolygonVertexIndex", &[poly], &[]);
-        write_at(&mut objects_children, geom_base, "Geometry", &[], &geom_children);
+        write_at(
+            &mut geom_children,
+            gch_base,
+            "PolygonVertexIndex",
+            &[poly],
+            &[],
+        );
+        write_at(
+            &mut objects_children,
+            geom_base,
+            "Geometry",
+            &[],
+            &geom_children,
+        );
 
         let mat_base = geom_base + objects_children.len();
         let mut p70_children = Vec::new();
@@ -936,8 +993,20 @@ mod tests {
         );
         let mut mat_children = Vec::new();
         let mat_ch_base = mat_base + 13 + "Material".len();
-        write_at(&mut mat_children, mat_ch_base, "Properties70", &[], &p70_children);
-        write_at(&mut objects_children, geom_base, "Material", &[], &mat_children);
+        write_at(
+            &mut mat_children,
+            mat_ch_base,
+            "Properties70",
+            &[],
+            &p70_children,
+        );
+        write_at(
+            &mut objects_children,
+            geom_base,
+            "Material",
+            &[],
+            &mat_children,
+        );
 
         write_bin_node(&mut out, "Objects", &[], &objects_children);
         out.extend_from_slice(&[0u8; 13]);

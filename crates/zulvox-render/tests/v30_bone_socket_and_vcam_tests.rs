@@ -85,42 +85,42 @@ fn v30_bone_socket_tracks_rig_and_vcam_shake_stay_outside_digest() {
     hero.transform.position = [1.5, 0.0, 0.0];
     scene.entities.push(
         hero.with_component(Component::Mesh(MeshComponent {
-                asset: "hero_glb".to_string(),
-                material: None,
-                color: None,
-                cast_shadow: false,
-                receive_shadow: false,
-                shader: None,
-                shader_params: Default::default(),
-                albedo_map: None,
-                normal_map: None,
-                metallic_roughness_map: None,
-                emissive_map: None,
-                ao_map: None,
-                metallic: None,
-                roughness: None,
-                normal_scale: None,
-                emissive: None,
-                emissive_strength: None,
-                alpha_mode: None,
-                alpha_cutoff: None,
-                opacity: None,
-                transmission: None,
-                ior: None,
-                double_sided: None,
+            asset: "hero_glb".to_string(),
+            material: None,
+            color: None,
+            cast_shadow: false,
+            receive_shadow: false,
+            shader: None,
+            shader_params: Default::default(),
+            albedo_map: None,
+            normal_map: None,
+            metallic_roughness_map: None,
+            emissive_map: None,
+            ao_map: None,
+            metallic: None,
+            roughness: None,
+            normal_scale: None,
+            emissive: None,
+            emissive_strength: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            opacity: None,
+            transmission: None,
+            ior: None,
+            double_sided: None,
             outline: None,
-            }))
-            .with_component(Component::Animator(AnimatorComponent {
-                clip: "walk".to_string(),
-                playing: true,
-                looped: true,
-                speed: 1.5,
-                blend_s: 0.1,
-                auto_locomotion: false,
-                run_speed_threshold: None,
-                graph: None,
-                ik_chains: Vec::new(),
-            })),
+        }))
+        .with_component(Component::Animator(AnimatorComponent {
+            clip: "walk".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.5,
+            blend_s: 0.1,
+            auto_locomotion: false,
+            run_speed_threshold: None,
+            graph: None,
+            ik_chains: Vec::new(),
+        })),
     );
     scene.entities.push(
         EntityDoc::new("orb", "Orb")
@@ -148,7 +148,7 @@ fn v30_bone_socket_tracks_rig_and_vcam_shake_stay_outside_digest() {
                 transmission: None,
                 ior: None,
                 double_sided: None,
-            outline: None,
+                outline: None,
             }))
             .with_component(Component::BoneSocket(BoneSocketComponent {
                 target_entity: "hero".to_string(),
@@ -159,21 +159,23 @@ fn v30_bone_socket_tracks_rig_and_vcam_shake_stay_outside_digest() {
                 enabled: true,
             })),
     );
-    scene.entities.push(
-        EntityDoc::new("close_vcam", "CloseVcam").with_component(Component::VirtualCamera(
-            VirtualCameraComponent {
-                mode: VirtualCameraMode::Follow,
-                priority: 20,
-                enabled: false,
-                target: Some("hero".to_string()),
-                offset: [0.0, 1.5, 2.8],
-                target_offset: [0.0, 1.0, 0.0],
-                blend_curve: CameraBlendCurve::Cubic,
-                blend_duration_s: 0.25,
-                ..Default::default()
-            },
-        )),
-    );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("close_vcam", "CloseVcam").with_component(Component::VirtualCamera(
+                VirtualCameraComponent {
+                    mode: VirtualCameraMode::Follow,
+                    priority: 20,
+                    enabled: false,
+                    target: Some("hero".to_string()),
+                    offset: [0.0, 1.5, 2.8],
+                    target_offset: [0.0, 1.0, 0.0],
+                    blend_curve: CameraBlendCurve::Cubic,
+                    blend_duration_s: 0.25,
+                    ..Default::default()
+                },
+            )),
+        );
 
     let mut w_base = World::from_scene(scene.clone(), None, 7);
     let mut w_cam = World::from_scene(scene, None, 7);

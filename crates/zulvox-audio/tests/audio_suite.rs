@@ -449,6 +449,7 @@ fn null_backend_forwards_bus_controls_and_play_with_options() {
             attenuation: AudioAttenuation::Inverse,
             ref_distance: 2.0,
             rolloff: 1.5,
+            ..AudioPlayOptions::default()
         },
     );
 
@@ -574,6 +575,7 @@ fn spatial_attenuation_curves_and_edge_cases() {
             attenuation: AudioAttenuation::Linear,
             ref_distance: 2.0,
             rolloff: 2.0,
+            ..AudioPlayOptions::default()
         },
         Some([0.0, 0.0, 10.0]),
         20.0,
@@ -585,6 +587,7 @@ fn spatial_attenuation_curves_and_edge_cases() {
             attenuation: AudioAttenuation::Exponential,
             ref_distance: 2.0,
             rolloff: 2.0,
+            ..AudioPlayOptions::default()
         },
         Some([0.0, 0.0, 10.0]),
         20.0,

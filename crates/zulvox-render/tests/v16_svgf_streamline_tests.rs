@@ -740,8 +740,7 @@ fn streamline_live_dlss_sr_and_rr_evaluate_when_available() {
             .expect("decode frame1")
             .to_rgba8();
         let center_f1 = avg_rgb_rect(&img_f1, 160, 90, 480, 270);
-        let luma_f1 =
-            0.2126 * center_f1[0] + 0.7152 * center_f1[1] + 0.0722 * center_f1[2];
+        let luma_f1 = 0.2126 * center_f1[0] + 0.7152 * center_f1[1] + 0.0722 * center_f1[2];
 
         let frame2 = renderer
             .render_png(
@@ -757,8 +756,7 @@ fn streamline_live_dlss_sr_and_rr_evaluate_when_available() {
             .expect("decode frame2")
             .to_rgba8();
         let center_f2 = avg_rgb_rect(&img_f2, 160, 90, 480, 270);
-        let luma_f2 =
-            0.2126 * center_f2[0] + 0.7152 * center_f2[1] + 0.0722 * center_f2[2];
+        let luma_f2 = 0.2126 * center_f2[0] + 0.7152 * center_f2[1] + 0.0722 * center_f2[2];
 
         println!(
             "FRAME1_DLSS_SR center={center_f1:?} luma={luma_f1:.2} | FRAME2 center={center_f2:?} luma={luma_f2:.2}"

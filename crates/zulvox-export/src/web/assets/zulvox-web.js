@@ -820,3 +820,69 @@ main().catch((err) => {
     el.className = "err";
   }
 });
+
+/**
+ * Lightweight browser WebSocket room relay client for `zulvox net relay` (`/ws/relay/{room}`).
+ * Supports binary `ZVNP` packets (`ArrayBuffer`/`Uint8Array`) and JSON `SnapshotChunk` text frames.
+ */
+export class ZulvoxWsRelayClient {
+  constructor(baseUrl, roomCode) {
+    this.baseUrl = String(baseUrl || "ws://127.0.0.1:7802/ws/relay").replace(/\/+$/, "");
+    this.roomCode = String(roomCode || "default");
+    this.socket = null;
+    this.connected = false;
+    this.onBinary = null;
+    this.onText = null;
+    this.onStateChange = null;
+  }
+
+  url() {
+    return `${this.baseUrl}/${encodeURIComponent(this.roomCode)}`;
+  }
+
+  connect() {
+    if (this.socket) this.disconnect();
+    const ws = new WebSocket(this.url());
+    ws.binaryType = "arraybuffer";
+    ws.addEventListener("open", () => {
+      this.connected = true;
+      if (typeof this.onStateChange === "function") this.onStateChange("connected");
+    });
+    ws.addEventListener("message", (ev) => {
+      if (typeof ev.data === "string") {
+        if (typeof this.onText === "function") this.onText(ev.data);
+      } else if (ev.data instanceof ArrayBuffer) {
+        if (typeof this.onBinary === "function") this.onBinary(new Uint8Array(ev.data));
+      }
+    });
+    ws.addEventListener("close", () => {
+      this.connected = false;
+      if (typeof this.onStateChange === "function") this.onStateChange("disconnected");
+    });
+    ws.addEventListener("error", () => {
+      if (typeof this.onStateChange === "function") this.onStateChange("error");
+    });
+    this.socket = ws;
+    return ws;
+  }
+
+  sendPacket(bytes) {
+    if (!this.socket || !this.connected) return false;
+    this.socket.send(bytes);
+    return true;
+  }
+
+  sendJson(payload) {
+    if (!this.socket || !this.connected) return false;
+    this.socket.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+    return true;
+  }
+
+  disconnect() {
+    if (this.socket) {
+      try { this.socket.close(); } catch (_) {}
+      this.socket = null;
+    }
+    this.connected = false;
+  }
+}

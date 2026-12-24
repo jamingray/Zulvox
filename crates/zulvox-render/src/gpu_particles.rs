@@ -437,15 +437,14 @@ impl GpuParticlesPass {
         self.render_pipelines.insert(format, pipe);
     }
 
-    fn init_particles(
-        origin: [f32; 3],
-        cfg: &GpuParticlesComponent,
-    ) -> Vec<GpuParticle> {
+    fn init_particles(origin: [f32; 3], cfg: &GpuParticlesComponent) -> Vec<GpuParticle> {
         let count = cfg.count.clamp(1, 65_536) as usize;
         let mut out = Vec::with_capacity(count);
         let mut state = cfg.seed ^ 0x9e37_79b9_7f4a_7c15;
         let mut next01 = || -> f32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 40) as f32) / ((1u32 << 24) as f32)
         };
         let (base_vel, _, _) = preset_params(cfg.preset, cfg);
@@ -564,7 +563,11 @@ impl GpuParticlesPass {
                 velocity_turb: [base_vel[0], base_vel[1], base_vel[2], turb_str],
                 turb_freq_soft_bounce_col: [
                     cfg.turbulence_frequency,
-                    if camera_ortho { 0.0 } else { cfg.soft_depth_fade },
+                    if camera_ortho {
+                        0.0
+                    } else {
+                        cfg.soft_depth_fade
+                    },
                     cfg.collision_bounce,
                     if cfg.depth_collision { 1.0 } else { 0.0 },
                 ],
@@ -576,8 +579,18 @@ impl GpuParticlesPass {
                 ],
                 color_start: c0,
                 color_end: c1,
-                flipbook_seed: [fb[0].max(1) as f32, fb[1].max(1) as f32, (cfg.seed % 1024) as f32, 0.0],
-                screen_near_far: [width as f32, height as f32, near.max(0.01), far.max(near + 1.0)],
+                flipbook_seed: [
+                    fb[0].max(1) as f32,
+                    fb[1].max(1) as f32,
+                    (cfg.seed % 1024) as f32,
+                    0.0,
+                ],
+                screen_near_far: [
+                    width as f32,
+                    height as f32,
+                    near.max(0.01),
+                    far.max(near + 1.0),
+                ],
             };
             queue.write_buffer(&em.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 

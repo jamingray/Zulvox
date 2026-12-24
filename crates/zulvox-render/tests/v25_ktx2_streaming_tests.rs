@@ -57,7 +57,10 @@ fn ktx2_rgba8_and_bc7_mode6_roundtrip_and_quality() {
     for lvl in &parsed_bc7.levels {
         assert_eq!(lvl.width % 4, 0);
         assert_eq!(lvl.height % 4, 0);
-        assert_eq!(lvl.data.len(), ((lvl.width / 4) * (lvl.height / 4) * 16) as usize);
+        assert_eq!(
+            lvl.data.len(),
+            ((lvl.width / 4) * (lvl.height / 4) * 16) as usize
+        );
     }
 
     let (_, _, dec_bc7) = decode_ktx2_level0_to_rgba(&parsed_bc7).unwrap();
@@ -86,7 +89,10 @@ fn ktx2_bc7_uploads_and_renders_offscreen_and_streaming_queue_completes() {
     assert!(!queue.request_texture("k:test", ktx_path.clone(), true));
     let done = queue.drain_blocking();
     assert_eq!(done.len(), 1);
-    assert!(matches!(done[0].payload, Ok(DecodedTexturePayload::Ktx2(_))));
+    assert!(matches!(
+        done[0].payload,
+        Ok(DecodedTexturePayload::Ktx2(_))
+    ));
     let st = queue.stats();
     assert_eq!(st.pending, 0);
     assert_eq!(st.completed, 1);

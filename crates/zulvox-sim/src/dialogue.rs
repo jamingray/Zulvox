@@ -3,9 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{
-    DialogueCompareOp, DialogueCondition, DialogueValue,
-};
+use zulvox_contract::{DialogueCompareOp, DialogueCondition, DialogueValue};
 
 /// Snapshotted runtime state for active dialogue playback and quest flags/counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +61,13 @@ pub fn eval_dialogue_condition_with_inventory(
         return match cond.op {
             DialogueCompareOp::Truthy => actual,
             DialogueCompareOp::Falsy => !actual,
-            DialogueCompareOp::Eq => matches!(cond.value, Some(DialogueValue::Bool(b)) if b == actual) || (cond.value.is_none() && actual),
-            DialogueCompareOp::Ne => matches!(cond.value, Some(DialogueValue::Bool(b)) if b != actual),
+            DialogueCompareOp::Eq => {
+                matches!(cond.value, Some(DialogueValue::Bool(b)) if b == actual)
+                    || (cond.value.is_none() && actual)
+            }
+            DialogueCompareOp::Ne => {
+                matches!(cond.value, Some(DialogueValue::Bool(b)) if b != actual)
+            }
             _ => false,
         };
     }

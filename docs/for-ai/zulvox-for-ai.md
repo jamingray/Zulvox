@@ -1,6 +1,6 @@
 # Zulvox for AI
 
-Auto-generated from `zulvox-contract` v3.3.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
+Auto-generated from `zulvox-contract` v3.4.0 (schema v1, Query API v1.0.0). Do not edit manually; run `zulvox docgen`.
 
 ## What Zulvox Is
 
@@ -84,6 +84,10 @@ Built-in UI actions are intercepted identically by `window.rs`, `POST /ui/click`
 | `ui-scene-load:<scenePath>` | Transition to a relative `.scene.json` scene at the next tick boundary (`v3.1.0`). |
 | `ui-input-rebind:<action>` | Enter key/button capture mode for `<action>` and persist to `settings.json` (`v3.1.0`). |
 | `ui-input-rebind-reset` | Clear all runtime input rebinding overrides and restore manifest defaults (`v3.1.0`). |
+| `ui-net-host` | Open or start hosting a multiplayer lobby session (non-digested, `v3.4.0`). |
+| `ui-net-join:<addr>` | Join a multiplayer host (`host:port`, `spectator:host:port`, or `ws://`/`wss://` relay room; non-digested, `v3.4.0`). |
+| `ui-net-ready` | Toggle ready state inside the active multiplayer lobby (non-digested, `v3.4.0`). |
+| `ui-net-leave` | Leave the active multiplayer lobby or spectator session (non-digested, `v3.4.0`). |
 
 Runtime events delivered to QuickJS `onEvent(ctx, event)` and `GET /events`:
 
@@ -148,7 +152,7 @@ The Shared Workspace Service daemon coordinates multiple clients (CLI, MCP agent
 
 ## Custom WGSL Surface Shaders (`shader` / `shaderParams`)
 
-3D meshes accept optional `shader` (`.wgsl` path defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>`) and `shaderParams` (up to 4 `vec4<f32>` slots mapped via `p0`..`p3` then sorted keys). User shaders are sandboxed and validated offline with `naga` (`wgsl-in`). See `zulvox://docs/shader-wgsl` and built-in templates `crystal_pulse`, `hologram_scan`, `lava_flow`, and `toon_rim`.
+3D meshes (`mesh.shader` / `mesh.shaderParams`) and 2D sprites (`sprite.shader` / `sprite.shaderParams`) accept an optional `"kind": "shader"` asset key defining `fn shade_surface(in: SurfaceInput) -> vec4<f32>` and up to 4 `vec4<f32>` slots mapped via `p0`..`p3` then sorted keys. On 2D sprites the unlit-2D branch (`d.pbr_flags.z >= 0.5`) returns `shade_surface(surf)` directly with alpha blending (discarding `a < 0.01`) and skips 3D lighting, shadows, IBL, fog, and ACES tonemapping. Sprites also accept `sprite.paletteLut` (1D palette LUT texture indexed by the sprite red channel). User shaders are sandboxed and validated offline with `naga` (`wgsl-in`). See `zulvox://docs/shader-wgsl` and built-in templates `crystal_pulse`, `hologram_scan`, `lava_flow`, and `toon_rim`.
 
 ## Prefabs (`*.prefab.json`)
 
@@ -336,6 +340,19 @@ Zulvox `v3.3.0` delivers high-impact visual presentation upgrades kept strictly 
 - **4-Layer PBR Terrain Splatting & Triplanar Cliffs (`TerrainComponent.{splatLayers, triplanarEnabled, triplanarSlopeThresholdDeg, splatOps}`):** Height/slope auto-weight generation + editable radial splat-brush layers blended across 4 PBR albedo/normal channels with triplanar projection on steep slopes (rule #103 `terrain-splat-invalid`).
 - **Localized `postFxVolume`, `.cube` 3D LUTs & Silhouette Outlines (`postFxVolume`, `AssetKind::Lut`, `outline`):** Priority-ranked box/sphere post-FX grading volumes with pure-Rust Adobe `.cube` 3D LUT loading (HDR 3D & SDR 2D paths), plus entity/selection exterior silhouette outlines driven by `MeshComponent.outline` / `SpriteComponent.outline` (rule #104 `postfx-volume-invalid`).
 
+## v3.4.0 Visual Node Graph, Timeline, Debug Wireframes, Watch/REPL & Lobby / Relay
+
+Zulvox `v3.4.0` completes Wave 3 parity (`schemaVersion: 1` additive, 48 components, 108 rules, 14 schemas, `api_version() == 3400`):
+
+- **Studio Node Graph & Timeline Dock (`zulvox-editor`):** Pan/zoom editors for `*.bt.json` (live play-mode running-node glow), `*.dialogue.json` (reachability badges), and `*.anim.json`, plus a multi-track `*.seq.json` Timeline scrubber committing atomic revisions via `Workspace::write_json_asset`.
+- **Viewport Debug Wireframes & Watch/REPL Console (`zulvox-editor`, `zulvox-query`):** Toggleable `Show` flags (`colliders`, `joints`, `navigation`, `splines`, `volumes`, `lights`, `boneSockets`), live selected-entity Watch panel, EventBus stream, and loopback-guarded QuickJS REPL (`POST /debug/eval`).
+- **Multiplayer Lobby, LAN Discovery, Late-Join Sync, Spectators & WebSocket Relay (`zulvox-net`, `zulvox-query`, `zulvox-export`):** `MultiplayerConfig.lobby` (`NetLobbyConfig`, rule #105 `net-lobby-config-invalid`), built-in `ui-net-host`/`ui-net-join:<addr>`/`ui-net-ready`/`ui-net-leave` actions, `{net.*}` UI bindings, `GET /net/lobby`, `POST /net/lobby/action`, chunked `WorldSnapshot` late-join & read-only spectator rollback sync, UDP LAN discovery beacon/scanner, `zulvox net relay` WebSocket relay server, and `ZulvoxWsRelayClient` in WebGPU bundles.
+- **v3.4.0 Engine Parity Extensions (GAP-1..11, 108 rules, 14 schemas):**
+  - **Fonts, Pixel UI & Segmented Progress (`GAP-1`, `GAP-3`, `GAP-11`):** `FontDocument` (`*.font.json`), BMFont `.fnt`, `.ttf`/`.otf` via `ProjectUiConfig.defaultFontAsset` & `UiStyle.{fontAsset, fontAntiAlias, imageRendering, sliceInsetsContent}`, `UiNode.{segments, segmentGapPx, orientation, segmentColor}`, and rules `font-invalid` / `ui-slice-overlap`.
+  - **Reactive UI & Runtime `ctx.ui` (`GAP-2`):** `UiNode.bindings` (`visible`, `value`, `imageAsset`, `text`, `color`, `background`) and imperative `ctx.ui` (`exists`, `setVisible`, `setText`, `setImage`, `setValue`, `setStyle`, `focus`) strictly outside `StateDigest`.
+  - **2D Sprite Shaders, Palette LUTs, Runtime Overrides & Anchors (`GAP-4`, `GAP-5`, `GAP-10`):** `SpriteComponent.{shader, shaderParams, paletteLut}`, `EntityHandle.{setSpriteAsset, setSpriteFlip, setSpriteColor, setSpritePalette, setSpriteVisible}`, rule `sprite-hidden-with-script`, and `Parallax2dComponent.{screenAnchor, screenOffsetPx}`.
+  - **Looping Audio, Modal Pause, Input Stack & SceneKind (`GAP-6`, `GAP-7`, `GAP-8`, `GAP-9`):** `AudioComponent.{loopStartS, loopEndS, loopStartSample, loopEndSample, persistent}`, `AdaptiveMusicStem.{syncMode, loopStartS, loopEndS, loopStartSample, loopEndSample}` (`syncMode: "continuous" | "restart_on_active"`), `AdaptiveMusicComponent.persistent`, `@zulvox/api` `ctx.audio.{playMusic, stopBus, restartStem}`, `ScriptComponent.runWhilePaused`, `ctx.time.{setSimulationPaused, simulationPaused}`, `ctx.input.{pushContext, popContext}`, `SceneMeta.sceneKind` (`gameplay|cutscene|menu`), and `selftest` `scene`/`seedState`/`saveData`/`spriteAnimClip`/`entityVisible`/`uiVisible`/`uiImageAsset` assertions (via MCP `critic_selftest({ scene })` and CLI `--scene`).
+
 ## Scene Components
 
 Fields marked `*` are required. Unknown keys are refused.
@@ -407,6 +424,10 @@ Example:
 - `normalMap`: `string` (default `null`) — Optional linear tangent-space normal map texture asset key for 2D lighting.
 - `lit`: `boolean` (default `false`) — Enable dynamic 2D lighting from `light2d` sources.
 - `occluder`: `boolean` (default `false`) — Cast 2D shadows from shadow-casting `light2d` sources.
+- `outline`: `OutlineConfig | null` (default `null`) — Optional exterior silhouette outline configuration (`v3.3.0`).
+- `shader`: `string | null` (default `null`) — Optional `AssetKind::Shader` asset key for a custom 2D WGSL surface shader (`v3.4.0`).
+- `shaderParams`: `Record<string, [number, number, number, number]>` (default `{}`) — Optional custom vec4 shader parameters packed into `in.p0..p3` (`v3.4.0`).
+- `paletteLut`: `string | null` (default `null`) — Optional 1D palette LUT texture asset key (indexed by sprite red channel, `v3.4.0`).
 
 Example:
 ```json
@@ -544,6 +565,7 @@ Attaches a TypeScript/JavaScript behaviour module (executed in QuickJS from M2 o
 
 - `module*`: `string` (default `—`) — Relative module path inside project.
 - `props`: `object` (default `{}`) — Typed configuration passed via ctx.props.
+- `runWhilePaused`: `boolean` (default `false`) — Keep executing this script's update/onEvent hooks while `ctx.time.simulationPaused` is true (`v3.4.0`).
 
 Example:
 ```json
@@ -564,6 +586,11 @@ Audio emitter component (active mixer in M4; validated now).
 - `attenuation`: `linear|inverse|exponential` (default `linear`) — Spatial distance attenuation curve model.
 - `refDistance`: `number` (default `null`) — Reference distance inside which spatial gain stays 1.0 (default 1.0 m).
 - `rolloff`: `number` (default `null`) — Rolloff factor for inverse/exponential spatial attenuation (>= 0.0, default 1.0).
+- `loopStartS`: `number | null` (default `null`) — Optional loop region start time in seconds (`v3.4.0`).
+- `loopEndS`: `number | null` (default `null`) — Optional loop region end time in seconds (`v3.4.0`).
+- `loopStartSample`: `integer | null` (default `null`) — Optional sample-accurate loop region start frame (`v3.4.0`).
+- `loopEndSample`: `integer | null` (default `null`) — Optional sample-accurate loop region end frame (`v3.4.0`).
+- `persistent`: `boolean` (default `false`) — Preserve playback across scene transitions until explicitly stopped (`v3.4.0`).
 
 Example:
 ```json
@@ -688,6 +715,8 @@ Camera-relative parallax scrolling and optional repeating/autoscroll for a 2D sp
 - `repeatSize`: `[number, number]` (default `null`) — Optional tiling period along X/Y (`0` disables axis repeat).
 - `autoscroll`: `[number, number]` (default `null`) — Constant drift speed in metres/second.
 - `offset`: `[number, number]` (default `null`) — Extra world XY offset applied before camera parallax.
+- `screenAnchor`: `[number, number] | null` (default `null`) — Normalized viewport anchor `[0..1, 0..1]` (`[0,0]` bottom-left, `[0,1]` top-left) when pinned (`scrollScale: [0, 0]`, `v3.4.0`).
+- `screenOffsetPx`: `[number, number] | null` (default `null`) — Logical pixel offset `[dx, dy]` from `screenAnchor` (`+X` right, `+Y` up, `v3.4.0`).
 
 Example:
 ```json
@@ -806,7 +835,8 @@ Beat-quantized adaptive music controller crossfading synchronized audio stems by
 - `activeState`: `string` (default `"explore"`) — Initial active music state label.
 - `playing`: `boolean` (default `true`) — Whether stems start playing automatically.
 - `volume`: `number` (default `1.0`) — Master multiplier for this music controller.
-- `stems*`: `AdaptiveMusicStem[]` (default `[]`) — Synchronized stems mapping state names to target gains (`[0, 1]`).
+- `stems*`: `AdaptiveMusicStem[]` (default `[]`) — Synchronized stems mapping state names to target gains (`[0, 1]`), optional `syncMode` (`"continuous" | "restart_on_active"`), and optional loop points (`loopStartS`, `loopEndS`, `loopStartSample`, `loopEndSample`).
+- `persistent`: `boolean` (default `false`) — Preserve adaptive music playback across scene transitions (`v3.4.0`).
 
 Example:
 ```json
@@ -1241,7 +1271,7 @@ Example:
 
 ## Validation Rule Codes
 
-### Error (95)
+### Error (97)
 
 - `schema-shape`: Document does not match the canonical Zulvox JSON schema (unknown field, unknown component, or wrong type). Fix: Check `explain.component` or `zulvox://docs/for-ai` and remove unknown fields or fix value types.
 - `empty-entity-id`: An entity has an empty or whitespace-only `id`. Fix: Assign a unique, non-empty stable string ID such as "player" or "crate_01".
@@ -1338,8 +1368,10 @@ Example:
 - `gpu-particles-invalid`: A `gpuParticles` component defines an out-of-range particle count, invalid bounds/size/lifetime/turbulence/color values, or missing texture asset. Fix: Keep `count` within `1..=65536`, `boundsExtents` positive finite, `sizeRange`/`lifetimeRange` ordered and positive, `flipbookGrid` positive when set, valid hex colors, and declare `texture` in `scene.assets`.
 - `terrain-splat-invalid`: A `terrain` component defines more than 4 splat layers, invalid UV scale/roughness/metallic/slope/height ranges, missing splat texture assets, or invalid `splatOps`/`triplanarSlopeThresholdDeg`. Fix: Limit `splatLayers` to `<= 4`, keep `uvScale > 0`, `roughness`/`metallic` in `0..=1`, `triplanarSlopeThresholdDeg` in `0..=90`, `splatOps[].layer` in `0..=3`, and declare texture asset keys in `scene.assets`.
 - `postfx-volume-invalid`: A `postFxVolume`, `.cube` 3D LUT asset, or entity `outline` config specifies invalid dimensions, non-finite grading parameters, malformed `.cube` data, or invalid outline color/width. Fix: Set finite positive `extents`/`radius`, `blendDistance >= 0`, `lutIntensity` in `0..=1`, valid Adobe `.cube` LUT (`LUT_3D_SIZE` `2..=65` with `N^3` finite RGB entries), and outline `widthPx` in `0.5..=16.0` with valid hex color.
+- `net-lobby-config-invalid`: A `multiplayer.lobby` configuration specifies an invalid LAN discovery port, out-of-range `maxSpectators`, malformed `relayUrl`, or invalid `roomCode`. Fix: Set `lanDiscoveryPort` to `0` (disabled) or `1024..=65535`, `maxSpectators` in `0..=16`, `relayUrl` starting with `ws://` or `wss://`, and `roomCode` to 1..=32 ASCII alphanumeric/`-`/`_` characters.
+- `font-invalid`: A declared `font` asset (`.ttf`/`.otf`/`.font.json`/`.fnt`) or `defaultFontAsset`/`fontAsset` reference is missing, unsafe, or malformed. Fix: Register a valid `.ttf`, `.otf`, `*.font.json` (`FontDocument`), or BMFont `.fnt` asset (`kind: "font"`) with a valid texture reference inside the project root.
 
-### Warning (9)
+### Warning (11)
 
 - `unlit`: A `3d` scene contains mesh entities but no `light` component. Fix: Add at least one directional, point, or spot `light` component so meshes are illuminated.
 - `tick-rate-low`: Simulation `tickRate` is below 15 Hz, which can degrade physics stability and collision accuracy. Fix: Increase `tickRate` to 30–120 Hz (60 Hz default) unless a slow turn-based simulation is intended.
@@ -1350,4 +1382,6 @@ Example:
 - `feel-jump-unreachable`: A platform or step gap appears unreachable given the player controller's jump impulse, gravity, and speed. Fix: Increase controller `jump`/`speed`, lower `gravity`, or bring elevated platforms within the computed jump arc.
 - `strings-missing-locale-key`: A localization catalog is missing one or more keys present in the base locale. Fix: Add the missing translated entries to the locale's `strings.<locale>.json` catalog so UI falls back cleanly without missing text.
 - `ui-unhandled-action`: A visible UI node specifies a custom `action` that is neither a built-in UI action nor referenced (alongside `"ui-click"`) by any scene script. Fix: Use a built-in UI action (`ui-toggle-pause`, `ui-reset`, `ui-open-graphics-settings`, etc.) or handle `event.name === "<action>"` / `event.name === "ui-click"` in a script's `onEvent(ctx, event)` hook.
+- `sprite-hidden-with-script`: An entity has `sprite.visible: false` alongside a `script` component whose source never calls `setSpriteVisible`. Fix: Keep `sprite.visible: true` (or toggle `entity.visible`), or call `entity.setSpriteVisible(true)` inside the attached script.
+- `ui-slice-overlap`: A 9-slice UI node (`style.slice`) contains text or child nodes while `padding < slice` or dimensions are smaller than the slice borders without `sliceInsetsContent: true`. Fix: Increase `style.padding` to at least `[slice[0], slice[1], slice[2], slice[3]]`, widen/heighten the node past `left+right`/`top+bottom`, or set `style.sliceInsetsContent: true`.
 

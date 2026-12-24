@@ -8,7 +8,9 @@ use zulvox_contract::{
     Component, ProjectManifest, RuleSeverity, SceneDocument, UiDocument, UiNode, find_rule,
     is_builtin_ui_action,
 };
-use zulvox_ui::{DEFAULT_VIEWPORTS, audit_ui_layout};
+use zulvox_ui::{
+    DEFAULT_VIEWPORTS, UiLayoutOptions, audit_ui_layout, audit_ui_layout_with_options,
+};
 
 use crate::{Finding, ValidationReport};
 
@@ -189,17 +191,25 @@ pub fn validate_scene_ui_with_project(
         merged_bindings.insert(k.clone(), v.clone());
     }
     let vps = explicit_viewports.unwrap_or(&default_vps);
-    let mut findings: Vec<Finding> = audit_ui_layout(ui, &scene.meta.strings, &merged_bindings, vps)
-        .into_iter()
-        .map(|f| Finding {
-            code: f.code,
-            severity: f.severity,
-            message: f.message,
-            entity_id: f.node_id,
-            path: Some(format!("/ui/{}", f.viewport)),
-            remediation: f.remediation,
-        })
-        .collect();
+    let default_font_asset = manifest
+        .and_then(|m| m.ui.as_ref())
+        .and_then(|u| u.default_font_asset.as_deref());
+    let layout_opts = UiLayoutOptions {
+        default_font_asset,
+        font_metrics: None,
+    };
+    let mut findings: Vec<Finding> =
+        audit_ui_layout_with_options(ui, &scene.meta.strings, &merged_bindings, vps, &layout_opts)
+            .into_iter()
+            .map(|f| Finding {
+                code: f.code,
+                severity: f.severity,
+                message: f.message,
+                entity_id: f.node_id,
+                path: Some(format!("/ui/{}", f.viewport)),
+                remediation: f.remediation,
+            })
+            .collect();
     if let Some(root) = project_root {
         check_unhandled_ui_actions(scene, ui, root, &mut findings);
     }

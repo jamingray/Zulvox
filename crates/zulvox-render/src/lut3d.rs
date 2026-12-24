@@ -344,7 +344,13 @@ pub struct PostFx2dGradePass {
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    copy_tex: Option<(u32, u32, wgpu::TextureFormat, wgpu::Texture, wgpu::TextureView)>,
+    copy_tex: Option<(
+        u32,
+        u32,
+        wgpu::TextureFormat,
+        wgpu::Texture,
+        wgpu::TextureView,
+    )>,
 }
 
 impl PostFx2dGradePass {

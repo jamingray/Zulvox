@@ -2,9 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use image::RgbaImage;
-use zulvox_contract::{
-    Component, EntityDoc, FogVolumeComponent, FogVolumeShape, parse_scene_json,
-};
+use zulvox_contract::{Component, EntityDoc, FogVolumeComponent, FogVolumeShape, parse_scene_json};
 use zulvox_query::RenderFrameRequest;
 use zulvox_render::WgpuRenderer;
 use zulvox_sim::World;
@@ -141,8 +139,7 @@ fn material_template_and_inline_override_change_rendered_pixels() {
 
     // Inline baseColor override should shift pixels further relative to pure template.
     let mut with_override = with_mat;
-    if let Some(Component::Mesh(m)) = with_override.entities[2].components.0.get_mut("mesh")
-    {
+    if let Some(Component::Mesh(m)) = with_override.entities[2].components.0.get_mut("mesh") {
         m.color = Some("#ff2020".to_string());
     }
     let img_override = render_png_rgba(
@@ -305,20 +302,24 @@ fn trails_and_fog_volumes_render_3d_and_2d_with_fog_digest_invariant() {
     )
     .unwrap();
     let mut scene_2d_off = scene_2d_base.clone();
-    scene_2d_off.entities.push(
-        EntityDoc::new("mist", "Mist").with_component(Component::FogVolume(FogVolumeComponent {
-            shape: FogVolumeShape::Box,
-            extents: [6.0, 3.0, 2.0],
-            radius: 4.0,
-            density: 0.0,
-            color: "#14532d".to_string(),
-            emission: Some("#10b981".to_string()),
-            falloff: 0.4,
-            height_fade: 0.0,
-            priority: 0,
-            enabled: false,
-        })),
-    );
+    scene_2d_off
+        .entities
+        .push(
+            EntityDoc::new("mist", "Mist").with_component(Component::FogVolume(
+                FogVolumeComponent {
+                    shape: FogVolumeShape::Box,
+                    extents: [6.0, 3.0, 2.0],
+                    radius: 4.0,
+                    density: 0.0,
+                    color: "#14532d".to_string(),
+                    emission: Some("#10b981".to_string()),
+                    falloff: 0.4,
+                    height_fade: 0.0,
+                    priority: 0,
+                    enabled: false,
+                },
+            )),
+        );
     let mut world_2d = World::from_scene(scene_2d_off, None, 7);
     for i in 1..=12 {
         world_2d
@@ -331,20 +332,24 @@ fn trails_and_fog_volumes_render_3d_and_2d_with_fog_digest_invariant() {
     let img_2d_no_fog = render_png_rgba(&mut renderer, &world_2d, 160, 120);
 
     let mut scene_2d_fog = scene_2d_base;
-    scene_2d_fog.entities.push(
-        EntityDoc::new("mist", "Mist").with_component(Component::FogVolume(FogVolumeComponent {
-            shape: FogVolumeShape::Box,
-            extents: [6.0, 3.0, 2.0],
-            radius: 4.0,
-            density: 0.2,
-            color: "#14532d".to_string(),
-            emission: Some("#10b981".to_string()),
-            falloff: 0.4,
-            height_fade: 0.0,
-            priority: 0,
-            enabled: true,
-        })),
-    );
+    scene_2d_fog
+        .entities
+        .push(
+            EntityDoc::new("mist", "Mist").with_component(Component::FogVolume(
+                FogVolumeComponent {
+                    shape: FogVolumeShape::Box,
+                    extents: [6.0, 3.0, 2.0],
+                    radius: 4.0,
+                    density: 0.2,
+                    color: "#14532d".to_string(),
+                    emission: Some("#10b981".to_string()),
+                    falloff: 0.4,
+                    height_fade: 0.0,
+                    priority: 0,
+                    enabled: true,
+                },
+            )),
+        );
     let mut world_2d_fog = World::from_scene(scene_2d_fog, None, 7);
     for i in 1..=12 {
         world_2d_fog

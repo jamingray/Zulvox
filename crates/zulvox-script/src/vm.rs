@@ -357,11 +357,7 @@ fn host_world_raycast_many<'js>(
     } else {
         Some(exclude)
     };
-    let mask_opt = if mask >= 0 {
-        Some(mask as u32)
-    } else {
-        None
-    };
+    let mask_opt = if mask >= 0 { Some(mask as u32) } else { None };
     let dists = with_host(|_, w| {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -409,6 +405,18 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                 })
                 .to_string()
             })
+        })?,
+    )?;
+    host.set(
+        "timeSimulationPaused",
+        Function::new(ctx.clone(), || -> rquickjs::Result<bool> {
+            with_host(|_, w| w.simulation_paused())
+        })?,
+    )?;
+    host.set(
+        "timeSetSimulationPaused",
+        Function::new(ctx.clone(), |paused: bool| -> rquickjs::Result<()> {
+            with_host(|_, w| w.set_simulation_paused(paused))
         })?,
     )?;
     host.set(
@@ -590,11 +598,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         "setJointMotor",
         Function::new(
             ctx.clone(),
-            |id: String,
-             target_vel: f32,
-             max_force: f64,
-             damping: f64|
-             -> rquickjs::Result<bool> {
+            |id: String, target_vel: f32, max_force: f64, damping: f64| -> rquickjs::Result<bool> {
                 let mf = if max_force.is_finite() && max_force >= 0.0 {
                     Some(max_force as f32)
                 } else {
@@ -762,11 +766,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                     } else {
                         Some(exclude.as_str())
                     };
-                    let mask_opt = if mask >= 0 {
-                        Some(mask as u32)
-                    } else {
-                        None
-                    };
+                    let mask_opt = if mask >= 0 { Some(mask as u32) } else { None };
                     match w.raycast_with_mask(from, dir, max_dist, ex, mask_opt) {
                         Some(hit) => {
                             serde_json::to_string(&hit).unwrap_or_else(|_| "null".to_string())
@@ -782,11 +782,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         Function::new(
             ctx.clone(),
             |id: String, mask: i64| -> rquickjs::Result<Vec<String>> {
-                let mask_opt = if mask >= 0 {
-                    Some(mask as u32)
-                } else {
-                    None
-                };
+                let mask_opt = if mask >= 0 { Some(mask as u32) } else { None };
                 with_host(|_, w| w.overlaps_with_mask(&id, mask_opt))
             },
         )?,
@@ -878,10 +874,26 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         })?,
     )?;
     host.set(
+        "inputPushContext",
+        Function::new(ctx.clone(), |context: String| -> rquickjs::Result<()> {
+            with_host(|_, w| w.push_input_context(&context))
+        })?,
+    )?;
+    host.set(
+        "inputPopContext",
+        Function::new(ctx.clone(), || -> rquickjs::Result<Option<String>> {
+            with_host(|_, w| w.pop_input_context())
+        })?,
+    )?;
+    host.set(
         "inputAxis",
         Function::new(ctx.clone(), |name: String| -> rquickjs::Result<Vec<f32>> {
             with_host(|_, w| {
-                let a = w.input.axis(&name);
+                let a = if w.is_action_allowed_in_context(&name) {
+                    w.input.axis(&name)
+                } else {
+                    [0.0, 0.0]
+                };
                 vec![a[0], a[1]]
             })
         })?,
@@ -889,19 +901,21 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     host.set(
         "inputPressed",
         Function::new(ctx.clone(), |name: String| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.input.pressed(&name))
+            with_host(|_, w| w.is_action_allowed_in_context(&name) && w.input.pressed(&name))
         })?,
     )?;
     host.set(
         "inputHeld",
         Function::new(ctx.clone(), |name: String| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.input.held(&name))
+            with_host(|_, w| w.is_action_allowed_in_context(&name) && w.input.held(&name))
         })?,
     )?;
     host.set(
         "inputReleased",
         Function::new(ctx.clone(), |name: String| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.input.buttons_released.contains(&name))
+            with_host(|_, w| {
+                w.is_action_allowed_in_context(&name) && w.input.buttons_released.contains(&name)
+            })
         })?,
     )?;
     host.set(
@@ -910,7 +924,11 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
             ctx.clone(),
             |player_index: u32, name: String| -> rquickjs::Result<Vec<f32>> {
                 with_host(|_, w| {
-                    let a = w.player_input(player_index.min(3) as u8).axis(&name);
+                    let a = if w.is_action_allowed_in_context(&name) {
+                        w.player_input(player_index.min(3) as u8).axis(&name)
+                    } else {
+                        [0.0, 0.0]
+                    };
                     vec![a[0], a[1]]
                 })
             },
@@ -921,7 +939,10 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         Function::new(
             ctx.clone(),
             |player_index: u32, name: String| -> rquickjs::Result<bool> {
-                with_host(|_, w| w.player_input(player_index.min(3) as u8).pressed(&name))
+                with_host(|_, w| {
+                    w.is_action_allowed_in_context(&name)
+                        && w.player_input(player_index.min(3) as u8).pressed(&name)
+                })
             },
         )?,
     )?;
@@ -930,7 +951,10 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         Function::new(
             ctx.clone(),
             |player_index: u32, name: String| -> rquickjs::Result<bool> {
-                with_host(|_, w| w.player_input(player_index.min(3) as u8).held(&name))
+                with_host(|_, w| {
+                    w.is_action_allowed_in_context(&name)
+                        && w.player_input(player_index.min(3) as u8).held(&name)
+                })
             },
         )?,
     )?;
@@ -940,9 +964,10 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
             ctx.clone(),
             |player_index: u32, name: String| -> rquickjs::Result<bool> {
                 with_host(|_, w| {
-                    w.player_input(player_index.min(3) as u8)
-                        .buttons_released
-                        .contains(&name)
+                    w.is_action_allowed_in_context(&name)
+                        && w.player_input(player_index.min(3) as u8)
+                            .buttons_released
+                            .contains(&name)
                 })
             },
         )?,
@@ -1329,12 +1354,9 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "sequenceTime",
-        Function::new(
-            ctx.clone(),
-            |id: String| -> rquickjs::Result<Option<f32>> {
-                with_host(|_, w| w.sequence_time(&id))
-            },
-        )?,
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Option<f32>> {
+            with_host(|_, w| w.sequence_time(&id))
+        })?,
     )?;
     host.set(
         "sequenceIsPlaying",
@@ -1394,7 +1416,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
             ctx.clone(),
             |id: String, key: String, val_json: String| -> rquickjs::Result<bool> {
                 with_host(|_, w| {
-                    let Ok(val) = serde_json::from_str::<zulvox_contract::BlackboardValue>(&val_json)
+                    let Ok(val) =
+                        serde_json::from_str::<zulvox_contract::BlackboardValue>(&val_json)
                     else {
                         return false;
                     };
@@ -1631,16 +1654,97 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         })?,
     )?;
     host.set(
-        "combatGetStatsJson",
-        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Option<String>> {
-            with_host(|_, w| w.combat_get_stats_json(&id))
+        "entitySetSpriteAsset",
+        Function::new(
+            ctx.clone(),
+            |id: String, tex: String, has_sheet: bool, sheet: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let tex_opt = if tex.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tex)
+                    };
+                    let sheet_opt = if has_sheet { Some(sheet) } else { None };
+                    w.set_sprite_asset(&id, tex_opt, sheet_opt)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "entitySetSpriteFlip",
+        Function::new(
+            ctx.clone(),
+            |id: String, flip_x: bool, has_flip_y: bool, flip_y: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_sprite_flip(&id, flip_x, has_flip_y.then_some(flip_y)))
+            },
+        )?,
+    )?;
+    host.set(
+        "entitySetSpriteColor",
+        Function::new(
+            ctx.clone(),
+            |id: String, hex: String, has_opacity: bool, opacity: f64| -> rquickjs::Result<bool> {
+                let op_opt = if has_opacity {
+                    Some(opacity as f32)
+                } else {
+                    None
+                };
+                with_host(|_, w| w.set_sprite_color(&id, &hex, op_opt))
+            },
+        )?,
+    )?;
+    host.set(
+        "entitySetSpritePalette",
+        Function::new(
+            ctx.clone(),
+            |id: String, is_null: bool, key: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let lut_opt = if is_null || key.trim().is_empty() {
+                        None
+                    } else {
+                        Some(key)
+                    };
+                    w.set_sprite_palette(&id, lut_opt)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "entitySetSpriteVisible",
+        Function::new(
+            ctx.clone(),
+            |id: String, visible: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.set_sprite_visible(&id, visible))
+            },
+        )?,
+    )?;
+    host.set(
+        "entityGetSpriteVisible",
+        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.effective_sprite_visible(&id).unwrap_or(false))
         })?,
     )?;
     host.set(
+        "combatGetStatsJson",
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<String>> {
+                with_host(|_, w| w.combat_get_stats_json(&id))
+            },
+        )?,
+    )?;
+    host.set(
         "combatGetStat",
-        Function::new(ctx.clone(), |id: String, key: String| -> rquickjs::Result<f64> {
-            with_host(|_, w| w.combat_get_stat(&id, &key).map(f64::from).unwrap_or(f64::NAN))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, key: String| -> rquickjs::Result<f64> {
+                with_host(|_, w| {
+                    w.combat_get_stat(&id, &key)
+                        .map(f64::from)
+                        .unwrap_or(f64::NAN)
+                })
+            },
+        )?,
     )?;
     host.set(
         "combatApplyDamage",
@@ -1663,7 +1767,10 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                                 None
                             }
                         });
-                        let hid = v.get("hitId").and_then(|s| s.as_str()).map(ToOwned::to_owned);
+                        let hid = v
+                            .get("hitId")
+                            .and_then(|s| s.as_str())
+                            .map(ToOwned::to_owned);
                         let eff = v
                             .get("statusEffect")
                             .and_then(|e| serde_json::from_value(e.clone()).ok());
@@ -1678,39 +1785,55 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "combatHeal",
-        Function::new(ctx.clone(), |id: String, amount: f64| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.combat_heal(&id, amount as f32))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, amount: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.combat_heal(&id, amount as f32))
+            },
+        )?,
     )?;
     host.set(
         "combatApplyEffectJson",
-        Function::new(ctx.clone(), |id: String, eff_json: String| -> rquickjs::Result<bool> {
-            with_host(|_, w| {
-                let Ok(eff) = serde_json::from_str::<zulvox_contract::StatusEffectSpec>(&eff_json)
-                else {
-                    return false;
-                };
-                w.combat_apply_effect(&id, &eff)
-            })
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, eff_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let Ok(eff) =
+                        serde_json::from_str::<zulvox_contract::StatusEffectSpec>(&eff_json)
+                    else {
+                        return false;
+                    };
+                    w.combat_apply_effect(&id, &eff)
+                })
+            },
+        )?,
     )?;
     host.set(
         "combatSetHitboxActive",
-        Function::new(ctx.clone(), |id: String, active: bool| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.combat_set_hitbox_active(&id, active))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, active: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.combat_set_hitbox_active(&id, active))
+            },
+        )?,
     )?;
     host.set(
         "destructibleDamage",
-        Function::new(ctx.clone(), |id: String, amount: f64| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.destructible_damage(&id, amount as f32))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, amount: f64| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.destructible_damage(&id, amount as f32))
+            },
+        )?,
     )?;
     host.set(
         "forceVolumeSetEnabled",
-        Function::new(ctx.clone(), |id: String, enabled: bool| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.force_volume_set_enabled(&id, enabled))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, enabled: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.force_volume_set_enabled(&id, enabled))
+            },
+        )?,
     )?;
     host.set(
         "inventoryAdd",
@@ -1732,9 +1855,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "inventoryCount",
-        Function::new(ctx.clone(), |id: String, item_id: String| -> rquickjs::Result<i32> {
-            with_host(|_, w| w.inventory_count(&id, &item_id) as i32)
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, item_id: String| -> rquickjs::Result<i32> {
+                with_host(|_, w| w.inventory_count(&id, &item_id) as i32)
+            },
+        )?,
     )?;
     host.set(
         "inventoryEquip",
@@ -1747,9 +1873,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "inventoryUnequip",
-        Function::new(ctx.clone(), |id: String, slot: String| -> rquickjs::Result<bool> {
-            with_host(|_, w| w.inventory_unequip(&id, &slot))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String, slot: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.inventory_unequip(&id, &slot))
+            },
+        )?,
     )?;
     host.set(
         "inventoryRollLootJson",
@@ -1782,9 +1911,12 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     )?;
     host.set(
         "vehicleStateJson",
-        Function::new(ctx.clone(), |id: String| -> rquickjs::Result<Option<String>> {
-            with_host(|_, w| w.vehicle_state_json(&id))
-        })?,
+        Function::new(
+            ctx.clone(),
+            |id: String| -> rquickjs::Result<Option<String>> {
+                with_host(|_, w| w.vehicle_state_json(&id))
+            },
+        )?,
     )?;
     host.set(
         "inputIsTriggered",
@@ -1895,9 +2027,10 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
             ctx.clone(),
             |bus_name: String, preset_name: String, wet: f32| -> rquickjs::Result<bool> {
                 with_host(|_, w| {
-                    let (Some(bus), Some(preset)) =
-                        (parse_audio_bus(&bus_name), parse_reverb_preset(&preset_name))
-                    else {
+                    let (Some(bus), Some(preset)) = (
+                        parse_audio_bus(&bus_name),
+                        parse_reverb_preset(&preset_name),
+                    ) else {
                         return false;
                     };
                     w.enqueue_audio_dsp_command(AudioDspCommand::SetBusReverb {
@@ -1956,6 +2089,149 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                         },
                     });
                     true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "audioPlayMusic",
+        Function::new(
+            ctx.clone(),
+            |asset: String,
+             bus_name: String,
+             volume: f32,
+             looped: bool,
+             loop_start_s: f64,
+             loop_end_s: f64,
+             persistent: bool|
+             -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let trimmed = asset.trim();
+                    if trimmed.is_empty() {
+                        return false;
+                    }
+                    let Some(bus) = parse_audio_bus(&bus_name) else {
+                        return false;
+                    };
+                    w.enqueue_audio_dsp_command(AudioDspCommand::PlayMusic {
+                        asset: trimmed.to_string(),
+                        bus,
+                        volume: if volume.is_finite() {
+                            volume.max(0.0)
+                        } else {
+                            1.0
+                        },
+                        looped,
+                        loop_start_s: (loop_start_s.is_finite() && loop_start_s >= 0.0)
+                            .then_some(loop_start_s as f32),
+                        loop_end_s: (loop_end_s.is_finite() && loop_end_s >= 0.0)
+                            .then_some(loop_end_s as f32),
+                        persistent,
+                    });
+                    true
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "audioStopBus",
+        Function::new(ctx.clone(), |bus_name: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                let Some(bus) = parse_audio_bus(&bus_name) else {
+                    return false;
+                };
+                w.enqueue_audio_dsp_command(AudioDspCommand::StopBus { bus });
+                true
+            })
+        })?,
+    )?;
+    host.set(
+        "audioRestartStem",
+        Function::new(ctx.clone(), |stem: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| {
+                let trimmed = stem.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                w.enqueue_audio_dsp_command(AudioDspCommand::RestartStem {
+                    stem: trimmed.to_string(),
+                });
+                true
+            })
+        })?,
+    )?;
+    host.set(
+        "uiExists",
+        Function::new(ctx.clone(), |node_id: String| -> rquickjs::Result<bool> {
+            with_host(|_, w| w.ui_exists(&node_id))
+        })?,
+    )?;
+    host.set(
+        "uiSetVisible",
+        Function::new(
+            ctx.clone(),
+            |node_id: String, visible: bool| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.ui_set_visible(&node_id, visible))
+            },
+        )?,
+    )?;
+    host.set(
+        "uiSetText",
+        Function::new(
+            ctx.clone(),
+            |node_id: String, text: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| w.ui_set_text(&node_id, text))
+            },
+        )?,
+    )?;
+    host.set(
+        "uiSetImage",
+        Function::new(
+            ctx.clone(),
+            |node_id: String, is_null: bool, image_asset: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let img = if is_null { None } else { Some(image_asset) };
+                    w.ui_set_image(&node_id, img)
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "uiSetValue",
+        Function::new(
+            ctx.clone(),
+            |node_id: String, value: f64| -> rquickjs::Result<bool> {
+                if !value.is_finite() {
+                    return Ok(false);
+                }
+                with_host(|_, w| w.ui_set_value(&node_id, value as f32))
+            },
+        )?,
+    )?;
+    host.set(
+        "uiSetStyleJson",
+        Function::new(
+            ctx.clone(),
+            |node_id: String, patch_json: String| -> rquickjs::Result<bool> {
+                let Ok(patch) = serde_json::from_str::<zulvox_contract::UiStyle>(&patch_json)
+                else {
+                    return Ok(false);
+                };
+                with_host(|_, w| w.ui_set_style(&node_id, patch))
+            },
+        )?,
+    )?;
+    host.set(
+        "uiFocus",
+        Function::new(
+            ctx.clone(),
+            |is_null: bool, node_id: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    if is_null {
+                        w.ui_focus(None)
+                    } else {
+                        w.ui_focus(Some(&node_id))
+                    }
                 })
             },
         )?,
@@ -2230,6 +2506,35 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       stopSpriteAnim() { return host.spriteAnimStop(id); },
       get spriteAnimClip() { const c = host.spriteAnimCurrentClip(id); return c === undefined ? null : c; },
       get spriteAnimFrame() { const f = host.spriteAnimCurrentFrame(id); return f < 0 ? null : f; },
+      setSpriteAsset(textureKey, sheetKey) {
+        if (textureKey !== null && textureKey !== undefined && typeof textureKey !== "string") return false;
+        const tex = textureKey == null ? "" : String(textureKey);
+        const hasSheet = sheetKey !== undefined && sheetKey !== null;
+        return host.entitySetSpriteAsset(id, tex, hasSheet, hasSheet ? String(sheetKey) : "");
+      },
+      setSpriteFlip(flipX, flipY) {
+        const hasY = flipY !== undefined;
+        return host.entitySetSpriteFlip(id, !!flipX, hasY, hasY ? !!flipY : false);
+      },
+      setSpriteColor(hex, opacity) {
+        if (typeof hex !== "string") return false;
+        const hasOp = typeof opacity === "number";
+        return host.entitySetSpriteColor(id, hex, hasOp, hasOp ? opacity : 1.0);
+      },
+      setSpritePalette(paletteAssetKey) {
+        if (paletteAssetKey === null || paletteAssetKey === undefined) {
+          return host.entitySetSpritePalette(id, true, "");
+        }
+        return typeof paletteAssetKey === "string"
+          ? host.entitySetSpritePalette(id, false, paletteAssetKey)
+          : false;
+      },
+      setSpriteVisible(visible) {
+        return host.entitySetSpriteVisible(id, !!visible);
+      },
+      get spriteVisible() {
+        return host.entityGetSpriteVisible(id);
+      },
       despawn() { return host.despawn(id); },
     };
   }
@@ -2351,6 +2656,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       rebind(action, keys) { return host.inputRebindJson(String(action), JSON.stringify(keys)); },
       getBindings() { return JSON.parse(host.inputGetBindingsJson()); },
       resetBindings() { host.inputResetBindings(); },
+      pushContext(context) { if (typeof context === "string") host.inputPushContext(context); },
+      popContext() { const r = host.inputPopContext(); return r === undefined ? null : r; },
       player(next) { return makePlayerInput(next); },
     };
   }
@@ -2383,6 +2690,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     },
     getBindings() { return JSON.parse(host.inputGetBindingsJson()); },
     resetBindings() { host.inputResetBindings(); },
+    pushContext(context) { if (typeof context === "string") host.inputPushContext(context); },
+    popContext() { const r = host.inputPopContext(); return r === undefined ? null : r; },
     player(index) { return makePlayerInput(index); },
   };
 
@@ -2641,6 +2950,49 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         typeof o.threshold === "number" ? o.threshold : 0.05
       );
     },
+    playMusic(asset, opts) {
+      if (typeof asset !== "string" || !asset.trim()) return false;
+      const o = opts && typeof opts === "object" ? opts : {};
+      const bus = typeof o.bus === "string" ? o.bus : "music";
+      const vol = typeof o.volume === "number" ? o.volume : 1.0;
+      const looped = o.loop === undefined ? true : !!o.loop;
+      const ls = typeof o.loopStartS === "number" ? o.loopStartS : -1;
+      const le = typeof o.loopEndS === "number" ? o.loopEndS : -1;
+      const persistent = !!o.persistent;
+      return host.audioPlayMusic(asset, bus, vol, looped, ls, le, persistent);
+    },
+    stopBus(bus) {
+      return typeof bus === "string" ? host.audioStopBus(bus) : false;
+    },
+    restartStem(stemName) {
+      return typeof stemName === "string" ? host.audioRestartStem(stemName) : false;
+    },
+  };
+
+  const ui = {
+    exists(nodeId) { return typeof nodeId === "string" ? host.uiExists(nodeId) : false; },
+    setVisible(nodeId, visible) { return typeof nodeId === "string" ? host.uiSetVisible(nodeId, !!visible) : false; },
+    setText(nodeId, text) { return typeof nodeId === "string" ? host.uiSetText(nodeId, String(text)) : false; },
+    setImage(nodeId, imageAsset) {
+      if (typeof nodeId !== "string") return false;
+      if (imageAsset === null || imageAsset === undefined) return host.uiSetImage(nodeId, true, "");
+      return host.uiSetImage(nodeId, false, String(imageAsset));
+    },
+    setValue(nodeId, value) {
+      return typeof nodeId === "string" && typeof value === "number"
+        ? host.uiSetValue(nodeId, value)
+        : false;
+    },
+    setStyle(nodeId, patch) {
+      if (typeof nodeId !== "string" || !patch || typeof patch !== "object" || Array.isArray(patch)) return false;
+      let raw;
+      try { raw = JSON.stringify(patch); } catch (_) { return false; }
+      return raw ? host.uiSetStyleJson(nodeId, raw) : false;
+    },
+    focus(nodeId) {
+      if (nodeId === null || nodeId === undefined) return host.uiFocus(true, "");
+      return typeof nodeId === "string" ? host.uiFocus(false, nodeId) : false;
+    },
   };
 
   const rng = {
@@ -2655,7 +3007,16 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
   }
 
   function makeCtx(id, propsJson) {
-    const time = JSON.parse(host.timeJson());
+    const timeSnap = JSON.parse(host.timeJson());
+    const time = {
+      tick: timeSnap.tick,
+      tickRate: timeSnap.tickRate,
+      dt: timeSnap.dt,
+      simTime: timeSnap.simTime,
+      timeScale: timeSnap.timeScale,
+      get simulationPaused() { return host.timeSimulationPaused(); },
+      setSimulationPaused(paused) { host.timeSetSimulationPaused(!!paused); },
+    };
     const props = propsJson ? JSON.parse(propsJson) : {};
     return {
       entity: makeEntity(id),
@@ -2674,6 +3035,7 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       combat,
       inventory,
       vehicle,
+      ui,
       time,
       rng,
       get state() { return ensureState(id); },
@@ -3069,6 +3431,7 @@ impl QuickJsScriptEngine {
     }
 
     fn ensure_entities_initialized(&mut self, world: &mut World) -> bool {
+        let paused_only = world.clock.simulation_paused;
         let mut pending = std::mem::take(&mut self.scratch_pending);
         pending.clear();
         for (id, ent) in &world.entities {
@@ -3076,6 +3439,9 @@ impl QuickJsScriptEngine {
                 continue;
             }
             if let Some(Component::Script(sc)) = ent.components.get("script") {
+                if paused_only && !sc.run_while_paused {
+                    continue;
+                }
                 let rel = normalize_module_name(&sc.module);
                 let props = if sc.props.is_empty() {
                     String::new()
@@ -3267,6 +3633,19 @@ impl QuickJsScriptEngine {
             _ => None,
         }
     }
+
+    fn entity_runs_while_paused(world: &World, id: &str) -> bool {
+        let Some(ent) = world.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive {
+            return false;
+        }
+        matches!(
+            ent.components.get("script"),
+            Some(Component::Script(sc)) if sc.run_while_paused
+        )
+    }
 }
 
 impl ScriptEngine for QuickJsScriptEngine {
@@ -3279,6 +3658,7 @@ impl ScriptEngine for QuickJsScriptEngine {
 
     fn step_scripts(&mut self, world: &mut World, dt: f32, tick_events: &[SimEvent]) {
         self.last_tick_calls = 0;
+        let paused_only = world.clock.simulation_paused;
         let mut cursor = world.latest_event_seq();
         let did_init = self.ensure_entities_initialized(world);
 
@@ -3290,6 +3670,9 @@ impl ScriptEngine for QuickJsScriptEngine {
                 continue;
             }
             if let Some(Component::Script(sc)) = ent.components.get("script") {
+                if paused_only && !sc.run_while_paused {
+                    continue;
+                }
                 let rel = normalize_module_name(&sc.module);
                 let props_json = if sc.props.is_empty() {
                     String::new()
@@ -3395,8 +3778,9 @@ impl ScriptEngine for QuickJsScriptEngine {
                             "exit"
                         };
                         for (self_id, other_id) in [(src, tgt), (tgt, src)] {
-                            if let Some((mod_path, props_json)) =
-                                Self::entity_script_info(world, self_id)
+                            if (!paused_only || Self::entity_runs_while_paused(world, self_id))
+                                && let Some((mod_path, props_json)) =
+                                    Self::entity_script_info(world, self_id)
                                 && !world.script_disabled_modules.contains(&mod_path)
                                 && self.has_hook(&mod_path, "onTrigger")
                             {
@@ -3430,8 +3814,9 @@ impl ScriptEngine for QuickJsScriptEngine {
                             "end"
                         };
                         for (self_id, other_id) in [(src, tgt), (tgt, src)] {
-                            if let Some((mod_path, props_json)) =
-                                Self::entity_script_info(world, self_id)
+                            if (!paused_only || Self::entity_runs_while_paused(world, self_id))
+                                && let Some((mod_path, props_json)) =
+                                    Self::entity_script_info(world, self_id)
                                 && !world.script_disabled_modules.contains(&mod_path)
                                 && self.has_hook(&mod_path, "onCollision")
                             {
@@ -3465,6 +3850,7 @@ impl ScriptEngine for QuickJsScriptEngine {
                 let ev_json = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
                 if ev.targeted {
                     if let Some(ref target_id) = ev.target
+                        && (!paused_only || Self::entity_runs_while_paused(world, target_id))
                         && let Some((mod_path, props_json)) =
                             Self::entity_script_info(world, target_id)
                         && !world.script_disabled_modules.contains(&mod_path)
@@ -3699,6 +4085,85 @@ impl ScriptEngine for QuickJsScriptEngine {
             self.sync_states_to_world(world);
         }
         Ok(())
+    }
+
+    fn eval_debug(&mut self, world: &mut World, expr: &str) -> Result<String, String> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err("empty expression".to_string());
+        }
+        let entities_json: JsonValue = world
+            .entities
+            .iter()
+            .map(|(id, e)| {
+                (
+                    id.clone(),
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "alive": e.alive,
+                        "visible": e.visible,
+                        "position": e.world_transform.position,
+                        "rotation": e.world_transform.rotation,
+                        "scale": e.world_transform.scale,
+                        "components": e.components.keys().cloned().collect::<Vec<_>>(),
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<String, JsonValue>>()
+            .into();
+        let goals_json =
+            serde_json::to_string(&world.goals_reached).unwrap_or_else(|_| "[]".to_string());
+        let ent_str = serde_json::to_string(&entities_json).unwrap_or_else(|_| "{}".to_string());
+        let expr_str = serde_json::to_string(trimmed).map_err(|e| e.to_string())?;
+        let tick = world.clock.tick;
+        let time = world.clock.sim_time;
+        let space = world.scene.meta.space.as_str().to_string();
+
+        self.fuel_remaining
+            .store(self.config.call_interrupt_budget, Ordering::SeqCst);
+        let mut host = ActiveHost {
+            world: world as *mut World,
+            active_stream: "debug:repl".to_string(),
+            active_entity: None,
+            active_module: None,
+        };
+        let _guard = HostGuard::enter(&mut host);
+        self.context.with(|ctx| {
+            let wrapper = format!(
+                r#"(function() {{
+                    const __ents = {ent_str};
+                    const __ctx = {{
+                        tick: {tick},
+                        time: {time},
+                        space: "{space}",
+                        goals: {goals_json},
+                        entities: __ents,
+                        world: {{
+                            entityCount: Object.keys(__ents).length,
+                            entity: (id) => __ents[id] ?? null,
+                            ids: () => Object.keys(__ents),
+                        }},
+                    }};
+                    const __src = {expr_str};
+                    const __fn = new Function("ctx", "return (" + __src + ");");
+                    const __val = __fn(__ctx);
+                    if (__val === undefined) return "undefined";
+                    try {{
+                        const __s = JSON.stringify(__val);
+                        return __s === undefined ? String(__val) : __s;
+                    }} catch (_) {{
+                        return String(__val);
+                    }}
+                }})()"#
+            );
+            let val: Value = ctx
+                .eval(wrapper)
+                .map_err(|e| format_js_exception(&ctx, e))?;
+            val.as_string()
+                .and_then(|s| s.to_string().ok())
+                .ok_or_else(|| "unexpected non-string REPL result".to_string())
+        })
     }
 
     fn stats(&self) -> ScriptStats {

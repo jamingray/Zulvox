@@ -50,7 +50,12 @@ impl InventoryRuntimeState {
         }
         let (stackable, max_stack) = db
             .and_then(|d| d.items.iter().find(|i| i.id == item_id))
-            .map(|i| (i.stackable, if i.stackable { i.max_stack.max(1) } else { 1 }))
+            .map(|i| {
+                (
+                    i.stackable,
+                    if i.stackable { i.max_stack.max(1) } else { 1 },
+                )
+            })
             .unwrap_or((true, 99));
 
         let mut added = 0u32;

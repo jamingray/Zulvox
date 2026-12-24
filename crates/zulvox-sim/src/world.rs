@@ -48,6 +48,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
@@ -112,6 +116,8 @@ pub struct SimClock {
     pub sim_time: f64,
     pub time_scale: f32,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simulation_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -288,7 +294,7 @@ pub struct CameraRigState {
     pub shake_time_s: f32,
 }
 
-/// Non-digested runtime overrides for interactive UI widgets (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`).
+/// Non-digested runtime overrides for interactive UI widgets (`slider`, `toggle`, `dropdown`, `text-input`, `scroll-view`, and `ctx.ui`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiRuntimeOverrides {
@@ -297,6 +303,27 @@ pub struct UiRuntimeOverrides {
     pub selected_index: BTreeMap<String, usize>,
     pub texts: BTreeMap<String, String>,
     pub scroll_y: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub visible: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_assets: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub style_patches: BTreeMap<String, zulvox_contract::UiStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_node: Option<Option<String>>,
+}
+
+/// Non-digested per-entity runtime sprite presentation overrides (`v3.4.0`, strictly outside `StateDigest`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpriteRenderOverride {
+    pub asset: Option<Option<String>>,
+    pub sheet: Option<String>,
+    pub flip_x: Option<bool>,
+    pub flip_y: Option<bool>,
+    pub color: Option<Option<String>>,
+    pub opacity: Option<f32>,
+    pub palette_lut: Option<Option<String>>,
+    pub visible: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -381,6 +408,21 @@ pub enum AudioDspCommand {
         attack_ms: f32,
         release_ms: f32,
         threshold: f32,
+    },
+    PlayMusic {
+        asset: String,
+        bus: AudioBus,
+        volume: f32,
+        looped: bool,
+        loop_start_s: Option<f32>,
+        loop_end_s: Option<f32>,
+        persistent: bool,
+    },
+    StopBus {
+        bus: AudioBus,
+    },
+    RestartStem {
+        stem: String,
     },
 }
 
@@ -554,6 +596,43 @@ pub struct NetUiStatus {
     pub desyncs: u64,
 }
 
+/// Lobby peer slot tracked on [`NetLobbyState`] (strictly outside `StateDigest`, `v3.4.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetLobbyPeer {
+    pub slot_id: u8,
+    pub player_index: Option<u8>,
+    pub name: String,
+    pub ready: bool,
+}
+
+/// Non-digested multiplayer lobby state surfaced to UI bindings and `/net/lobby` (`v3.4.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetLobbyState {
+    pub mode: String,
+    pub addr: Option<String>,
+    pub room_code: String,
+    pub ready: bool,
+    pub spectators: u8,
+    pub players: Vec<NetLobbyPeer>,
+    pub allow_late_join: bool,
+}
+
+impl Default for NetLobbyState {
+    fn default() -> Self {
+        Self {
+            mode: "offline".to_string(),
+            addr: None,
+            room_code: "DEFAULT".to_string(),
+            ready: false,
+            spectators: 0,
+            players: Vec::new(),
+            allow_late_join: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorldSnapshot {
@@ -611,6 +690,10 @@ pub struct WorldSnapshot {
     pub input_triggered: BTreeSet<(u8, String)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub input_just_triggered: BTreeSet<(u8, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_context_stack: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub paused_ticks: u64,
     pub physics: PhysicsSnapshot,
 }
 
@@ -621,6 +704,8 @@ pub struct WorldSummary {
     pub tick_rate: u32,
     pub sim_time: f64,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simulation_paused: bool,
     pub time_scale: f32,
     pub seed: u64,
     pub space: SceneSpace,
@@ -698,6 +783,8 @@ pub struct World {
     pub profiler: FlightRecorder,
     /// Non-digested networking status (intentionally excluded from `WorldSnapshot` and `StateDigest`).
     net_status: Option<NetUiStatus>,
+    /// Non-digested multiplayer lobby state (strictly excluded from `WorldSnapshot` and `StateDigest`, `v3.4.0`).
+    net_lobby: NetLobbyState,
     /// In-memory gameplay save slots written via script `ctx.save` (excluded from `StateDigest`).
     pub in_memory_saves: BTreeMap<String, SaveSlotDocument>,
     /// Optional project root directory for syncing `ctx.save` slots to `.zulvox/saves/`.
@@ -724,6 +811,16 @@ pub struct World {
     prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
     /// Non-digested interactive UI widget value overrides (`v2.4.0`).
     pub ui_overrides: UiRuntimeOverrides,
+    /// Non-digested per-entity runtime sprite overrides (`v3.4.0`, strictly outside `StateDigest`).
+    pub sprite_overrides: BTreeMap<String, SpriteRenderOverride>,
+    /// Stacked input contexts (`push_input_context` / `pop_input_context`, `v3.4.0`).
+    pub input_context_stack: Vec<String>,
+    /// Effective input map config cached from `scene.meta.input` or manifest default.
+    input_map: Option<zulvox_contract::InputMapConfig>,
+    /// Manifest-level input map fallback for scene transitions when target scene omits `meta.input`.
+    manifest_input_map: Option<zulvox_contract::InputMapConfig>,
+    /// Accumulated ticks spent with `clock.simulation_paused == true` so `sim_time` freezes cleanly.
+    paused_ticks: u64,
     /// Pending audio bus volume updates queued by `ui-audio-bus:*` widgets (outside `StateDigest`).
     pending_audio_bus_volumes: Vec<(AudioBus, f32)>,
     /// Pending audio DSP and adaptive music commands queued by scripts (outside `StateDigest`).
@@ -867,22 +964,26 @@ impl World {
                     ik_overrides: BTreeMap::new(),
                     ground_entity: None,
                     sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
-                            sq.sequence.clone(),
-                            sq.start_time_s,
-                            sq.playing,
-                            sq.looped,
-                            sq.speed,
-                        )),
+                        Component::Sequencer(sq) => {
+                            Some(crate::sequence::SequenceRuntimeState::new(
+                                sq.sequence.clone(),
+                                sq.start_time_s,
+                                sq.playing,
+                                sq.looped,
+                                sq.speed,
+                            ))
+                        }
                         _ => None,
                     }),
                     behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
-                            bh.tree.clone(),
-                            bh.enabled,
-                            bh.tick_interval_ticks,
-                            &bh.blackboard_overrides,
-                        )),
+                        Component::Behavior(bh) => {
+                            Some(crate::behavior::BehaviorRuntimeState::new(
+                                bh.tree.clone(),
+                                bh.enabled,
+                                bh.tick_interval_ticks,
+                                &bh.blackboard_overrides,
+                            ))
+                        }
                         _ => None,
                     }),
                     hit_reaction: None,
@@ -905,11 +1006,14 @@ impl World {
             );
         }
 
-        let default_context = scene
+        let manifest_input_map = manifest.map(|m| m.input.clone());
+        let input_map = scene
             .meta
             .input
+            .clone()
+            .or_else(|| manifest_input_map.clone());
+        let default_context = input_map
             .as_ref()
-            .or_else(|| manifest.map(|m| &m.input))
             .map(|i| i.default_context.clone())
             .unwrap_or_else(|| "gameplay".to_string());
 
@@ -920,6 +1024,25 @@ impl World {
 
         let mut profiler = FlightRecorder::new(DEFAULT_RING_CAPACITY);
         profiler.set_budget_ms(1000.0 / tick_rate as f64);
+
+        let initial_net_lobby = NetLobbyState {
+            room_code: scene
+                .meta
+                .multiplayer
+                .as_ref()
+                .or_else(|| manifest.and_then(|m| m.multiplayer.as_ref()))
+                .and_then(|mp| mp.lobby.as_ref())
+                .and_then(|l| l.room_code.clone())
+                .unwrap_or_else(|| "DEFAULT".to_string()),
+            allow_late_join: scene
+                .meta
+                .multiplayer
+                .as_ref()
+                .or_else(|| manifest.and_then(|m| m.multiplayer.as_ref()))
+                .and_then(|mp| mp.lobby.as_ref())
+                .is_none_or(|l| l.allow_late_join),
+            ..NetLobbyState::default()
+        };
 
         let mut world = Self {
             ui_config: manifest.and_then(|m| m.ui.clone()).unwrap_or_default(),
@@ -932,6 +1055,7 @@ impl World {
                 sim_time: 0.0,
                 time_scale: 1.0,
                 paused: false,
+                simulation_paused: false,
             },
             seed,
             rng: DeterministicRng::new(seed),
@@ -978,6 +1102,7 @@ impl World {
             pending_graphics_commands: Vec::new(),
             profiler,
             net_status: None,
+            net_lobby: initial_net_lobby,
             in_memory_saves: BTreeMap::new(),
             project_root: None,
             save_disk_enabled: false,
@@ -991,6 +1116,11 @@ impl World {
             prev_nav_obstacle_pos: BTreeMap::new(),
             prev_kinematic_pos: BTreeMap::new(),
             ui_overrides: UiRuntimeOverrides::default(),
+            sprite_overrides: BTreeMap::new(),
+            input_context_stack: Vec::new(),
+            input_map,
+            manifest_input_map,
+            paused_ticks: 0,
             pending_audio_bus_volumes: Vec::new(),
             pending_audio_dsp_commands: Vec::new(),
             active_scene_path: None,
@@ -1177,11 +1307,7 @@ impl World {
             .insert(normalize_scene_path(&rel_path.into()), doc);
     }
 
-    pub fn register_spritesheet(
-        &mut self,
-        key: String,
-        doc: zulvox_contract::SpriteSheetDocument,
-    ) {
+    pub fn register_spritesheet(&mut self, key: String, doc: zulvox_contract::SpriteSheetDocument) {
         for ent in self.entities.values_mut() {
             if let Some(Component::SpriteAnimator(sa)) = ent.components.get("spriteAnimator")
                 && sa.sheet == key
@@ -1288,7 +1414,11 @@ impl World {
 
     fn inventory_item_counts_map(&self, owner: &str) -> BTreeMap<String, u32> {
         let mut counts = BTreeMap::new();
-        if let Some(inv) = self.entities.get(owner).and_then(|e| e.inventory_state.as_ref()) {
+        if let Some(inv) = self
+            .entities
+            .get(owner)
+            .and_then(|e| e.inventory_state.as_ref())
+        {
             for stack in &inv.items {
                 *counts.entry(stack.item.clone()).or_insert(0) += stack.count;
             }
@@ -1358,7 +1488,7 @@ impl World {
                         transmission: None,
                         ior: None,
                         double_sided: None,
-                    outline: None,
+                        outline: None,
                     }));
                 } else if let Some(ref spr) = def.sprite_asset {
                     doc = doc.with_component(Component::Sprite(zulvox_contract::SpriteComponent {
@@ -1376,7 +1506,8 @@ impl World {
                         normal_map: None,
                         lit: false,
                         occluder: false,
-                    outline: None,
+                        outline: None,
+                        ..Default::default()
                     }));
                 }
                 desired.insert(eq_id, doc);
@@ -1470,7 +1601,11 @@ impl World {
         let _ = (dmg_mult, i_frames_s);
         if let Some(kb) = knockback {
             let clean_kb = scrub_vec3(kb).0;
-            if self.entities.get(id).is_some_and(|e| e.components.contains_key("controller")) {
+            if self
+                .entities
+                .get(id)
+                .is_some_and(|e| e.components.contains_key("controller"))
+            {
                 if let Some(ent) = self.entities.get_mut(id) {
                     ent.linear_velocity[0] += clean_kb[0];
                     ent.linear_velocity[1] += clean_kb[1];
@@ -1578,7 +1713,11 @@ impl World {
     }
 
     pub fn inventory_add(&mut self, id: &str, item_id: &str, count: u32) -> u32 {
-        let db_key = match self.entities.get(id).and_then(|e| e.inventory_state.as_ref()) {
+        let db_key = match self
+            .entities
+            .get(id)
+            .and_then(|e| e.inventory_state.as_ref())
+        {
             Some(inv) => inv.database.clone(),
             None => return 0,
         };
@@ -1669,7 +1808,11 @@ impl World {
         table_id: &str,
         seed_offset: u64,
     ) -> Vec<zulvox_contract::InventoryStack> {
-        let db_key = match self.entities.get(id).and_then(|e| e.inventory_state.as_ref()) {
+        let db_key = match self
+            .entities
+            .get(id)
+            .and_then(|e| e.inventory_state.as_ref())
+        {
             Some(inv) => inv.database.clone(),
             None => return Vec::new(),
         };
@@ -1708,7 +1851,13 @@ impl World {
         serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string())
     }
 
-    pub fn vehicle_set_controls(&mut self, id: &str, throttle: f32, steer: f32, brake: f32) -> bool {
+    pub fn vehicle_set_controls(
+        &mut self,
+        id: &str,
+        throttle: f32,
+        steer: f32,
+        brake: f32,
+    ) -> bool {
         let Some(ent) = self.entities.get_mut(id) else {
             return false;
         };
@@ -1772,10 +1921,16 @@ impl World {
     }
 
     fn shatter_destructible(&mut self, id: &str) {
-        let Some((pos, comp)) = self.entities.get(id).and_then(|e| match e.components.get("destructible") {
-            Some(Component::Destructible(d)) => Some((e.world_transform.position, d.clone())),
-            _ => None,
-        }) else {
+        let Some((pos, comp)) =
+            self.entities
+                .get(id)
+                .and_then(|e| match e.components.get("destructible") {
+                    Some(Component::Destructible(d)) => {
+                        Some((e.world_transform.position, d.clone()))
+                    }
+                    _ => None,
+                })
+        else {
             return;
         };
         if let Some(ent) = self.entities.get_mut(id) {
@@ -1796,13 +1951,17 @@ impl World {
         for i in 0..count {
             let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU
                 + shard_rng.next_f32(&format!("shard:{id}:{i}"), self.clock.tick, 0) * 0.6;
-            let elev = 0.55 + shard_rng.next_f32(&format!("shard:{id}:{i}"), self.clock.tick, 1) * 0.6;
+            let elev =
+                0.55 + shard_rng.next_f32(&format!("shard:{id}:{i}"), self.clock.tick, 1) * 0.6;
             let vx = angle.cos() * comp.shard_impulse;
             let vy = elev * comp.shard_impulse;
             let vz = angle.sin() * comp.shard_impulse;
             let shard_id = format!("{id}::shard_{i}");
-            let mut sdoc = EntityDoc::new(&shard_id, format!("Shard {i}"))
-                .with_position([pos[0] + angle.cos() * 0.15, pos[1] + 0.15, pos[2] + angle.sin() * 0.15]);
+            let mut sdoc = EntityDoc::new(&shard_id, format!("Shard {i}")).with_position([
+                pos[0] + angle.cos() * 0.15,
+                pos[1] + 0.15,
+                pos[2] + angle.sin() * 0.15,
+            ]);
             sdoc.transform.scale = [0.22, 0.22, 0.22];
             if self.scene.meta.space == SceneSpace::TwoD {
                 sdoc = sdoc.with_component(Component::Sprite(zulvox_contract::SpriteComponent {
@@ -1821,6 +1980,7 @@ impl World {
                     lit: false,
                     occluder: false,
                     outline: None,
+                    ..Default::default()
                 }));
             } else {
                 sdoc = sdoc.with_component(Component::Mesh(zulvox_contract::MeshComponent {
@@ -1853,12 +2013,21 @@ impl World {
             if self.spawn_entity(sdoc).is_ok()
                 && let Some(se) = self.entities.get_mut(&shard_id)
             {
-                se.linear_velocity = [vx, vy, if self.scene.meta.space == SceneSpace::TwoD { 0.0 } else { vz }];
+                se.linear_velocity = [
+                    vx,
+                    vy,
+                    if self.scene.meta.space == SceneSpace::TwoD {
+                        0.0
+                    } else {
+                        vz
+                    },
+                ];
                 se.shard_ttl_s = Some(comp.shard_lifetime_s.max(0.25));
             }
         }
         let mut drops = Vec::new();
-        if let (Some(db_key), Some(table_id)) = (comp.loot_database.as_ref(), comp.loot_table.as_ref())
+        if let (Some(db_key), Some(table_id)) =
+            (comp.loot_database.as_ref(), comp.loot_table.as_ref())
             && let Some(db) = self.item_databases.get(db_key).cloned()
         {
             drops = crate::inventory::roll_loot_table(
@@ -1932,8 +2101,9 @@ impl World {
                 }
                 let jp_ready = fv.kind == zulvox_contract::ForceVolumeKind::JumpPad
                     && tvel[1] < fv.force[1] * 0.5;
-                let (dv, fired) =
-                    crate::vehicle_destructible::force_volume_delta_v(*tpos, *tvel, *vpos, fv, dt, jp_ready);
+                let (dv, fired) = crate::vehicle_destructible::force_volume_delta_v(
+                    *tpos, *tvel, *vpos, fv, dt, jp_ready,
+                );
                 if *is_ctrl {
                     if let Some(ent) = self.entities.get_mut(tid) {
                         ent.linear_velocity[0] += dv[0];
@@ -1997,7 +2167,11 @@ impl World {
                 )
             };
             if cfg.driver_controlled {
-                let mv = self.player_input(0).axis("move");
+                let mv = if self.is_action_allowed_in_context("move") {
+                    self.player_input(0).axis("move")
+                } else {
+                    [0.0, 0.0]
+                };
                 if mv[0].abs() > 1e-4 || mv[1].abs() > 1e-4 {
                     throttle = mv[1].clamp(-1.0, 1.0);
                     steer = mv[0].clamp(-1.0, 1.0);
@@ -2015,9 +2189,9 @@ impl World {
                 let wy = pos[1] + w.offset[1];
                 let wz = pos[2] - w.offset[0] * sin_y + w.offset[2] * cos_y;
                 let max_d = (w.rest_length + w.radius).max(0.05);
-                if let Some(hit) = self
-                    .physics
-                    .raycast_solid([wx, wy, wz], [0.0, -1.0, 0.0], max_d, Some(&vid))
+                if let Some(hit) =
+                    self.physics
+                        .raycast_solid([wx, wy, wz], [0.0, -1.0, 0.0], max_d, Some(&vid))
                 {
                     let comp = ((max_d - hit.distance) / max_d).clamp(0.0, 1.0);
                     compressions[wi] = comp;
@@ -2159,8 +2333,16 @@ impl World {
                     continue;
                 }
                 if crate::combat::combat_volumes_overlap(
-                    *apos, hb.shape, hb.extents, hb.radius, hb.offset, *dpos, hurt.shape,
-                    hurt.extents, hurt.radius, hurt.offset,
+                    *apos,
+                    hb.shape,
+                    hb.extents,
+                    hb.radius,
+                    hb.offset,
+                    *dpos,
+                    hurt.shape,
+                    hurt.extents,
+                    hurt.radius,
+                    hurt.offset,
                 ) {
                     pending_hits.push((
                         did.clone(),
@@ -2396,22 +2578,26 @@ impl World {
                     ik_overrides: BTreeMap::new(),
                     ground_entity: None,
                     sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
-                            sq.sequence.clone(),
-                            sq.start_time_s,
-                            sq.playing,
-                            sq.looped,
-                            sq.speed,
-                        )),
+                        Component::Sequencer(sq) => {
+                            Some(crate::sequence::SequenceRuntimeState::new(
+                                sq.sequence.clone(),
+                                sq.start_time_s,
+                                sq.playing,
+                                sq.looped,
+                                sq.speed,
+                            ))
+                        }
                         _ => None,
                     }),
                     behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
-                            bh.tree.clone(),
-                            bh.enabled,
-                            bh.tick_interval_ticks,
-                            &bh.blackboard_overrides,
-                        )),
+                        Component::Behavior(bh) => {
+                            Some(crate::behavior::BehaviorRuntimeState::new(
+                                bh.tree.clone(),
+                                bh.enabled,
+                                bh.tick_interval_ticks,
+                                &bh.blackboard_overrides,
+                            ))
+                        }
                         _ => None,
                     }),
                     hit_reaction: None,
@@ -2471,6 +2657,25 @@ impl World {
         self.prev_kinematic_pos.clear();
         self.script_rotated_entities.clear();
         self.nav_agent_states.clear();
+        self.clock.simulation_paused = false;
+        self.input_context_stack.clear();
+        self.input_map = self
+            .scene
+            .meta
+            .input
+            .clone()
+            .or_else(|| self.manifest_input_map.clone());
+        let default_ctx = self
+            .input_map
+            .as_ref()
+            .map(|i| i.default_context.clone())
+            .unwrap_or_else(|| "gameplay".to_string());
+        self.input.context = default_ctx.clone();
+        for pin in self.player_inputs.values_mut() {
+            pin.context = default_ctx.clone();
+        }
+        self.ui_overrides = UiRuntimeOverrides::default();
+        self.sprite_overrides.clear();
         self.scene_generation = self.scene_generation.saturating_add(1);
         self.active_scene_path = Some(norm_path.clone());
         if let Some(root) = self.project_root.clone() {
@@ -2496,7 +2701,8 @@ impl World {
         } else {
             None
         };
-        self.script_initialized.retain(|id| carried_ids.contains(id));
+        self.script_initialized
+            .retain(|id| carried_ids.contains(id));
         if let Some(mut engine) = self.script_engine.take() {
             self.in_script_step = true;
             let _ = engine.on_world_restored(self);
@@ -2565,7 +2771,8 @@ impl World {
                 self.physics.upsert_joint(&new_id, j);
             }
             if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
-                self.vfx.register_emitter(&new_id, ent.transform.position, vc);
+                self.vfx
+                    .register_emitter(&new_id, ent.transform.position, vc);
             }
             if let Some(Component::Trail(tc)) = ent.components.get("trail") {
                 self.vfx.register_trail(&new_id, ent.transform.position, tc);
@@ -2705,8 +2912,10 @@ impl World {
 
     fn evaluate_stream_volumes(&mut self) {
         let Some(player_pos) = self.entities.values().find_map(|e| {
-            (e.alive && (e.components.contains_key("controller") || e.tags.iter().any(|t| t == "player")))
-                .then_some(e.world_transform.position)
+            (e.alive
+                && (e.components.contains_key("controller")
+                    || e.tags.iter().any(|t| t == "player")))
+            .then_some(e.world_transform.position)
         }) else {
             return;
         };
@@ -2729,7 +2938,11 @@ impl World {
             let d = match sv.shape {
                 zulvox_contract::StreamVolumeShape::Box => aabb_point_distance(
                     vpos,
-                    [sv.extents[0] * 0.5, sv.extents[1] * 0.5, sv.extents[2] * 0.5],
+                    [
+                        sv.extents[0] * 0.5,
+                        sv.extents[1] * 0.5,
+                        sv.extents[2] * 0.5,
+                    ],
                     player_pos,
                 ),
                 zulvox_contract::StreamVolumeShape::Sphere => {
@@ -2872,7 +3085,8 @@ impl World {
                         let win_s = trig.window_s.unwrap_or(0.3).max(0.0);
                         let win_ticks = (win_s / dt.max(1e-4)).ceil() as u64;
                         if pressed {
-                            if let Some(prev) = self.input_last_press_tick.insert(key.clone(), cur_tick)
+                            if let Some(prev) =
+                                self.input_last_press_tick.insert(key.clone(), cur_tick)
                                 && cur_tick.saturating_sub(prev) <= win_ticks.max(1)
                             {
                                 self.input_last_press_tick.remove(&key);
@@ -2905,13 +3119,73 @@ impl World {
     }
 
     pub fn input_is_triggered(&self, player_index: u8, action: &str) -> bool {
-        self.input_triggered
-            .contains(&(player_index, action.to_string()))
+        self.is_action_allowed_in_context(action)
+            && self
+                .input_triggered
+                .contains(&(player_index, action.to_string()))
     }
 
     pub fn input_just_triggered(&self, player_index: u8, action: &str) -> bool {
-        self.input_just_triggered
-            .contains(&(player_index, action.to_string()))
+        self.is_action_allowed_in_context(action)
+            && self
+                .input_just_triggered
+                .contains(&(player_index, action.to_string()))
+    }
+
+    /// Sets modal simulation pause (`clock.simulation_paused`) without halting tick progression for `runWhilePaused` scripts.
+    pub fn set_simulation_paused(&mut self, paused: bool) {
+        self.clock.simulation_paused = paused;
+        self.state_revision += 1;
+    }
+
+    /// Returns whether modal simulation pause is currently active.
+    pub fn simulation_paused(&self) -> bool {
+        self.clock.simulation_paused
+    }
+
+    /// Pushes the current input context onto `input_context_stack` and activates `context` (`v3.4.0`, `GAP-7`).
+    pub fn push_input_context(&mut self, context: &str) {
+        let next = context.trim();
+        if next.is_empty() {
+            return;
+        }
+        self.input_context_stack.push(self.input.context.clone());
+        self.input.context = next.to_string();
+        for pin in self.player_inputs.values_mut() {
+            pin.context = next.to_string();
+        }
+        self.state_revision += 1;
+    }
+
+    /// Pops the previous input context from `input_context_stack` and restores it (`v3.4.0`, `GAP-7`).
+    pub fn pop_input_context(&mut self) -> Option<String> {
+        let prev = self.input_context_stack.pop()?;
+        self.input.context = prev.clone();
+        for pin in self.player_inputs.values_mut() {
+            pin.context = prev.clone();
+        }
+        self.state_revision += 1;
+        Some(prev)
+    }
+
+    /// Returns `true` if `action` is permitted in the current stacked input context (`v3.4.0`, `GAP-7`).
+    ///
+    /// When `input_context_stack` is empty, all actions pass for 100% backward compatibility.
+    /// When `input_context_stack` is non-empty:
+    /// - if `input_map.contexts` declares the active context, only actions declared in that context pass;
+    /// - if the active context is undeclared, an empty allowed set applies (masking gameplay actions).
+    pub fn is_action_allowed_in_context(&self, action: &str) -> bool {
+        if self.input_context_stack.is_empty() {
+            return true;
+        }
+        match self
+            .input_map
+            .as_ref()
+            .and_then(|m| m.contexts.get(&self.input.context))
+        {
+            Some(actions) => actions.contains_key(action),
+            None => false,
+        }
     }
 
     /// Queues a non-digested controller rumble pulse (`v3.1.0`, `GAP-I1`).
@@ -2952,8 +3226,10 @@ impl World {
         if act.is_empty() || keys.is_empty() || keys.iter().any(|k| k.trim().is_empty()) {
             return false;
         }
-        self.input_rebind_overrides
-            .insert(act.to_string(), keys.into_iter().map(|k| k.trim().to_string()).collect());
+        self.input_rebind_overrides.insert(
+            act.to_string(),
+            keys.into_iter().map(|k| k.trim().to_string()).collect(),
+        );
         true
     }
 
@@ -2997,7 +3273,11 @@ impl World {
         }
     }
 
-    pub fn register_behavior_tree(&mut self, key: String, doc: zulvox_contract::BehaviorTreeDocument) {
+    pub fn register_behavior_tree(
+        &mut self,
+        key: String,
+        doc: zulvox_contract::BehaviorTreeDocument,
+    ) {
         self.behavior_trees.insert(key, doc);
     }
 
@@ -3014,12 +3294,15 @@ impl World {
             }
         }
         if self.dialogue_state.active_dialogue.is_none() {
-            let auto_id = self.entities.values().find_map(|e| match e.components.get("dialogue") {
-                Some(Component::Dialogue(d)) if e.alive && d.enabled && d.auto_start => {
-                    Some(d.graph.clone())
-                }
-                _ => None,
-            });
+            let auto_id = self
+                .entities
+                .values()
+                .find_map(|e| match e.components.get("dialogue") {
+                    Some(Component::Dialogue(d)) if e.alive && d.enabled && d.auto_start => {
+                        Some(d.graph.clone())
+                    }
+                    _ => None,
+                });
             if let Some(gid) = auto_id {
                 self.dialogue_start(&gid);
             }
@@ -3087,7 +3370,9 @@ impl World {
         };
         self.dialogue_state.active_dialogue = Some(id.to_string());
         self.dialogue_state.active_node = Some(entry_id.clone());
-        self.dialogue_state.visited_nodes.insert(format!("{id}:{entry_id}"));
+        self.dialogue_state
+            .visited_nodes
+            .insert(format!("{id}:{entry_id}"));
         self.apply_dialogue_effects(&entry_effects);
         self.emit_event(
             "dialogue-start",
@@ -3133,7 +3418,9 @@ impl World {
         }
         let nxt = next_id.unwrap();
         self.dialogue_state.active_node = Some(nxt.clone());
-        self.dialogue_state.visited_nodes.insert(format!("{dlg_id}:{nxt}"));
+        self.dialogue_state
+            .visited_nodes
+            .insert(format!("{dlg_id}:{nxt}"));
         self.apply_dialogue_effects(&next_effects);
         self.state_revision += 1;
         true
@@ -3184,7 +3471,9 @@ impl World {
         self.apply_dialogue_effects(&choice_effects);
         if let Some(nxt) = next_id {
             self.dialogue_state.active_node = Some(nxt.clone());
-            self.dialogue_state.visited_nodes.insert(format!("{dlg_id}:{nxt}"));
+            self.dialogue_state
+                .visited_nodes
+                .insert(format!("{dlg_id}:{nxt}"));
             self.apply_dialogue_effects(&next_effects);
         } else {
             self.dialogue_stop();
@@ -3231,19 +3520,31 @@ impl World {
 
     /// Sets priority override for a `virtualCamera` entity (strictly outside `StateDigest`).
     pub fn camera_set_priority(&mut self, id: &str, priority: i32) -> bool {
-        if !self.entities.get(id).is_some_and(|e| e.components.contains_key("virtualCamera")) {
+        if !self
+            .entities
+            .get(id)
+            .is_some_and(|e| e.components.contains_key("virtualCamera"))
+        {
             return false;
         }
-        self.camera_rig.priority_overrides.insert(id.to_string(), priority);
+        self.camera_rig
+            .priority_overrides
+            .insert(id.to_string(), priority);
         true
     }
 
     /// Enables or disables a `virtualCamera` entity (strictly outside `StateDigest`).
     pub fn camera_set_enabled(&mut self, id: &str, enabled: bool) -> bool {
-        if !self.entities.get(id).is_some_and(|e| e.components.contains_key("virtualCamera")) {
+        if !self
+            .entities
+            .get(id)
+            .is_some_and(|e| e.components.contains_key("virtualCamera"))
+        {
             return false;
         }
-        self.camera_rig.enabled_overrides.insert(id.to_string(), enabled);
+        self.camera_rig
+            .enabled_overrides
+            .insert(id.to_string(), enabled);
         true
     }
 
@@ -3260,9 +3561,13 @@ impl World {
             .entities
             .iter()
             .filter_map(|(eid, e)| match e.components.get("virtualCamera") {
-                Some(Component::VirtualCamera(c)) if e.alive => {
-                    Some(self.camera_rig.priority_overrides.get(eid).copied().unwrap_or(c.priority))
-                }
+                Some(Component::VirtualCamera(c)) if e.alive => Some(
+                    self.camera_rig
+                        .priority_overrides
+                        .get(eid)
+                        .copied()
+                        .unwrap_or(c.priority),
+                ),
                 _ => None,
             })
             .max()
@@ -3271,8 +3576,12 @@ impl World {
         let prev = self.camera_rig.active_vcam.clone();
         let dur = vc.blend_duration_s.max(0.0);
         let curve = vc.blend_curve;
-        self.camera_rig.enabled_overrides.insert(id.to_string(), true);
-        self.camera_rig.priority_overrides.insert(id.to_string(), target_p);
+        self.camera_rig
+            .enabled_overrides
+            .insert(id.to_string(), true);
+        self.camera_rig
+            .priority_overrides
+            .insert(id.to_string(), target_p);
         if prev.as_deref() != Some(id) {
             self.camera_rig.prev_vcam = prev;
             self.camera_rig.active_vcam = Some(id.to_string());
@@ -3313,9 +3622,21 @@ impl World {
             return false;
         }
         let clean_imp = [
-            if impulse[0].is_finite() { impulse[0] } else { 0.0 },
-            if impulse[1].is_finite() { impulse[1] } else { 0.0 },
-            if impulse[2].is_finite() { impulse[2] } else { 0.0 },
+            if impulse[0].is_finite() {
+                impulse[0]
+            } else {
+                0.0
+            },
+            if impulse[1].is_finite() {
+                impulse[1]
+            } else {
+                0.0
+            },
+            if impulse[2].is_finite() {
+                impulse[2]
+            } else {
+                0.0
+            },
         ];
         let dur = if duration_s.is_finite() && duration_s > 0.01 {
             duration_s
@@ -3332,7 +3653,11 @@ impl World {
     }
 
     /// Reads a blackboard entry on an entity carrying a `BehaviorComponent`.
-    pub fn ai_get_blackboard(&self, id: &str, key: &str) -> Option<zulvox_contract::BlackboardValue> {
+    pub fn ai_get_blackboard(
+        &self,
+        id: &str,
+        key: &str,
+    ) -> Option<zulvox_contract::BlackboardValue> {
         self.entities
             .get(id)?
             .behavior_state
@@ -3372,7 +3697,11 @@ impl World {
 
     /// Resets an entity's behavior tree timers and blackboard back to document defaults.
     pub fn ai_reset_tree(&mut self, id: &str) -> bool {
-        let tree_id = match self.entities.get(id).and_then(|e| e.behavior_state.as_ref()) {
+        let tree_id = match self
+            .entities
+            .get(id)
+            .and_then(|e| e.behavior_state.as_ref())
+        {
             Some(bt) => bt.tree_id.clone(),
             None => return false,
         };
@@ -3432,7 +3761,11 @@ impl World {
     }
 
     /// Evaluates a `spline` component in world space at normalized arc-length `t_01`.
-    pub fn sample_spline_world(&self, id: &str, t_01: f32) -> Option<zulvox_contract::SplineSample> {
+    pub fn sample_spline_world(
+        &self,
+        id: &str,
+        t_01: f32,
+    ) -> Option<zulvox_contract::SplineSample> {
         let ent = self.entities.get(id)?;
         let Some(Component::Spline(sp)) = ent.components.get("spline") else {
             return None;
@@ -3512,11 +3845,19 @@ impl World {
     }
 
     pub fn sequence_time(&self, id: &str) -> Option<f32> {
-        self.entities.get(id)?.sequence_state.as_ref().map(|s| s.time_s)
+        self.entities
+            .get(id)?
+            .sequence_state
+            .as_ref()
+            .map(|s| s.time_s)
     }
 
     pub fn sequence_is_playing(&self, id: &str) -> Option<bool> {
-        self.entities.get(id)?.sequence_state.as_ref().map(|s| s.playing)
+        self.entities
+            .get(id)?
+            .sequence_state
+            .as_ref()
+            .map(|s| s.playing)
     }
 
     fn apply_sequence_samples(
@@ -4058,6 +4399,134 @@ impl World {
         ok
     }
 
+    /// Sets runtime sprite texture and optional spritesheet override strictly outside `StateDigest` (`v3.4.0`, `GAP-4`).
+    pub fn set_sprite_asset(
+        &mut self,
+        id: &str,
+        texture_key: Option<String>,
+        sheet_key: Option<String>,
+    ) -> bool {
+        let Some(ent) = self.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive || !ent.components.contains_key("sprite") {
+            return false;
+        }
+        let ov = self.sprite_overrides.entry(id.to_string()).or_default();
+        ov.asset = Some(texture_key.and_then(|k| {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }));
+        ov.sheet = sheet_key.and_then(|k| {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        true
+    }
+
+    /// Sets runtime sprite flip overrides strictly outside `StateDigest` (`v3.4.0`, `GAP-4`).
+    pub fn set_sprite_flip(&mut self, id: &str, flip_x: bool, flip_y: Option<bool>) -> bool {
+        let Some(ent) = self.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive || !ent.components.contains_key("sprite") {
+            return false;
+        }
+        let ov = self.sprite_overrides.entry(id.to_string()).or_default();
+        ov.flip_x = Some(flip_x);
+        if let Some(fy) = flip_y {
+            ov.flip_y = Some(fy);
+        }
+        true
+    }
+
+    /// Sets runtime sprite color tint (validated hex) and optional opacity outside `StateDigest` (`v3.4.0`, `GAP-4`).
+    pub fn set_sprite_color(&mut self, id: &str, hex: &str, opacity: Option<f32>) -> bool {
+        let trimmed = hex.trim();
+        if !is_valid_hex_color(trimmed) {
+            return false;
+        }
+        if let Some(op) = opacity
+            && !op.is_finite()
+        {
+            return false;
+        }
+        let Some(ent) = self.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive || !ent.components.contains_key("sprite") {
+            return false;
+        }
+        let ov = self.sprite_overrides.entry(id.to_string()).or_default();
+        ov.color = Some(Some(trimmed.to_string()));
+        if let Some(op) = opacity {
+            ov.opacity = Some(op.clamp(0.0, 1.0));
+        }
+        true
+    }
+
+    /// Sets runtime 1D palette LUT override strictly outside `StateDigest` (`v3.4.0`, `GAP-4`).
+    pub fn set_sprite_palette(&mut self, id: &str, palette_asset_key: Option<String>) -> bool {
+        let Some(ent) = self.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive || !ent.components.contains_key("sprite") {
+            return false;
+        }
+        let ov = self.sprite_overrides.entry(id.to_string()).or_default();
+        ov.palette_lut = Some(palette_asset_key.and_then(|k| {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }));
+        true
+    }
+
+    /// Sets runtime `sprite.visible` override strictly outside `StateDigest` (`v3.4.0`, `GAP-10`).
+    pub fn set_sprite_visible(&mut self, id: &str, visible: bool) -> bool {
+        let Some(ent) = self.entities.get(id) else {
+            return false;
+        };
+        if !ent.alive || !ent.components.contains_key("sprite") {
+            return false;
+        }
+        let ov = self.sprite_overrides.entry(id.to_string()).or_default();
+        ov.visible = Some(visible);
+        true
+    }
+
+    /// Returns effective sprite visibility (`sprite_overrides.visible` -> `sprite.visible`), or `None` if no sprite.
+    pub fn effective_sprite_visible(&self, id: &str) -> Option<bool> {
+        let ent = self.entities.get(id)?;
+        let Component::Sprite(sp) = ent.components.get("sprite")? else {
+            return None;
+        };
+        Some(
+            self.sprite_overrides
+                .get(id)
+                .and_then(|o| o.visible)
+                .unwrap_or(sp.visible),
+        )
+    }
+
+    /// Returns effective entity visibility (`alive && entity.visible && sprite_visible`) (`v3.4.0`, `GAP-9`/`GAP-10`).
+    pub fn effective_entity_visible(&self, id: &str) -> Option<bool> {
+        let ent = self.entities.get(id)?;
+        let sprite_vis = self.effective_sprite_visible(id).unwrap_or(true);
+        Some(ent.alive && ent.visible && sprite_vis)
+    }
+
     pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
         let ok = self.physics.set_collider_enabled(id, enabled);
         if let Some(ent) = self.entities.get_mut(id) {
@@ -4281,8 +4750,7 @@ impl World {
                 .register_emitter(&doc.id, doc.transform.position, vc);
         }
         if let Some(Component::Trail(tc)) = doc.components.get("trail") {
-            self.vfx
-                .register_trail(&doc.id, doc.transform.position, tc);
+            self.vfx.register_trail(&doc.id, doc.transform.position, tc);
         }
         if self.scene.meta.space == SceneSpace::ThreeD
             && let Some(Component::Terrain(tc)) = doc.components.get("terrain")
@@ -4392,6 +4860,7 @@ impl World {
         self.nav_agent_states.remove(id);
         self.camera_orbit.remove(id);
         self.script_rotated_entities.remove(id);
+        self.sprite_overrides.remove(id);
         self.nav_grid = None;
         self.script_initialized.remove(id);
         self.active_sensor_pairs.retain(|(a, b)| a != id && b != id);
@@ -4441,6 +4910,7 @@ impl World {
             tick_rate: self.clock.tick_rate,
             sim_time: self.clock.sim_time,
             paused: self.clock.paused,
+            simulation_paused: self.clock.simulation_paused,
             time_scale: self.clock.time_scale,
             seed: self.seed,
             space: self.scene.meta.space,
@@ -4572,6 +5042,81 @@ impl World {
 
     pub fn net_status(&self) -> Option<&NetUiStatus> {
         self.net_status.as_ref()
+    }
+
+    pub fn net_lobby(&self) -> &NetLobbyState {
+        &self.net_lobby
+    }
+
+    /// Applies a built-in `ui-net-*` lobby action strictly outside `StateDigest` (`v3.4.0`).
+    pub fn apply_net_lobby_action(&mut self, action: &str) -> Result<NetLobbyState, String> {
+        if action == "ui-net-host" {
+            self.net_lobby.mode = "hosting".to_string();
+            self.net_lobby.addr = Some("0.0.0.0:7800".to_string());
+            self.net_lobby.ready = true;
+            self.net_lobby.spectators = 0;
+            self.net_lobby.players = vec![NetLobbyPeer {
+                slot_id: 0,
+                player_index: Some(0),
+                name: "Host".to_string(),
+                ready: true,
+            }];
+            Ok(self.net_lobby.clone())
+        } else if let Some(raw_addr) = action.strip_prefix("ui-net-join:") {
+            let trimmed = raw_addr.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                return Err(format!("invalid ui-net-join address '{raw_addr}'"));
+            }
+            if let Some(target) = trimmed.strip_prefix("spectator:") {
+                if target.is_empty() {
+                    return Err("spectator join address must not be empty".to_string());
+                }
+                self.net_lobby.mode = "spectating".to_string();
+                self.net_lobby.addr = Some(target.to_string());
+                self.net_lobby.ready = true;
+                self.net_lobby.spectators = self.net_lobby.spectators.saturating_add(1);
+            } else {
+                self.net_lobby.mode = "joined".to_string();
+                self.net_lobby.addr = Some(trimmed.to_string());
+                self.net_lobby.ready = false;
+                if self.net_lobby.players.is_empty() {
+                    self.net_lobby.players.push(NetLobbyPeer {
+                        slot_id: 1,
+                        player_index: Some(1),
+                        name: "Guest".to_string(),
+                        ready: false,
+                    });
+                }
+            }
+            Ok(self.net_lobby.clone())
+        } else if action == "ui-net-ready" {
+            if self.net_lobby.mode != "offline" {
+                self.net_lobby.ready = !self.net_lobby.ready;
+                if let Some(first) = self.net_lobby.players.last_mut() {
+                    first.ready = self.net_lobby.ready;
+                }
+            }
+            Ok(self.net_lobby.clone())
+        } else if action == "ui-net-leave" {
+            self.net_lobby.mode = "offline".to_string();
+            self.net_lobby.addr = None;
+            self.net_lobby.ready = false;
+            self.net_lobby.spectators = 0;
+            self.net_lobby.players.clear();
+            Ok(self.net_lobby.clone())
+        } else {
+            Err(format!("unknown net lobby action '{action}'"))
+        }
+    }
+
+    /// Evaluates a sandboxed debug/REPL expression via the attached `ScriptEngine` (outside `StateDigest`, `v3.4.0`).
+    pub fn eval_debug_expr(&mut self, expr: &str) -> Result<String, String> {
+        let Some(mut engine) = self.script_engine.take() else {
+            return Err("no script engine attached".to_string());
+        };
+        let res = engine.eval_debug(self, expr);
+        self.script_engine = Some(engine);
+        res
     }
 
     pub fn emit_event(
@@ -4747,7 +5292,10 @@ impl World {
     pub fn reset_to_snapshot(&mut self, snap: &WorldSnapshot) -> Result<(), SimError> {
         self.restore(snap)?;
         self.clock.paused = false;
+        self.clock.simulation_paused = false;
         self.builtin_overlay_open = false;
+        self.ui_overrides = UiRuntimeOverrides::default();
+        self.sprite_overrides.clear();
         if let Some(mut engine) = self.script_engine.take() {
             self.in_script_step = true;
             let res = engine.on_world_reset(self);
@@ -4934,7 +5482,8 @@ impl World {
                         && let Ok(v) = val_s.parse::<f32>()
                         && v.is_finite()
                     {
-                        self.pending_audio_bus_volumes.push((bus, v.clamp(0.0, 1.0)));
+                        self.pending_audio_bus_volumes
+                            .push((bus, v.clamp(0.0, 1.0)));
                         builtin_handled = true;
                     } else if let Some(scene_rel) = act.strip_prefix("ui-scene-load:") {
                         if self.queue_scene_transition(scene_rel, 0.25) {
@@ -4950,6 +5499,14 @@ impl World {
                         self.reset_input_bindings();
                         self.pending_rebind_action = None;
                         builtin_handled = true;
+                    } else if act == "ui-net-host"
+                        || act == "ui-net-ready"
+                        || act == "ui-net-leave"
+                        || act.starts_with("ui-net-join:")
+                    {
+                        if self.apply_net_lobby_action(act).is_ok() {
+                            builtin_handled = true;
+                        }
                     }
                 }
             }
@@ -5025,7 +5582,8 @@ impl World {
                 && let Some(v) = value
                 && v.is_finite()
             {
-                self.pending_audio_bus_volumes.push((bus, v.clamp(0.0, 1.0)));
+                self.pending_audio_bus_volumes
+                    .push((bus, v.clamp(0.0, 1.0)));
             } else if act == "ui-graphics-window-mode"
                 && let Some(opt) = option
             {
@@ -5134,14 +5692,111 @@ impl World {
         best.map(|(_, _, r)| r).unwrap_or_default()
     }
 
+    /// Returns `true` if `node_id` exists in the active scene's `UiDocument` (`v3.4.0`, `GAP-2`).
+    pub fn ui_exists(&self, node_id: &str) -> bool {
+        self.scene
+            .ui
+            .as_ref()
+            .is_some_and(|doc| find_ui_node(&doc.root, node_id).is_some())
+    }
+
+    /// Sets a runtime visibility override for `node_id` outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_set_visible(&mut self, node_id: &str, visible: bool) -> bool {
+        if !self.ui_exists(node_id) {
+            return false;
+        }
+        self.ui_overrides
+            .visible
+            .insert(node_id.to_string(), visible);
+        true
+    }
+
+    /// Sets a runtime text override for `node_id` outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_set_text(&mut self, node_id: &str, text: String) -> bool {
+        if !self.ui_exists(node_id) {
+            return false;
+        }
+        self.ui_overrides.texts.insert(node_id.to_string(), text);
+        true
+    }
+
+    /// Sets a runtime `imageAsset` override for `node_id` outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_set_image(&mut self, node_id: &str, image_asset: Option<String>) -> bool {
+        if !self.ui_exists(node_id) {
+            return false;
+        }
+        let clean = image_asset.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.ui_overrides
+            .image_assets
+            .insert(node_id.to_string(), clean);
+        true
+    }
+
+    /// Sets a runtime numeric `value` override for `node_id` outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_set_value(&mut self, node_id: &str, value: f32) -> bool {
+        if !value.is_finite() || !self.ui_exists(node_id) {
+            return false;
+        }
+        self.ui_overrides.values.insert(node_id.to_string(), value);
+        true
+    }
+
+    /// Merges a runtime `UiStyle` patch onto `node_id` outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_set_style(&mut self, node_id: &str, patch: zulvox_contract::UiStyle) -> bool {
+        if !self.ui_exists(node_id) {
+            return false;
+        }
+        let dst = self
+            .ui_overrides
+            .style_patches
+            .entry(node_id.to_string())
+            .or_default();
+        merge_ui_style(dst, &patch);
+        true
+    }
+
+    /// Requests keyboard/gamepad UI focus on `node_id` (or clears focus when `None`) outside `StateDigest` (`v3.4.0`, `GAP-2`).
+    pub fn ui_focus(&mut self, node_id: Option<&str>) -> bool {
+        if let Some(id) = node_id
+            && !self.ui_exists(id)
+        {
+            return false;
+        }
+        self.ui_overrides.focused_node = Some(node_id.map(ToOwned::to_owned));
+        true
+    }
+
+    /// Drains any pending `ctx.ui.focus(...)` request for the window/renderer runtime (`v3.4.0`, `GAP-2`).
+    pub fn take_pending_ui_focus(&mut self) -> Option<Option<String>> {
+        self.ui_overrides.focused_node.take()
+    }
+
     /// Clones `doc` with live non-digested widget value overrides applied for layout and rendering.
+    ///
+    /// Precedence: runtime `ctx.ui` overrides > `node.bindings` > static JSON properties.
     pub fn apply_ui_overrides(
         &self,
         doc: &zulvox_contract::UiDocument,
     ) -> zulvox_contract::UiDocument {
-        fn patch_node(n: &mut zulvox_contract::UiNode, ov: &UiRuntimeOverrides) {
+        fn patch_node(
+            n: &mut zulvox_contract::UiNode,
+            ov: &UiRuntimeOverrides,
+            default_font: Option<&str>,
+        ) {
+            if let Some(&vis) = ov.visible.get(&n.id) {
+                n.visible = vis;
+                n.bindings.remove("visible");
+            }
             if let Some(&v) = ov.values.get(&n.id) {
                 n.value = Some(v);
+                n.bindings.remove("value");
             }
             if let Some(&c) = ov.checked.get(&n.id) {
                 n.checked = Some(c);
@@ -5153,16 +5808,41 @@ impl World {
             }
             if let Some(t) = ov.texts.get(&n.id) {
                 n.text = Some(t.clone());
+                n.bindings.remove("text");
+            }
+            if let Some(img_opt) = ov.image_assets.get(&n.id) {
+                n.image_asset = img_opt.clone();
+                n.bindings.remove("imageAsset");
             }
             if let Some(&sy) = ov.scroll_y.get(&n.id) {
                 n.scroll_y = Some(sy);
             }
+            if let Some(patch) = ov.style_patches.get(&n.id) {
+                merge_ui_style(&mut n.style, patch);
+                if patch.color.is_some() {
+                    n.bindings.remove("color");
+                }
+                if patch.background.is_some() {
+                    n.bindings.remove("background");
+                }
+            }
+            if n.style.font_asset.is_none()
+                && let Some(df) = default_font
+            {
+                n.style.font_asset = Some(df.to_string());
+            }
             for child in &mut n.children {
-                patch_node(child, ov);
+                patch_node(child, ov, default_font);
             }
         }
+        let default_font = self
+            .ui_config
+            .default_font_asset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut out = doc.clone();
-        patch_node(&mut out.root, &self.ui_overrides);
+        patch_node(&mut out.root, &self.ui_overrides, default_font);
         out
     }
 
@@ -5284,6 +5964,24 @@ impl World {
             "players.count".to_string(),
             self.active_player_count().to_string(),
         );
+        out.insert("net.mode".to_string(), self.net_lobby.mode.clone());
+        out.insert(
+            "net.addr".to_string(),
+            self.net_lobby
+                .addr
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+        );
+        out.insert("net.ready".to_string(), self.net_lobby.ready.to_string());
+        out.insert(
+            "net.players".to_string(),
+            self.net_lobby.players.len().to_string(),
+        );
+        out.insert(
+            "net.spectators".to_string(),
+            self.net_lobby.spectators.to_string(),
+        );
+        out.insert("net.room".to_string(), self.net_lobby.room_code.clone());
         if let Some(ref ns) = self.net_status {
             out.insert("net.mode".to_string(), ns.mode.clone());
             out.insert("net.localPlayer".to_string(), ns.local_player.to_string());
@@ -5323,7 +6021,10 @@ impl World {
                 let nid = self.dialogue_state.active_node.as_deref()?;
                 doc.nodes.iter().find(|n| n.id == nid)
             });
-        out.insert("dialogue.active".to_string(), active_dlg.is_some().to_string());
+        out.insert(
+            "dialogue.active".to_string(),
+            active_dlg.is_some().to_string(),
+        );
         if let Some(node) = active_dlg {
             let resolve = |raw: &str| {
                 let k = raw.strip_prefix('@').unwrap_or(raw);
@@ -5381,10 +6082,7 @@ impl World {
         if let Some(ref icfg) = self.scene.meta.input {
             for ctx_map in icfg.contexts.values() {
                 for (act, decl) in ctx_map {
-                    let keys = self
-                        .input_rebind_overrides
-                        .get(act)
-                        .unwrap_or(&decl.keys);
+                    let keys = self.input_rebind_overrides.get(act).unwrap_or(&decl.keys);
                     out.insert(format!("input.bind.{act}"), keys.join(","));
                 }
             }
@@ -5398,7 +6096,10 @@ impl World {
             out.insert("stats.hp".to_string(), format!("{:.0}", st.hp));
             out.insert("stats.maxHp".to_string(), format!("{:.0}", st.max_hp));
             out.insert("stats.stamina".to_string(), format!("{:.0}", st.stamina));
-            out.insert("stats.maxStamina".to_string(), format!("{:.0}", st.max_stamina));
+            out.insert(
+                "stats.maxStamina".to_string(),
+                format!("{:.0}", st.max_stamina),
+            );
             out.insert("stats.mana".to_string(), format!("{:.0}", st.mana));
             out.insert("stats.maxMana".to_string(), format!("{:.0}", st.max_mana));
             out.insert("stats.team".to_string(), st.team.clone());
@@ -5413,7 +6114,10 @@ impl World {
             }
         }
         if let Some(oid) = self.primary_inventory_owner()
-            && let Some(inv) = self.entities.get(&oid).and_then(|e| e.inventory_state.as_ref())
+            && let Some(inv) = self
+                .entities
+                .get(&oid)
+                .and_then(|e| e.inventory_state.as_ref())
         {
             out.insert("inventory.count".to_string(), inv.total_count().to_string());
             out.insert("inventory.slots".to_string(), inv.items.len().to_string());
@@ -5768,8 +6472,79 @@ impl World {
 
         // 2. Advance fixed tick clock.
         self.clock.tick += 1;
-        self.clock.sim_time = (self.clock.tick as f64) * self.clock.fixed_dt;
         let dt = self.clock.fixed_dt as f32;
+
+        if self.clock.simulation_paused {
+            self.paused_ticks = self.paused_ticks.saturating_add(1);
+
+            // 2a. Evaluate enhanced input triggers while paused.
+            self.evaluate_action_triggers(dt);
+
+            // 7b. Run only scripts with `run_while_paused == true`.
+            let t_scripts = std::time::Instant::now();
+            let tick_events =
+                self.events_since(self.last_script_event_seq, None, MAX_EVENT_HISTORY);
+            if let Some(mut engine) = self.script_engine.take() {
+                self.script_rotated_entities.clear();
+                self.in_script_step = true;
+                engine.step_scripts(self, dt, &tick_events);
+                self.in_script_step = false;
+                self.script_engine = Some(engine);
+            } else {
+                self.script_rotated_entities.clear();
+            }
+            self.last_script_event_seq = self.latest_event_seq();
+            self.refresh_world_transforms();
+            let scripts_us = t_scripts.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+            // 8. Clear per-tick input edge flags and tick timed holds.
+            self.input.end_tick();
+            for pin in self.player_inputs.values_mut() {
+                pin.end_tick();
+            }
+            self.state_revision += 1;
+
+            // 9. Record per-second checkpoint digest when recording a replay.
+            if self.recording && self.clock.tick.is_multiple_of(self.clock.tick_rate as u64) {
+                self.recorded_checkpoints.push(DigestCheckpoint {
+                    tick: self.clock.tick,
+                    digest: self.digest(),
+                });
+            }
+
+            let mut entity_count = 0u32;
+            let mut script_count = 0u32;
+            for ent in self.entities.values() {
+                if ent.alive {
+                    entity_count = entity_count.saturating_add(1);
+                    if ent.components.contains_key("script") {
+                        script_count = script_count.saturating_add(1);
+                    }
+                }
+            }
+            let particle_count = self.vfx.total_particles().min(u32::MAX as usize) as u32;
+            let total_us = tick_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.profiler.record(TickSample {
+                tick: self.clock.tick,
+                total_us,
+                physics_us: 0,
+                nav_us: 0,
+                anim_us: 0,
+                vfx_us: 0,
+                events_us: 0,
+                scripts_us,
+                render_us: 0,
+                entity_count,
+                contact_count: 0,
+                particle_count,
+                script_count,
+                draw_count: 0,
+            });
+            return;
+        }
+
+        let active_ticks = self.clock.tick.saturating_sub(self.paused_ticks);
+        self.clock.sim_time = (active_ticks as f64) * self.clock.fixed_dt;
 
         // 2a. Evaluate enhanced input triggers (Hold / DoubleTap / Chord) deterministically.
         self.evaluate_action_triggers(dt);
@@ -5889,10 +6664,16 @@ impl World {
             let pidx = ctrl.player_index.unwrap_or(0);
             let active_cam = self.active_camera_for_player(pidx);
             let active_cam_kind = active_cam.as_ref().map(|(_, c)| c.kind);
+            let allow_move = self.is_action_allowed_in_context("move");
+            let allow_jump = self.is_action_allowed_in_context("jump");
             let pin = self.player_input(pidx);
-            let move_axis = pin.axis("move");
-            let jump_edge = pin.pressed("jump");
-            let jump_pressed = jump_edge || pin.held("jump");
+            let move_axis = if allow_move {
+                pin.axis("move")
+            } else {
+                [0.0, 0.0]
+            };
+            let jump_edge = allow_jump && pin.pressed("jump");
+            let jump_pressed = jump_edge || (allow_jump && pin.held("jump"));
             let mut vy = *self.player_vertical_vel.get(&cid).unwrap_or(&0.0);
             let grounded_before = self.entities.get(&cid).is_some_and(|e| e.grounded);
             let grav = ctrl.gravity.unwrap_or(default_gravity);
@@ -5921,8 +6702,7 @@ impl World {
                     buffer_t = (buffer_t - dt).max(0.0);
                 }
                 let can_coyote = grounded_before || coyote_t > 0.0;
-                let has_jump_req =
-                    buffer_t > 0.0 || (ctrl.jump_buffer_s <= 0.0 && jump_pressed);
+                let has_jump_req = buffer_t > 0.0 || (ctrl.jump_buffer_s <= 0.0 && jump_pressed);
                 let fire = ctrl.jump > 0.0 && can_coyote && has_jump_req;
                 if fire {
                     coyote_t = 0.0;
@@ -6635,7 +7415,8 @@ impl World {
             let Some(ent) = self.entities.get_mut(&sid) else {
                 continue;
             };
-            let Some(Component::SpriteAnimator(comp)) = ent.components.get("spriteAnimator").cloned()
+            let Some(Component::SpriteAnimator(comp)) =
+                ent.components.get("spriteAnimator").cloned()
             else {
                 continue;
             };
@@ -6644,9 +7425,9 @@ impl World {
             };
             let vel = ent.linear_velocity;
             let grd = ent.grounded;
-            let st = ent
-                .sprite_anim_state
-                .get_or_insert_with(|| crate::spritesheet::init_sprite_anim_state(&comp, Some(sheet)));
+            let st = ent.sprite_anim_state.get_or_insert_with(|| {
+                crate::spritesheet::init_sprite_anim_state(&comp, Some(sheet))
+            });
             let evs = crate::spritesheet::step_sprite_animator(st, &comp, sheet, dt, vel, grd);
             for ev in evs {
                 pending_sprite_events.push((sid.clone(), ev));
@@ -6720,7 +7501,12 @@ impl World {
                         .as_ref()
                         .is_none_or(|(bp, bid, _, _)| prio > *bp || (prio == *bp && id < bid))
                     {
-                        best_vcam = Some((prio, id.clone(), vc.blend_duration_s.max(0.0), vc.blend_curve));
+                        best_vcam = Some((
+                            prio,
+                            id.clone(),
+                            vc.blend_duration_s.max(0.0),
+                            vc.blend_curve,
+                        ));
                     }
                 }
             }
@@ -6742,8 +7528,9 @@ impl World {
             }
             if self.camera_rig.shake_trauma > 0.0 {
                 self.camera_rig.shake_time_s += dt;
-                self.camera_rig.shake_trauma =
-                    (self.camera_rig.shake_trauma - self.camera_rig.shake_decay_per_s * dt).max(0.0);
+                self.camera_rig.shake_trauma = (self.camera_rig.shake_trauma
+                    - self.camera_rig.shake_decay_per_s * dt)
+                    .max(0.0);
             }
         }
         let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -7031,6 +7818,8 @@ impl World {
             input_last_press_tick: self.input_last_press_tick.clone(),
             input_triggered: self.input_triggered.clone(),
             input_just_triggered: self.input_just_triggered.clone(),
+            input_context_stack: self.input_context_stack.clone(),
+            paused_ticks: self.paused_ticks,
             physics,
         })
     }
@@ -7073,6 +7862,8 @@ impl World {
         self.input_last_press_tick = snap.input_last_press_tick.clone();
         self.input_triggered = snap.input_triggered.clone();
         self.input_just_triggered = snap.input_just_triggered.clone();
+        self.input_context_stack = snap.input_context_stack.clone();
+        self.paused_ticks = snap.paused_ticks;
         self.nav_grid = None;
         self.refresh_world_transforms_inner(true);
         if let Some(mut engine) = self.script_engine.take() {
@@ -7178,39 +7969,43 @@ impl World {
                     ik_overrides: BTreeMap::new(),
                     ground_entity: None,
                     sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
-                            sq.sequence.clone(),
-                            sq.start_time_s,
-                            sq.playing,
-                            sq.looped,
-                            sq.speed,
-                        )),
+                        Component::Sequencer(sq) => {
+                            Some(crate::sequence::SequenceRuntimeState::new(
+                                sq.sequence.clone(),
+                                sq.start_time_s,
+                                sq.playing,
+                                sq.looped,
+                                sq.speed,
+                            ))
+                        }
                         _ => None,
                     }),
                     behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
-                            bh.tree.clone(),
-                            bh.enabled,
-                            bh.tick_interval_ticks,
-                            &bh.blackboard_overrides,
-                        )),
+                        Component::Behavior(bh) => {
+                            Some(crate::behavior::BehaviorRuntimeState::new(
+                                bh.tree.clone(),
+                                bh.enabled,
+                                bh.tick_interval_ticks,
+                                &bh.blackboard_overrides,
+                            ))
+                        }
                         _ => None,
                     }),
                     hit_reaction: old_ent.and_then(|o| o.hit_reaction),
                     persistent: ent.persistent,
-                    sprite_anim_state: old_ent
-                        .and_then(|o| o.sprite_anim_state.clone())
-                        .or_else(|| {
+                    sprite_anim_state: old_ent.and_then(|o| o.sprite_anim_state.clone()).or_else(
+                        || {
                             ent.components.get("spriteAnimator").and_then(|c| match c {
-                                Component::SpriteAnimator(sa) => Some(
-                                    crate::spritesheet::init_sprite_anim_state(
+                                Component::SpriteAnimator(sa) => {
+                                    Some(crate::spritesheet::init_sprite_anim_state(
                                         sa,
                                         self.spritesheets.get(&sa.sheet),
-                                    ),
-                                ),
+                                    ))
+                                }
                                 _ => None,
                             })
-                        }),
+                        },
+                    ),
                     coyote_timer_s: old_ent.map(|o| o.coyote_timer_s).unwrap_or(0.0),
                     jump_buffer_timer_s: old_ent.map(|o| o.jump_buffer_timer_s).unwrap_or(0.0),
                     stats_state: old_ent
@@ -7242,6 +8037,12 @@ impl World {
             .retain(|id, _| self.entities.contains_key(id));
         self.script_rotated_entities.clear();
         self.scene = outcome.scene;
+        self.input_map = self
+            .scene
+            .meta
+            .input
+            .clone()
+            .or_else(|| self.manifest_input_map.clone());
         self.refresh_world_transforms_inner(true);
         self.nav_grid = if has_nav_agent {
             let r = if max_nav_radius > 0.0 {
@@ -7410,9 +8211,18 @@ impl World {
         let mut any_transform_changed = false;
         for (cam_id, cam) in cams {
             let pidx = cam.player_index.unwrap_or(0);
+            let allow_look = self.is_action_allowed_in_context("look");
             let pin = self.player_input(pidx);
-            let delta_px = pin.look_delta;
-            let look_axis = pin.axis("look");
+            let delta_px = if allow_look {
+                pin.look_delta
+            } else {
+                [0.0, 0.0]
+            };
+            let look_axis = if allow_look {
+                pin.axis("look")
+            } else {
+                [0.0, 0.0]
+            };
             let sens = cam.mouse_sensitivity.unwrap_or(0.15).max(0.0);
             let yaw_delta_deg = if delta_px[0].abs() > 1e-6 {
                 -delta_px[0] * sens
@@ -8100,6 +8910,173 @@ fn parse_audio_bus_str(s: &str) -> Option<AudioBus> {
         "ui" => Some(AudioBus::Ui),
         _ => None,
     }
+}
+
+fn find_ui_node<'a>(
+    node: &'a zulvox_contract::UiNode,
+    id: &str,
+) -> Option<&'a zulvox_contract::UiNode> {
+    if node.id == id {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_ui_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn merge_ui_style(dst: &mut zulvox_contract::UiStyle, patch: &zulvox_contract::UiStyle) {
+    if let Some(ref v) = patch.display {
+        dst.display = Some(v.clone());
+    }
+    if let Some(ref v) = patch.direction {
+        dst.direction = Some(v.clone());
+    }
+    if let Some(ref v) = patch.align_items {
+        dst.align_items = Some(v.clone());
+    }
+    if let Some(ref v) = patch.justify_content {
+        dst.justify_content = Some(v.clone());
+    }
+    if let Some(ref v) = patch.position {
+        dst.position = Some(v.clone());
+    }
+    if let Some(v) = patch.top
+        && v.is_finite()
+    {
+        dst.top = Some(v);
+    }
+    if let Some(v) = patch.right
+        && v.is_finite()
+    {
+        dst.right = Some(v);
+    }
+    if let Some(v) = patch.bottom
+        && v.is_finite()
+    {
+        dst.bottom = Some(v);
+    }
+    if let Some(v) = patch.left
+        && v.is_finite()
+    {
+        dst.left = Some(v);
+    }
+    if let Some(v) = patch.width
+        && v.is_finite()
+    {
+        dst.width = Some(v);
+    }
+    if let Some(v) = patch.height
+        && v.is_finite()
+    {
+        dst.height = Some(v);
+    }
+    if let Some(v) = patch.min_width
+        && v.is_finite()
+    {
+        dst.min_width = Some(v);
+    }
+    if let Some(v) = patch.min_height
+        && v.is_finite()
+    {
+        dst.min_height = Some(v);
+    }
+    if let Some(v) = patch.width_pct
+        && v.is_finite()
+    {
+        dst.width_pct = Some(v);
+    }
+    if let Some(v) = patch.height_pct
+        && v.is_finite()
+    {
+        dst.height_pct = Some(v);
+    }
+    if let Some(v) = patch.flex_grow
+        && v.is_finite()
+    {
+        dst.flex_grow = Some(v);
+    }
+    if let Some(v) = patch.padding
+        && v.iter().all(|x| x.is_finite())
+    {
+        dst.padding = Some(v);
+    }
+    if let Some(v) = patch.gap
+        && v.is_finite()
+    {
+        dst.gap = Some(v);
+    }
+    if let Some(ref v) = patch.background {
+        dst.background = Some(v.clone());
+    }
+    if let Some(ref v) = patch.border_color {
+        dst.border_color = Some(v.clone());
+    }
+    if let Some(ref v) = patch.color {
+        dst.color = Some(v.clone());
+    }
+    if let Some(v) = patch.border_width
+        && v.is_finite()
+    {
+        dst.border_width = Some(v);
+    }
+    if let Some(v) = patch.border_radius
+        && v.is_finite()
+    {
+        dst.border_radius = Some(v);
+    }
+    if let Some(v) = patch.font_size
+        && v.is_finite()
+    {
+        dst.font_size = Some(v);
+    }
+    if let Some(v) = patch.opacity
+        && v.is_finite()
+    {
+        dst.opacity = Some(v);
+    }
+    if let Some(ref v) = patch.overflow_y {
+        dst.overflow_y = Some(v.clone());
+    }
+    if !patch.transitions.is_empty() {
+        dst.transitions = patch.transitions.clone();
+    }
+    if let Some(v) = patch.offset_x
+        && v.is_finite()
+    {
+        dst.offset_x = Some(v);
+    }
+    if let Some(v) = patch.offset_y
+        && v.is_finite()
+    {
+        dst.offset_y = Some(v);
+    }
+    if let Some(v) = patch.slice
+        && v.iter().all(|x| x.is_finite())
+    {
+        dst.slice = Some(v);
+    }
+    if let Some(ref v) = patch.font_asset {
+        dst.font_asset = Some(v.clone());
+    }
+    if let Some(v) = patch.font_anti_alias {
+        dst.font_anti_alias = Some(v);
+    }
+    if let Some(v) = patch.image_rendering {
+        dst.image_rendering = Some(v);
+    }
+    if let Some(v) = patch.slice_insets_content {
+        dst.slice_insets_content = Some(v);
+    }
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

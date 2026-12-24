@@ -258,6 +258,15 @@ export class ZulvoxWebSim {
       renderHeight: null,
       uiScale: 1.0,
     };
+    const lobbyCfg = this.scene?.meta?.multiplayer?.lobby || null;
+    this.netLobby = {
+      mode: "offline",
+      addr: null,
+      ready: false,
+      players: [],
+      spectators: 0,
+      roomCode: lobbyCfg?.roomCode || "default",
+    };
     this.saves = new Map();
     this.goalsReachedIds = new Set();
     this.goalsTotal = 0;
@@ -1395,6 +1404,46 @@ export class ZulvoxWebSim {
       this.paused = !this.paused;
       return { handled: true, paused: this.paused };
     }
+    if (action && action.startsWith("ui-net-")) {
+      if (action === "ui-net-host") {
+        this.netLobby.mode = "hosting";
+        this.netLobby.addr = "0.0.0.0:7800";
+        this.netLobby.ready = true;
+        this.netLobby.spectators = 0;
+        this.netLobby.players = [{ slotId: 0, playerIndex: 0, name: "Host", ready: true }];
+      } else if (action.startsWith("ui-net-join:")) {
+        const rawAddr = action.slice("ui-net-join:".length).trim();
+        if (rawAddr.startsWith("spectator:")) {
+          const target = rawAddr.slice("spectator:".length).trim();
+          this.netLobby.mode = "spectating";
+          this.netLobby.addr = target || null;
+          this.netLobby.ready = true;
+          this.netLobby.spectators += 1;
+        } else if (rawAddr) {
+          this.netLobby.mode = "joined";
+          this.netLobby.addr = rawAddr;
+          this.netLobby.ready = false;
+          if (this.netLobby.players.length === 0) {
+            this.netLobby.players.push({ slotId: 1, playerIndex: 1, name: "Guest", ready: false });
+          }
+        }
+      } else if (action === "ui-net-ready") {
+        if (this.netLobby.mode !== "offline") {
+          this.netLobby.ready = !this.netLobby.ready;
+          if (this.netLobby.players.length > 0) {
+            this.netLobby.players[this.netLobby.players.length - 1].ready = this.netLobby.ready;
+          }
+        }
+      } else if (action === "ui-net-leave") {
+        this.netLobby.mode = "offline";
+        this.netLobby.addr = null;
+        this.netLobby.ready = false;
+        this.netLobby.spectators = 0;
+        this.netLobby.players = [];
+      }
+      this._flushEvents();
+      return { handled: true };
+    }
     if (action && action.startsWith("ui-graphics-")) {
       if (action.startsWith("ui-graphics-render-res:")) {
         const spec = action.slice("ui-graphics-render-res:".length);
@@ -1439,6 +1488,12 @@ export class ZulvoxWebSim {
       "graphics.renderResolution": this.graphicsState.renderWidth && this.graphicsState.renderHeight
         ? `${this.graphicsState.renderWidth}x${this.graphicsState.renderHeight}`
         : "Auto",
+      "net.mode": this.netLobby.mode,
+      "net.addr": this.netLobby.addr || "",
+      "net.ready": String(this.netLobby.ready),
+      "net.players": String(this.netLobby.players.length),
+      "net.spectators": String(this.netLobby.spectators),
+      "net.room": this.netLobby.roomCode || "",
     };
     if (this.activeMusicState) {
       out["audio.musicState"] = this.activeMusicState;

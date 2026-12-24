@@ -259,6 +259,12 @@ pub struct SpriteComponent {
     pub occluder: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<OutlineConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_params: BTreeMap<String, [f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_lut: Option<String>,
 }
 
 impl Default for SpriteComponent {
@@ -279,6 +285,9 @@ impl Default for SpriteComponent {
             lit: false,
             occluder: false,
             outline: None,
+            shader: None,
+            shader_params: BTreeMap::new(),
+            palette_lut: None,
         }
     }
 }
@@ -557,6 +566,8 @@ pub struct ScriptComponent {
     pub module: String,
     #[serde(default)]
     pub props: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_while_paused: bool,
 }
 
 /// Audio bus routing target (`v2.1.0`).
@@ -616,6 +627,16 @@ pub struct AudioComponent {
     pub ref_distance: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolloff: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_start_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_end_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_start_sample: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_end_sample: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -669,6 +690,10 @@ pub struct Parallax2dComponent {
     pub autoscroll: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_anchor: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_offset_px: Option<[f32; 2]>,
 }
 
 /// Physics joint/constraint kind (`v2.2.0`).
@@ -1072,9 +1097,15 @@ pub struct HitboxComponent {
     pub knockback: [f32; 3],
     #[serde(default = "default_neutral_team")]
     pub team: String,
-    #[serde(default = "default_collision_layer", skip_serializing_if = "is_default_collision_layer")]
+    #[serde(
+        default = "default_collision_layer",
+        skip_serializing_if = "is_default_collision_layer"
+    )]
     pub layer: u32,
-    #[serde(default = "default_collision_mask", skip_serializing_if = "is_default_collision_mask")]
+    #[serde(
+        default = "default_collision_mask",
+        skip_serializing_if = "is_default_collision_mask"
+    )]
     pub mask: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hit_id: Option<String>,
@@ -1117,7 +1148,10 @@ pub struct HurtboxComponent {
     pub offset: [f32; 3],
     #[serde(default = "default_neutral_team")]
     pub team: String,
-    #[serde(default = "default_collision_layer", skip_serializing_if = "is_default_collision_layer")]
+    #[serde(
+        default = "default_collision_layer",
+        skip_serializing_if = "is_default_collision_layer"
+    )]
     pub layer: u32,
     #[serde(default = "default_iframes_s")]
     pub i_frames_s: f32,
@@ -1992,6 +2026,19 @@ impl Default for AudioZoneComponent {
     }
 }
 
+/// Synchronization mode when an adaptive music stem transitions from silent to active (`v3.4.0`, `GAP-6`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptiveStemSyncMode {
+    #[default]
+    Continuous,
+    RestartOnActive,
+}
+
+fn is_default_stem_sync_mode(m: &AdaptiveStemSyncMode) -> bool {
+    *m == AdaptiveStemSyncMode::Continuous
+}
+
 /// Single synchronized stem inside an [`AdaptiveMusicComponent`] (`v2.5.0`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2000,6 +2047,16 @@ pub struct AdaptiveMusicStem {
     pub asset: String,
     #[serde(default)]
     pub states: BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "is_default_stem_sync_mode")]
+    pub sync_mode: AdaptiveStemSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_start_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_end_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_start_sample: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_end_sample: Option<u64>,
 }
 
 /// Beat-quantized adaptive music controller crossfading synchronized stems by game state (`v2.5.0`).
@@ -2022,6 +2079,8 @@ pub struct AdaptiveMusicComponent {
     pub volume: f32,
     #[serde(default)]
     pub stems: Vec<AdaptiveMusicStem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persistent: bool,
 }
 
 impl Default for AdaptiveMusicComponent {
@@ -2035,6 +2094,7 @@ impl Default for AdaptiveMusicComponent {
             playing: true,
             volume: 1.0,
             stems: Vec::new(),
+            persistent: false,
         }
     }
 }

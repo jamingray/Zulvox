@@ -234,7 +234,7 @@ pub fn build_player_badges_doc(
                 ..UiStyle::default()
             },
             children,
-                    ..UiNode::default()
+            ..UiNode::default()
         },
     }
 }

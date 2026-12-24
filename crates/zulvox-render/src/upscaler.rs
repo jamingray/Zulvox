@@ -1110,16 +1110,20 @@ mod tests {
     #[test]
     fn upscaler_shaders_validate_with_naga_wgpu() {
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("zulvox-upscaler-test-dev"),
-            ..Default::default()
-        })) else {
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("zulvox-upscaler-test-dev"),
+                ..Default::default()
+            }))
+        else {
             return;
         };
         for (name, src) in [
@@ -1141,10 +1145,12 @@ mod tests {
     #[test]
     fn upscaler_handles_supersampling_and_subnative_without_validation_errors() {
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
         let Ok((device, queue)) =
@@ -1189,7 +1195,8 @@ mod tests {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: HDR_DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

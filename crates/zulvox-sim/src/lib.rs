@@ -17,21 +17,17 @@ pub mod spritesheet;
 pub mod vehicle_destructible;
 pub mod world;
 
-pub use behavior::{
-    BehaviorRuntimeState, BtFiredEvent, BtMoveGoal, BtStatus, tick_behavior_tree,
-};
+pub use behavior::{BehaviorRuntimeState, BtFiredEvent, BtMoveGoal, BtStatus, tick_behavior_tree};
 pub use combat::{
     ActiveStatusEffect, CombatRuntimeState, StatsRuntimeState, can_hit, combat_volumes_overlap,
 };
 pub use dialogue::{
     DialogueRuntimeState, eval_dialogue_condition, eval_dialogue_condition_with_inventory,
 };
-pub use digest::{StateDigest, compute_digest, compute_digest_with_dialogue, compute_digest_with_vfx};
-pub use inventory::{InventoryRuntimeState, roll_loot_table};
-pub use vehicle_destructible::{
-    DestructibleRuntimeState, VehicleRuntimeState, force_volume_delta_v, point_in_force_volume,
-    quat_yaw, yaw_to_quat,
+pub use digest::{
+    StateDigest, compute_digest, compute_digest_with_dialogue, compute_digest_with_vfx,
 };
+pub use inventory::{InventoryRuntimeState, roll_loot_table};
 pub use replay::{
     DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
     verify_replay_world,
@@ -48,11 +44,15 @@ pub use spritesheet::{
     FiredSpriteAnimEvent, SpriteAnimRuntimeState, init_sprite_anim_state,
     resolve_sprite_uv_and_flip, step_sprite_animator,
 };
+pub use vehicle_destructible::{
+    DestructibleRuntimeState, VehicleRuntimeState, force_volume_delta_v, point_in_force_volume,
+    quat_yaw, yaw_to_quat,
+};
 pub use world::{
     AudioCue, AudioDspCommand, CameraRigState, EntityState, GraphicsCommand, InputCommand,
-    InputState, NetUiStatus, PendingSceneTransition, ResolvedAudioZone, RumbleCommand,
-    SceneTransitionOverlay, SimClock, SimError, SimEvent, UiClickOutcome, UiRuntimeOverrides,
-    World, WorldSnapshot, WorldSummary,
+    InputState, NetLobbyPeer, NetLobbyState, NetUiStatus, PendingSceneTransition,
+    ResolvedAudioZone, RumbleCommand, SceneTransitionOverlay, SimClock, SimError, SimEvent,
+    SpriteRenderOverride, UiClickOutcome, UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
 };
 pub use zulvox_anim::{
     AnimGraphState, AnimParamValue, FiredAnimEvent, HitReactionState, IkTargetOverride,

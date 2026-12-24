@@ -4,6 +4,7 @@
 //! authenticates managed worker mutations via `x-zulvox-session` + `x-zulvox-nonce`,
 //! and stamps every response with `x-zulvox-api`, `x-zulvox-frame`, and `x-zulvox-stamp`.
 
+pub mod relay;
 pub mod render_api;
 
 use std::net::{IpAddr, SocketAddr};
@@ -27,7 +28,7 @@ use zulvox_contract::{
     UiNodeKind,
 };
 use zulvox_profiler::{DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, diff_profiles};
-use zulvox_sim::{GraphicsCommand, InputCommand, World, WorldSnapshot};
+use zulvox_sim::{EntityState, GraphicsCommand, InputCommand, World, WorldSnapshot};
 
 pub use render_api::{
     CameraBasisInfo, CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick,
@@ -302,6 +303,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ui", get(get_ui))
         .route("/ui/layout", get(get_ui_layout))
         .route("/ui/click", post(post_ui_click))
+        .route("/debug/eval", post(post_debug_eval))
+        .route("/net/lobby", get(get_net_lobby))
+        .route("/net/lobby/action", post(post_net_lobby_action))
         .route("/reset", post(post_reset))
         .route("/audio", get(get_audio))
         .route("/nav/path", get(get_nav_path))
@@ -449,6 +453,9 @@ async fn get_index() -> Json<Value> {
             "GET /ui",
             "GET /ui/layout",
             "POST /ui/click",
+            "POST /debug/eval",
+            "GET /net/lobby",
+            "POST /net/lobby/action",
             "POST /reset",
             "GET /audio",
             "GET /nav/path",
@@ -1017,6 +1024,20 @@ struct EntitiesQuery {
     cursor: Option<usize>,
 }
 
+fn serialize_entity_response(w: &World, ent: &EntityState) -> Value {
+    let mut val = serde_json::to_value(ent).expect("entity serializes");
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(sv) = w.effective_sprite_visible(&ent.id) {
+            obj.insert("spriteVisible".to_string(), json!(sv));
+        }
+        let eff = w
+            .effective_entity_visible(&ent.id)
+            .unwrap_or(ent.alive && ent.visible);
+        obj.insert("effectiveVisible".to_string(), json!(eff));
+    }
+    val
+}
+
 async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQuery>) -> Response {
     let w = state.world.lock().await;
     let filtered: Vec<_> = w
@@ -1033,7 +1054,10 @@ async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQue
     let start = q.cursor.unwrap_or(0).min(total);
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
     let end = (start + limit).min(total);
-    let page: Vec<_> = filtered[start..end].to_vec();
+    let page: Vec<Value> = filtered[start..end]
+        .iter()
+        .map(|ent| serialize_entity_response(&w, ent))
+        .collect();
 
     let mut resp = Json(page).into_response();
     if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
@@ -1050,7 +1074,7 @@ async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQue
 async fn get_entity(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let w = state.world.lock().await;
     match w.entities.get(&id) {
-        Some(ent) => Json(ent).into_response(),
+        Some(ent) => Json(serialize_entity_response(&w, ent)).into_response(),
         None => json_error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -1144,6 +1168,7 @@ async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) 
     let mut out = json!({
         "frame": w.clock.tick,
         "simTime": w.clock.sim_time,
+        "simulationPaused": w.clock.simulation_paused,
         "goalsReached": w.goals_reached.iter().cloned().collect::<Vec<_>>(),
         "digest": digest,
         "events": new_events,
@@ -1153,7 +1178,7 @@ async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) 
             .entities
             .values()
             .map(|e| {
-                json!({
+                let mut obj = json!({
                     "id": e.id,
                     "position": resolve_entity_world_transform(&w, &e.id, 1.0)
                     .map(|(p, _, _)| p)
@@ -1161,7 +1186,13 @@ async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) 
                     "rotation": e.transform.rotation,
                     "velocity": e.linear_velocity,
                     "grounded": e.grounded,
-                })
+                    "visible": e.visible,
+                    "effectiveVisible": w.effective_entity_visible(&e.id).unwrap_or(e.alive && e.visible),
+                });
+                if let Some(sv) = w.effective_sprite_visible(&e.id) {
+                    obj["spriteVisible"] = json!(sv);
+                }
+                obj
             })
             .collect();
         out["entities"] = Value::Array(ents);
@@ -1351,6 +1382,7 @@ async fn get_ui(State(state): State<AppState>) -> Json<Value> {
         "bindings": bindings,
         "overlayOpen": w.builtin_overlay_open,
         "paused": w.clock.paused,
+        "simulationPaused": w.clock.simulation_paused,
         "uiScaleOverride": w.ui_scale_override,
     }))
 }
@@ -1363,6 +1395,7 @@ async fn post_reset(State(state): State<AppState>) -> Response {
             "resetPerformed": reset_performed,
             "frame": w.clock.tick,
             "paused": w.clock.paused,
+            "simulationPaused": w.clock.simulation_paused,
             "overlayOpen": w.builtin_overlay_open,
             "digest": w.digest(),
         }))
@@ -1392,18 +1425,83 @@ async fn get_ui_layout(State(state): State<AppState>, Query(q): Query<UiLayoutQu
         }))
         .into_response();
     };
+    let eff_doc = w.apply_ui_overrides(doc);
     let bindings = w.ui_bindings();
-    let layout = match zulvox_ui::layout_ui(doc, width, height, &w.scene.meta.strings, &bindings) {
+    let opts = zulvox_ui::UiLayoutOptions {
+        default_font_asset: w.ui_config.default_font_asset.as_deref(),
+        font_metrics: None,
+    };
+    let layout = match zulvox_ui::layout_ui_with_options(
+        &eff_doc,
+        width,
+        height,
+        &w.scene.meta.strings,
+        &bindings,
+        &opts,
+    ) {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
     };
-    let findings =
-        zulvox_ui::audit_ui_layout(doc, &w.scene.meta.strings, &bindings, &[(width, height)]);
+    let findings = zulvox_ui::audit_ui_layout_with_options(
+        &eff_doc,
+        &w.scene.meta.strings,
+        &bindings,
+        &[(width, height)],
+        &opts,
+    );
     Json(json!({
         "layout": layout,
         "findings": findings,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DebugEvalRequest {
+    expr: String,
+}
+
+async fn post_debug_eval(
+    State(state): State<AppState>,
+    Json(req): Json<DebugEvalRequest>,
+) -> Response {
+    let mut w = state.world.lock().await;
+    match w.eval_debug_expr(&req.expr) {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "result": result,
+            "tick": w.clock.tick,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, "eval_error", err),
+    }
+}
+
+async fn get_net_lobby(State(state): State<AppState>) -> Json<Value> {
+    let w = state.world.lock().await;
+    Json(serde_json::to_value(w.net_lobby()).expect("net lobby serializes"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NetLobbyActionRequest {
+    action: String,
+}
+
+async fn post_net_lobby_action(
+    State(state): State<AppState>,
+    Json(req): Json<NetLobbyActionRequest>,
+) -> Response {
+    let mut w = state.world.lock().await;
+    match w.apply_net_lobby_action(&req.action) {
+        Ok(lobby) => Json(json!({
+            "ok": true,
+            "lobby": lobby,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, "invalid_lobby_action", err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1433,12 +1531,25 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
             "resetPerformed": false,
             "overlayOpen": w.builtin_overlay_open,
             "paused": w.clock.paused,
+            "simulationPaused": w.clock.simulation_paused,
             "tick": w.clock.tick,
         }))
         .into_response();
     };
+    let eff_doc = w.apply_ui_overrides(doc);
     let bindings = w.ui_bindings();
-    let layout = match zulvox_ui::layout_ui(doc, width, height, &w.scene.meta.strings, &bindings) {
+    let opts = zulvox_ui::UiLayoutOptions {
+        default_font_asset: w.ui_config.default_font_asset.as_deref(),
+        font_metrics: None,
+    };
+    let layout = match zulvox_ui::layout_ui_with_options(
+        &eff_doc,
+        width,
+        height,
+        &w.scene.meta.strings,
+        &bindings,
+        &opts,
+    ) {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
     };
@@ -1459,6 +1570,7 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
             "resetPerformed": false,
             "overlayOpen": w.builtin_overlay_open,
             "paused": w.clock.paused,
+            "simulationPaused": w.clock.simulation_paused,
             "tick": w.clock.tick,
         }))
         .into_response();
@@ -1474,6 +1586,7 @@ async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickReq
         "resetPerformed": outcome.reset_performed,
         "overlayOpen": outcome.overlay_open,
         "paused": outcome.paused,
+        "simulationPaused": w.clock.simulation_paused,
         "tick": w.clock.tick,
     }))
     .into_response()
@@ -1871,5 +1984,236 @@ mod tests {
         let rt_val: Value = serde_json::from_slice(&rt_body).unwrap();
         assert_eq!(rt_val["settings"]["bloom"], true);
         assert_eq!(rt_val["settings"]["ssao"], true);
+    }
+
+    struct MockDebugEngine;
+    impl zulvox_sim::ScriptEngine for MockDebugEngine {
+        fn init_world(&mut self, _world: &mut World) -> Result<(), String> {
+            Ok(())
+        }
+        fn step_scripts(
+            &mut self,
+            _world: &mut World,
+            _dt: f32,
+            _tick_events: &[zulvox_sim::SimEvent],
+        ) {
+        }
+        fn on_entity_despawned(&mut self, _world: &mut World, _entity_id: &str) {}
+        fn reload_module(
+            &mut self,
+            _world: &mut World,
+            module_path: &str,
+            _new_source: Option<&str>,
+        ) -> zulvox_sim::ScriptReloadResult {
+            zulvox_sim::ScriptReloadResult {
+                ok: true,
+                module: module_path.to_string(),
+                reloaded_entities: Vec::new(),
+                preserved_state_count: 0,
+                errors: Vec::new(),
+            }
+        }
+        fn on_world_restored(&mut self, _world: &mut World) -> Result<(), String> {
+            Ok(())
+        }
+        fn stats(&self) -> zulvox_sim::ScriptStats {
+            zulvox_sim::ScriptStats::default()
+        }
+        fn eval_debug(&mut self, world: &mut World, expr: &str) -> Result<String, String> {
+            if expr == "tick" {
+                Ok(world.clock.tick.to_string())
+            } else {
+                Ok(format!("echo:{expr}"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v34_net_lobby_and_debug_eval_routes() {
+        let scene = zulvox_contract::parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": { "name": "LobbyTest", "space": "3d" },
+                "assets": {},
+                "entities": []
+            }"#,
+        )
+        .unwrap();
+        let mut world = World::from_scene(scene, None, 1);
+        world
+            .attach_script_engine(Box::new(MockDebugEngine))
+            .unwrap();
+        let before_digest = world.digest().overall;
+        let (events_tx, _) = broadcast::channel(8);
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = AppState {
+            world: Arc::new(Mutex::new(world)),
+            session_id: "s".to_string(),
+            kind: SessionKind::Test,
+            nonce: "n".to_string(),
+            http_url: "http://127.0.0.1:0".to_string(),
+            ws_url: "ws://127.0.0.1:0/ws".to_string(),
+            has_window: false,
+            renderer: None,
+            events_tx,
+            shutdown_tx,
+        };
+
+        let eval_resp = post_debug_eval(
+            State(state.clone()),
+            Json(DebugEvalRequest {
+                expr: "tick".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(eval_resp.status(), StatusCode::OK);
+        let eval_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(eval_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eval_val["ok"], true);
+        assert_eq!(eval_val["result"], "0");
+
+        let host_resp = post_net_lobby_action(
+            State(state.clone()),
+            Json(NetLobbyActionRequest {
+                action: "ui-net-host".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(host_resp.status(), StatusCode::OK);
+        let lobby = get_net_lobby(State(state.clone())).await.0;
+        assert_eq!(lobby["mode"], "hosting");
+        assert_eq!(lobby["ready"], true);
+
+        let spec_resp = post_net_lobby_action(
+            State(state.clone()),
+            Json(NetLobbyActionRequest {
+                action: "ui-net-join:spectator:127.0.0.1:7802".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let lobby_spec = get_net_lobby(State(state.clone())).await.0;
+        assert_eq!(lobby_spec["mode"], "spectating");
+        assert_eq!(lobby_spec["spectators"], 1);
+
+        let after_digest = state.world.lock().await.digest().overall;
+        assert_eq!(before_digest, after_digest);
+
+        let leave_resp = post_net_lobby_action(
+            State(state.clone()),
+            Json(NetLobbyActionRequest {
+                action: "ui-net-leave".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(leave_resp.status(), StatusCode::OK);
+        assert_eq!(get_net_lobby(State(state)).await.0["mode"], "offline");
+    }
+
+    async fn ws_connect(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut byte).await.unwrap();
+            assert!(n > 0, "EOF during ws handshake");
+            buf.push(byte[0]);
+        }
+        let header = String::from_utf8_lossy(&buf);
+        assert!(
+            header.starts_with("HTTP/1.1 101"),
+            "unexpected ws reply: {header}"
+        );
+        stream
+    }
+
+    async fn ws_send_masked(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mut frame = vec![0x80 | opcode];
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        assert!(payload.len() < 126);
+        frame.push(0x80 | (payload.len() as u8));
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn ws_recv_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let opcode = hdr[0] & 0x0F;
+        let len = (hdr[1] & 0x7F) as usize;
+        let mut data = vec![0u8; len];
+        stream.read_exact(&mut data).await.unwrap();
+        (opcode, data)
+    }
+
+    #[tokio::test]
+    async fn v34_ws_relay_routes_binary_and_text_frames() {
+        let relay = relay::start_ws_relay_server(IpAddr::from([127, 0, 0, 1]), 0)
+            .await
+            .expect("start ws relay");
+        let h0: Value = reqwest::get(&relay.health_url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h0["ok"], true);
+        assert_eq!(h0["rooms"], 0);
+        assert_eq!(h0["peers"], 0);
+
+        let mut peer_a = ws_connect(relay.bind_addr, "/ws/relay/obs-room").await;
+        let mut peer_b = ws_connect(relay.bind_addr, "/ws/relay/obs-room").await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let h1: Value = reqwest::get(&relay.health_url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h1["rooms"], 1);
+        assert_eq!(h1["peers"], 2);
+
+        let bin_msg = b"ZVNP\x01demo-packet";
+        ws_send_masked(&mut peer_a, 0x02, bin_msg).await;
+        let (op_bin, rx_bin) = ws_recv_frame(&mut peer_b).await;
+        assert_eq!(op_bin, 0x02);
+        assert_eq!(rx_bin, bin_msg);
+
+        let txt_msg = r#"{"type":"SnapshotChunk","chunkIndex":0}"#;
+        ws_send_masked(&mut peer_b, 0x01, txt_msg.as_bytes()).await;
+        let (op_txt, rx_txt) = ws_recv_frame(&mut peer_a).await;
+        assert_eq!(op_txt, 0x01);
+        assert_eq!(String::from_utf8(rx_txt).unwrap(), txt_msg);
+
+        drop(peer_a);
+        drop(peer_b);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let h2: Value = reqwest::get(&relay.health_url)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h2["rooms"], 0);
+        assert_eq!(h2["peers"], 0);
+
+        relay.trigger_shutdown();
+        relay.wait().await;
     }
 }

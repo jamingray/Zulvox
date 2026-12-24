@@ -182,7 +182,7 @@ fn generate_room_3d(
                 transmission: None,
                 ior: None,
                 double_sided: None,
-                    outline: None,
+                outline: None,
             }))
             .with_component(Component::Collider(ColliderComponent {
                 shape: ColliderShape::Capsule,
@@ -400,7 +400,8 @@ fn generate_room_2d(
                 normal_map: None,
                 lit: false,
                 occluder: false,
-                    outline: None,
+                outline: None,
+                ..SpriteComponent::default()
             }))
             .with_component(Component::Collider(ColliderComponent {
                 shape: ColliderShape::Circle2d,
@@ -501,6 +502,7 @@ fn generate_room_2d(
                     lit: false,
                     occluder: false,
                     outline: None,
+                    ..SpriteComponent::default()
                 }))
                 .with_component(Component::Collider(ColliderComponent {
                     shape: ColliderShape::Rect2d,
@@ -568,7 +570,7 @@ fn static_box_3d(
             transmission: None,
             ior: None,
             double_sided: None,
-                    outline: None,
+            outline: None,
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,
@@ -619,7 +621,8 @@ fn static_rect_2d(
             normal_map: None,
             lit: false,
             occluder: false,
-                    outline: None,
+            outline: None,
+            ..SpriteComponent::default()
         }))
         .with_component(Component::RigidBody(RigidBodyComponent {
             kind: RigidBodyKind::Static,

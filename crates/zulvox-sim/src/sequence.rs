@@ -194,7 +194,10 @@ pub fn step_sequence(
     state: &mut SequenceRuntimeState,
     doc: &SequenceDocument,
     dt: f32,
-) -> (Vec<(String, String, SequenceSample)>, Vec<FiredSequenceEvent>) {
+) -> (
+    Vec<(String, String, SequenceSample)>,
+    Vec<FiredSequenceEvent>,
+) {
     let mut fired = Vec::new();
     let mut samples = Vec::new();
     if !state.playing || !doc.duration_s.is_finite() || doc.duration_s <= 0.0 {

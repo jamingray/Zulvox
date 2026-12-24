@@ -92,6 +92,7 @@ pub struct RollbackSession<T: NetTransport> {
     desync_reports: Vec<DesyncReport>,
     connected_peers: u8,
     next_ping_seq: u64,
+    spectator: bool,
 }
 
 impl<T: NetTransport> RollbackSession<T> {
@@ -162,7 +163,68 @@ impl<T: NetTransport> RollbackSession<T> {
             desync_reports: Vec::new(),
             connected_peers: 0,
             next_ping_seq: 1,
+            spectator: false,
         })
+    }
+
+    /// Creates a rollback session restored mid-match from a `WorldSnapshot` (late-join or read-only spectator, `v3.4.0`).
+    pub fn from_snapshot(
+        config: RollbackConfig,
+        transport: T,
+        snapshot: WorldSnapshot,
+        world: &mut World,
+        spectator: bool,
+    ) -> Result<Self, NetError> {
+        if !(1..=4).contains(&config.player_count) {
+            return Err(NetError::InvalidConfig(format!(
+                "player_count {} must be in 1..=4",
+                config.player_count
+            )));
+        }
+        if !spectator && config.local_player >= config.player_count {
+            return Err(NetError::InvalidConfig(format!(
+                "local_player {} must be < player_count {}",
+                config.local_player, config.player_count
+            )));
+        }
+        world
+            .restore(&snapshot)
+            .map_err(|e| NetError::Sim(e.to_string()))?;
+        let base_tick = snapshot.clock.tick;
+        let digest = world.digest().overall;
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert(base_tick, snapshot);
+        let mut digests = BTreeMap::new();
+        digests.insert(base_tick, digest);
+        let mut applied_inputs = BTreeMap::new();
+        let mut base_map = BTreeMap::new();
+        for p in 0..config.player_count {
+            base_map.insert(p, PlayerFrameInput::idle());
+        }
+        applied_inputs.insert(base_tick, base_map);
+
+        Ok(Self {
+            config,
+            transport,
+            current_tick: base_tick,
+            confirmed_tick: base_tick,
+            snapshots,
+            confirmed_inputs: BTreeMap::new(),
+            applied_inputs,
+            digests,
+            remote_checksums: BTreeMap::new(),
+            earliest_misprediction: None,
+            last_local_target_tick: base_tick,
+            stats: RollbackStats::default(),
+            desync_reports: Vec::new(),
+            connected_peers: 0,
+            next_ping_seq: 1,
+            spectator,
+        })
+    }
+
+    pub fn is_spectator(&self) -> bool {
+        self.spectator
     }
 
     pub fn current_tick(&self) -> u64 {
@@ -191,7 +253,9 @@ impl<T: NetTransport> RollbackSession<T> {
     }
 
     pub fn ui_status(&self) -> NetUiStatus {
-        let mode = if self.config.player_count <= 1 {
+        let mode = if self.spectator {
+            "spectator"
+        } else if self.config.player_count <= 1 {
             "local"
         } else if self.config.local_player == 0 {
             "host"
@@ -237,7 +301,7 @@ impl<T: NetTransport> RollbackSession<T> {
                     inputs,
                     ack_tick: _,
                 } => {
-                    if player_index == self.config.local_player
+                    if (!self.spectator && player_index == self.config.local_player)
                         || player_index >= self.config.player_count
                     {
                         continue;
@@ -245,7 +309,7 @@ impl<T: NetTransport> RollbackSession<T> {
                     seen_remote.insert(player_index);
                     for (offset, inp) in inputs.into_iter().enumerate() {
                         let tick = start_tick + offset as u64;
-                        if tick == 0 {
+                        if tick == 0 || tick <= self.confirmed_tick {
                             continue;
                         }
                         let slot = self.confirmed_inputs.entry(tick).or_default();
@@ -298,7 +362,13 @@ impl<T: NetTransport> RollbackSession<T> {
                         seen_remote.insert(player_index);
                     }
                 }
-                NetPacket::Disconnect { .. } => {}
+                NetPacket::Disconnect { .. }
+                | NetPacket::LobbyAnnounce { .. }
+                | NetPacket::LobbyJoin { .. }
+                | NetPacket::LobbyState { .. }
+                | NetPacket::LobbyReady { .. }
+                | NetPacket::SnapshotRequest { .. }
+                | NetPacket::SnapshotChunk { .. } => {}
             }
         }
         if !seen_remote.is_empty() {
@@ -403,7 +473,8 @@ impl<T: NetTransport> RollbackSession<T> {
                 break;
             }
             self.confirmed_tick = next;
-            if self.config.desync_check_interval > 0
+            if !self.spectator
+                && self.config.desync_check_interval > 0
                 && self
                     .confirmed_tick
                     .is_multiple_of(self.config.desync_check_interval)
@@ -465,7 +536,7 @@ impl<T: NetTransport> RollbackSession<T> {
 
     /// Re-broadcasts the latest redundant window of local confirmed inputs to all remote peers.
     pub fn flush_redundancy(&mut self) {
-        if self.config.player_count <= 1 || self.last_local_target_tick == 0 {
+        if self.spectator || self.config.player_count <= 1 || self.last_local_target_tick == 0 {
             return;
         }
         let end = self.last_local_target_tick;
@@ -507,13 +578,15 @@ impl<T: NetTransport> RollbackSession<T> {
         let rolled_back = resim_ticks > 0;
 
         let target_tick = self.current_tick + 1 + self.config.input_delay_frames as u64;
-        self.confirmed_inputs
-            .entry(target_tick)
-            .or_default()
-            .entry(self.config.local_player)
-            .or_insert(local_input);
-        self.last_local_target_tick = self.last_local_target_tick.max(target_tick);
-        self.flush_redundancy();
+        if !self.spectator {
+            self.confirmed_inputs
+                .entry(target_tick)
+                .or_default()
+                .entry(self.config.local_player)
+                .or_insert(local_input);
+            self.last_local_target_tick = self.last_local_target_tick.max(target_tick);
+            self.flush_redundancy();
+        }
 
         // Guard rollback window depth so peers wait gracefully under extreme packet loss.
         if self.config.player_count > 1

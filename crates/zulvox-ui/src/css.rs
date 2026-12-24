@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use zulvox_contract::UiStyle;
+use zulvox_contract::{UiImageRendering, UiStyle};
 
 use crate::TsxUiError;
 
@@ -743,7 +743,8 @@ fn apply_declaration(
         }
         "slice" | "border-image-slice" => {
             let nums: Vec<f32> = val
-                .split_ascii_whitespace()
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
                 .filter_map(|t| t.trim_end_matches("px").parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .collect();
@@ -755,7 +756,49 @@ fn apply_declaration(
                 _ => None,
             };
         }
+        "font-asset" | "font_asset" => {
+            let cleaned = strip_css_quotes(val).trim();
+            if !cleaned.is_empty() {
+                style.font_asset = Some(cleaned.to_string());
+            }
+        }
+        "font-anti-alias" | "font_anti_alias" => {
+            if let Some(b) = parse_css_bool(val) {
+                style.font_anti_alias = Some(b);
+            }
+        }
+        "image-rendering" | "image_rendering" => match val.trim().to_ascii_lowercase().as_str() {
+            "auto" => style.image_rendering = Some(UiImageRendering::Auto),
+            "pixelated" | "crisp-edges" => {
+                style.image_rendering = Some(UiImageRendering::Pixelated);
+            }
+            _ => {}
+        },
+        "slice-insets-content" | "slice_insets_content" => {
+            if let Some(b) = parse_css_bool(val) {
+                style.slice_insets_content = Some(b);
+            }
+        }
         _ => {}
+    }
+}
+
+pub(crate) fn strip_css_quotes(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+pub(crate) fn parse_css_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -916,6 +959,18 @@ fn merge_inline_style(target: &mut UiStyle, inline: &UiStyle) {
     }
     if inline.slice.is_some() {
         target.slice = inline.slice;
+    }
+    if inline.font_asset.is_some() {
+        target.font_asset.clone_from(&inline.font_asset);
+    }
+    if inline.font_anti_alias.is_some() {
+        target.font_anti_alias = inline.font_anti_alias;
+    }
+    if inline.image_rendering.is_some() {
+        target.image_rendering = inline.image_rendering;
+    }
+    if inline.slice_insets_content.is_some() {
+        target.slice_insets_content = inline.slice_insets_content;
     }
 }
 

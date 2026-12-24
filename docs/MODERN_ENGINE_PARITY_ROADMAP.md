@@ -1,6 +1,6 @@
 # Zulvox Modern Engine Parity Roadmap (`v2.0.0` → `v3.4.0`)
 
-**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 In Progress (`v3.1.0`–`v3.3.0` Complete, Milestones 9–11; M12 Planned)  
+**Status:** Wave 1 Complete (`v2.1.0`–`v2.5.0`, Milestones 1–5) · Wave 2 Complete (`v2.6.0`–`v3.0.0`, Milestones 6–8) · Wave 3 Complete (`v3.1.0`–`v3.4.0`, Milestones 9–12)  
 **Companion Documents:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ROADMAP.md](ROADMAP.md) · [CONTRACT_V1.md](CONTRACT_V1.md) · [README.md](../README.md)
 
 ---
@@ -557,7 +557,7 @@ Every Wave 3 milestone preserves Zulvox's core invariants:
 
 ---
 
-#### Milestone 12 (`v3.4.0`) — Studio Visual Node Graph / Timeline Dock, Debug Wireframes & Lobby / Relay Polish
+#### Milestone 12 (`v3.4.0`) — Studio Visual Node Graph / Timeline Dock, Debug Wireframes & Lobby / Relay Polish *(Complete — see [M31](milestones/M31-v3.4-node-graph-timeline-debug-wireframes-lobby-relay.md))*
 
 - **Target Version:** `3.4.0`
 - **Priority:** Importance `High` (Editor/Debug) / `Medium` (Multiplayer/Relay) · Feasibility `Medium`–`High`

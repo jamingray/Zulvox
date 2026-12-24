@@ -45,21 +45,20 @@ pub use geometry::{CpuMesh, Vertex3D, parse_hex_color_linear};
 pub use gpu_cull::RenderBatchStats;
 pub use graphics_ui::{
     DISPLAY_RESOLUTION_PRESETS, GraphicsOverlayState, OverlayKey, OverlayOutcome,
-    RENDER_RESOLUTION_PRESETS, SETTINGS_ROW_COUNT, UI_SCALE_PRESETS,
-    apply_graphics_overlay_action, apply_graphics_overlay_key, build_settings_overlay_doc,
-    compute_effective_ui_scale, graphics_settings_from_scene,
-    graphics_settings_from_scene_with_profile, load_project_settings,
+    RENDER_RESOLUTION_PRESETS, SETTINGS_ROW_COUNT, UI_SCALE_PRESETS, apply_graphics_overlay_action,
+    apply_graphics_overlay_key, build_settings_overlay_doc, compute_effective_ui_scale,
+    graphics_settings_from_scene, graphics_settings_from_scene_with_profile, load_project_settings,
     load_project_settings_with_presence, save_project_settings,
 };
-pub use nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
 pub use ktx2::{
     KTX2_MAGIC, Ktx2Format, Ktx2Image, Ktx2Level, Ktx2PackReport, decode_bc7_mode6_to_rgba,
     decode_ktx2_level0_to_rgba, encode_ktx2_bc7_mipmapped, encode_ktx2_rgba_mipmapped,
     is_ktx2_bytes, is_ktx2_path, pack_ktx2_file, parse_ktx2,
 };
-pub use streaming::{AssetStreamQueue, CompletedTexture, DecodedTexturePayload, StreamingStats};
+pub use nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities};
 pub use renderer::{RenderError, SharedWgpuRenderer, WgpuRenderer, create_wgpu_instance};
 pub use splitscreen::{ViewportRect, build_player_badges_doc, compute_split_viewports};
+pub use streaming::{AssetStreamQueue, CompletedTexture, DecodedTexturePayload, StreamingStats};
 pub use upscaler::halton_jitter_ndc;
 pub use virtual_geo::{
     ClusterLod, ClusterRange, MeshletCluster, VirtualGeoStats, VirtualMesh, aabb_in_frustum,

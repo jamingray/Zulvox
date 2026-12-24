@@ -233,7 +233,12 @@ impl ReflectionProbeManager {
                 center_shape: [pos.x, pos.y, pos.z, shape_f],
                 extents_blend: [ext[0], ext[1], ext[2], p.blend_distance.max(0.0)],
                 tint_intensity: [tint[0], tint[1], tint[2], p.intensity.max(0.0)],
-                rot_boxproj: [rad.cos(), rad.sin(), if p.box_projection { 1.0 } else { 0.0 }, 0.0],
+                rot_boxproj: [
+                    rad.cos(),
+                    rad.sin(),
+                    if p.box_projection { 1.0 } else { 0.0 },
+                    0.0,
+                ],
                 inv_model: inv_model.to_cols_array_2d(),
             };
             sig.push(preset_id(p.preset) as u64);

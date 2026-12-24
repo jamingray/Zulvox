@@ -422,9 +422,7 @@ pub fn resolve_camera_basis(
                 .get(eid)
                 .copied()
                 .unwrap_or(vc.priority);
-            if best_vcam
-                .is_none_or(|(bp, bid)| prio > bp || (prio == bp && eid.as_str() < bid))
-            {
+            if best_vcam.is_none_or(|(bp, bid)| prio > bp || (prio == bp && eid.as_str() < bid)) {
                 best_vcam = Some((prio, eid.as_str()));
             }
         }
@@ -491,12 +489,7 @@ pub fn resolve_camera_basis(
     result
 }
 
-fn build_vcam_basis(
-    world: &World,
-    vcid: &str,
-    base: &CameraBasisInfo,
-    a: f32,
-) -> CameraBasisInfo {
+fn build_vcam_basis(world: &World, vcid: &str, base: &CameraBasisInfo, a: f32) -> CameraBasisInfo {
     let Some(ent) = world.entities.get(vcid) else {
         return base.clone();
     };

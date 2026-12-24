@@ -202,7 +202,8 @@ impl Drop for AssetStreamQueue {
 }
 
 fn load_and_decode_texture(path: &PathBuf, srgb: bool) -> Result<DecodedTexturePayload, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     if is_ktx2_path(path) || is_ktx2_bytes(&bytes) {
         let img = parse_ktx2(&bytes)?;
         return Ok(DecodedTexturePayload::Ktx2(img));

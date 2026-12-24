@@ -466,7 +466,21 @@ fn shade_pbr(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
     let use_em = d.map_flags.z;
     let use_ao = d.map_flags.w;
 
-    let albedo_rgba = mix(vec4<f32>(1.0), tex_sample, use_tex) * d.base_color * in.vert_color;
+    var eff_tex = tex_sample;
+    if (d.pbr_flags.z >= 0.5 && d.map_flags.w > 0.5) {
+        let r_lin = clamp(tex_sample.r, 0.0, 1.0);
+        let idx = select(
+            r_lin * 12.92,
+            1.055 * pow(r_lin, 1.0 / 2.4) - 0.055,
+            r_lin > 0.0031308,
+        );
+        let lut_w = max(d.custom_params[3].x, 1.0);
+        let lut_u = (clamp(idx, 0.0, 1.0) * (lut_w - 1.0) + 0.5) / lut_w;
+        let lut_col = textureSampleLevel(t_emissive, s_albedo, vec2<f32>(lut_u, 0.5), 0.0);
+        eff_tex = vec4<f32>(lut_col.rgb, lut_col.a * tex_sample.a);
+    }
+
+    let albedo_rgba = mix(vec4<f32>(1.0), eff_tex, use_tex) * d.base_color * in.vert_color;
     let alpha_cutoff = f32(d.entity_id_pad.z & 0xffffu) / 65535.0;
     let mat_flags = d.entity_id_pad.z >> 16u;
     if ((mat_flags & 3u) == 1u && albedo_rgba.a < alpha_cutoff) {
@@ -939,16 +953,20 @@ mod tests {
     #[test]
     fn glass_and_pbr_shaders_validate_with_naga_wgpu() {
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("zulvox-shader-test-dev"),
-            ..Default::default()
-        })) else {
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("zulvox-shader-test-dev"),
+                ..Default::default()
+            }))
+        else {
             return;
         };
         for (name, src) in [

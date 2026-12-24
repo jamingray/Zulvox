@@ -68,7 +68,11 @@ impl StatsRuntimeState {
             max_mana: c.max_mana.max(0.0),
             team: c.team.clone(),
             attributes: c.attributes.clone(),
-            active_effects: c.active_effects.iter().map(ActiveStatusEffect::from).collect(),
+            active_effects: c
+                .active_effects
+                .iter()
+                .map(ActiveStatusEffect::from)
+                .collect(),
             destroy_on_zero_hp: c.destroy_on_zero_hp,
             hit_reaction_strength: c.hit_reaction_strength.max(0.0),
             camera_shake_on_hit: c.camera_shake_on_hit.max(0.0),

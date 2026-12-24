@@ -10,6 +10,7 @@ pub mod behavior;
 pub mod components;
 pub mod dialogue;
 pub mod explain;
+pub mod font;
 pub mod freeze;
 pub mod items;
 pub mod manifest;
@@ -39,8 +40,8 @@ pub use behavior::{
     BehaviorTreeDocument, BlackboardValue, BtCompareOp, BtNode, parse_behavior_tree_json,
 };
 pub use components::{
-    AdaptiveMusicComponent, AdaptiveMusicStem, AlphaMode, AnimatorComponent, AudioAttenuation,
-    AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS,
+    AdaptiveMusicComponent, AdaptiveMusicStem, AdaptiveStemSyncMode, AlphaMode, AnimatorComponent,
+    AudioAttenuation, AudioBus, AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS,
     BehaviorComponent, BoneSocketComponent, CameraBlendCurve, CameraComponent, CameraKind,
     CameraProjection, ColliderComponent, ColliderShape, CombatBoxShape, Component,
     ControllerComponent, ControllerKind, DecalComponent, DestructibleComponent, DialogueComponent,
@@ -67,15 +68,15 @@ pub use explain::{
     ComponentFieldMeta, ComponentMeta, ExplainHit, component_meta, list_components,
     render_for_ai_markdown, search_explain,
 };
+pub use font::{BitmapFontGrid, FontDocument, FontGlyphEntry, parse_font_json};
 pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
 pub use items::{ItemDatabaseDocument, ItemDef, LootEntry, LootTableDef, parse_items_json};
 pub use manifest::{
     ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, DistributionConfig,
     InputActionDecl, InputActionKind, InputActionTrigger, InputMapConfig, InputTriggerKind,
-    MAX_TICK_RATE, MIN_TICK_RATE,
-    MobileOrientation, PresentMode, ProjectKind, ProjectManifest, ProjectPhysicsConfig,
-    ProjectRenderConfig, ProjectUiConfig, ProjectWindowConfig, UiScaleMode, WebBackendPreference,
-    WindowMode, default_input_map_2d, default_input_map_3d,
+    MAX_TICK_RATE, MIN_TICK_RATE, MobileOrientation, PresentMode, ProjectKind, ProjectManifest,
+    ProjectPhysicsConfig, ProjectRenderConfig, ProjectUiConfig, ProjectWindowConfig, UiScaleMode,
+    WebBackendPreference, WindowMode, default_input_map_2d, default_input_map_3d,
 };
 pub use material::{MaterialDocument, parse_material_json};
 pub use patch::{PatchError, PatchOutcome, apply_scene_patch, compute_inverse_patch};
@@ -89,9 +90,10 @@ pub use rules::{RuleMeta, RuleSeverity, all_rules, find_rule};
 pub use scene::{
     AssetDecl, AssetKind, BloomConfig, Bounds3, DeferredConfig, DofConfig, DxrConfig, EntityDoc,
     EnvironmentConfig, FogConfig, IblConfig, IblPreset, MotionBlurConfig, MultiplayerConfig,
-    OceanConfig, PostFxConfig, RtGiConfig, SceneBudgets, SceneDocument, SceneMeta, SceneSpace,
-    ShadowConfig, SplitScreenConfig, SplitScreenLayout, SsaoConfig, SsrConfig, TransformDoc,
-    VirtualGeometryConfig, VolumetricCloudsConfig, parse_manifest_json, parse_scene_json,
+    NetLobbyConfig, OceanConfig, PostFxConfig, RtGiConfig, SceneBudgets, SceneDocument, SceneKind,
+    SceneMeta, SceneSpace, ShadowConfig, SplitScreenConfig, SplitScreenLayout, SsaoConfig,
+    SsrConfig, TransformDoc, VirtualGeometryConfig, VolumetricCloudsConfig, parse_manifest_json,
+    parse_scene_json,
 };
 pub use sequence::{
     SequenceDocument, SequenceEasing, SequenceEventMarker, SequenceKeyframe, SequenceTrack,
@@ -108,7 +110,8 @@ pub use spritesheet::{
 pub use templates::{GeneratedProject, ProjectTemplate, generate_template};
 pub use ui::{
     BUILTIN_RUNTIME_EVENTS, BUILTIN_UI_ACTIONS, BuiltinUiActionMeta, RuntimeEventMeta, UiDocument,
-    UiFocusNeighbors, UiNode, UiNodeKind, UiStyle, UiTransitionSpec, is_builtin_ui_action,
+    UiFocusNeighbors, UiImageRendering, UiNode, UiNodeKind, UiProgressOrientation, UiStyle,
+    UiTransitionSpec, is_builtin_ui_action,
 };
 
 /// Current canonical schema version for manifests and scenes.
@@ -121,7 +124,7 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const QUERY_API_VERSION: &str = "1.0.0";
 
 /// Frozen canonical contract semantic version.
-pub const CONTRACT_FROZEN_VERSION: &str = "3.3.0";
+pub const CONTRACT_FROZEN_VERSION: &str = "3.4.0";
 
 /// Supported Model Context Protocol (MCP) specification revision.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";

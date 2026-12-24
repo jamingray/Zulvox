@@ -35,7 +35,7 @@ fn simple_mesh(asset: &str, color: &str) -> Component {
         transmission: None,
         ior: None,
         double_sided: None,
-            outline: None,
+        outline: None,
     })
 }
 
@@ -121,6 +121,7 @@ fn split_test_scene(players: u8, layout: SplitScreenLayout) -> SceneDocument {
                 }),
                 ..MultiplayerConfig::default()
             }),
+            scene_kind: Default::default(),
         },
         assets: Default::default(),
         entities,

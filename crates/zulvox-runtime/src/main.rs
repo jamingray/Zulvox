@@ -30,7 +30,7 @@ use zulvox_export::{
     verify_export_target, verify_release_checksums,
 };
 use zulvox_net::{NetSimConfig, run_net_simulation, run_udp_loopback_verification};
-use zulvox_playtest::selftest::{execute_self_test, load_scenario};
+use zulvox_playtest::selftest::{execute_self_test, load_scenario, seed_world_from_scenario};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_room, list_mesh_kinds, list_texture_kinds,
@@ -201,6 +201,16 @@ enum NetCommands {
     Sim(Box<NetSimArgs>),
     /// Run a 2-peer real OS loopback UDP handshake and rollback convergence verification.
     Loopback(Box<NetLoopbackArgs>),
+    /// Start the WebSocket room relay server (`/health`, `/ws/relay/{room}`) for browser/remote peers.
+    Relay(Box<NetRelayArgs>),
+}
+
+#[derive(clap::Args)]
+struct NetRelayArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    #[arg(long, default_value_t = 7802)]
+    port: u16,
 }
 
 #[derive(clap::Args)]
@@ -733,6 +743,9 @@ struct RunArgs {
     /// Optional explicit project root for resolving scripts when `path` is a revision snapshot scene.
     #[arg(long)]
     project_root: Option<PathBuf>,
+    /// Optional project-relative `.scene.json` override (takes precedence over `startupScene` and `scenario.scene`).
+    #[arg(long)]
+    scene: Option<String>,
     /// Run with no window/GPU (default unless --offscreen or --window is passed).
     #[arg(long, default_value_t = true)]
     headless: bool,
@@ -1144,6 +1157,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             let RunArgs {
                 path,
                 project_root,
+                scene,
                 headless: _,
                 offscreen,
                 window,
@@ -1185,6 +1199,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             cmd_run(
                 &path,
                 project_root.as_deref(),
+                scene.as_deref(),
                 offscreen,
                 window,
                 present_mode.as_deref(),
@@ -1320,6 +1335,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
         Commands::Net { action } => match action {
             NetCommands::Sim(args) => cmd_net_sim(*args).map(DispatchOutcome::Exit),
             NetCommands::Loopback(args) => cmd_net_loopback(*args).map(DispatchOutcome::Exit),
+            NetCommands::Relay(args) => cmd_net_relay(*args).map(DispatchOutcome::Exit),
         },
     }
 }
@@ -1359,6 +1375,35 @@ fn parse_split_screen_spec(raw: &str) -> Result<SplitScreenConfig, String> {
             "unknown --split-screen '{other}'; expected one of: off, 2h, 2v, 3, 4, 4g"
         )),
     }
+}
+
+fn cmd_net_relay(args: NetRelayArgs) -> Result<ExitCode, String> {
+    let bind_ip: std::net::IpAddr = args
+        .bind
+        .parse()
+        .map_err(|e| format!("invalid --bind IP '{}': {e}", args.bind))?;
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+    rt.block_on(async move {
+        let relay = zulvox_query::relay::start_ws_relay_server(bind_ip, args.port)
+            .await
+            .map_err(|e| format!("failed to start WS relay: {e}"))?;
+        println!(
+            "zulvox-relay {}",
+            serde_json::json!({
+                "ok": true,
+                "bindAddr": relay.bind_addr.to_string(),
+                "healthUrl": relay.health_url,
+                "wsBaseUrl": relay.ws_base_url,
+            })
+        );
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = tokio::signal::ctrl_c().await;
+        relay.trigger_shutdown();
+        relay.wait().await;
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 fn cmd_net_sim(args: NetSimArgs) -> Result<ExitCode, String> {
@@ -1695,10 +1740,66 @@ fn write_screenshot(
         .map_err(|e| format!("failed to write screenshot {}: {e}", out_path.display()))
 }
 
+fn resolve_safe_scene_override(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component as PathComp;
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("scene override path must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err(format!(
+            "scene override '{rel}' contains invalid NUL character"
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "scene override '{rel}' must be a project-relative path"
+        ));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return Err(format!(
+            "scene override '{rel}' must be a project-relative path"
+        ));
+    }
+    let mut has_normal = false;
+    for c in p.components() {
+        match c {
+            PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_) => {
+                return Err(format!(
+                    "scene override '{rel}' must stay inside the project workspace"
+                ));
+            }
+            PathComp::Normal(_) => has_normal = true,
+            PathComp::CurDir => {}
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "scene override '{rel}' must point to a scene file inside the project workspace"
+        ));
+    }
+    let joined = base.join(p);
+    if let (Ok(canon_base), Ok(canon_target)) = (fs::canonicalize(base), fs::canonicalize(&joined))
+        && !canon_target.starts_with(&canon_base)
+    {
+        return Err(format!(
+            "scene override '{rel}' escapes the project workspace"
+        ));
+    }
+    Ok(joined)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run(
     path: &Path,
     explicit_project_root: Option<&Path>,
+    scene_override: Option<&str>,
     offscreen: bool,
     window: bool,
     present_mode_arg: Option<&str>,
@@ -1772,8 +1873,26 @@ async fn cmd_run(
         .map(parse_upscaler_quality)
         .transpose()?;
 
-    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
-    let project_root = detect_project_root(explicit_project_root, resolved_root, &scene_path);
+    let (resolved_root, manifest, default_scene_path) = resolve_target(path)?;
+    let project_root =
+        detect_project_root(explicit_project_root, resolved_root, &default_scene_path);
+    let loaded_scenario = self_test
+        .map(|scenario_arg| load_scenario(scenario_arg, project_root.as_deref()))
+        .transpose()?;
+    let eff_scene_override = scene_override.or_else(|| {
+        loaded_scenario
+            .as_ref()
+            .and_then(|(_, s)| s.scene.as_deref())
+    });
+    let scene_path = if let Some(rel_scene) = eff_scene_override {
+        let base = project_root
+            .as_deref()
+            .or_else(|| default_scene_path.parent())
+            .unwrap_or_else(|| Path::new("."));
+        resolve_safe_scene_override(base, rel_scene)?
+    } else {
+        default_scene_path
+    };
 
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
@@ -1827,9 +1946,17 @@ async fn cmd_run(
     world.set_active_scene_path(active_rel);
     let autoload_saves = self_test.is_none() && save_replay.is_none();
     world.set_project_save_root(project_root.clone(), autoload_saves);
+    if let Some((_, ref scenario)) = loaded_scenario {
+        seed_world_from_scenario(&mut world, scenario)?;
+    }
     if has_scripts || serve {
         let engine = QuickJsScriptEngine::new(project_root.clone(), ScriptConfig::default())?;
         world.attach_script_engine(Box::new(engine))?;
+    }
+    if loaded_scenario.is_some() && !world.has_initial_snapshot() {
+        world
+            .capture_initial_snapshot()
+            .map_err(|e| e.to_string())?;
     }
     if save_replay.is_some() {
         world.enable_recording(true);
@@ -1914,8 +2041,7 @@ async fn cmd_run(
     };
 
     // Mode 1: Deterministic self-test scenario runner (optionally capturing final PNG screenshot)
-    if let Some(scenario_arg) = self_test {
-        let (sc_name, scenario) = load_scenario(scenario_arg, project_root.as_deref())?;
+    if let Some((sc_name, scenario)) = loaded_scenario {
         let report = execute_self_test(&mut world, sc_name, &scenario);
         let report_json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize self-test report: {e}"))?;
@@ -3965,12 +4091,7 @@ fn cmd_assets_pack_ktx2(
     } else {
         println!(
             "KTX2 PACK OK: {}x{} {} mips={} bytes={} -> {}",
-            report.width,
-            report.height,
-            report.format,
-            report.mip_levels,
-            report.bytes,
-            report.out
+            report.width, report.height, report.format, report.mip_levels, report.bytes, report.out
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -4316,6 +4437,7 @@ export function update(ctx: any) {
             .block_on(cmd_run(
                 &dir,
                 None,
+                None,
                 false,
                 false,
                 None,
@@ -4508,6 +4630,7 @@ export function update(ctx: any) {
             .block_on(cmd_run(
                 &dir,
                 None,
+                None,
                 false,
                 true,
                 None,
@@ -4563,6 +4686,7 @@ export function update(ctx: any) {
         let offscreen_outcome = rt
             .block_on(cmd_run(
                 &dir,
+                None,
                 None,
                 true,
                 false,
@@ -4663,6 +4787,107 @@ export function update(ctx: any) {
             overlay_json.contains("1280x720") && overlay_json.contains("N/A (Fixed Render Res)"),
             "expected seeded fixed render resolution in offscreen overlay doc: {overlay_json}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_override_rejects_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-runtime-scene-sec-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.join("selftest")).unwrap();
+        let generated = generate_template(ProjectTemplate::TwoDEmpty, "SceneSec");
+        std::fs::write(
+            dir.join("zulvox.project.json"),
+            serde_json::to_string_pretty(&generated.manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(&generated.scene_path),
+            generated.scene.to_canonical_json().unwrap(),
+        )
+        .unwrap();
+
+        for bad in [
+            "../outside.scene.json",
+            "/abs/scene.scene.json",
+            "C:\\abs\\scene.scene.json",
+            "",
+            ".",
+        ] {
+            assert!(
+                resolve_safe_scene_override(&dir, bad).is_err(),
+                "expected resolve_safe_scene_override to reject '{bad}'"
+            );
+        }
+        assert!(resolve_safe_scene_override(&dir, "scenes/main.scene.json").is_ok());
+
+        // End-to-end through cmd_run with both CLI --scene and scenario.scene traversal.
+        std::fs::write(
+            dir.join("selftest/bad_scene.json"),
+            r#"{ "selfTest": 1, "scene": "../outside.scene.json", "steps": [{ "frames": 1 }] }"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (cli_scene, selftest_name) in [
+            (Some("../outside.scene.json"), None),
+            (Some("/abs/scene.scene.json"), None),
+            (Some("C:\\abs\\scene.scene.json"), None),
+            (None, Some("bad_scene")),
+        ] {
+            let res = rt.block_on(cmd_run(
+                &dir,
+                None,
+                cli_scene,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                Some(1),
+                None,
+                None,
+                "standalone",
+                false,
+                selftest_name,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                None,
+                None,
+                None,
+                "127.0.0.1:0",
+                1,
+                0,
+                0,
+                4,
+            ));
+            assert!(
+                res.is_err(),
+                "expected cmd_run to reject unsafe scene override ({cli_scene:?}, {selftest_name:?})"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

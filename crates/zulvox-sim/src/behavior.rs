@@ -96,15 +96,27 @@ impl BehaviorRuntimeState {
     }
 }
 
-fn eval_compare(op: BtCompareOp, actual: Option<&BlackboardValue>, expected: Option<&BlackboardValue>) -> bool {
+fn eval_compare(
+    op: BtCompareOp,
+    actual: Option<&BlackboardValue>,
+    expected: Option<&BlackboardValue>,
+) -> bool {
     match op {
         BtCompareOp::Exists => actual.is_some(),
         BtCompareOp::Eq => actual == expected,
         BtCompareOp::Ne => actual != expected,
-        BtCompareOp::Gt => matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a > b),
-        BtCompareOp::Gte => matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a >= b),
-        BtCompareOp::Lt => matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a < b),
-        BtCompareOp::Lte => matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a <= b),
+        BtCompareOp::Gt => {
+            matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a > b)
+        }
+        BtCompareOp::Gte => {
+            matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a >= b)
+        }
+        BtCompareOp::Lt => {
+            matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a < b)
+        }
+        BtCompareOp::Lte => {
+            matches!((actual.and_then(|v| v.as_f32()), expected.and_then(|v| v.as_f32())), (Some(a), Some(b)) if a <= b)
+        }
     }
 }
 
@@ -122,7 +134,16 @@ fn eval_node(
     match node {
         BtNode::Selector { children, .. } => {
             for ch in children {
-                let st = eval_node(ch, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal);
+                let st = eval_node(
+                    ch,
+                    state,
+                    entity_pos,
+                    entity_positions,
+                    dt,
+                    sim_time_s,
+                    events,
+                    move_goal,
+                );
                 if st != BtStatus::Failure {
                     return st;
                 }
@@ -131,7 +152,16 @@ fn eval_node(
         }
         BtNode::Sequence { children, .. } => {
             for ch in children {
-                let st = eval_node(ch, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal);
+                let st = eval_node(
+                    ch,
+                    state,
+                    entity_pos,
+                    entity_positions,
+                    dt,
+                    sim_time_s,
+                    events,
+                    move_goal,
+                );
                 if st != BtStatus::Success {
                     return st;
                 }
@@ -147,7 +177,16 @@ fn eval_node(
             let mut running = 0usize;
             let mut failures = 0usize;
             for ch in children {
-                match eval_node(ch, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal) {
+                match eval_node(
+                    ch,
+                    state,
+                    entity_pos,
+                    entity_positions,
+                    dt,
+                    sim_time_s,
+                    events,
+                    move_goal,
+                ) {
                     BtStatus::Success => successes += 1,
                     BtStatus::Running => running += 1,
                     BtStatus::Failure => failures += 1,
@@ -163,14 +202,32 @@ fn eval_node(
             }
         }
         BtNode::Inverter { child, .. } => {
-            match eval_node(child, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal) {
+            match eval_node(
+                child,
+                state,
+                entity_pos,
+                entity_positions,
+                dt,
+                sim_time_s,
+                events,
+                move_goal,
+            ) {
                 BtStatus::Success => BtStatus::Failure,
                 BtStatus::Failure => BtStatus::Success,
                 BtStatus::Running => BtStatus::Running,
             }
         }
         BtNode::Repeat { id, times, child } => {
-            let st = eval_node(child, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal);
+            let st = eval_node(
+                child,
+                state,
+                entity_pos,
+                entity_positions,
+                dt,
+                sim_time_s,
+                events,
+                move_goal,
+            );
             match st {
                 BtStatus::Running => BtStatus::Running,
                 BtStatus::Failure => {
@@ -202,17 +259,25 @@ fn eval_node(
             if sim_time_s < until {
                 return BtStatus::Failure;
             }
-            let st = eval_node(child, state, entity_pos, entity_positions, dt, sim_time_s, events, move_goal);
+            let st = eval_node(
+                child,
+                state,
+                entity_pos,
+                entity_positions,
+                dt,
+                sim_time_s,
+                events,
+                move_goal,
+            );
             if st == BtStatus::Success {
-                state
-                    .cooldown_until_s
-                    .insert(id.clone(), canonical_zero_f32(sim_time_s + duration_s.max(0.0)));
+                state.cooldown_until_s.insert(
+                    id.clone(),
+                    canonical_zero_f32(sim_time_s + duration_s.max(0.0)),
+                );
             }
             st
         }
-        BtNode::CheckBlackboard {
-            key, op, value, ..
-        } => {
+        BtNode::CheckBlackboard { key, op, value, .. } => {
             let actual = state.blackboard.get(key);
             if eval_compare(*op, actual, value.as_ref()) {
                 BtStatus::Success
@@ -238,7 +303,11 @@ fn eval_node(
                 .as_deref()
                 .and_then(|k| state.blackboard.get(k))
                 .and_then(|v| v.as_vec3())
-                .or_else(|| target_entity.as_deref().and_then(|eid| entity_positions.get(eid).copied()))
+                .or_else(|| {
+                    target_entity
+                        .as_deref()
+                        .and_then(|eid| entity_positions.get(eid).copied())
+                })
                 .or(*position);
             let Some(tgt) = target else {
                 return BtStatus::Failure;
@@ -247,7 +316,9 @@ fn eval_node(
             let dy = tgt[1] - entity_pos[1];
             let dz = tgt[2] - entity_pos[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist <= stop_distance.max(0.05) || state.move_arrived_node.as_deref() == Some(id.as_str()) {
+            if dist <= stop_distance.max(0.05)
+                || state.move_arrived_node.as_deref() == Some(id.as_str())
+            {
                 state.move_arrived_node = None;
                 return BtStatus::Success;
             }

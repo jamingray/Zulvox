@@ -43,6 +43,7 @@ export function update(ctx, _dt) {
         meta: SceneMeta {
             name: "MPScript".to_string(),
             space: SceneSpace::ThreeD,
+            scene_kind: Default::default(),
             tick_rate: Some(60),
             bounds: None,
             gravity: None,
@@ -85,6 +86,7 @@ export function update(ctx, _dt) {
                 .with_component(Component::Script(ScriptComponent {
                     module: "scripts/reader.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 })),
         ],
         ui: None,

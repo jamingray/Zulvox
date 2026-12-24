@@ -450,6 +450,8 @@ pub struct ProjectUiConfig {
     pub validation_viewports: Option<Vec<[u32; 2]>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sample_bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_font_asset: Option<String>,
 }
 
 /// Top-level `zulvox.project.json` project manifest.

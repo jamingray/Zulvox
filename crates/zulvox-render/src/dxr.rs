@@ -2173,8 +2173,7 @@ impl DxrPass {
 
         let tlas_sig = tlas_hasher.finish();
         let meta_sig = meta_hasher.finish();
-        let need_meta_upload =
-            rebuild_scene_bg || !gpu.tlas_built || meta_sig != gpu.last_meta_sig;
+        let need_meta_upload = rebuild_scene_bg || !gpu.tlas_built || meta_sig != gpu.last_meta_sig;
         if need_meta_upload {
             queue.write_buffer(
                 &gpu.instance_buf,
@@ -2845,10 +2844,12 @@ mod tests {
     #[test]
     fn dxr_shaders_validate_with_naga_wgpu() {
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
         if let Ok((device, _)) =
@@ -2875,13 +2876,15 @@ mod tests {
             required_limits.max_storage_textures_per_shader_stage = required_limits
                 .max_storage_textures_per_shader_stage
                 .max(adapter.limits().max_storage_textures_per_shader_stage);
-            if let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("zulvox-dxr-trace-test-dev"),
-                required_features: rq_features,
-                required_limits,
-                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-                ..wgpu::DeviceDescriptor::default()
-            })) {
+            if let Ok((device, _)) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("zulvox-dxr-trace-test-dev"),
+                    required_features: rq_features,
+                    required_limits,
+                    experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                    ..wgpu::DeviceDescriptor::default()
+                }))
+            {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("DXR_TRACE_WGSL"),

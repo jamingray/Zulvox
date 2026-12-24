@@ -319,12 +319,21 @@ impl TerrainSplatPass {
         });
         let layer_params = std::array::from_fn(|i| {
             if let Some(l) = tc.splat_layers.get(i) {
-                [l.roughness, l.metallic, l.uv_scale.max(0.1), if has_tex[i] { 1.0 } else { 0.0 }]
+                [
+                    l.roughness,
+                    l.metallic,
+                    l.uv_scale.max(0.1),
+                    if has_tex[i] { 1.0 } else { 0.0 },
+                ]
             } else {
                 [0.85, 0.04, 6.0, 0.0]
             }
         });
-        let cos_thresh = tc.triplanar_slope_threshold_deg.clamp(0.0, 90.0).to_radians().cos();
+        let cos_thresh = tc
+            .triplanar_slope_threshold_deg
+            .clamp(0.0, 90.0)
+            .to_radians()
+            .cos();
         TerrainSplatUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
@@ -332,7 +341,12 @@ impl TerrainSplatPass {
             cam_pos: [cam_pos[0], cam_pos[1], cam_pos[2], 1.0],
             sun_dir_intensity: [sun_dir[0], sun_dir[1], sun_dir[2], sun_intensity],
             sun_color: [sun_color[0], sun_color[1], sun_color[2], 1.0],
-            ambient_color_intensity: [ambient_color[0], ambient_color[1], ambient_color[2], ambient_intensity],
+            ambient_color_intensity: [
+                ambient_color[0],
+                ambient_color[1],
+                ambient_color[2],
+                ambient_intensity,
+            ],
             fog_color_density: [fog_color[0], fog_color[1], fog_color[2], fog_density],
             layer_colors,
             layer_params,
@@ -517,7 +531,11 @@ impl TerrainSplatPass {
         })];
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("zulvox-terrain-splat-pass"),
-            color_attachments: if is_hdr { &color_att_hdr } else { &color_att_sdr },
+            color_attachments: if is_hdr {
+                &color_att_hdr
+            } else {
+                &color_att_sdr
+            },
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {

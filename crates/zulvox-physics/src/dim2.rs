@@ -259,7 +259,8 @@ impl Physics2D {
                     .insert_with_parent(cb.build(), bh, &mut self.bodies)
             } else {
                 let rotated_center = pose.rotation * Vec2::new(col.center[0], col.center[1]);
-                let world_pose = Pose2::from_parts(pose.translation + rotated_center, pose.rotation);
+                let world_pose =
+                    Pose2::from_parts(pose.translation + rotated_center, pose.rotation);
                 cb = cb.position(world_pose);
                 self.colliders.insert(cb.build())
             };
@@ -509,7 +510,13 @@ impl Physics2D {
 
     pub fn collider_layer(&self, id: &str) -> Option<u32> {
         let &ch = self.entity_colliders.get(id)?;
-        Some(self.colliders.get(ch)?.collision_groups().memberships.bits())
+        Some(
+            self.colliders
+                .get(ch)?
+                .collision_groups()
+                .memberships
+                .bits(),
+        )
     }
 
     pub fn set_pose(&mut self, id: &str, position: [f32; 3], rotation: [f32; 4]) {
@@ -712,7 +719,11 @@ impl Physics2D {
             velocity: [v.x, v.y, 0.0],
             grounded: movement.grounded,
             ground_normal,
-            ground_entity: if movement.grounded { ground_entity } else { None },
+            ground_entity: if movement.grounded {
+                ground_entity
+            } else {
+                None
+            },
         })
     }
 

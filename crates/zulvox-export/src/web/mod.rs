@@ -105,7 +105,7 @@ fn push_func_body(code_vec: &mut Vec<u8>, local_groups: &[(u32, u8)], body: &[u8
 /// - `step_accumulator(accum_ms: f32, dt_ms: f32, fixed_ms: f32) -> i32`
 /// - `fnv1a_step(hash: i32, byte: i32) -> i32`
 /// - `clamp_unit(v: f32) -> f32`
-/// - `api_version() -> i32` (`3300` for `v3.3.0`)
+/// - `api_version() -> i32` (`3400` for `v3.4.0`)
 /// - `pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32`
 /// - `aces_tonemap_channel(x: f32) -> f32`
 /// - `physics_integrate_y(y: f32, vy: f32, gravity: f32, dt: f32) -> f32`
@@ -238,10 +238,10 @@ pub fn build_zulvox_core_wasm() -> Vec<u8> {
     body_clamp.push(0x96);
     push_func_body(&mut code_sec, &[], &body_clamp);
 
-    // func 4: api_version() -> 3300
+    // func 4: api_version() -> 3400
     let mut body_api = Vec::new();
     body_api.push(0x41);
-    encode_sleb128(3300, &mut body_api);
+    encode_sleb128(3400, &mut body_api);
     push_func_body(&mut code_sec, &[], &body_api);
 
     // func 5: pbr_schlick_fresnel(cos_theta: f32, f0: f32) -> f32
@@ -368,7 +368,6 @@ fn load_json_map(root: &Path, subdir: &str) -> Result<BTreeMap<String, Value>, E
     Ok(map)
 }
 
-
 fn load_wgsl_map(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
     let mut rels = Vec::new();
     collect_rel_files(root, &root.join("assets"), &mut rels)?;
@@ -382,7 +381,6 @@ fn load_wgsl_map(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
     }
     Ok(map)
 }
-
 
 fn load_compiled_scripts(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
     let mut rels = Vec::new();
@@ -407,7 +405,6 @@ fn load_compiled_scripts(root: &Path) -> Result<BTreeMap<String, String>, Export
     }
     Ok(map)
 }
-
 
 fn load_sequences_map(
     root: &Path,
@@ -437,7 +434,6 @@ fn load_sequences_map(
     }
     Ok(map)
 }
-
 
 fn write_text(
     out_dir: &Path,
@@ -798,7 +794,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
     </main>
     <footer class="footer">
       <span id="status-line">Initializing Zulvox Web runtime...</span>
-      <span>Zulvox v3.3.0 WebGPU / WebGL2</span>
+      <span>Zulvox v3.4.0 WebGPU / WebGL2</span>
     </footer>
   </div>
   <script type="module" src="./zulvox-web.js"{js_sri}></script>
@@ -967,7 +963,7 @@ pub fn export_web_bundle(
 
     let bundle = json!({
         "formatVersion": 1,
-        "webParityVersion": "3.3.0",
+        "webParityVersion": "3.4.0",
         "manifest": pak_manifest,
         "project": project_json,
         "distribution": distribution_val,

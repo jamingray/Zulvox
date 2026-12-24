@@ -536,7 +536,9 @@ fn v22_joints_and_layers_determinism_snapshot_and_digest_isolation() {
 
 #[test]
 fn v23_anim_graph_events_and_ik_determinism() {
-    use zulvox_contract::{AnimatorComponent, Component, EntityDoc, IkChainSpec, parse_anim_graph_json};
+    use zulvox_contract::{
+        AnimatorComponent, Component, EntityDoc, IkChainSpec, parse_anim_graph_json,
+    };
 
     let graph_json = r#"{
         "schemaVersion": 1,
@@ -577,28 +579,27 @@ fn v23_anim_graph_events_and_ik_determinism() {
 
     let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "Anim Graph Det").scene;
     scene.entities.push(
-        EntityDoc::new("actor", "Actor")
-            .with_component(Component::Animator(AnimatorComponent {
-                clip: "idle".to_string(),
-                playing: true,
-                looped: true,
-                speed: 1.0,
-                blend_s: 0.15,
-                auto_locomotion: false,
-                run_speed_threshold: None,
-                graph: Some("hero_loco".to_string()),
-                ik_chains: vec![IkChainSpec {
-                    name: "foot_l".to_string(),
-                    root_joint: "leg_l".to_string(),
-                    mid_joint: None,
-                    tip_joint: "leg_l".to_string(),
-                    tip_offset: Some([0.0, -0.8, 0.0]),
-                    pole_vector: None,
-                    target: None,
-                    weight: 0.8,
-                    enabled: true,
-                }],
-            })),
+        EntityDoc::new("actor", "Actor").with_component(Component::Animator(AnimatorComponent {
+            clip: "idle".to_string(),
+            playing: true,
+            looped: true,
+            speed: 1.0,
+            blend_s: 0.15,
+            auto_locomotion: false,
+            run_speed_threshold: None,
+            graph: Some("hero_loco".to_string()),
+            ik_chains: vec![IkChainSpec {
+                name: "foot_l".to_string(),
+                root_joint: "leg_l".to_string(),
+                mid_joint: None,
+                tip_joint: "leg_l".to_string(),
+                tip_offset: Some([0.0, -0.8, 0.0]),
+                pole_vector: None,
+                target: None,
+                weight: 0.8,
+                enabled: true,
+            }],
+        })),
     );
 
     let mut w1 = World::from_scene(scene.clone(), None, 5);
@@ -617,7 +618,11 @@ fn v23_anim_graph_events_and_ik_determinism() {
     w2.step_n(90);
     assert_eq!(w1.digest(), w2.digest());
 
-    let steps = w1.events_since(0, None, 100).iter().filter(|e| e.name == "footstep").count();
+    let steps = w1
+        .events_since(0, None, 100)
+        .iter()
+        .filter(|e| e.name == "footstep")
+        .count();
     assert!(steps >= 2, "expected >= 2 footstep events, got {steps}");
 
     let mut w3 = World::from_scene(scene, None, 99);
@@ -743,7 +748,9 @@ fn v24_sequencer_and_moving_platform_carry_3d_and_2d() {
         "expected hero carried with lift (lift_x={lift_x}, hero_x={hero_x})"
     );
     assert!(
-        w1.events_since(0, None, 100).iter().any(|e| e.name == "halfway"),
+        w1.events_since(0, None, 100)
+            .iter()
+            .any(|e| e.name == "halfway"),
         "expected 'halfway' sequence marker event"
     );
 
@@ -1009,7 +1016,11 @@ fn v27_behavior_tree_navlinks_and_spline_determinism() {
     w2.restore(&snap).unwrap();
     w2.step_n(20);
 
-    assert_eq!(w1.digest(), w2.digest(), "BT + spline snapshot/restore must be bit-exact");
+    assert_eq!(
+        w1.digest(),
+        w2.digest(),
+        "BT + spline snapshot/restore must be bit-exact"
+    );
     assert_eq!(
         w1.ai_get_blackboard("guard", "alerted"),
         Some(BlackboardValue::Bool(true))
@@ -1017,19 +1028,26 @@ fn v27_behavior_tree_navlinks_and_spline_determinism() {
     assert!(w1.entities["cart"].transform.position[0] > 1.5);
 
     // Dynamic obstacle & navLink toggling: blocked -> link enabled -> unblocked.
-    assert!(!w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+    assert!(
+        !w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3)
+            .found
+    );
     assert!(w1.set_nav_link_enabled("jump_lnk", true));
-    assert!(w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+    assert!(
+        w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3)
+            .found
+    );
     assert!(w1.set_nav_link_enabled("jump_lnk", false));
     assert!(w1.set_nav_obstacle_enabled("wall_obs", false));
-    assert!(w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3).found);
+    assert!(
+        w1.find_nav_path([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.3)
+            .found
+    );
 }
 
 #[test]
 fn v30_dialogue_hit_reaction_and_vcam_digest_isolation() {
-    use zulvox_contract::{
-        Component, EntityDoc, VirtualCameraComponent, parse_dialogue_json,
-    };
+    use zulvox_contract::{Component, EntityDoc, VirtualCameraComponent, parse_dialogue_json};
 
     let scene = parse_scene_json(
         r##"{
@@ -1132,13 +1150,21 @@ fn v30_dialogue_hit_reaction_and_vcam_digest_isolation() {
     assert!(w2.dialogue_choose(0));
     assert!(w2.trigger_hit_reaction("hero", [0.0, 0.0, -1.0], 0.4));
     w2.step_n(5);
-    assert_eq!(w1.digest(), w2.digest(), "dialogue + hitReaction must stay bit-exact");
+    assert_eq!(
+        w1.digest(),
+        w2.digest(),
+        "dialogue + hitReaction must stay bit-exact"
+    );
 
     // VirtualCamera activation and shake MUST stay strictly outside StateDigest!
     let digest_before = w1.digest();
     assert!(w1.camera_activate("vcam_b"));
     assert!(w1.camera_shake(0.75, 0.5));
-    assert_eq!(w1.digest(), digest_before, "camera rig must not alter StateDigest");
+    assert_eq!(
+        w1.digest(),
+        digest_before,
+        "camera rig must not alter StateDigest"
+    );
     assert_eq!(w1.active_virtual_camera_id(), Some("vcam_b"));
 }
 
@@ -1348,16 +1374,25 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
     }
 
     w1.step_n(2);
-    assert!(w1.entities.contains_key("chunk::crate"), "streamVolume auto-loads chunk");
+    assert!(
+        w1.entities.contains_key("chunk::crate"),
+        "streamVolume auto-loads chunk"
+    );
     let snap = w1.snapshot().unwrap();
 
     // Let hero settle and run idle clip for 10 ticks (10 fps -> frame 1 fires 'blink' at tick 6).
     let d_before = w1.digest();
     w1.step_n(10);
     let d_after = w1.digest();
-    assert_ne!(d_before.scripts, d_after.scripts, "0xA7 spriteAnimator must mix into scripts digest");
+    assert_ne!(
+        d_before.scripts, d_after.scripts,
+        "0xA7 spriteAnimator must mix into scripts digest"
+    );
     let evs = w1.events_since(0, None, 100);
-    assert!(evs.iter().any(|e| e.name == "blink"), "expected sprite frame event 'blink'; got {evs:?}");
+    assert!(
+        evs.iter().any(|e| e.name == "blink"),
+        "expected sprite frame event 'blink'; got {evs:?}"
+    );
 
     // Test Hold trigger for 6 ticks.
     w1.apply_input(InputCommand {
@@ -1367,7 +1402,10 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
         frames: Some(6),
     });
     w1.step_n(6);
-    assert!(w1.input_is_triggered(0, "jump"), "Hold trigger should activate after 0.05s");
+    assert!(
+        w1.input_is_triggered(0, "jump"),
+        "Hold trigger should activate after 0.05s"
+    );
 
     // Replay from snapshot deterministically.
     w2.step_n(2);
@@ -1380,7 +1418,11 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
         frames: Some(6),
     });
     w2.step_n(6);
-    assert_eq!(w1.digest(), w2.digest(), "v3.1.0 world must be bit-exact across snapshot/restore");
+    assert_eq!(
+        w1.digest(),
+        w2.digest(),
+        "v3.1.0 world must be bit-exact across snapshot/restore"
+    );
 
     // Rumble is strictly presentation-only (outside StateDigest).
     let pre_rumble = w1.digest();
@@ -1398,7 +1440,10 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
     assert!(w1.queue_scene_transition("scenes/two.scene.json", 0.2));
     w1.step_n(1);
     assert_eq!(w1.scene_generation, 1);
-    assert_eq!(w1.active_scene_path.as_deref(), Some("scenes/two.scene.json"));
+    assert_eq!(
+        w1.active_scene_path.as_deref(),
+        Some("scenes/two.scene.json")
+    );
     assert_eq!(
         w1.entities["hero"].script_state.get("coins"),
         Some(&serde_json::json!(7)),
@@ -1407,7 +1452,11 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
     assert!(w1.loaded_sub_scenes.is_empty());
 
     // Manual sub-scene load & unload.
-    assert_eq!(w1.load_sub_scene("scenes/chunk.scene.json", "extra").unwrap(), 1);
+    assert_eq!(
+        w1.load_sub_scene("scenes/chunk.scene.json", "extra")
+            .unwrap(),
+        1
+    );
     assert!(w1.entities.contains_key("extra::crate"));
     assert_eq!(w1.unload_sub_scene("extra"), 1);
     assert!(!w1.entities.contains_key("extra::crate"));
@@ -1469,7 +1518,10 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
     });
     wf.step_n(8);
     assert!(!wf.entities["hero"].grounded);
-    assert!(wf.entities["hero"].coyote_timer_s > 0.0, "coyote timer should stay active after leaving ledge");
+    assert!(
+        wf.entities["hero"].coyote_timer_s > 0.0,
+        "coyote timer should stay active after leaving ledge"
+    );
     wf.apply_input(InputCommand {
         action: "jump".to_string(),
         pressed: Some(true),
@@ -1477,7 +1529,10 @@ fn v31_multiscene_stream_spritesheet_and_coyote_determinism() {
         frames: Some(1),
     });
     wf.step_n(1);
-    assert!(wf.entities["hero"].linear_velocity[1] > 3.0, "coyote jump must launch player upward");
+    assert!(
+        wf.entities["hero"].linear_velocity[1] > 3.0,
+        "coyote jump must launch player upward"
+    );
 }
 
 #[test]
@@ -1670,16 +1725,29 @@ fn v32_combat_inventory_force_vehicle_destructible_determinism() {
     w1.step_n(20);
     w2.restore(&snap).unwrap();
     w2.step_n(20);
-    assert_eq!(w1.digest(), w2.digest(), "v3.2.0 systems must be snapshot/restore bit-exact");
+    assert_eq!(
+        w1.digest(),
+        w2.digest(),
+        "v3.2.0 systems must be snapshot/restore bit-exact"
+    );
 
     // Verify combat hit occurred once (dedupe + i-frames), dialogue item op worked, wind lifted crate, vehicle moved, destructible shattered.
     let hp = w1.combat_get_stat("player", "hp").unwrap();
-    assert!(hp < 100.0 && hp >= 85.0, "expected single deduped hit, got hp={hp}");
+    assert!(
+        hp < 100.0 && hp >= 85.0,
+        "expected single deduped hit, got hp={hp}"
+    );
     assert!(w1.dialogue_start("trade") && w1.dialogue_choose(0));
     assert_eq!(w1.inventory_count("player", "shard"), 1);
     assert!(w1.entities["crate_body"].transform.position[1] > 0.9);
     assert!(w1.entities["skiff"].transform.position[2].abs() > 0.05);
     assert!(w1.destructible_damage("urn", 15.0));
-    assert!(w1.entities["urn"].destructible_state.as_ref().unwrap().broken);
+    assert!(
+        w1.entities["urn"]
+            .destructible_state
+            .as_ref()
+            .unwrap()
+            .broken
+    );
     assert!(w1.entities.keys().any(|k| k.starts_with("urn::shard_")));
 }

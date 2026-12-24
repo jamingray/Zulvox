@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 
+use zulvox_contract::AdaptiveStemSyncMode;
+
 /// Runtime stem entry managed by [`AdaptiveMusicController`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AdaptiveStemState {
     pub name: String,
     pub voice_id: u64,
     pub states: BTreeMap<String, f32>,
+    pub sync_mode: AdaptiveStemSyncMode,
     pub current_gain: f32,
     pub start_gain: f32,
     pub target_gain: f32,
@@ -23,9 +26,11 @@ pub struct AdaptiveMusicController {
     pub active_state: String,
     pub pending_state: Option<String>,
     pub beat_pos: f64,
+    pub persistent: bool,
     transition_elapsed_beats: f64,
     transitioning: bool,
     pub stems: Vec<AdaptiveStemState>,
+    pending_restarts: Vec<u64>,
 }
 
 impl AdaptiveMusicController {
@@ -45,12 +50,20 @@ impl AdaptiveMusicController {
             active_state: initial_state.clone(),
             pending_state: None,
             beat_pos: 0.0,
+            persistent: false,
             transition_elapsed_beats: 0.0,
             transitioning: false,
             stems,
+            pending_restarts: Vec::new(),
         };
         ctrl.apply_targets(&initial_state, true);
+        ctrl.pending_restarts.clear();
         ctrl
+    }
+
+    pub fn with_persistent(mut self, persistent: bool) -> Self {
+        self.persistent = persistent;
+        self
     }
 
     /// Requests a state transition quantized to the next beat boundary (or immediate when `crossfade_beats == 0`).
@@ -76,6 +89,13 @@ impl AdaptiveMusicController {
                 .copied()
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
+            if stem.sync_mode == AdaptiveStemSyncMode::RestartOnActive
+                && stem.current_gain <= 1e-4
+                && tgt > 1e-4
+                && !self.pending_restarts.contains(&stem.voice_id)
+            {
+                self.pending_restarts.push(stem.voice_id);
+            }
             stem.start_gain = stem.current_gain;
             stem.target_gain = tgt;
             if snap {
@@ -83,6 +103,29 @@ impl AdaptiveMusicController {
                 stem.start_gain = tgt;
             }
         }
+    }
+
+    /// Queues a manual restart for `stem_name` on the next rendered block.
+    pub fn restart_stem(&mut self, stem_name: &str) -> bool {
+        if let Some(stem) = self.stems.iter().find(|s| s.name == stem_name) {
+            if !self.pending_restarts.contains(&stem.voice_id) {
+                self.pending_restarts.push(stem.voice_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn voice_id_for_stem(&self, stem_name: &str) -> Option<u64> {
+        self.stems
+            .iter()
+            .find(|s| s.name == stem_name)
+            .map(|s| s.voice_id)
+    }
+
+    pub fn drain_pending_restarts(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_restarts)
     }
 
     /// Advances the beat clock by `frames` at `sample_rate` and updates every stem's gain.

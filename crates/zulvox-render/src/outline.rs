@@ -270,12 +270,19 @@ impl OutlinePass {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
-        draws: &[(OutlineDrawUniform, &'a wgpu::Buffer, &'a wgpu::Buffer, u32, &'a wgpu::TextureView)],
+        draws: &[(
+            OutlineDrawUniform,
+            &'a wgpu::Buffer,
+            &'a wgpu::Buffer,
+            u32,
+            &'a wgpu::TextureView,
+        )],
     ) {
         if draws.is_empty() {
             return;
         }
-        let need_alloc = !matches!(&self.mask_tex, Some((w, h, _, _)) if *w == width && *h == height);
+        let need_alloc =
+            !matches!(&self.mask_tex, Some((w, h, _, _)) if *w == width && *h == height);
         if need_alloc {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("zulvox-outline-mask"),
@@ -288,7 +295,8 @@ impl OutlinePass {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });

@@ -234,9 +234,9 @@ impl ShadowResources {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<crate::probes::ProbeUniforms>() as u64,
-                        ),
+                        min_binding_size: NonZeroU64::new(std::mem::size_of::<
+                            crate::probes::ProbeUniforms,
+                        >() as u64),
                     },
                     count: None,
                 },
@@ -773,18 +773,18 @@ mod tests {
             max_distance: 120.0,
             ..ShadowConfig::default()
         };
-        let (mats, _splits, count) = compute_csm_cascades(
-            &cam,
-            Vec3::new(-0.35, -0.85, -0.45).normalize(),
-            &cfg,
-            1024,
-        );
+        let (mats, _splits, count) =
+            compute_csm_cascades(&cam, Vec3::new(-0.35, -0.85, -0.45).normalize(), &cfg, 1024);
         assert_eq!(count, 3);
         let planes_c0 = extract_frustum_planes(mats[0]);
         let planes_c2 = extract_frustum_planes(mats[2]);
 
         // Caster right in front of the camera (z = 2) should appear in cascade 0.
-        assert!(aabb_in_frustum([-1.0, 0.0, 1.0], [1.0, 2.0, 3.0], &planes_c0));
+        assert!(aabb_in_frustum(
+            [-1.0, 0.0, 1.0],
+            [1.0, 2.0, 3.0],
+            &planes_c0
+        ));
         // Caster far off at z = -90 (within 120m far cascade, well outside cascade 0) should be culled from cascade 0.
         assert!(!aabb_in_frustum(
             [-1.0, 0.0, -91.0],

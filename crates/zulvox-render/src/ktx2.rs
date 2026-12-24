@@ -391,9 +391,8 @@ fn encode_bc7_mode6_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
         texels.iter().map(|t| f32::from(t[3])).sum::<f32>() / 16.0,
     ];
     for t in texels {
-        let l = (f32::from(t[0]) - mean[0])
-            + (f32::from(t[1]) - mean[1])
-            + (f32::from(t[2]) - mean[2]);
+        let l =
+            (f32::from(t[0]) - mean[0]) + (f32::from(t[1]) - mean[1]) + (f32::from(t[2]) - mean[2]);
         for c in 0..4 {
             cov[c] += (f32::from(t[c]) - mean[c]) * l;
         }
@@ -571,8 +570,18 @@ pub fn decode_bc7_mode6_to_rgba(width: u32, height: u32, blocks: &[u8]) -> Vec<u
                 let a1 = br.read(7);
                 let p0 = br.read(1);
                 let p1 = br.read(1);
-                let e0 = [(r0 << 1) | p0, (g0 << 1) | p0, (b0 << 1) | p0, (a0 << 1) | p0];
-                let e1 = [(r1 << 1) | p1, (g1 << 1) | p1, (b1 << 1) | p1, (a1 << 1) | p1];
+                let e0 = [
+                    (r0 << 1) | p0,
+                    (g0 << 1) | p0,
+                    (b0 << 1) | p0,
+                    (a0 << 1) | p0,
+                ];
+                let e1 = [
+                    (r1 << 1) | p1,
+                    (g1 << 1) | p1,
+                    (b1 << 1) | p1,
+                    (a1 << 1) | p1,
+                ];
                 let mut px = [[0u8; 4]; 16];
                 for (i, slot) in px.iter_mut().enumerate() {
                     let idx = if i == 0 { br.read(3) } else { br.read(4) } as usize;

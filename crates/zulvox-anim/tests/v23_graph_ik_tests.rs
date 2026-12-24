@@ -177,7 +177,13 @@ fn analytical_two_bone_ik_converges_and_hero_fallback_works() {
         weight: 1.0,
         enabled: true,
     };
-    assert!(solve_two_bone_ik(&rig, &mut pose, Mat4::IDENTITY, &chain, None));
+    assert!(solve_two_bone_ik(
+        &rig,
+        &mut pose,
+        Mat4::IDENTITY,
+        &chain,
+        None
+    ));
     let verts = skin_mesh_vertices(&rig, &pose);
     let tip_world = Vec3::from_array(verts[0].0);
     let err = tip_world.distance(Vec3::from_array(target));
@@ -190,7 +196,8 @@ fn analytical_two_bone_ik_converges_and_hero_fallback_works() {
     assert!(knee_local_z > 0.0, "expected knee bent forward toward +Z");
 
     // 1-bone tipOffset fallback on procedural 7-joint hero rig.
-    let hero_bytes = generate_rigged_character_glb(&RiggedCharacterSpec::preset("hero", 7)).unwrap();
+    let hero_bytes =
+        generate_rigged_character_glb(&RiggedCharacterSpec::preset("hero", 7)).unwrap();
     let hero = load_skinned_glb_bytes(&hero_bytes).unwrap();
     let mut hpose = rest_pose(&hero);
     let orig_r = hpose.locals[5].r;

@@ -11,7 +11,9 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use zulvox_contract::{UiDocument, UiNode, UiNodeKind, UiStyle};
+use zulvox_contract::{
+    UiDocument, UiImageRendering, UiNode, UiNodeKind, UiProgressOrientation, UiStyle,
+};
 
 use crate::TsxUiError;
 use crate::css::{
@@ -66,6 +68,11 @@ declare module "@zulvox/ui" {
     transition?: string;
     offsetX?: number;
     offsetY?: number;
+    slice?: number | [number, number, number, number];
+    fontAsset?: string;
+    fontAntiAlias?: boolean;
+    imageRendering?: "auto" | "pixelated";
+    sliceInsetsContent?: boolean;
   }
 
   export type BuiltinUiAction =
@@ -95,7 +102,7 @@ declare module "@zulvox/ui" {
     text?: string;
     textKey?: string;
     action?: UiAction;
-    value?: number;
+    value?: number | string;
     min?: number;
     max?: number;
     step?: number;
@@ -105,6 +112,14 @@ declare module "@zulvox/ui" {
     placeholder?: string;
     maxLength?: number;
     scrollY?: number;
+    imageAsset?: string;
+    src?: string;
+    slice?: number | [number, number, number, number];
+    segments?: number;
+    segmentGapPx?: number;
+    orientation?: "horizontal" | "vertical";
+    segmentColor?: string;
+    bindings?: Record<string, string>;
     focusable?: boolean;
     focusUp?: string;
     focusDown?: string;
@@ -112,7 +127,7 @@ declare module "@zulvox/ui" {
     focusRight?: string;
     focusNext?: string;
     focusPrev?: string;
-    visible?: boolean;
+    visible?: boolean | string;
     children?: unknown;
   }
 
@@ -574,11 +589,12 @@ fn attr_bool(
     }
 }
 
-fn parse_inline_style(
+fn parse_inline_style_into(
     tag: &str,
     value: Option<&JSXAttributeValue<'_>>,
     vars: &BTreeMap<String, String>,
-) -> Result<UiStyle, TsxUiError> {
+    style: &mut UiStyle,
+) -> Result<(), TsxUiError> {
     let Some(JSXAttributeValue::ExpressionContainer(ec)) = value else {
         return Err(TsxUiError::InvalidAttribute {
             tag: tag.to_string(),
@@ -595,7 +611,6 @@ fn parse_inline_style(
         });
     };
 
-    let mut style = UiStyle::default();
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(op) = prop else {
             continue;
@@ -608,9 +623,9 @@ fn parse_inline_style(
             },
             _ => continue,
         };
-        apply_inline_style_prop(&mut style, &key, &op.value, vars);
+        apply_inline_style_prop(style, &key, &op.value, vars);
     }
-    Ok(style)
+    Ok(())
 }
 
 fn extract_style_px(expr: &Expression<'_>, vars: &BTreeMap<String, String>) -> Option<f32> {
@@ -815,6 +830,50 @@ fn apply_inline_style_prop(
         }
         "offsetX" => style.offset_x = extract_style_px(expr, vars).or(style.offset_x),
         "offsetY" => style.offset_y = extract_style_px(expr, vars).or(style.offset_y),
+        "slice" | "borderImageSlice" => {
+            if let Some(sl) = extract_style_padding(expr, vars)
+                && sl.iter().all(|v| v.is_finite() && *v >= 0.0)
+            {
+                style.slice = Some(sl);
+            }
+        }
+        "fontAsset" | "font-asset" | "font_asset" => {
+            if let Some(s) = str_val() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    style.font_asset = Some(trimmed.to_string());
+                }
+            }
+        }
+        "fontAntiAlias" | "font-anti-alias" | "font_anti_alias" => {
+            if let Some(b) = extract_bool_expr(expr) {
+                style.font_anti_alias = Some(b);
+            } else if let Some(s) = str_val()
+                && let Some(b) = crate::css::parse_css_bool(&s)
+            {
+                style.font_anti_alias = Some(b);
+            }
+        }
+        "imageRendering" | "image-rendering" | "image_rendering" => {
+            if let Some(s) = str_val() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "auto" => style.image_rendering = Some(UiImageRendering::Auto),
+                    "pixelated" | "crisp-edges" => {
+                        style.image_rendering = Some(UiImageRendering::Pixelated);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "sliceInsetsContent" | "slice-insets-content" | "slice_insets_content" => {
+            if let Some(b) = extract_bool_expr(expr) {
+                style.slice_insets_content = Some(b);
+            } else if let Some(s) = str_val()
+                && let Some(b) = crate::css::parse_css_bool(&s)
+            {
+                style.slice_insets_content = Some(b);
+            }
+        }
         _ => {}
     }
 }
@@ -979,6 +1038,19 @@ fn collect_children(
     Ok(())
 }
 
+fn extract_binding_expr(expr: &Expression<'_>) -> Option<String> {
+    if let Some(s) = extract_string_expr(expr) {
+        return Some(s);
+    }
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => Some(format!("{{{}}}", id.name.as_str())),
+        Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => {
+            format_member_chain(expr).map(|path| format!("{{{path}}}"))
+        }
+        _ => None,
+    }
+}
+
 fn convert_element(
     elem: &JSXElement<'_>,
     sheet: &Stylesheet,
@@ -1007,6 +1079,11 @@ fn convert_element(
     let mut focus_neighbors = zulvox_contract::UiFocusNeighbors::default();
     let mut has_focus_neighbors = false;
     let mut image_asset: Option<String> = None;
+    let mut segments: Option<u32> = None;
+    let mut segment_gap_px: Option<f32> = None;
+    let mut orientation: Option<UiProgressOrientation> = None;
+    let mut segment_color: Option<String> = None;
+    let mut node_bindings: BTreeMap<String, String> = BTreeMap::new();
     let mut visible = true;
 
     for attr_item in &elem.opening_element.attributes {
@@ -1022,13 +1099,80 @@ fn convert_element(
         match prop_name {
             "id" => explicit_id = Some(attr_string(&tag, prop_name, prop_val)?),
             "className" => class_name = Some(attr_string(&tag, prop_name, prop_val)?),
-            "style" => inline_style = parse_inline_style(&tag, prop_val, &sheet.vars)?,
+            "style" => parse_inline_style_into(&tag, prop_val, &sheet.vars, &mut inline_style)?,
             "textKey" => text_key = Some(attr_string(&tag, prop_name, prop_val)?),
             "action" => action = Some(attr_string(&tag, prop_name, prop_val)?),
             "text" => text_prop = Some(attr_string(&tag, prop_name, prop_val)?),
-            "value" => value = Some(attr_number(&tag, prop_name, prop_val)?),
-            "min" => min = Some(attr_number(&tag, prop_name, prop_val)?),
-            "max" => max = Some(attr_number(&tag, prop_name, prop_val)?),
+            "value" | "min" | "max" => {
+                let mut parsed_num = None;
+                let mut parsed_bind = None;
+                match prop_val {
+                    Some(JSXAttributeValue::StringLiteral(s)) => {
+                        let txt = s.value.as_str().unwrap_or("");
+                        if let Ok(n) = txt.trim().parse::<f32>()
+                            && n.is_finite()
+                        {
+                            parsed_num = Some(n);
+                        } else if txt.contains('{') && txt.contains('}') {
+                            parsed_bind = Some(txt.to_string());
+                        } else {
+                            return Err(TsxUiError::InvalidAttribute {
+                                tag: tag.to_string(),
+                                name: prop_name.to_string(),
+                                reason: "expected numeric value or '{binding}' template"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    Some(JSXAttributeValue::ExpressionContainer(ec)) => {
+                        if let Some(ex) = ec.expression.as_expression() {
+                            if let Some(n) = extract_number_expr(ex) {
+                                parsed_num = Some(n);
+                            } else if let Some(b) = extract_binding_expr(ex) {
+                                if let Ok(n) = b.trim().parse::<f32>()
+                                    && n.is_finite()
+                                {
+                                    parsed_num = Some(n);
+                                } else if b.contains('{') && b.contains('}') {
+                                    parsed_bind = Some(b);
+                                } else {
+                                    return Err(TsxUiError::InvalidAttribute {
+                                        tag: tag.to_string(),
+                                        name: prop_name.to_string(),
+                                        reason: "expected numeric value or '{binding}' template"
+                                            .to_string(),
+                                    });
+                                }
+                            } else {
+                                return Err(TsxUiError::InvalidAttribute {
+                                    tag: tag.to_string(),
+                                    name: prop_name.to_string(),
+                                    reason: "expected numeric literal or binding expression"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(TsxUiError::InvalidAttribute {
+                            tag: tag.to_string(),
+                            name: prop_name.to_string(),
+                            reason: "expected numeric value".to_string(),
+                        });
+                    }
+                }
+                if let Some(n) = parsed_num {
+                    match prop_name {
+                        "value" => value = Some(n),
+                        "min" => min = Some(n),
+                        "max" => max = Some(n),
+                        _ => {}
+                    }
+                }
+                if let Some(b) = parsed_bind {
+                    node_bindings.insert(prop_name.to_string(), b);
+                }
+            }
             "step" => step = Some(attr_number(&tag, prop_name, prop_val)?),
             "checked" => checked = Some(attr_bool(&tag, prop_name, prop_val)?),
             "options" => {
@@ -1086,37 +1230,145 @@ fn convert_element(
                 has_focus_neighbors = true;
             }
             "imageAsset" | "src" => {
-                image_asset = Some(attr_string(&tag, prop_name, prop_val)?);
+                if let Some(JSXAttributeValue::ExpressionContainer(ec)) = prop_val
+                    && let Some(ex) = ec.expression.as_expression()
+                    && let Some(b) = extract_binding_expr(ex)
+                {
+                    image_asset = Some(b);
+                } else {
+                    image_asset = Some(attr_string(&tag, prop_name, prop_val)?);
+                }
             }
             "slice" => {
                 if let Some(JSXAttributeValue::ExpressionContainer(ec)) = prop_val
-                    && let Some(expr) = ec.expression.as_expression().map(unwrap_expr)
+                    && let Some(expr) = ec.expression.as_expression()
+                    && let Some(sl) = extract_style_padding(expr, &sheet.vars)
+                    && sl.iter().all(|v| v.is_finite() && *v >= 0.0)
                 {
-                    if let Expression::ArrayExpression(arr) = expr {
-                        let vals: Vec<f32> = arr
-                            .elements
-                            .iter()
-                            .filter_map(|el| el.as_expression())
-                            .filter_map(|ex| match unwrap_expr(ex) {
-                                Expression::NumericLiteral(n) => Some(n.value as f32),
-                                _ => None,
-                            })
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                            .collect();
-                        if vals.len() == 4 {
-                            inline_style.slice = Some([vals[0], vals[1], vals[2], vals[3]]);
-                        } else if vals.len() == 1 {
-                            inline_style.slice = Some([vals[0]; 4]);
-                        }
-                    } else if let Expression::NumericLiteral(n) = expr
-                        && n.value.is_finite()
-                        && n.value >= 0.0
-                    {
-                        inline_style.slice = Some([n.value as f32; 4]);
+                    inline_style.slice = Some(sl);
+                } else if let Some(JSXAttributeValue::StringLiteral(s)) = prop_val
+                    && let Some(txt) = s.value.as_str()
+                    && let Some(sl) = parse_padding_shorthand(txt)
+                    && sl.iter().all(|v| v.is_finite() && *v >= 0.0)
+                {
+                    inline_style.slice = Some(sl);
+                }
+            }
+            "segments" => {
+                let n = attr_number(&tag, prop_name, prop_val)?;
+                if n.is_finite() && n >= 0.0 {
+                    segments = Some(n.round() as u32);
+                }
+            }
+            "segmentGapPx" => {
+                let n = attr_number(&tag, prop_name, prop_val)?;
+                if n.is_finite() && n >= 0.0 {
+                    segment_gap_px = Some(n);
+                }
+            }
+            "orientation" => {
+                let s = attr_string(&tag, prop_name, prop_val)?;
+                orientation = match s.trim().to_ascii_lowercase().as_str() {
+                    "horizontal" => Some(UiProgressOrientation::Horizontal),
+                    "vertical" => Some(UiProgressOrientation::Vertical),
+                    _ => {
+                        return Err(TsxUiError::InvalidAttribute {
+                            tag: tag.to_string(),
+                            name: prop_name.to_string(),
+                            reason: format!("expected \"horizontal\" or \"vertical\", got '{s}'"),
+                        });
+                    }
+                };
+            }
+            "segmentColor" => {
+                let s = attr_string(&tag, prop_name, prop_val)?;
+                segment_color = Some(normalize_color(&s));
+            }
+            "bindings" => {
+                let Some(JSXAttributeValue::ExpressionContainer(ec)) = prop_val else {
+                    return Err(TsxUiError::InvalidAttribute {
+                        tag: tag.to_string(),
+                        name: prop_name.to_string(),
+                        reason: "expected object expression `bindings={{ ... }}`".to_string(),
+                    });
+                };
+                let Some(Expression::ObjectExpression(obj)) =
+                    ec.expression.as_expression().map(unwrap_expr)
+                else {
+                    return Err(TsxUiError::InvalidAttribute {
+                        tag: tag.to_string(),
+                        name: prop_name.to_string(),
+                        reason: "expected object literal inside `bindings={{ ... }}`".to_string(),
+                    });
+                };
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(op) = prop else {
+                        continue;
+                    };
+                    let key = match &op.key {
+                        PropertyKey::StaticIdentifier(id) => id.name.as_str().to_string(),
+                        PropertyKey::StaticStringLiteral(s) => match s.value.as_str() {
+                            Some(k) => k.to_string(),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    if let Some(val) = extract_binding_expr(&op.value) {
+                        node_bindings.insert(key, val);
                     }
                 }
             }
-            "visible" => visible = attr_bool(&tag, prop_name, prop_val)?,
+            "visible" => match prop_val {
+                None => visible = true,
+                Some(JSXAttributeValue::StringLiteral(s)) => {
+                    let txt = s.value.as_str().unwrap_or("");
+                    if txt.contains('{') && txt.contains('}') {
+                        node_bindings.insert("visible".to_string(), txt.to_string());
+                    } else if let Some(b) = crate::css::parse_css_bool(txt) {
+                        visible = b;
+                    } else {
+                        return Err(TsxUiError::InvalidAttribute {
+                            tag: tag.to_string(),
+                            name: prop_name.to_string(),
+                            reason: "expected boolean or '{binding}' string".to_string(),
+                        });
+                    }
+                }
+                Some(JSXAttributeValue::ExpressionContainer(ec)) => {
+                    if let Some(ex) = ec.expression.as_expression() {
+                        if let Some(b) = extract_bool_expr(ex) {
+                            visible = b;
+                        } else if let Some(b) = extract_binding_expr(ex) {
+                            if b.contains('{') && b.contains('}') {
+                                node_bindings.insert("visible".to_string(), b);
+                            } else if let Some(bool_val) = crate::css::parse_css_bool(&b) {
+                                visible = bool_val;
+                            } else {
+                                return Err(TsxUiError::InvalidAttribute {
+                                    tag: tag.to_string(),
+                                    name: prop_name.to_string(),
+                                    reason: "expected boolean literal or '{binding}' expression"
+                                        .to_string(),
+                                });
+                            }
+                        } else {
+                            return Err(TsxUiError::InvalidAttribute {
+                                tag: tag.to_string(),
+                                name: prop_name.to_string(),
+                                reason: "expected boolean literal or binding expression"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(TsxUiError::InvalidAttribute {
+                        tag: tag.to_string(),
+                        name: prop_name.to_string(),
+                        reason: "expected boolean attribute".to_string(),
+                    });
+                }
+            },
             _ => {}
         }
     }
@@ -1172,6 +1424,11 @@ fn convert_element(
         focusable,
         focus_neighbors: has_focus_neighbors.then_some(focus_neighbors),
         image_asset,
+        segments,
+        segment_gap_px,
+        orientation,
+        segment_color,
+        bindings: node_bindings,
         style,
         children,
     })

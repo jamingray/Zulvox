@@ -669,7 +669,8 @@ fn graphics_settings_overlay_renders_over_scene_cleanly() {
         );
     }
     // Also fits inside 800x600 logical baseline.
-    let m_layout_800 = layout_ui(&modal_doc, 800.0, 600.0, &empty, &empty).expect("800x600 modal layout");
+    let m_layout_800 =
+        layout_ui(&modal_doc, 800.0, 600.0, &empty, &empty).expect("800x600 modal layout");
     let modal_box = m_layout_800
         .nodes
         .iter()
@@ -739,8 +740,7 @@ fn graphics_settings_overlay_renders_over_scene_cleanly() {
 
 #[test]
 fn phase4_dxr_emissive_trim_sheet_and_pt_far_geometry_custom_shader_ocean() {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("zulvox-phase4-dxr-{}", uuid::Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("zulvox-phase4-dxr-{}", uuid::Uuid::new_v4()));
     let assets_dir = tmp_dir.join("assets");
     std::fs::create_dir_all(&assets_dir).expect("create assets dir");
 
@@ -885,14 +885,33 @@ fn phase4_dxr_emissive_trim_sheet_and_pt_far_geometry_custom_shader_ocean() {
 fn phase5_ibl_continuity_ocean_horizon_fxaa_and_modal_hud_suppression() {
     use glam::Vec3;
     use zulvox_contract::{AntiAliasingMode, IblPreset};
-    use zulvox_render::graphics_ui::{graphics_settings_from_scene, build_settings_overlay_doc, GraphicsOverlayState};
+    use zulvox_render::graphics_ui::{
+        GraphicsOverlayState, build_settings_overlay_doc, graphics_settings_from_scene,
+    };
     use zulvox_render::ibl::eval_procedural_env;
 
     // 1. Sunset, ProceduralSky & Night IBL are continuous across d.y = 0.0.
-    for preset in [IblPreset::Sunset, IblPreset::ProceduralSky, IblPreset::Night] {
-        let up = eval_procedural_env(preset, Vec3::new(0.6, 0.0001, -0.8), [0.4, 0.55, 0.85], Vec3::new(0.6, 0.2, -0.8));
-        let dn = eval_procedural_env(preset, Vec3::new(0.6, -0.0001, -0.8), [0.4, 0.55, 0.85], Vec3::new(0.6, 0.2, -0.8));
-        let diff = (up[0] - dn[0]).abs().max((up[1] - dn[1]).abs()).max((up[2] - dn[2]).abs());
+    for preset in [
+        IblPreset::Sunset,
+        IblPreset::ProceduralSky,
+        IblPreset::Night,
+    ] {
+        let up = eval_procedural_env(
+            preset,
+            Vec3::new(0.6, 0.0001, -0.8),
+            [0.4, 0.55, 0.85],
+            Vec3::new(0.6, 0.2, -0.8),
+        );
+        let dn = eval_procedural_env(
+            preset,
+            Vec3::new(0.6, -0.0001, -0.8),
+            [0.4, 0.55, 0.85],
+            Vec3::new(0.6, 0.2, -0.8),
+        );
+        let diff = (up[0] - dn[0])
+            .abs()
+            .max((up[1] - dn[1]).abs())
+            .max((up[2] - dn[2]).abs());
         assert!(
             diff < 0.03,
             "IBL horizon discontinuity for {preset:?}: up={up:?} dn={dn:?} diff={diff:.4}"
@@ -939,7 +958,10 @@ fn phase5_ibl_continuity_ocean_horizon_fxaa_and_modal_hud_suppression() {
     let img_fxaa = render_checked(&mut renderer, &diag_world, 160, 120, cam);
     let aa_diff = mean_abs_rgb_diff(&img_off, &img_fxaa);
     println!("PHASE5_FXAA_MEAN_DIFF={aa_diff:.3}");
-    assert!(aa_diff > 0.25, "expected FXAA to visibly smooth diagonal edge (diff={aa_diff:.3})");
+    assert!(
+        aa_diff > 0.25,
+        "expected FXAA to visibly smooth diagonal edge (diff={aa_diff:.3})"
+    );
 
     // 3. F10 modal suppresses underlying world.scene.ui HUD and syncs quality_preset accurately.
     let hud_scene = parse_scene_json(
@@ -996,7 +1018,10 @@ fn phase5_ibl_continuity_ocean_horizon_fxaa_and_modal_hud_suppression() {
     renderer.overlay_doc = None;
     renderer.overlay_is_modal = false;
     let img_hud = render_checked(&mut renderer, &hud_world, 1280, 720, hud_cam.clone());
-    assert!(img_hud.get_pixel(20, 20).0[0] > 200, "expected red scene HUD corner");
+    assert!(
+        img_hud.get_pixel(20, 20).0[0] > 200,
+        "expected red scene HUD corner"
+    );
 
     let modal_doc = build_settings_overlay_doc(
         &GraphicsOverlayState {
@@ -1135,7 +1160,10 @@ fn hidpi_ui_scale_modes_overlay_scale_action_and_scaled_render() {
             )
             .expect("render scaled png");
         let err = pollster::block_on(scope.pop());
-        assert!(err.is_none(), "unexpected wgpu validation error at scale {scale}: {err:?}");
+        assert!(
+            err.is_none(),
+            "unexpected wgpu validation error at scale {scale}: {err:?}"
+        );
         image::load_from_memory(&frame.png_bytes)
             .expect("decode png")
             .to_rgba8()
@@ -1146,6 +1174,12 @@ fn hidpi_ui_scale_modes_overlay_scale_action_and_scaled_render() {
     // At (150, 90): outside 100x60 panel at 1x, inside 200x120 panel at 2x.
     let px_1x = img_1x.get_pixel(150, 90).0;
     let px_2x = img_2x.get_pixel(150, 90).0;
-    assert!(px_1x[0] < 100, "expected background at (150,90) for 1x UI, got {px_1x:?}");
-    assert!(px_2x[0] > 200, "expected scaled red panel at (150,90) for 2x UI, got {px_2x:?}");
+    assert!(
+        px_1x[0] < 100,
+        "expected background at (150,90) for 1x UI, got {px_1x:?}"
+    );
+    assert!(
+        px_2x[0] > 200,
+        "expected scaled red panel at (150,90) for 2x UI, got {px_2x:?}"
+    );
 }

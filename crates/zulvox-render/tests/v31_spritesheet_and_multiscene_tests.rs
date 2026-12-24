@@ -101,7 +101,7 @@ fn v31_spritesheet_uv_frames_and_multiscene_cache_reset() {
                 normal_map: None,
                 lit: false,
                 occluder: false,
-            outline: None,
+                ..Default::default()
             }))
             .with_component(Component::SpriteAnimator(SpriteAnimatorComponent {
                 sheet: "two_frame_sheet".to_string(),
@@ -164,12 +164,18 @@ fn v31_spritesheet_uv_frames_and_multiscene_cache_reset() {
 
     let img_f0 = render_rgba(&mut renderer, &world, 128, 128);
     let center0 = img_f0.get_pixel(64, 64);
-    assert!(center0[0] > 180 && center0[2] < 80, "frame 0 should be red, got {center0:?}");
+    assert!(
+        center0[0] > 180 && center0[2] < 80,
+        "frame 0 should be red, got {center0:?}"
+    );
 
     world.step_n(7);
     let img_f1 = render_rgba(&mut renderer, &world, 128, 128);
     let center1 = img_f1.get_pixel(64, 64);
-    assert!(center1[0] < 80 && center1[1] > 180 && center1[2] > 180, "frame 1 should be cyan, got {center1:?}");
+    assert!(
+        center1[0] < 80 && center1[1] > 180 && center1[2] > 180,
+        "frame 1 should be cyan, got {center1:?}"
+    );
     assert!(mean_abs_diff(&img_f0, &img_f1) > 10.0);
 
     // Multi-scene transition resets caches cleanly and renders green sprite from scene 2.
@@ -178,7 +184,139 @@ fn v31_spritesheet_uv_frames_and_multiscene_cache_reset() {
     assert_eq!(world.scene_generation, 1);
     let img_s2 = render_rgba(&mut renderer, &world, 128, 128);
     let center2 = img_s2.get_pixel(64, 64);
-    assert!(center2[1] > 180 && center2[0] < 80 && center2[2] < 80, "scene 2 should be green, got {center2:?}");
+    assert!(
+        center2[1] > 180 && center2[0] < 80 && center2[2] < 80,
+        "scene 2 should be green, got {center2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v31_custom_2d_sprite_shader_and_sprite_overrides_and_visibility() {
+    let dir = std::env::temp_dir().join("zulvox_v31_sprite_shader_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/shaders")).unwrap();
+
+    // Custom 2D sprite shader ignoring white base color and outputting p0 RGB.
+    std::fs::write(
+        dir.join("assets/shaders/tint_2d.shader.wgsl"),
+        r#"fn shade_surface(in: SurfaceInput) -> vec4<f32> {
+            return vec4<f32>(in.p0.rgb, in.base_color.a * in.albedo_tex.a);
+        }"#,
+    )
+    .unwrap();
+
+    let mut img = RgbaImage::new(8, 8);
+    for px in img.pixels_mut() {
+        *px = Rgba([128, 128, 128, 255]);
+    }
+    img.save(dir.join("assets/gray.png")).unwrap();
+
+    let mut lut = RgbaImage::new(4, 1);
+    lut.put_pixel(0, 0, Rgba([0, 0, 0, 255]));
+    lut.put_pixel(1, 0, Rgba([20, 230, 80, 255]));
+    lut.put_pixel(2, 0, Rgba([20, 230, 80, 255]));
+    lut.put_pixel(3, 0, Rgba([255, 255, 255, 255]));
+    lut.save(dir.join("assets/pal.png")).unwrap();
+
+    let mut renderer = match WgpuRenderer::new_offscreen(Some(dir.clone())) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    };
+
+    let mut scene = parse_scene_json(
+        r##"{
+            "schemaVersion": 1,
+            "meta": { "name": "SpriteShaderTest", "space": "2d" },
+            "entities": [
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": { "camera": { "kind": "ortho-2d", "primary": true, "orthoSize": 4.0 } }
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+    scene.assets.insert(
+        "tint_2d".to_string(),
+        AssetDecl {
+            kind: AssetKind::Shader,
+            path: "assets/shaders/tint_2d.shader.wgsl".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "gray".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/gray.png".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "pal".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/pal.png".to_string(),
+        },
+    );
+
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("p0".to_string(), [0.95, 0.10, 0.85, 1.0]);
+    scene.entities.push(
+        EntityDoc::new("shader_spr", "ShaderSpr")
+            .with_position([-1.2, 0.0, 0.0])
+            .with_component(Component::Sprite(SpriteComponent {
+                size: [1.5, 1.5],
+                shader: Some("tint_2d".to_string()),
+                shader_params: params,
+                ..Default::default()
+            })),
+    );
+    // Sprite starts hidden via sprite.visible=false (GAP-10).
+    scene.entities.push(
+        EntityDoc::new("toggle_spr", "ToggleSpr")
+            .with_position([1.2, 0.0, 0.0])
+            .with_component(Component::Sprite(SpriteComponent {
+                asset: Some("gray".to_string()),
+                size: [1.5, 1.5],
+                visible: false,
+                ..Default::default()
+            })),
+    );
+
+    let mut world = World::from_scene(scene, None, 1);
+    let base_digest = world.digest();
+
+    let img_hidden = render_rgba(&mut renderer, &world, 160, 120);
+    // Left sprite uses custom 2D WGSL shader -> magenta (high R and B, low G).
+    let left_px = img_hidden.get_pixel(44, 60);
+    assert!(
+        left_px[0] > 180 && left_px[2] > 160 && left_px[1] < 100,
+        "custom 2D sprite shader should render magenta, got {left_px:?}"
+    );
+    // Right sprite has sprite.visible=false -> matches empty sky background pixel exactly.
+    let bg_px = *img_hidden.get_pixel(80, 10);
+    let right_hidden_px = *img_hidden.get_pixel(116, 60);
+    assert_eq!(
+        right_hidden_px, bg_px,
+        "hidden sprite should not render (got {right_hidden_px:?}, sky {bg_px:?})"
+    );
+
+    // Runtime overrides (GAP-4 / GAP-10): show sprite + apply palette LUT without altering StateDigest.
+    assert!(world.set_sprite_visible("toggle_spr", true));
+    assert!(world.set_sprite_palette("toggle_spr", Some("pal".to_string())));
+    assert_eq!(world.digest(), base_digest);
+
+    let img_shown = render_rgba(&mut renderer, &world, 160, 120);
+    let right_shown_px = img_shown.get_pixel(116, 60);
+    assert!(
+        right_shown_px[1] > 160 && right_shown_px[1] > right_shown_px[0] + 60,
+        "setSpriteVisible(true) + setSpritePalette should render bright green, got {right_shown_px:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

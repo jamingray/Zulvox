@@ -825,3 +825,421 @@ fn auto_sized_status_banner_binding_avoids_false_overflow_and_offscreen() {
         "unexpected ui-text-overflow for auto-sized template binding: {findings:?}"
     );
 }
+
+#[test]
+fn gap1_computed_node_fields_default_font_fallback_and_custom_metrics() {
+    use zulvox_contract::{UiImageRendering, UiProgressOrientation};
+    use zulvox_ui::{
+        UiFontMetrics, UiLayoutOptions, audit_ui_layout_with_options, layout_ui_with_options,
+    };
+
+    struct FixedAdvanceMetrics;
+    impl UiFontMetrics for FixedAdvanceMetrics {
+        fn measure_text(
+            &self,
+            text: &str,
+            font_size: f32,
+            font_asset: Option<&str>,
+        ) -> Option<(f32, f32)> {
+            if font_asset == Some("pixel_font") {
+                // Wide 1:1 monospace pixel glyphs
+                Some((text.chars().count() as f32 * font_size, font_size))
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut bar = node(
+        "hp_bar",
+        UiNodeKind::ProgressBar,
+        UiStyle {
+            width: Some(120.0),
+            height: Some(20.0),
+            image_rendering: Some(UiImageRendering::Pixelated),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    bar.segments = Some(10);
+    bar.segment_gap_px = Some(2.0);
+    bar.orientation = Some(UiProgressOrientation::Vertical);
+    bar.segment_color = Some("#38bdf8".to_string());
+
+    let mut lbl_default = text_node(
+        "lbl_default",
+        "ABCD",
+        UiStyle {
+            font_size: Some(20.0),
+            font_anti_alias: Some(false),
+            ..UiStyle::default()
+        },
+    );
+    lbl_default.visible = true;
+
+    let lbl_override = text_node(
+        "lbl_override",
+        "iiii",
+        UiStyle {
+            font_size: Some(20.0),
+            font_asset: Some("builtin_like".to_string()),
+            ..UiStyle::default()
+        },
+    );
+
+    let ui = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle {
+            direction: Some("column".to_string()),
+            align_items: Some("start".to_string()),
+            ..UiStyle::default()
+        },
+        vec![bar, lbl_default, lbl_override],
+    ));
+
+    let opts = UiLayoutOptions {
+        default_font_asset: Some("pixel_font"),
+        font_metrics: Some(&FixedAdvanceMetrics),
+    };
+    let layout =
+        layout_ui_with_options(&ui, 800.0, 600.0, &BTreeMap::new(), &BTreeMap::new(), &opts)
+            .unwrap();
+
+    let bar_c = find(&layout, "hp_bar");
+    assert_eq!(bar_c.font_asset.as_deref(), Some("pixel_font"));
+    assert_eq!(bar_c.image_rendering, Some(UiImageRendering::Pixelated));
+    assert_eq!(bar_c.segments, Some(10));
+    assert_eq!(bar_c.segment_gap_px, Some(2.0));
+    assert_eq!(bar_c.orientation, Some(UiProgressOrientation::Vertical));
+    assert_eq!(bar_c.segment_color.as_deref(), Some("#38bdf8"));
+
+    let def_c = find(&layout, "lbl_default");
+    assert_eq!(def_c.font_asset.as_deref(), Some("pixel_font"));
+    assert_eq!(def_c.font_anti_alias, Some(false));
+    assert!((def_c.width - 80.0).abs() < 0.1, "got {}", def_c.width);
+    assert!((def_c.height - 20.0).abs() < 0.1, "got {}", def_c.height);
+
+    let ov_c = find(&layout, "lbl_override");
+    assert_eq!(ov_c.font_asset.as_deref(), Some("builtin_like"));
+    assert!(
+        ov_c.width < 25.0,
+        "fallback UBUNTU_LIGHT expected < 25px, got {}",
+        ov_c.width
+    );
+
+    // Constrained box fits default metrics for "iiii", overflows pixel_font 1:1 metrics (80px > 50px).
+    let narrow_box = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle::default(),
+        vec![text_node(
+            "tight",
+            "iiii",
+            UiStyle {
+                width: Some(50.0),
+                height: Some(30.0),
+                font_size: Some(20.0),
+                ..UiStyle::default()
+            },
+        )],
+    ));
+    let no_custom = audit_ui_layout(
+        &narrow_box,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+    );
+    assert!(!has_code(&no_custom, "ui-text-overflow"));
+    let with_custom = audit_ui_layout_with_options(
+        &narrow_box,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+        &opts,
+    );
+    assert!(has_code(&with_custom, "ui-text-overflow"));
+}
+
+#[test]
+fn gap2_node_bindings_and_image_asset_interpolation() {
+    let mut modal = node(
+        "pause_modal",
+        UiNodeKind::Panel,
+        UiStyle {
+            width: Some(200.0),
+            height: Some(120.0),
+            ..UiStyle::default()
+        },
+        vec![text_node("pause_child", "Paused", UiStyle::default())],
+    );
+    modal
+        .bindings
+        .insert("visible".to_string(), "{state.pause.open}".to_string());
+
+    let mut hp = node(
+        "hp_bar",
+        UiNodeKind::ProgressBar,
+        UiStyle {
+            width: Some(160.0),
+            height: Some(16.0),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    hp.value = Some(0.0);
+    hp.max = Some(100.0);
+    hp.min = Some(0.0);
+    hp.bindings
+        .insert("value".to_string(), "{state.hero.hp}".to_string());
+    hp.bindings
+        .insert("max".to_string(), "{state.hero.maxHp}".to_string());
+    hp.bindings
+        .insert("min".to_string(), "{state.hero.minHp}".to_string());
+
+    let mut portrait = node(
+        "portrait",
+        UiNodeKind::Image,
+        UiStyle {
+            width: Some(48.0),
+            height: Some(48.0),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    portrait.image_asset = Some("icons/{state.hero.rank}.png".to_string());
+
+    let mut status_icon = node(
+        "status_icon",
+        UiNodeKind::Image,
+        UiStyle {
+            width: Some(24.0),
+            height: Some(24.0),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    status_icon.bindings.insert(
+        "imageAsset".to_string(),
+        "{state.hero.buffIcon}".to_string(),
+    );
+
+    let mut badge = node(
+        "status_badge",
+        UiNodeKind::Badge,
+        UiStyle {
+            width: Some(120.0),
+            height: Some(32.0),
+            ..UiStyle::default()
+        },
+        vec![],
+    );
+    badge
+        .bindings
+        .insert("text".to_string(), "Rank: {state.hero.rank}".to_string());
+    badge
+        .bindings
+        .insert("color".to_string(), "{state.hero.fg}".to_string());
+    badge
+        .bindings
+        .insert("background".to_string(), "{state.hero.bg}".to_string());
+
+    let ui = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle {
+            direction: Some("column".to_string()),
+            ..UiStyle::default()
+        },
+        vec![modal, hp, portrait, status_icon, badge],
+    ));
+
+    let mut bindings = BTreeMap::new();
+    bindings.insert("state.pause.open".to_string(), "0".to_string());
+    bindings.insert("state.hero.hp".to_string(), "75".to_string());
+    bindings.insert("state.hero.maxHp".to_string(), "150".to_string());
+    bindings.insert("state.hero.minHp".to_string(), "5".to_string());
+    bindings.insert("state.hero.rank".to_string(), "gold".to_string());
+    bindings.insert("state.hero.buffIcon".to_string(), "".to_string());
+    bindings.insert("state.hero.fg".to_string(), "#ffffff".to_string());
+    bindings.insert("state.hero.bg".to_string(), "#0f172a".to_string());
+
+    let layout = layout_ui(&ui, 800.0, 600.0, &BTreeMap::new(), &bindings).unwrap();
+    assert!(!find(&layout, "pause_modal").visible);
+    assert!(!find(&layout, "pause_child").visible);
+    assert_eq!(find(&layout, "hp_bar").value, Some(75.0));
+    assert_eq!(find(&layout, "hp_bar").max, Some(150.0));
+    assert_eq!(find(&layout, "hp_bar").min, Some(5.0));
+    assert_eq!(
+        find(&layout, "portrait").image_asset.as_deref(),
+        Some("icons/gold.png")
+    );
+    assert_eq!(find(&layout, "status_icon").image_asset, None);
+    assert_eq!(
+        find(&layout, "status_badge").text.as_deref(),
+        Some("Rank: gold")
+    );
+    assert_eq!(
+        find(&layout, "status_badge").color.as_deref(),
+        Some("#ffffff")
+    );
+    assert_eq!(
+        find(&layout, "status_badge").background.as_deref(),
+        Some("#0f172a")
+    );
+
+    bindings.insert("state.pause.open".to_string(), "1".to_string());
+    bindings.insert("state.hero.buffIcon".to_string(), "shield_icon".to_string());
+    let layout2 = layout_ui(&ui, 800.0, 600.0, &BTreeMap::new(), &bindings).unwrap();
+    assert!(find(&layout2, "pause_modal").visible);
+    assert!(find(&layout2, "pause_child").visible);
+    assert_eq!(
+        find(&layout2, "status_icon").image_asset.as_deref(),
+        Some("shield_icon")
+    );
+}
+
+#[test]
+fn gap11_slice_insets_content_and_ui_slice_overlap_diagnostic() {
+    // 1. sliceInsetsContent: true enforces max(padding[i], slice[i]) in layout.
+    let inset_doc = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle::default(),
+        vec![node(
+            "sliced_panel",
+            UiNodeKind::Panel,
+            UiStyle {
+                width: Some(120.0),
+                height: Some(80.0),
+                padding: Some([4.0, 20.0, 4.0, 6.0]),
+                slice: Some([12.0, 12.0, 12.0, 12.0]),
+                slice_insets_content: Some(true),
+                ..UiStyle::default()
+            },
+            vec![text_node(
+                "inner_txt",
+                "Ok",
+                UiStyle {
+                    color: Some("#f8fafc".to_string()),
+                    ..UiStyle::default()
+                },
+            )],
+        )],
+    ));
+    let layout = layout_ui(&inset_doc, 800.0, 600.0, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+    let inner = find(&layout, "inner_txt");
+    // Left padding max(6, 12) = 12, Top padding max(4, 12) = 12
+    assert!(
+        (inner.x - 12.0).abs() < 0.5,
+        "expected x=12, got {}",
+        inner.x
+    );
+    assert!(
+        (inner.y - 12.0).abs() < 0.5,
+        "expected y=12, got {}",
+        inner.y
+    );
+
+    // No ui-slice-overlap when sliceInsetsContent: true
+    let findings_ok = audit_ui_layout(
+        &inset_doc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+    );
+    assert!(
+        !has_code(&findings_ok, "ui-slice-overlap"),
+        "unexpected ui-slice-overlap: {findings_ok:?}"
+    );
+
+    // 2. Without sliceInsetsContent: true, insufficient padding triggers ui-slice-overlap Warning.
+    let overlap_pad_doc = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle::default(),
+        vec![node(
+            "bad_pad",
+            UiNodeKind::Button,
+            UiStyle {
+                width: Some(120.0),
+                height: Some(60.0),
+                padding: Some([4.0, 4.0, 4.0, 4.0]),
+                slice: Some([12.0, 12.0, 12.0, 12.0]),
+                background: Some("#1e293b".to_string()),
+                color: Some("#f8fafc".to_string()),
+                ..UiStyle::default()
+            },
+            vec![text_node("lbl", "Play", UiStyle::default())],
+        )],
+    ));
+    let f_pad = audit_ui_layout(
+        &overlap_pad_doc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+    );
+    let slice_finding = f_pad
+        .iter()
+        .find(|f| f.code == "ui-slice-overlap")
+        .expect("expected ui-slice-overlap warning for insufficient padding");
+    assert_eq!(
+        slice_finding.severity,
+        zulvox_contract::RuleSeverity::Warning
+    );
+
+    // 3. Dimensions smaller than slice borders (20x20 < 24x24) also trigger ui-slice-overlap.
+    let mut small_box = text_node(
+        "bad_dim",
+        "X",
+        UiStyle {
+            width: Some(20.0),
+            height: Some(20.0),
+            slice: Some([12.0, 12.0, 12.0, 12.0]),
+            color: Some("#f8fafc".to_string()),
+            ..UiStyle::default()
+        },
+    );
+    small_box.visible = true;
+    let overlap_dim_doc = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle::default(),
+        vec![small_box],
+    ));
+    let f_dim = audit_ui_layout(
+        &overlap_dim_doc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+    );
+    assert!(has_code(&f_dim, "ui-slice-overlap"));
+
+    // 4. Even with sliceInsetsContent: true, explicit dimensions smaller than slice borders emit ui-slice-overlap.
+    let mut small_inset_box = text_node(
+        "bad_inset_dim",
+        "X",
+        UiStyle {
+            width: Some(20.0),
+            height: Some(40.0),
+            slice: Some([12.0, 12.0, 12.0, 12.0]),
+            slice_insets_content: Some(true),
+            color: Some("#f8fafc".to_string()),
+            ..UiStyle::default()
+        },
+    );
+    small_inset_box.visible = true;
+    let overlap_inset_dim_doc = doc(node(
+        "root",
+        UiNodeKind::Container,
+        UiStyle::default(),
+        vec![small_inset_box],
+    ));
+    let f_inset_dim = audit_ui_layout(
+        &overlap_inset_dim_doc,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[(800.0, 600.0)],
+    );
+    assert!(has_code(&f_inset_dim, "ui-slice-overlap"));
+}

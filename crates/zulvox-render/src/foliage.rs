@@ -6,9 +6,7 @@
 use glam::{Mat4, Quat, Vec3};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
-use zulvox_contract::{
-    Component, FoliageAreaShape, FoliageScatterComponent, sample_spline_world,
-};
+use zulvox_contract::{Component, FoliageAreaShape, FoliageScatterComponent, sample_spline_world};
 use zulvox_sim::World;
 
 const MAX_FOLIAGE_INSTANCES: usize = 4096;
@@ -117,27 +115,28 @@ pub fn generate_foliage_instances(
     let cell = min_spacing.max(0.25);
     let mut buckets: std::collections::HashMap<(i32, i32), Vec<[f32; 3]>> =
         std::collections::HashMap::new();
-    let too_close = |p: [f32; 3], buckets: &std::collections::HashMap<(i32, i32), Vec<[f32; 3]>>| {
-        if min_sp_sq <= 1e-6 {
-            return false;
-        }
-        let cx = (p[0] / cell).floor() as i32;
-        let cz = (if is_2d { p[1] } else { p[2] } / cell).floor() as i32;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(list) = buckets.get(&(cx + dx, cz + dz)) {
-                    for q in list {
-                        let a = p[0] - q[0];
-                        let b = if is_2d { p[1] - q[1] } else { p[2] - q[2] };
-                        if a * a + b * b < min_sp_sq {
-                            return true;
+    let too_close =
+        |p: [f32; 3], buckets: &std::collections::HashMap<(i32, i32), Vec<[f32; 3]>>| {
+            if min_sp_sq <= 1e-6 {
+                return false;
+            }
+            let cx = (p[0] / cell).floor() as i32;
+            let cz = (if is_2d { p[1] } else { p[2] } / cell).floor() as i32;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = buckets.get(&(cx + dx, cz + dz)) {
+                        for q in list {
+                            let a = p[0] - q[0];
+                            let b = if is_2d { p[1] - q[1] } else { p[2] - q[2] };
+                            if a * a + b * b < min_sp_sq {
+                                return true;
+                            }
                         }
                     }
                 }
             }
-        }
-        false
-    };
+            false
+        };
 
     let mut out = Vec::with_capacity(target);
     let max_attempts = target.saturating_mul(10).max(32);
@@ -192,8 +191,7 @@ pub fn generate_foliage_instances(
                     break;
                 };
                 let t = next_f32(&mut rng);
-                let Some(sample) =
-                    sample_spline_world(sp, wt.position, wt.rotation, wt.scale, t)
+                let Some(sample) = sample_spline_world(sp, wt.position, wt.rotation, wt.scale, t)
                 else {
                     break;
                 };

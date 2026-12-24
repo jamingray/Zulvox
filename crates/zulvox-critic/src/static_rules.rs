@@ -3,12 +3,12 @@ use std::path::Path;
 
 use zulvox_contract::{
     AssetKind, BehaviorTreeDocument, BtNode, Component, DialogueDocument, FoliageAreaShape,
-    GraphicsSettings, IblPreset, InputTriggerKind, ItemDatabaseDocument, MAX_TICK_RATE,
-    MIN_TICK_RATE, OutlineConfig, PrefabDocument, ProjectManifest, RigidBodyKind, RuleSeverity, SceneDocument,
-    SceneSpace, SplineKind, SpriteSheetDocument, StatusEffectSpec, StreamVolumeShape,
-    StringsCatalog, VirtualCameraMode, find_rule, is_builtin_asset, parse_behavior_tree_json,
-    parse_dialogue_json, parse_items_json, parse_material_json, parse_prefab_json,
-    parse_spritesheet_json,
+    FontDocument, GraphicsSettings, IblPreset, InputTriggerKind, ItemDatabaseDocument,
+    MAX_TICK_RATE, MIN_TICK_RATE, OutlineConfig, PrefabDocument, ProjectManifest, RigidBodyKind,
+    RuleSeverity, SceneDocument, SceneKind, SceneSpace, SplineKind, SpriteSheetDocument,
+    StatusEffectSpec, StreamVolumeShape, StringsCatalog, VirtualCameraMode, find_rule,
+    is_builtin_asset, parse_behavior_tree_json, parse_dialogue_json, parse_font_json,
+    parse_items_json, parse_material_json, parse_prefab_json, parse_spritesheet_json,
 };
 
 use crate::shader_critic::validate_wgsl_source;
@@ -383,6 +383,66 @@ pub fn validate_scene(
                     None,
                     Some("/meta/multiplayer/splitScreen/dividerColor".to_string()),
                 );
+            }
+        }
+        if let Some(ref lobby) = mp.lobby {
+            if lobby.lan_discovery_port != 0 && lobby.lan_discovery_port < 1024 {
+                push_finding(
+                    &mut findings,
+                    "net-lobby-config-invalid",
+                    format!(
+                        "multiplayer lobby lanDiscoveryPort {} must be 0 or 1024..=65535",
+                        lobby.lan_discovery_port
+                    ),
+                    None,
+                    Some("/meta/multiplayer/lobby/lanDiscoveryPort".to_string()),
+                );
+            }
+            if lobby.max_spectators > 16 {
+                push_finding(
+                    &mut findings,
+                    "net-lobby-config-invalid",
+                    format!(
+                        "multiplayer lobby maxSpectators {} must be in 0..=16",
+                        lobby.max_spectators
+                    ),
+                    None,
+                    Some("/meta/multiplayer/lobby/maxSpectators".to_string()),
+                );
+            }
+            if let Some(ref url) = lobby.relay_url {
+                let host = url
+                    .strip_prefix("ws://")
+                    .or_else(|| url.strip_prefix("wss://"))
+                    .unwrap_or("");
+                if host.is_empty() || url.chars().any(char::is_whitespace) {
+                    push_finding(
+                        &mut findings,
+                        "net-lobby-config-invalid",
+                        format!(
+                            "multiplayer lobby relayUrl '{url}' must start with ws:// or wss:// and include a host"
+                        ),
+                        None,
+                        Some("/meta/multiplayer/lobby/relayUrl".to_string()),
+                    );
+                }
+            }
+            if let Some(ref code) = lobby.room_code {
+                let valid = (1..=32).contains(&code.len())
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !valid {
+                    push_finding(
+                        &mut findings,
+                        "net-lobby-config-invalid",
+                        format!(
+                            "multiplayer lobby roomCode '{code}' must be 1..=32 ASCII alphanumeric/'-'/'_' characters"
+                        ),
+                        None,
+                        Some("/meta/multiplayer/lobby/roomCode".to_string()),
+                    );
+                }
             }
         }
     }
@@ -1520,6 +1580,16 @@ pub fn validate_scene(
                         Some(format!("/assets/{key}/path")),
                     ),
                 }
+            } else if decl.kind == AssetKind::Font {
+                validate_font_file_on_disk(
+                    &mut findings,
+                    doc,
+                    root,
+                    &full,
+                    &decl.path,
+                    None,
+                    &format!("/assets/{key}/path"),
+                );
             } else if decl.kind == AssetKind::Material {
                 match std::fs::read_to_string(&full) {
                     Ok(raw) => match parse_material_json(&raw) {
@@ -2003,6 +2073,118 @@ pub fn validate_scene(
                             &format!("/entities/{idx}/components/sprite/outline"),
                         );
                     }
+                    if let Some(ref shader_key) = sprite.shader {
+                        let field_path = format!("/entities/{idx}/components/sprite/shader");
+                        match doc.assets.get(shader_key) {
+                            None => {
+                                let hint = if shader_key.ends_with(".wgsl")
+                                    || shader_key.contains('/')
+                                    || shader_key.contains('\\')
+                                {
+                                    " (hint: sprite.shader requires a scene.assets key with kind: 'shader', not a raw file path)"
+                                } else {
+                                    ""
+                                };
+                                push_finding(
+                                    &mut findings,
+                                    "dangling-asset",
+                                    format!(
+                                        "shader key '{shader_key}' is not declared in scene.assets{hint}"
+                                    ),
+                                    Some(eid),
+                                    Some(field_path),
+                                );
+                            }
+                            Some(decl) if decl.kind != AssetKind::Shader => {
+                                push_finding(
+                                    &mut findings,
+                                    "shader-invalid",
+                                    format!(
+                                        "asset '{shader_key}' has kind '{:?}', expected 'Shader'",
+                                        decl.kind
+                                    ),
+                                    Some(eid),
+                                    Some(field_path),
+                                );
+                            }
+                            Some(decl) => {
+                                if !validated_shaders.contains(shader_key)
+                                    && let Some(root) = project_root
+                                    && is_safe_relative_path(&decl.path)
+                                {
+                                    let full = root.join(&decl.path);
+                                    if full.is_file() {
+                                        validated_shaders.insert(shader_key.clone());
+                                        match std::fs::read_to_string(&full) {
+                                            Ok(source) => {
+                                                let rep =
+                                                    validate_wgsl_source(&source, Some(&decl.path));
+                                                findings.extend(rep.findings);
+                                            }
+                                            Err(err) => {
+                                                push_finding(
+                                                    &mut findings,
+                                                    "shader-invalid",
+                                                    format!(
+                                                        "failed to read shader '{}': {err}",
+                                                        decl.path
+                                                    ),
+                                                    Some(eid),
+                                                    Some(field_path),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (param_name, vec4) in &sprite.shader_params {
+                        if !vec4.iter().all(|v| v.is_finite()) {
+                            push_finding(
+                                &mut findings,
+                                "shader-invalid",
+                                format!(
+                                    "sprite shaderParams['{param_name}'] contains non-finite values"
+                                ),
+                                Some(eid),
+                                Some(format!(
+                                    "/entities/{idx}/components/sprite/shaderParams/{param_name}"
+                                )),
+                            );
+                        }
+                    }
+                    if let Some(ref lut_key) = sprite.palette_lut {
+                        let lut_path = format!("/entities/{idx}/components/sprite/paletteLut");
+                        if lut_key.starts_with("builtin:") {
+                            check_asset_ref(&mut findings, doc, lut_key, Some(eid), &lut_path);
+                        } else {
+                            match doc.assets.get(lut_key) {
+                                None => {
+                                    check_asset_ref(
+                                        &mut findings,
+                                        doc,
+                                        lut_key,
+                                        Some(eid),
+                                        &lut_path,
+                                    );
+                                }
+                                Some(decl) if decl.kind != AssetKind::Texture => {
+                                    push_finding(
+                                        &mut findings,
+                                        "dangling-asset",
+                                        format!(
+                                            "sprite paletteLut '{lut_key}' has kind '{:?}', expected 'Texture'",
+                                            decl.kind
+                                        ),
+                                        Some(eid),
+                                        Some(lut_path),
+                                    );
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
                 }
                 Component::Tilemap(tm) => {
                     check_asset_ref(
@@ -2136,7 +2318,9 @@ pub fn validate_scene(
                                 "entity '{eid}' collider collisionLayer must be non-zero (collisionMask: 0 is allowed)"
                             ),
                             Some(eid),
-                            Some(format!("/entities/{idx}/components/collider/collisionLayer")),
+                            Some(format!(
+                                "/entities/{idx}/components/collider/collisionLayer"
+                            )),
                         );
                     }
                 }
@@ -2445,19 +2629,16 @@ pub fn validate_scene(
                                     Err(err) => push_finding(
                                         &mut findings,
                                         "anim-graph-invalid",
-                                        format!(
-                                            "failed to read anim graph '{rel}': {err}"
-                                        ),
+                                        format!("failed to read anim graph '{rel}': {err}"),
                                         Some(eid),
                                         Some(gpath),
                                     ),
-                                    Ok(text) => match zulvox_contract::parse_anim_graph_json(&text) {
+                                    Ok(text) => match zulvox_contract::parse_anim_graph_json(&text)
+                                    {
                                         Err(err) => push_finding(
                                             &mut findings,
                                             "anim-graph-invalid",
-                                            format!(
-                                                "failed to parse anim graph '{rel}': {err}"
-                                            ),
+                                            format!("failed to parse anim graph '{rel}': {err}"),
                                             Some(eid),
                                             Some(gpath),
                                         ),
@@ -2479,7 +2660,10 @@ pub fn validate_scene(
                             push_finding(
                                 &mut findings,
                                 "ik-chain-invalid",
-                                format!("ikChains[{ci}] name '{}' must be unique and non-empty", chain.name),
+                                format!(
+                                    "ikChains[{ci}] name '{}' must be unique and non-empty",
+                                    chain.name
+                                ),
                                 Some(eid),
                                 Some(format!("{cpath}/name")),
                             );
@@ -2506,7 +2690,10 @@ pub fn validate_scene(
                             push_finding(
                                 &mut findings,
                                 "ik-chain-invalid",
-                                format!("ikChains[{ci}] weight {} must be finite in [0, 1]", chain.weight),
+                                format!(
+                                    "ikChains[{ci}] weight {} must be finite in [0, 1]",
+                                    chain.weight
+                                ),
                                 Some(eid),
                                 Some(format!("{cpath}/weight")),
                             );
@@ -2714,7 +2901,10 @@ pub fn validate_scene(
                             push_finding(
                                 &mut findings,
                                 "terrain-splat-invalid",
-                                format!("terrain.splatLayers[{li}].color '{}' invalid", layer.color),
+                                format!(
+                                    "terrain.splatLayers[{li}].color '{}' invalid",
+                                    layer.color
+                                ),
                                 Some(eid),
                                 Some(format!("{lp}/color")),
                             );
@@ -2800,7 +2990,9 @@ pub fn validate_scene(
                             push_finding(
                                 &mut findings,
                                 "terrain-splat-invalid",
-                                format!("terrain.splatOps[{oi}] has invalid layer/radius/strength/falloff"),
+                                format!(
+                                    "terrain.splatOps[{oi}] has invalid layer/radius/strength/falloff"
+                                ),
                                 Some(eid),
                                 Some(op_p),
                             );
@@ -3175,7 +3367,10 @@ pub fn validate_scene(
                         );
                     }
                     if let Some(rep) = p.repeat_size
-                        && (!rep[0].is_finite() || !rep[1].is_finite() || rep[0] < 0.0 || rep[1] < 0.0)
+                        && (!rep[0].is_finite()
+                            || !rep[1].is_finite()
+                            || rep[0] < 0.0
+                            || rep[1] < 0.0)
                     {
                         push_finding(
                             &mut findings,
@@ -3205,6 +3400,32 @@ pub fn validate_scene(
                             format!("parallax2d offset {off:?} must be finite"),
                             Some(eid),
                             Some(format!("/entities/{idx}/components/parallax2d/offset")),
+                        );
+                    }
+                    if let Some(anchor) = p.screen_anchor
+                        && (!anchor[0].is_finite() || !anchor[1].is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d screenAnchor {anchor:?} must be finite"),
+                            Some(eid),
+                            Some(format!(
+                                "/entities/{idx}/components/parallax2d/screenAnchor"
+                            )),
+                        );
+                    }
+                    if let Some(off_px) = p.screen_offset_px
+                        && (!off_px[0].is_finite() || !off_px[1].is_finite())
+                    {
+                        push_finding(
+                            &mut findings,
+                            "parallax2d-config-invalid",
+                            format!("parallax2d screenOffsetPx {off_px:?} must be finite"),
+                            Some(eid),
+                            Some(format!(
+                                "/entities/{idx}/components/parallax2d/screenOffsetPx"
+                            )),
                         );
                     }
                 }
@@ -3282,7 +3503,9 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "joint-config-invalid",
-                            format!("joint limits {lim:?} must be finite with limits[0] <= limits[1]"),
+                            format!(
+                                "joint limits {lim:?} must be finite with limits[0] <= limits[1]"
+                            ),
                             Some(eid),
                             Some(format!("/entities/{idx}/components/joint/limits")),
                         );
@@ -3408,7 +3631,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "reflection-probe-invalid",
-                            format!("reflectionProbe extents {:?} must be finite and > 0", p.extents),
+                            format!(
+                                "reflectionProbe extents {:?} must be finite and > 0",
+                                p.extents
+                            ),
                             Some(eid),
                             Some(format!("{base}/extents")),
                         );
@@ -3506,7 +3732,10 @@ pub fn validate_scene(
                         None => push_finding(
                             &mut findings,
                             "sequence-invalid",
-                            format!("sequencer asset '{}' is not declared in scene.assets", seq.sequence),
+                            format!(
+                                "sequencer asset '{}' is not declared in scene.assets",
+                                seq.sequence
+                            ),
                             Some(eid),
                             Some(format!("{base}/sequence")),
                         ),
@@ -3785,7 +4014,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "trail-invalid",
-                            format!("trail colorStart '{}' is not a valid hex color", t.color_start),
+                            format!(
+                                "trail colorStart '{}' is not a valid hex color",
+                                t.color_start
+                            ),
                             Some(eid),
                             Some(format!("{base}/colorStart")),
                         );
@@ -3886,7 +4118,10 @@ pub fn validate_scene(
                         None => push_finding(
                             &mut findings,
                             "behavior-invalid",
-                            format!("behavior tree '{}' is not declared in scene.assets", bh.tree),
+                            format!(
+                                "behavior tree '{}' is not declared in scene.assets",
+                                bh.tree
+                            ),
                             Some(eid),
                             Some(format!("{base}/tree")),
                         ),
@@ -3909,7 +4144,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "nav-obstacle-invalid",
-                            format!("navObstacle extents {:?} must be finite and > 0", no.extents),
+                            format!(
+                                "navObstacle extents {:?} must be finite and > 0",
+                                no.extents
+                            ),
                             Some(eid),
                             Some(format!("{base}/extents")),
                         );
@@ -3975,7 +4213,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "nav-link-invalid",
-                            format!("navCostZone extents {:?} must be finite and > 0", nc.extents),
+                            format!(
+                                "navCostZone extents {:?} must be finite and > 0",
+                                nc.extents
+                            ),
                             Some(eid),
                             Some(format!("{base}/extents")),
                         );
@@ -4047,7 +4288,10 @@ pub fn validate_scene(
                             None => push_finding(
                                 &mut findings,
                                 "foliage-invalid",
-                                format!("foliage asset '{}' is not declared in scene.assets", fol.asset),
+                                format!(
+                                    "foliage asset '{}' is not declared in scene.assets",
+                                    fol.asset
+                                ),
                                 Some(eid),
                                 Some(format!("{base}/asset")),
                             ),
@@ -4114,7 +4358,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "foliage-invalid",
-                            format!("foliage minSpacing {} must be finite and >= 0", fol.min_spacing),
+                            format!(
+                                "foliage minSpacing {} must be finite and >= 0",
+                                fol.min_spacing
+                            ),
                             Some(eid),
                             Some(format!("{base}/minSpacing")),
                         );
@@ -4145,7 +4392,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "foliage-invalid",
-                            format!("foliage scaleRange {:?} must be positive and ordered", fol.scale_range),
+                            format!(
+                                "foliage scaleRange {:?} must be positive and ordered",
+                                fol.scale_range
+                            ),
                             Some(eid),
                             Some(format!("{base}/scaleRange")),
                         );
@@ -4159,7 +4409,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "foliage-invalid",
-                            format!("foliage slopeRangeDeg {:?} must be ordered inside [0, 90]", fol.slope_range_deg),
+                            format!(
+                                "foliage slopeRangeDeg {:?} must be ordered inside [0, 90]",
+                                fol.slope_range_deg
+                            ),
                             Some(eid),
                             Some(format!("{base}/slopeRangeDeg")),
                         );
@@ -4189,7 +4442,9 @@ pub fn validate_scene(
                                 _ => push_finding(
                                     &mut findings,
                                     "foliage-invalid",
-                                    format!("foliage splineEntity '{se}' must exist and have a 'spline' component"),
+                                    format!(
+                                        "foliage splineEntity '{se}' must exist and have a 'spline' component"
+                                    ),
                                     Some(eid),
                                     Some(format!("{base}/splineEntity")),
                                 ),
@@ -4210,7 +4465,9 @@ pub fn validate_scene(
                                 _ => push_finding(
                                     &mut findings,
                                     "foliage-invalid",
-                                    format!("foliage terrainEntity '{te}' must exist and have a 'terrain' component"),
+                                    format!(
+                                        "foliage terrainEntity '{te}' must exist and have a 'terrain' component"
+                                    ),
                                     Some(eid),
                                     Some(format!("{base}/terrainEntity")),
                                 ),
@@ -4233,7 +4490,10 @@ pub fn validate_scene(
                             None => push_finding(
                                 &mut findings,
                                 "dialogue-invalid",
-                                format!("dialogue graph '{}' is not declared in scene.assets", dlg.graph),
+                                format!(
+                                    "dialogue graph '{}' is not declared in scene.assets",
+                                    dlg.graph
+                                ),
                                 Some(eid),
                                 Some(format!("{base}/graph")),
                             ),
@@ -4257,7 +4517,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "virtual-camera-invalid",
-                            format!("virtualCamera distance {} must be finite and > 0", vc.distance),
+                            format!(
+                                "virtualCamera distance {} must be finite and > 0",
+                                vc.distance
+                            ),
                             Some(eid),
                             Some(format!("{base}/distance")),
                         );
@@ -4664,7 +4927,10 @@ pub fn validate_scene(
                         push_finding(
                             &mut findings,
                             "combat-box-invalid",
-                            format!("hurtbox.iFramesS ({}) must be finite and >= 0", hb.i_frames_s),
+                            format!(
+                                "hurtbox.iFramesS ({}) must be finite and >= 0",
+                                hb.i_frames_s
+                            ),
                             Some(eid),
                             Some(format!("{base}/iFramesS")),
                         );
@@ -5018,7 +5284,11 @@ pub fn validate_scene(
                             Some(format!("{base}/count")),
                         );
                     }
-                    if gp.bounds_extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                    if gp
+                        .bounds_extents
+                        .iter()
+                        .any(|v| !v.is_finite() || *v <= 0.0)
+                    {
                         push_finding(
                             &mut findings,
                             "gpu-particles-invalid",
@@ -5044,7 +5314,10 @@ pub fn validate_scene(
                     }
                     if gp.size_range.iter().any(|v| !v.is_finite() || *v <= 0.0)
                         || gp.size_range[0] > gp.size_range[1]
-                        || gp.lifetime_range.iter().any(|v| !v.is_finite() || *v <= 0.0)
+                        || gp
+                            .lifetime_range
+                            .iter()
+                            .any(|v| !v.is_finite() || *v <= 0.0)
                         || gp.lifetime_range[0] > gp.lifetime_range[1]
                     {
                         push_finding(
@@ -5155,9 +5428,7 @@ pub fn validate_scene(
                             _ => push_finding(
                                 &mut findings,
                                 "postfx-volume-invalid",
-                                format!(
-                                    "postFxVolume.lutAsset '{lut}' missing or not kind 'lut'"
-                                ),
+                                format!("postFxVolume.lutAsset '{lut}' missing or not kind 'lut'"),
                                 Some(eid),
                                 Some(format!("{base}/lutAsset")),
                             ),
@@ -5188,6 +5459,28 @@ pub fn validate_scene(
                 Some(format!("/entities/{idx}/components/collider/isTrigger")),
             );
         }
+
+        if let (Some(Component::Sprite(sp)), Some(Component::Script(sc))) =
+            (ent.components.get("sprite"), ent.components.get("script"))
+            && !sp.visible
+        {
+            let calls_set_sprite_visible = project_root
+                .filter(|_| is_safe_relative_path(&sc.module))
+                .and_then(|root| std::fs::read_to_string(root.join(&sc.module)).ok())
+                .is_some_and(|src| src.contains("setSpriteVisible"));
+            if !calls_set_sprite_visible {
+                push_finding(
+                    &mut findings,
+                    "sprite-hidden-with-script",
+                    format!(
+                        "entity '{eid}' has sprite.visible: false paired with script '{}' that never calls setSpriteVisible",
+                        sc.module
+                    ),
+                    Some(eid),
+                    Some(format!("/entities/{idx}/components/sprite/visible")),
+                );
+            }
+        }
     }
 
     // 8. Scene-level checks
@@ -5201,7 +5494,7 @@ pub fn validate_scene(
         );
     }
 
-    if player_spawns == 0 {
+    if doc.meta.scene_kind == SceneKind::Gameplay && player_spawns == 0 {
         push_finding(
             &mut findings,
             "player-spawn",
@@ -5242,8 +5535,23 @@ pub fn validate_scene(
         check_localized_strings(&mut findings, doc, root);
     }
 
+    if let Some(ref default_font) = manifest
+        .and_then(|m| m.ui.as_ref())
+        .and_then(|u| u.default_font_asset.as_deref())
+    {
+        validate_font_ref(
+            &mut findings,
+            doc,
+            project_root,
+            default_font,
+            None,
+            "/ui/defaultFontAsset",
+        );
+    }
+
     if let Some(ref ui) = doc.ui {
         check_ui_scene_load_refs(&mut findings, &ui.root, project_root);
+        check_ui_font_refs(&mut findings, doc, &ui.root, project_root);
     }
 
     ValidationReport::from_findings(findings)
@@ -5728,7 +6036,9 @@ fn validate_material_doc(
             _ => push_finding(
                 findings,
                 "material-invalid",
-                format!("material '{key}' shader references invalid or undeclared shader asset '{sh_key}'"),
+                format!(
+                    "material '{key}' shader references invalid or undeclared shader asset '{sh_key}'"
+                ),
                 None,
                 Some(format!("{base}/shader")),
             ),
@@ -5840,7 +6150,9 @@ fn validate_behavior_tree_doc(
                     push_finding(
                         findings,
                         "behavior-invalid",
-                        format!("behavior tree '{asset_key}' composite node '{nid}' must have >= 1 child"),
+                        format!(
+                            "behavior tree '{asset_key}' composite node '{nid}' must have >= 1 child"
+                        ),
                         eid,
                         Some(base.to_string()),
                     );
@@ -5883,7 +6195,9 @@ fn validate_behavior_tree_doc(
                     push_finding(
                         findings,
                         "behavior-invalid",
-                        format!("behavior tree '{asset_key}' cooldown '{nid}' durationS must be > 0"),
+                        format!(
+                            "behavior tree '{asset_key}' cooldown '{nid}' durationS must be > 0"
+                        ),
                         eid,
                         Some(base.to_string()),
                     );
@@ -5910,7 +6224,9 @@ fn validate_behavior_tree_doc(
                     push_finding(
                         findings,
                         "behavior-invalid",
-                        format!("behavior tree '{asset_key}' move-to '{nid}' stopDistance must be >= 0"),
+                        format!(
+                            "behavior tree '{asset_key}' move-to '{nid}' stopDistance must be >= 0"
+                        ),
                         eid,
                         Some(base.to_string()),
                     );
@@ -6019,7 +6335,9 @@ fn validate_dialogue_doc(
             push_finding(
                 findings,
                 "dialogue-invalid",
-                format!("dialogue '{asset_key}' {ctx} string key '{raw}' missing from meta.strings"),
+                format!(
+                    "dialogue '{asset_key}' {ctx} string key '{raw}' missing from meta.strings"
+                ),
                 eid,
                 Some(base.clone()),
             );
@@ -6028,7 +6346,11 @@ fn validate_dialogue_doc(
 
     for node in &dlg.nodes {
         let nid = node.id.as_str();
-        check_str_key(findings, &node.speaker_key, &format!("node '{nid}' speakerKey"));
+        check_str_key(
+            findings,
+            &node.speaker_key,
+            &format!("node '{nid}' speakerKey"),
+        );
         check_str_key(findings, &node.line_key, &format!("node '{nid}' lineKey"));
 
         if let Some(ref next) = node.next
@@ -6089,7 +6411,10 @@ fn validate_dialogue_doc(
             }
             if let Some(ref cond) = ch.condition {
                 let has_flag = cond.flag.as_deref().is_some_and(|s| !s.trim().is_empty());
-                let has_counter = cond.counter.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let has_counter = cond
+                    .counter
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
                 let has_item = cond.item.as_deref().is_some_and(|s| !s.trim().is_empty());
                 if !has_flag && !has_counter && !has_item {
                     push_finding(
@@ -6126,7 +6451,10 @@ fn validate_dialogue_doc(
                         push_finding(
                             findings,
                             "dialogue-invalid",
-                            format!("dialogue '{asset_key}' choice '{}' effect has empty key", ch.id),
+                            format!(
+                                "dialogue '{asset_key}' choice '{}' effect has empty key",
+                                ch.id
+                            ),
                             eid,
                             Some(base.clone()),
                         );
@@ -6152,7 +6480,10 @@ fn validate_dialogue_doc(
                         push_finding(
                             findings,
                             "dialogue-invalid",
-                            format!("dialogue '{asset_key}' choice '{}' emit-event has empty event name", ch.id),
+                            format!(
+                                "dialogue '{asset_key}' choice '{}' emit-event has empty event name",
+                                ch.id
+                            ),
                             eid,
                             Some(base.clone()),
                         );
@@ -6191,7 +6522,10 @@ fn validate_dialogue_doc(
                 push_finding(
                     findings,
                     "dialogue-invalid",
-                    format!("dialogue '{asset_key}' node '{nid}' is unreachable from entryNode '{}'", dlg.entry_node),
+                    format!(
+                        "dialogue '{asset_key}' node '{nid}' is unreachable from entryNode '{}'",
+                        dlg.entry_node
+                    ),
                     eid,
                     Some(base.clone()),
                 );
@@ -6211,7 +6545,10 @@ fn validate_sequence_doc(
         push_finding(
             findings,
             "sequence-invalid",
-            format!("sequence '{}' durationS {} must be finite and > 0", seq.id, seq.duration_s),
+            format!(
+                "sequence '{}' durationS {} must be finite and > 0",
+                seq.id, seq.duration_s
+            ),
             Some(eid),
             Some(format!("{path}/sequence")),
         );
@@ -6309,7 +6646,10 @@ fn validate_sequence_doc(
             push_finding(
                 findings,
                 "sequence-invalid",
-                format!("sequence '{}' event[{ei}] has invalid name or timeS {}", seq.id, ev.time_s),
+                format!(
+                    "sequence '{}' event[{ei}] has invalid name or timeS {}",
+                    seq.id, ev.time_s
+                ),
                 Some(eid),
                 Some(format!("{path}/sequence")),
             );
@@ -6351,7 +6691,10 @@ fn validate_anim_graph_doc(
             ),
             (None, Some(AnimBlendTree::OneD { param, children })) => {
                 if children.is_empty()
-                    || !matches!(graph.parameters.get(param), Some(AnimParamDef::Float { .. }))
+                    || !matches!(
+                        graph.parameters.get(param),
+                        Some(AnimParamDef::Float { .. })
+                    )
                 {
                     push_finding(
                         findings,
@@ -6454,7 +6797,8 @@ fn validate_anim_graph_doc(
         }
         for cond in &tr.conditions {
             match graph.parameters.get(&cond.param) {
-                Some(AnimParamDef::Float { .. }) if cond.float_value.is_some_and(f32::is_finite) => {}
+                Some(AnimParamDef::Float { .. })
+                    if cond.float_value.is_some_and(f32::is_finite) => {}
                 Some(AnimParamDef::Bool { .. }) if cond.bool_value.is_some() => {}
                 _ => push_finding(
                     findings,
@@ -6715,7 +7059,10 @@ fn validate_status_effect_spec(
         push_finding(
             findings,
             rule_code,
-            format!("status effect '{}' value must be finite and durationS > 0", eff.id),
+            format!(
+                "status effect '{}' value must be finite and durationS > 0",
+                eff.id
+            ),
             eid,
             Some(path.to_string()),
         );
@@ -6726,7 +7073,10 @@ fn validate_status_effect_spec(
         push_finding(
             findings,
             rule_code,
-            format!("status effect '{}' tickIntervalS ({ti}) must be finite and > 0", eff.id),
+            format!(
+                "status effect '{}' tickIntervalS ({ti}) must be finite and > 0",
+                eff.id
+            ),
             eid,
             Some(path.to_string()),
         );
@@ -6744,7 +7094,10 @@ fn validate_item_database_doc(
         push_finding(
             findings,
             "items-inventory-invalid",
-            format!("items database '{asset_key}' schemaVersion {} must equal 1", db.schema_version),
+            format!(
+                "items database '{asset_key}' schemaVersion {} must equal 1",
+                db.schema_version
+            ),
             eid,
             Some(base.clone()),
         );
@@ -6764,7 +7117,10 @@ fn validate_item_database_doc(
             push_finding(
                 findings,
                 "items-inventory-invalid",
-                format!("items database '{asset_key}' has empty or duplicate item id '{}'", item.id),
+                format!(
+                    "items database '{asset_key}' has empty or duplicate item id '{}'",
+                    item.id
+                ),
                 eid,
                 Some(format!("{base}/items")),
             );
@@ -6773,7 +7129,10 @@ fn validate_item_database_doc(
             push_finding(
                 findings,
                 "items-inventory-invalid",
-                format!("items database '{asset_key}' item '{}' requires non-empty nameKey", item.id),
+                format!(
+                    "items database '{asset_key}' item '{}' requires non-empty nameKey",
+                    item.id
+                ),
                 eid,
                 Some(format!("{base}/items")),
             );
@@ -6782,7 +7141,10 @@ fn validate_item_database_doc(
             push_finding(
                 findings,
                 "items-inventory-invalid",
-                format!("items database '{asset_key}' item '{}' maxStack must be >= 1", item.id),
+                format!(
+                    "items database '{asset_key}' item '{}' maxStack must be >= 1",
+                    item.id
+                ),
                 eid,
                 Some(format!("{base}/items")),
             );
@@ -6808,7 +7170,10 @@ fn validate_item_database_doc(
             push_finding(
                 findings,
                 "items-inventory-invalid",
-                format!("items database '{asset_key}' has empty or duplicate lootTable id '{}'", table.id),
+                format!(
+                    "items database '{asset_key}' has empty or duplicate lootTable id '{}'",
+                    table.id
+                ),
                 eid,
                 Some(format!("{base}/lootTables")),
             );
@@ -6817,7 +7182,10 @@ fn validate_item_database_doc(
             push_finding(
                 findings,
                 "items-inventory-invalid",
-                format!("items database '{asset_key}' lootTable '{}' rolls must be >= 1", table.id),
+                format!(
+                    "items database '{asset_key}' lootTable '{}' rolls must be >= 1",
+                    table.id
+                ),
                 eid,
                 Some(format!("{base}/lootTables")),
             );
@@ -6882,6 +7250,525 @@ fn check_ui_scene_load_refs(
     }
     for child in &node.children {
         check_ui_scene_load_refs(findings, child, project_root);
+    }
+}
+
+fn has_supported_font_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".font.json")
+        || lower.ends_with(".fnt")
+}
+
+fn validate_sfnt_header_at(bytes: &[u8], offset: usize) -> Result<(), String> {
+    if offset.checked_add(12).is_none_or(|end| end > bytes.len()) {
+        return Err("file too short for SFNT offset table".to_string());
+    }
+    let tag = &bytes[offset..offset + 4];
+    let valid_tag = matches!(tag, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"typ1");
+    if !valid_tag {
+        return Err(format!("invalid SFNT sfntVersion tag {tag:?}"));
+    }
+    let num_tables = u16::from_be_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+    if num_tables == 0 {
+        return Err("SFNT declares 0 tables".to_string());
+    }
+    let dir_end = offset + 12 + num_tables * 16;
+    if dir_end > bytes.len() {
+        return Err("SFNT table directory exceeds file length".to_string());
+    }
+    for i in 0..num_tables {
+        let rec = offset + 12 + i * 16;
+        let tbl_off = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().unwrap()) as usize;
+        let tbl_len = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().unwrap()) as usize;
+        if tbl_off
+            .checked_add(tbl_len)
+            .is_none_or(|end| end > bytes.len())
+        {
+            return Err(format!("SFNT table[{i}] exceeds file length"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sfnt_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 12 {
+        return Err("font file smaller than 12-byte SFNT header".to_string());
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let major = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if !(1..=2).contains(&major) || num_fonts == 0 {
+            return Err("invalid TTC collection header".to_string());
+        }
+        let table_end = 12usize
+            .checked_add(num_fonts.saturating_mul(4))
+            .ok_or_else(|| "TTC font offset table overflow".to_string())?;
+        if table_end > bytes.len() {
+            return Err("TTC font offset table exceeds file length".to_string());
+        }
+        for i in 0..num_fonts {
+            let off_pos = 12 + i * 4;
+            let font_off =
+                u32::from_be_bytes(bytes[off_pos..off_pos + 4].try_into().unwrap()) as usize;
+            validate_sfnt_header_at(bytes, font_off)?;
+        }
+        Ok(())
+    } else {
+        validate_sfnt_header_at(bytes, 0)
+    }
+}
+
+fn validate_font_json_doc(
+    findings: &mut Vec<Finding>,
+    font_doc: &FontDocument,
+    doc: &SceneDocument,
+    project_root: &Path,
+    font_file: &Path,
+    rel_path: &str,
+    entity_id: Option<&str>,
+    json_path: &str,
+) {
+    if font_doc.schema_version != 1 {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!(
+                "font '{rel_path}' schemaVersion {} must equal 1",
+                font_doc.schema_version
+            ),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+    if !font_doc.line_height.is_finite() || font_doc.line_height <= 0.0 {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!(
+                "font '{rel_path}' lineHeight ({}) must be finite and > 0",
+                font_doc.line_height
+            ),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+    if let Some(bs) = font_doc.base_size
+        && (!bs.is_finite() || bs <= 0.0)
+    {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!("font '{rel_path}' baseSize ({bs}) must be finite and > 0"),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+    let tex = font_doc.texture.trim();
+    if tex.is_empty() {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!("font '{rel_path}' texture must be non-empty"),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    } else if let Some(decl) = doc.assets.get(tex) {
+        if !matches!(decl.kind, AssetKind::Texture | AssetKind::Tileset) {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!(
+                    "font '{rel_path}' texture asset '{tex}' has kind '{:?}', expected 'Texture'",
+                    decl.kind
+                ),
+                entity_id,
+                Some(json_path.to_string()),
+            );
+        }
+    } else if !is_safe_relative_path(tex) {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!(
+                "font '{rel_path}' texture path '{tex}' must be a safe relative path or declared texture asset"
+            ),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    } else {
+        let in_root = project_root.join(tex).is_file();
+        let next_to_font = font_file.parent().is_some_and(|p| p.join(tex).is_file());
+        if !in_root && !next_to_font {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!("font '{rel_path}' texture image '{tex}' not found in project"),
+                entity_id,
+                Some(json_path.to_string()),
+            );
+        }
+    }
+    if let Some(ref grid) = font_doc.grid {
+        if grid.cell_width == 0 || grid.cell_height == 0 || grid.cols == 0 || grid.char_count == 0 {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!("font '{rel_path}' grid cellWidth/cellHeight/cols/charCount must be > 0"),
+                entity_id,
+                Some(json_path.to_string()),
+            );
+        }
+        if let Some(adv) = grid.advance_px
+            && (!adv.is_finite() || adv <= 0.0)
+        {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!("font '{rel_path}' grid.advancePx ({adv}) must be finite and > 0"),
+                entity_id,
+                Some(json_path.to_string()),
+            );
+        }
+    }
+    for (ch, g) in &font_doc.glyphs {
+        if !g.x_offset.is_finite() || !g.y_offset.is_finite() || !g.x_advance.is_finite() {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!("font '{rel_path}' glyph '{ch}' has non-finite metrics"),
+                entity_id,
+                Some(json_path.to_string()),
+            );
+        }
+    }
+}
+
+fn parse_bmfont_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if line[i..].starts_with(&prefix) {
+            let val_start = i + prefix.len();
+            if val_start < bytes.len() && bytes[val_start] == b'"' {
+                let rest = &line[val_start + 1..];
+                if let Some(end_q) = rest.find('"') {
+                    return Some(&rest[..end_q]);
+                }
+                return None;
+            }
+            let mut end = val_start;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            return Some(&line[val_start..end]);
+        }
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                in_quotes = !in_quotes;
+            } else if bytes[i].is_ascii_whitespace() && !in_quotes {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn validate_bmfont_text(
+    findings: &mut Vec<Finding>,
+    raw: &str,
+    project_root: &Path,
+    font_file: &Path,
+    rel_path: &str,
+    entity_id: Option<&str>,
+    json_path: &str,
+) {
+    let mut has_common = false;
+    let mut valid_line_height = false;
+    let mut has_page_zero = false;
+    let mut page_count = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("common ") || trimmed == "common" {
+            has_common = true;
+            if let Some(lh_str) = parse_bmfont_kv(trimmed, "lineHeight")
+                && let Ok(lh) = lh_str.parse::<f32>()
+                && lh.is_finite()
+                && lh > 0.0
+            {
+                valid_line_height = true;
+            }
+        } else if trimmed.starts_with("page ") || trimmed == "page" {
+            page_count += 1;
+            let page_id = parse_bmfont_kv(trimmed, "id").and_then(|s| s.parse::<u32>().ok());
+            let Some(file) = parse_bmfont_kv(trimmed, "file") else {
+                push_finding(
+                    findings,
+                    "font-invalid",
+                    format!("BMFont '{rel_path}' page line is missing file=\"...\""),
+                    entity_id,
+                    Some(json_path.to_string()),
+                );
+                continue;
+            };
+            if !is_safe_relative_path(file) {
+                push_finding(
+                    findings,
+                    "font-invalid",
+                    format!("BMFont '{rel_path}' page file '{file}' must be a safe relative path"),
+                    entity_id,
+                    Some(json_path.to_string()),
+                );
+                continue;
+            }
+            let in_parent = font_file.parent().is_some_and(|p| p.join(file).is_file());
+            let in_root = project_root.join(file).is_file();
+            if !in_parent && !in_root {
+                push_finding(
+                    findings,
+                    "font-invalid",
+                    format!("BMFont '{rel_path}' page file '{file}' not found in project"),
+                    entity_id,
+                    Some(json_path.to_string()),
+                );
+                continue;
+            }
+            if page_id == Some(0) {
+                has_page_zero = true;
+            }
+        } else if trimmed.starts_with("char ") {
+            let id_ok = parse_bmfont_kv(trimmed, "id").is_some_and(|s| s.parse::<i32>().is_ok());
+            let x_ok = parse_bmfont_kv(trimmed, "x").is_some_and(|s| s.parse::<u32>().is_ok());
+            let y_ok = parse_bmfont_kv(trimmed, "y").is_some_and(|s| s.parse::<u32>().is_ok());
+            let w_ok = parse_bmfont_kv(trimmed, "width").is_some_and(|s| s.parse::<u32>().is_ok());
+            let h_ok = parse_bmfont_kv(trimmed, "height").is_some_and(|s| s.parse::<u32>().is_ok());
+            let adv_ok = parse_bmfont_kv(trimmed, "xadvance")
+                .is_some_and(|s| s.parse::<f32>().is_ok_and(f32::is_finite));
+            if !id_ok || !x_ok || !y_ok || !w_ok || !h_ok || !adv_ok {
+                push_finding(
+                    findings,
+                    "font-invalid",
+                    format!("BMFont '{rel_path}' contains malformed char entry '{trimmed}'"),
+                    entity_id,
+                    Some(json_path.to_string()),
+                );
+                break;
+            }
+        }
+    }
+
+    if !has_common || !valid_line_height {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!("BMFont '{rel_path}' requires a valid `common lineHeight=...` header (> 0)"),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+    if page_count == 0 || !has_page_zero {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!("BMFont '{rel_path}' requires a valid `page id=0 file=\"...\"` declaration"),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_font_file_on_disk(
+    findings: &mut Vec<Finding>,
+    doc: &SceneDocument,
+    project_root: &Path,
+    full_path: &Path,
+    rel_path: &str,
+    entity_id: Option<&str>,
+    json_path: &str,
+) {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+        match std::fs::read(full_path) {
+            Ok(bytes) => {
+                if let Err(err) = validate_sfnt_bytes(&bytes) {
+                    push_finding(
+                        findings,
+                        "font-invalid",
+                        format!("invalid font '{rel_path}': {err}"),
+                        entity_id,
+                        Some(json_path.to_string()),
+                    );
+                }
+            }
+            Err(err) => push_finding(
+                findings,
+                "font-invalid",
+                format!("failed to read font '{rel_path}': {err}"),
+                entity_id,
+                Some(json_path.to_string()),
+            ),
+        }
+    } else if lower.ends_with(".font.json") {
+        match std::fs::read_to_string(full_path) {
+            Ok(raw) => match parse_font_json(&raw) {
+                Ok(font_doc) => validate_font_json_doc(
+                    findings,
+                    &font_doc,
+                    doc,
+                    project_root,
+                    full_path,
+                    rel_path,
+                    entity_id,
+                    json_path,
+                ),
+                Err(err) => push_finding(
+                    findings,
+                    "font-invalid",
+                    format!("invalid .font.json '{rel_path}': {err}"),
+                    entity_id,
+                    Some(json_path.to_string()),
+                ),
+            },
+            Err(err) => push_finding(
+                findings,
+                "font-invalid",
+                format!("failed to read font '{rel_path}': {err}"),
+                entity_id,
+                Some(json_path.to_string()),
+            ),
+        }
+    } else if lower.ends_with(".fnt") {
+        match std::fs::read_to_string(full_path) {
+            Ok(raw) => validate_bmfont_text(
+                findings,
+                &raw,
+                project_root,
+                full_path,
+                rel_path,
+                entity_id,
+                json_path,
+            ),
+            Err(err) => push_finding(
+                findings,
+                "font-invalid",
+                format!("failed to read BMFont '{rel_path}': {err}"),
+                entity_id,
+                Some(json_path.to_string()),
+            ),
+        }
+    } else {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!(
+                "unsupported font extension on '{rel_path}' (expected .ttf, .otf, .ttc, .font.json, or .fnt)"
+            ),
+            entity_id,
+            Some(json_path.to_string()),
+        );
+    }
+}
+
+fn validate_font_ref(
+    findings: &mut Vec<Finding>,
+    doc: &SceneDocument,
+    project_root: Option<&Path>,
+    font_ref: &str,
+    entity_id: Option<&str>,
+    field_path: &str,
+) {
+    let trimmed = font_ref.trim();
+    if trimmed.is_empty() {
+        push_finding(
+            findings,
+            "font-invalid",
+            "font reference must not be empty",
+            entity_id,
+            Some(field_path.to_string()),
+        );
+        return;
+    }
+    if let Some(decl) = doc.assets.get(trimmed) {
+        if decl.kind != AssetKind::Font {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!(
+                    "font reference '{trimmed}' resolves to asset with kind '{:?}', expected 'Font'",
+                    decl.kind
+                ),
+                entity_id,
+                Some(field_path.to_string()),
+            );
+        }
+        return;
+    }
+    if !is_safe_relative_path(trimmed) || !has_supported_font_extension(trimmed) {
+        push_finding(
+            findings,
+            "font-invalid",
+            format!(
+                "font reference '{trimmed}' is neither a declared 'font' asset key nor a safe relative .ttf/.otf/.font.json/.fnt path"
+            ),
+            entity_id,
+            Some(field_path.to_string()),
+        );
+        return;
+    }
+    if let Some(root) = project_root {
+        let full = root.join(trimmed);
+        if !full.is_file() {
+            push_finding(
+                findings,
+                "font-invalid",
+                format!("font file '{trimmed}' not found in project"),
+                entity_id,
+                Some(field_path.to_string()),
+            );
+        } else {
+            validate_font_file_on_disk(findings, doc, root, &full, trimmed, entity_id, field_path);
+        }
+    }
+}
+
+fn check_ui_font_refs(
+    findings: &mut Vec<Finding>,
+    doc: &SceneDocument,
+    node: &zulvox_contract::UiNode,
+    project_root: Option<&Path>,
+) {
+    if let Some(ref font_ref) = node.style.font_asset {
+        validate_font_ref(
+            findings,
+            doc,
+            project_root,
+            font_ref,
+            Some(&node.id),
+            &format!("/ui/{}/style/fontAsset", node.id),
+        );
+    }
+    for child in &node.children {
+        check_ui_font_refs(findings, doc, child, project_root);
     }
 }
 

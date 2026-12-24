@@ -410,8 +410,7 @@ fn z03_dxr_alpha_mask_cutout_renders_cleanly() {
     let guard = TempDirGuard::new("alpha_mask");
     // 2x2 RGBA PNG: left column opaque white (alpha=255), right column transparent (alpha=0).
     let rgba: [u8; 16] = [
-        255, 255, 255, 255, 0, 0, 0, 0,
-        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
     ];
     let tex_path = guard.0.join("cutout.png");
     image::RgbaImage::from_raw(2, 2, rgba.to_vec())

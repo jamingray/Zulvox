@@ -108,7 +108,10 @@ fn collision_layers_filter_contacts_raycasts_and_character_3d() {
         .unwrap()
         .1
         .position[2];
-    assert!(z < -3.5, "player should pass through layer-2 wall, got z={z}");
+    assert!(
+        z < -3.5,
+        "player should pass through layer-2 wall, got z={z}"
+    );
 
     // Flipping ghost_wall back to mask u32::MAX allows raycast mask 2 to still match and blocks overlaps on other mask.
     assert!(pw.set_collision_groups("ghost_wall", 2, u32::MAX));
@@ -285,7 +288,10 @@ fn joints_3d_all_kinds_motors_and_snapshot_determinism() {
         .unwrap()
         .1
         .position[1];
-    assert!(fell_y < 3.5, "disabled fixed joint must let body fall, got {fell_y}");
+    assert!(
+        fell_y < 3.5,
+        "disabled fixed joint must let body fall, got {fell_y}"
+    );
 }
 
 #[test]
@@ -351,5 +357,9 @@ fn joints_and_layers_2d_snapshot_determinism() {
     for _ in 0..45 {
         pw.step(1.0 / 60.0);
     }
-    assert_eq!(a, pw.read_all_poses(), "2D joint snapshot/restore must be bit-exact");
+    assert_eq!(
+        a,
+        pw.read_all_poses(),
+        "2D joint snapshot/restore must be bit-exact"
+    );
 }

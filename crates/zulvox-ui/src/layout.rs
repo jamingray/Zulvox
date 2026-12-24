@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use taffy::prelude::*;
 use taffy::{AlignItems, Display, FlexDirection, JustifyContent, NodeId, Position, TaffyTree};
 use thiserror::Error;
-use zulvox_contract::{UiDocument, UiFocusNeighbors, UiNode, UiNodeKind, UiStyle, UiTransitionSpec};
+use zulvox_contract::{
+    UiDocument, UiFocusNeighbors, UiImageRendering, UiNode, UiNodeKind, UiProgressOrientation,
+    UiStyle, UiTransitionSpec,
+};
 
 /// Default logical font size when `UiStyle.font_size` is omitted.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
@@ -19,18 +22,17 @@ pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
 /// Proportional `h_advance / units_per_em` metrics for `UBUNTU_LIGHT` across ASCII `0x20..=0x7E`,
 /// synchronized 1:1 with `zulvox_render::ui_pass`.
 const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
-    0.203390, 0.244425, 0.349688, 0.582516, 0.503122, 0.741302, 0.578055, 0.214095,
-    0.276539, 0.276539, 0.421053, 0.503122, 0.219447, 0.251561, 0.219447, 0.320250,
-    0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122,
-    0.503122, 0.503122, 0.219447, 0.219447, 0.503122, 0.503122, 0.503122, 0.338983,
-    0.838537, 0.571811, 0.561998, 0.543265, 0.626227, 0.495094, 0.463872, 0.586976,
-    0.617306, 0.221231, 0.434434, 0.534344, 0.447814, 0.771632, 0.632471, 0.690455,
-    0.528100, 0.690455, 0.551294, 0.461195, 0.488849, 0.606601, 0.556646, 0.821588,
-    0.542373, 0.507583, 0.499554, 0.276539, 0.320250, 0.276539, 0.503122, 0.437110,
-    0.335415, 0.454059, 0.520071, 0.410348, 0.520071, 0.488849, 0.335415, 0.511151,
-    0.507583, 0.211418, 0.211418, 0.441570, 0.227475, 0.769848, 0.507583, 0.519179,
-    0.520071, 0.520071, 0.333631, 0.381802, 0.345227, 0.507583, 0.428189, 0.691347,
-    0.445138, 0.422837, 0.405888, 0.284567, 0.233720, 0.284567, 0.503122,
+    0.203390, 0.244425, 0.349688, 0.582516, 0.503122, 0.741302, 0.578055, 0.214095, 0.276539,
+    0.276539, 0.421053, 0.503122, 0.219447, 0.251561, 0.219447, 0.320250, 0.503122, 0.503122,
+    0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.219447,
+    0.219447, 0.503122, 0.503122, 0.503122, 0.338983, 0.838537, 0.571811, 0.561998, 0.543265,
+    0.626227, 0.495094, 0.463872, 0.586976, 0.617306, 0.221231, 0.434434, 0.534344, 0.447814,
+    0.771632, 0.632471, 0.690455, 0.528100, 0.690455, 0.551294, 0.461195, 0.488849, 0.606601,
+    0.556646, 0.821588, 0.542373, 0.507583, 0.499554, 0.276539, 0.320250, 0.276539, 0.503122,
+    0.437110, 0.335415, 0.454059, 0.520071, 0.410348, 0.520071, 0.488849, 0.335415, 0.511151,
+    0.507583, 0.211418, 0.211418, 0.441570, 0.227475, 0.769848, 0.507583, 0.519179, 0.520071,
+    0.520071, 0.333631, 0.381802, 0.345227, 0.507583, 0.428189, 0.691347, 0.445138, 0.422837,
+    0.405888, 0.284567, 0.233720, 0.284567, 0.503122,
 ];
 
 /// Returns the proportional advance width (in `em` units, multiply by `font_size`) for `ch`
@@ -126,6 +128,20 @@ pub struct ComputedUiNode {
     pub slice: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_anti_alias: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_rendering: Option<UiImageRendering>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_gap_px: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<UiProgressOrientation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_color: Option<String>,
     pub font_size: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
@@ -137,6 +153,34 @@ pub struct ComputedUiNode {
     pub border_radius: f32,
     pub opacity: f32,
     pub depth: usize,
+}
+
+/// Custom font text measurement hook shared between `UiPass`, `ui_critic`, `zulvox-query`, and `selftest` (`v3.4.0`, `GAP-1`).
+pub trait UiFontMetrics {
+    /// Returns `(width, height)` in logical pixels for `text` at `font_size` using `font_asset`,
+    /// or `None` to fall back to the built-in proportional `UBUNTU_LIGHT` metrics.
+    fn measure_text(
+        &self,
+        text: &str,
+        font_size: f32,
+        font_asset: Option<&str>,
+    ) -> Option<(f32, f32)>;
+}
+
+/// Optional layout and font-measurement configuration passed to [`layout_ui_with_options`] (`v3.4.0`, `GAP-1`).
+#[derive(Clone, Copy, Default)]
+pub struct UiLayoutOptions<'a> {
+    pub default_font_asset: Option<&'a str>,
+    pub font_metrics: Option<&'a dyn UiFontMetrics>,
+}
+
+impl std::fmt::Debug for UiLayoutOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiLayoutOptions")
+            .field("default_font_asset", &self.default_font_asset)
+            .field("has_font_metrics", &self.font_metrics.is_some())
+            .finish()
+    }
 }
 
 /// Result of laying out a [`UiDocument`] at a given logical viewport size.
@@ -153,12 +197,20 @@ struct LeafMeasureContext {
     kind: UiNodeKind,
     resolved_text: Option<String>,
     font_size: f32,
+    font_asset: Option<String>,
 }
 
 struct BuildEntry<'a> {
     node: &'a UiNode,
     taffy_id: NodeId,
     resolved_text: Option<String>,
+    resolved_value: Option<f32>,
+    resolved_max: Option<f32>,
+    resolved_min: Option<f32>,
+    resolved_image_asset: Option<String>,
+    resolved_font_asset: Option<String>,
+    resolved_background: Option<String>,
+    resolved_color: Option<String>,
     effective_visible: bool,
     font_size: f32,
     border_width: f32,
@@ -173,6 +225,31 @@ pub(crate) fn effective_font_size(style: &UiStyle) -> f32 {
         .font_size
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+pub(crate) fn effective_padding(ui: &UiStyle) -> [f32; 4] {
+    let raw_pad = ui.padding.unwrap_or([0.0; 4]);
+    let mut pad = [0.0; 4];
+    for i in 0..4 {
+        pad[i] = if raw_pad[i].is_finite() {
+            raw_pad[i].max(0.0)
+        } else {
+            0.0
+        };
+    }
+    if ui.slice_insets_content == Some(true)
+        && let Some(slice) = ui.slice
+    {
+        for i in 0..4 {
+            let s = if slice[i].is_finite() {
+                slice[i].max(0.0)
+            } else {
+                0.0
+            };
+            pad[i] = pad[i].max(s);
+        }
+    }
+    pad
 }
 
 /// Computes the deterministic bounding size `(width, height)` for unwrapped text lines
@@ -199,12 +276,78 @@ pub fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
     (max_w, line_count as f32 * line_h)
 }
 
-/// Resolves `text_key` via `strings` (falling back to literal `text`), then substitutes `{key}` placeholders from `bindings`.
+/// Measures unwrapped text lines using [`UiLayoutOptions::font_metrics`] when provided,
+/// falling back to [`measure_text_lines`].
+pub fn measure_text_lines_with_options(
+    text: &str,
+    font_size: f32,
+    font_asset: Option<&str>,
+    opts: &UiLayoutOptions<'_>,
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let fs = if font_size.is_finite() && font_size > 0.0 {
+        font_size
+    } else {
+        DEFAULT_FONT_SIZE
+    };
+    if let Some(metrics) = opts.font_metrics
+        && let Some((w, h)) = metrics.measure_text(text, fs, font_asset)
+        && w.is_finite()
+        && h.is_finite()
+    {
+        return (w.max(0.0), h.max(0.0));
+    }
+    measure_text_lines(text, fs)
+}
+
+pub(crate) fn resolve_font_asset(style: &UiStyle, opts: &UiLayoutOptions<'_>) -> Option<String> {
+    style
+        .font_asset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            opts.default_font_asset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+pub(crate) fn resolve_node_visible(
+    node: &UiNode,
+    parent_visible: bool,
+    bindings: &BTreeMap<String, String>,
+) -> bool {
+    let bound_visible = if let Some(tpl) = node.bindings.get("visible") {
+        let val = interpolate_bindings(tpl, bindings);
+        let trimmed = val.trim();
+        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+            true
+        } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" || trimmed.is_empty() {
+            false
+        } else {
+            node.visible
+        }
+    } else {
+        node.visible
+    };
+    parent_visible && bound_visible && node.style.display.as_deref() != Some("none")
+}
+
+/// Resolves `bindings["text"]`, `text_key` via `strings` (falling back to literal `text`),
+/// and substitutes `{key}` placeholders from `bindings`.
 pub(crate) fn resolve_node_text(
     node: &UiNode,
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
 ) -> Option<String> {
+    if let Some(tpl) = node.bindings.get("text") {
+        return Some(interpolate_bindings(tpl, bindings));
+    }
     let raw = if let Some(ref key) = node.text_key {
         strings
             .get(key)
@@ -214,6 +357,58 @@ pub(crate) fn resolve_node_text(
         node.text.as_deref()
     }?;
     Some(interpolate_bindings(raw, bindings))
+}
+
+pub(crate) fn resolve_bound_f32(
+    node: &UiNode,
+    key: &str,
+    fallback: Option<f32>,
+    bindings: &BTreeMap<String, String>,
+) -> Option<f32> {
+    if let Some(tpl) = node.bindings.get(key) {
+        let val = interpolate_bindings(tpl, bindings);
+        if let Ok(n) = val.trim().parse::<f32>()
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+    }
+    fallback
+}
+
+pub(crate) fn resolve_node_image_asset(
+    node: &UiNode,
+    bindings: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(tpl) = node.bindings.get("imageAsset") {
+        let val = interpolate_bindings(tpl, bindings);
+        if val.trim().is_empty() {
+            return None;
+        }
+        if !(val == *tpl && tpl.starts_with('{') && tpl.ends_with('}')) {
+            return Some(val);
+        }
+    }
+    node.image_asset
+        .as_deref()
+        .map(|raw| interpolate_bindings(raw, bindings))
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn resolve_node_style_color(
+    node: &UiNode,
+    binding_key: &str,
+    static_val: Option<&str>,
+    bindings: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(tpl) = node.bindings.get(binding_key) {
+        let val = interpolate_bindings(tpl, bindings);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !(val == *tpl && tpl.starts_with('{') && tpl.ends_with('}')) {
+            return Some(val);
+        }
+    }
+    static_val.map(ToOwned::to_owned)
 }
 
 fn interpolate_bindings(template: &str, bindings: &BTreeMap<String, String>) -> String {
@@ -335,28 +530,12 @@ fn build_taffy_style(
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
 
-    let pad = ui.padding.unwrap_or([0.0; 4]);
+    let pad = effective_padding(ui);
     let padding = Rect {
-        top: LengthPercentage::length(if pad[0].is_finite() {
-            pad[0].max(0.0)
-        } else {
-            0.0
-        }),
-        right: LengthPercentage::length(if pad[1].is_finite() {
-            pad[1].max(0.0)
-        } else {
-            0.0
-        }),
-        bottom: LengthPercentage::length(if pad[2].is_finite() {
-            pad[2].max(0.0)
-        } else {
-            0.0
-        }),
-        left: LengthPercentage::length(if pad[3].is_finite() {
-            pad[3].max(0.0)
-        } else {
-            0.0
-        }),
+        top: LengthPercentage::length(pad[0]),
+        right: LengthPercentage::length(pad[1]),
+        bottom: LengthPercentage::length(pad[2]),
+        left: LengthPercentage::length(pad[3]),
     };
 
     let bw = ui
@@ -410,10 +589,23 @@ fn build_tree<'a>(
     viewport_h: f32,
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
+    opts: &UiLayoutOptions<'_>,
 ) -> Result<usize, UiError> {
-    let effective_visible =
-        parent_visible && node.visible && node.style.display.as_deref() != Some("none");
+    let effective_visible = resolve_node_visible(node, parent_visible, bindings);
     let resolved_text = resolve_node_text(node, strings, bindings);
+    let resolved_value = resolve_bound_f32(node, "value", node.value, bindings);
+    let resolved_max = resolve_bound_f32(node, "max", node.max, bindings);
+    let resolved_min = resolve_bound_f32(node, "min", node.min, bindings);
+    let resolved_image_asset = resolve_node_image_asset(node, bindings);
+    let resolved_font_asset = resolve_font_asset(&node.style, opts);
+    let resolved_background = resolve_node_style_color(
+        node,
+        "background",
+        node.style.background.as_deref(),
+        bindings,
+    );
+    let resolved_color =
+        resolve_node_style_color(node, "color", node.style.color.as_deref(), bindings);
     let font_size = effective_font_size(&node.style);
     let border_width = node
         .style
@@ -437,6 +629,13 @@ fn build_tree<'a>(
         node,
         taffy_id: NodeId::from(0usize),
         resolved_text: resolved_text.clone(),
+        resolved_value,
+        resolved_max,
+        resolved_min,
+        resolved_image_asset,
+        resolved_font_asset: resolved_font_asset.clone(),
+        resolved_background,
+        resolved_color,
         effective_visible,
         font_size,
         border_width,
@@ -460,6 +659,7 @@ fn build_tree<'a>(
             viewport_h,
             strings,
             bindings,
+            opts,
         )?;
         child_entry_indices.push(idx);
         child_taffy_ids.push(entries[idx].taffy_id);
@@ -479,6 +679,7 @@ fn build_tree<'a>(
                 kind: node.kind,
                 resolved_text,
                 font_size,
+                font_asset: resolved_font_asset,
             },
         )
     } else {
@@ -555,9 +756,9 @@ fn collect_layout(
         text: entry.resolved_text.clone(),
         text_key: entry.node.text_key.clone(),
         action: entry.node.action.clone(),
-        value: entry.node.value,
-        max: entry.node.max,
-        min: entry.node.min,
+        value: entry.resolved_value,
+        max: entry.resolved_max,
+        min: entry.resolved_min,
         step: entry.node.step,
         checked: entry.node.checked,
         options: entry.node.options.clone(),
@@ -573,11 +774,18 @@ fn collect_layout(
         offset_x: entry.node.style.offset_x.unwrap_or(0.0),
         offset_y: entry.node.style.offset_y.unwrap_or(0.0),
         slice: entry.node.style.slice,
-        image_asset: entry.node.image_asset.clone(),
+        image_asset: entry.resolved_image_asset.clone(),
+        font_asset: entry.resolved_font_asset.clone(),
+        font_anti_alias: entry.node.style.font_anti_alias,
+        image_rendering: entry.node.style.image_rendering,
+        segments: entry.node.segments,
+        segment_gap_px: entry.node.segment_gap_px,
+        orientation: entry.node.orientation,
+        segment_color: entry.node.segment_color.clone(),
         font_size: entry.font_size,
-        background: entry.node.style.background.clone(),
+        background: entry.resolved_background.clone(),
         border_color: entry.node.style.border_color.clone(),
-        color: entry.node.style.color.clone(),
+        color: entry.resolved_color.clone(),
         border_width: entry.border_width,
         border_radius: entry.border_radius,
         opacity: entry.opacity,
@@ -613,6 +821,26 @@ pub fn layout_ui(
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
 ) -> Result<UiLayoutResult, UiError> {
+    layout_ui_with_options(
+        doc,
+        viewport_w,
+        viewport_h,
+        strings,
+        bindings,
+        &UiLayoutOptions::default(),
+    )
+}
+
+/// Computes absolute flexbox layout rectangles for `doc` at `(viewport_w, viewport_h)` using
+/// explicit [`UiLayoutOptions`] (`defaultFontAsset` fallback and custom `UiFontMetrics`).
+pub fn layout_ui_with_options(
+    doc: &UiDocument,
+    viewport_w: f32,
+    viewport_h: f32,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    opts: &UiLayoutOptions<'_>,
+) -> Result<UiLayoutResult, UiError> {
     if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0
     {
         return Err(UiError::InvalidViewport {
@@ -634,6 +862,7 @@ pub fn layout_ui(
         viewport_h,
         strings,
         bindings,
+        opts,
     )?;
     let root_taffy = entries[root_idx].taffy_id;
 
@@ -654,7 +883,12 @@ pub fn layout_ui(
                     UiNodeKind::Slider => (140.0, 24.0),
                     UiNodeKind::Toggle => {
                         let (lw, lh) = match leaf.resolved_text.as_deref() {
-                            Some(t) => measure_text_lines(t, leaf.font_size),
+                            Some(t) => measure_text_lines_with_options(
+                                t,
+                                leaf.font_size,
+                                leaf.font_asset.as_deref(),
+                                opts,
+                            ),
                             None => (0.0, 0.0),
                         };
                         (40.0 + if lw > 0.0 { 8.0 + lw } else { 0.0 }, lh.max(24.0))
@@ -662,7 +896,12 @@ pub fn layout_ui(
                     UiNodeKind::Dropdown => (150.0, (leaf.font_size * 1.9).max(28.0)),
                     UiNodeKind::TextInput => (160.0, (leaf.font_size * 1.9).max(28.0)),
                     _ => match leaf.resolved_text.as_deref() {
-                        Some(text) => measure_text_lines(text, leaf.font_size),
+                        Some(text) => measure_text_lines_with_options(
+                            text,
+                            leaf.font_size,
+                            leaf.font_asset.as_deref(),
+                            opts,
+                        ),
                         None => (0.0, 0.0),
                     },
                 };

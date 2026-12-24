@@ -72,10 +72,7 @@ impl ThumbnailCache {
             let thumb = img
                 .resize_exact(SZ, SZ, image::imageops::FilterType::Triangle)
                 .to_rgba8();
-            return ColorImage::from_rgba_unmultiplied(
-                [SZ as usize, SZ as usize],
-                thumb.as_raw(),
-            );
+            return ColorImage::from_rgba_unmultiplied([SZ as usize, SZ as usize], thumb.as_raw());
         }
 
         let (_, accent) = category_style(kind);
@@ -99,7 +96,8 @@ impl ThumbnailCache {
                         let rad = (dx * dx + dy * dy).sqrt();
                         if rad < 0.30 {
                             let nz = (0.30 * 0.30 - dx * dx - dy * dy).max(0.0).sqrt() / 0.30;
-                            let shade = (0.35 + 0.65 * (dx * -0.5 + dy * -0.6 + nz * 0.9)).clamp(0.15, 1.2);
+                            let shade =
+                                (0.35 + 0.65 * (dx * -0.5 + dy * -0.6 + nz * 0.9)).clamp(0.15, 1.2);
                             Some(shade)
                         } else {
                             None
@@ -154,7 +152,8 @@ impl ThumbnailCache {
                     }
                     AssetCategory::Dialogues => {
                         let bubble = dx.abs() < 0.34 && fy > 0.22 && fy < 0.66;
-                        let tail = fx > 0.24 && fx < 0.42 && fy >= 0.66 && fy < (0.84 - (fx - 0.24) * 1.0);
+                        let tail =
+                            fx > 0.24 && fx < 0.42 && fy >= 0.66 && fy < (0.84 - (fx - 0.24) * 1.0);
                         let line = ((fy > 0.34 && fy < 0.40) || (fy > 0.48 && fy < 0.54))
                             && fx > 0.24
                             && fx < 0.76;
@@ -174,7 +173,13 @@ impl ThumbnailCache {
                     AssetCategory::Items => {
                         let box_body = fx > 0.24 && fx < 0.76 && fy > 0.32 && fy < 0.78;
                         let clasp = fx > 0.44 && fx < 0.56 && fy > 0.44 && fy < 0.58;
-                        if box_body && !clasp { Some(0.92) } else if clasp { Some(0.55) } else { None }
+                        if box_body && !clasp {
+                            Some(0.92)
+                        } else if clasp {
+                            Some(0.55)
+                        } else {
+                            None
+                        }
                     }
                     AssetCategory::Luts => {
                         if dx.abs() < 0.32 && dy.abs() < 0.32 {
@@ -203,7 +208,8 @@ impl ThumbnailCache {
                         }
                     }
                     AssetCategory::Scripts => {
-                        let line = (y % 8 < 3) && fx > 0.16 && fx < (0.86 - ((y / 8) % 3) as f32 * 0.16);
+                        let line =
+                            (y % 8 < 3) && fx > 0.16 && fx < (0.86 - ((y / 8) % 3) as f32 * 0.16);
                         if line && fy > 0.16 && fy < 0.84 {
                             Some(0.92)
                         } else {
@@ -252,11 +258,7 @@ impl ThumbnailCache {
             .filter(|p| kind == AssetCategory::Textures && p.is_file())
             .and_then(|p| std::fs::read(p).ok());
         let image = Self::build_thumbnail_image(kind, bytes.as_deref());
-        let handle = ctx.load_texture(
-            format!("thumb:{key}"),
-            image,
-            TextureOptions::LINEAR,
-        );
+        let handle = ctx.load_texture(format!("thumb:{key}"), image, TextureOptions::LINEAR);
         let id = handle.id();
         self.handles.insert(key.to_string(), handle);
         id
@@ -1010,7 +1012,7 @@ impl EditorApp {
                     transmission: None,
                     ior: None,
                     double_sided: None,
-                outline: None,
+                    outline: None,
                 }));
                 let outcome = self
                     .workspace
@@ -1124,10 +1126,7 @@ impl EditorApp {
                 };
                 dlg.graph = key;
                 self.commit_entity_component(&sel_id, "dialogue", Component::Dialogue(dlg))?;
-                self.set_status(
-                    format!("Assigned dialogue '{label}' to '{sel_id}'"),
-                    false,
-                );
+                self.set_status(format!("Assigned dialogue '{label}' to '{sel_id}'"), false);
                 Ok(sel_id)
             }
             BrowserDragPayload::Script { rel_path, label } => {
@@ -1138,6 +1137,7 @@ impl EditorApp {
                 let comp = Component::Script(zulvox_contract::ScriptComponent {
                     module: rel_path,
                     props: BTreeMap::new(),
+                    run_while_paused: false,
                 });
                 self.commit_entity_component(&sel_id, "script", comp)?;
                 self.set_status(format!("Attached script '{label}' to '{sel_id}'"), false);
@@ -1152,6 +1152,8 @@ impl EditorApp {
         let mut trigger_native_import = false;
         let mut trigger_manual_import = false;
         let mut trigger_open_code: Option<String> = None;
+        let mut trigger_open_graph: Option<String> = None;
+        let mut trigger_open_timeline: Option<String> = None;
         let trigger_open_scene: Option<String> = None;
         let mut trigger_quick_drop: Option<BrowserDragPayload> = None;
 
@@ -1193,13 +1195,13 @@ impl EditorApp {
                 .selected_text(RichText::new(folder_lbl).size(FONT_XS))
                 .width(104.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.asset_folder_filter, String::new(), "All Folders");
+                    ui.selectable_value(
+                        &mut self.asset_folder_filter,
+                        String::new(),
+                        "All Folders",
+                    );
                     for f in &folders {
-                        ui.selectable_value(
-                            &mut self.asset_folder_filter,
-                            (*f).to_string(),
-                            *f,
-                        );
+                        ui.selectable_value(&mut self.asset_folder_filter, (*f).to_string(), *f);
                     }
                 });
 
@@ -1222,9 +1224,13 @@ impl EditorApp {
             }
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Import...").color(Color32::WHITE).size(FONT_SM))
-                        .fill(ACCENT_DIM)
-                        .stroke(Stroke::new(1.0, TEAL)),
+                    egui::Button::new(
+                        RichText::new("Import...")
+                            .color(Color32::WHITE)
+                            .size(FONT_SM),
+                    )
+                    .fill(ACCENT_DIM)
+                    .stroke(Stroke::new(1.0, TEAL)),
                 )
                 .on_hover_text("Open native file picker to import 3D/2D/audio/script/shader asset")
                 .clicked()
@@ -1352,10 +1358,12 @@ impl EditorApp {
                                                         .size(FONT_SM),
                                                 );
                                                 ui.label(
-                                                    RichText::new(entry_folder_prefix(&entry.rel_path))
-                                                        .monospace()
-                                                        .color(TEXT_DIM)
-                                                        .size(FONT_XS),
+                                                    RichText::new(entry_folder_prefix(
+                                                        &entry.rel_path,
+                                                    ))
+                                                    .monospace()
+                                                    .color(TEXT_DIM)
+                                                    .size(FONT_XS),
                                                 );
                                             });
                                         })
@@ -1370,7 +1378,8 @@ impl EditorApp {
                                         if entry.kind == AssetCategory::Scenes {
                                             trigger_open_scene_tab = Some(entry.rel_path.clone());
                                         } else if entry.kind == AssetCategory::Prefabs {
-                                            trigger_open_prefab_stage = Some(entry.rel_path.clone());
+                                            trigger_open_prefab_stage =
+                                                Some(entry.rel_path.clone());
                                         }
                                     }
                                     if drag_resp.drag_started() {
@@ -1439,7 +1448,9 @@ impl EditorApp {
                                             | AssetCategory::All => None,
                                         };
                                     }
-                                    if self.renaming_asset.as_deref() == Some(entry.rel_path.as_str()) {
+                                    if self.renaming_asset.as_deref()
+                                        == Some(entry.rel_path.as_str())
+                                    {
                                         ui.horizontal(|ui| {
                                             ui.add(
                                                 TextEdit::singleline(&mut self.asset_rename_buffer)
@@ -1554,9 +1565,7 @@ impl EditorApp {
                                             };
                                             if ui
                                                 .small_button(
-                                                    RichText::new(act)
-                                                        .color(ACCENT)
-                                                        .size(FONT_XS),
+                                                    RichText::new(act).color(ACCENT).size(FONT_XS),
                                                 )
                                                 .clicked()
                                             {
@@ -1568,13 +1577,36 @@ impl EditorApp {
                                             AssetCategory::Shaders | AssetCategory::Scripts
                                         ) && ui
                                             .small_button(
-                                                RichText::new("Edit")
-                                                    .color(YELLOW)
-                                                    .size(FONT_XS),
+                                                RichText::new("Edit").color(YELLOW).size(FONT_XS),
                                             )
                                             .clicked()
                                         {
                                             trigger_open_code = Some(entry.rel_path.clone());
+                                        }
+                                        if (matches!(
+                                            entry.kind,
+                                            AssetCategory::Behaviors | AssetCategory::Dialogues
+                                        ) || entry.rel_path.ends_with(".anim.json"))
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Graph")
+                                                        .color(PURPLE)
+                                                        .size(FONT_XS),
+                                                )
+                                                .clicked()
+                                        {
+                                            trigger_open_graph = Some(entry.rel_path.clone());
+                                        }
+                                        if entry.kind == AssetCategory::Sequences
+                                            && ui
+                                                .small_button(
+                                                    RichText::new("Timeline")
+                                                        .color(TEAL)
+                                                        .size(FONT_XS),
+                                                )
+                                                .clicked()
+                                        {
+                                            trigger_open_timeline = Some(entry.rel_path.clone());
                                         }
                                         if !entry.rel_path.starts_with("builtin:")
                                             && ui
@@ -1657,6 +1689,16 @@ impl EditorApp {
         }
         if let Some(path) = trigger_open_code {
             let _ = self.open_code_file(&path);
+        }
+        if let Some(path) = trigger_open_graph
+            && let Err(e) = self.open_node_graph_file(&path)
+        {
+            self.set_status(e, true);
+        }
+        if let Some(path) = trigger_open_timeline
+            && let Err(e) = self.open_timeline_file(&path)
+        {
+            self.set_status(e, true);
         }
         if let Some(payload) = trigger_quick_drop
             && let Err(e) = self.drop_asset_at_viewport_uv(payload, [0.5, 0.5])

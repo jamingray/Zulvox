@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use zulvox_contract::{RuleSeverity, UiDocument, UiNode, UiNodeKind, find_rule};
 
 use crate::layout::{
-    contrast_ratio, effective_font_size, layout_ui, measure_text_lines, parse_hex_rgba,
-    resolve_node_text,
+    UiLayoutOptions, contrast_ratio, effective_font_size, effective_padding,
+    layout_ui_with_options, measure_text_lines_with_options, parse_hex_rgba,
+    resolve_node_style_color, resolve_node_text, resolve_node_visible,
 };
 
 /// Default logical viewport sizes audited by the UI critic.
@@ -84,9 +85,14 @@ fn collect_meta<'a>(
     bindings: &BTreeMap<String, String>,
     out: &mut Vec<NodeMeta<'a>>,
 ) {
-    let effective_visible =
-        parent_visible && node.visible && node.style.display.as_deref() != Some("none");
-    let effective_bg = match node.style.background.as_deref().and_then(parse_hex_rgba) {
+    let effective_visible = resolve_node_visible(node, parent_visible, bindings);
+    let bg_str = resolve_node_style_color(
+        node,
+        "background",
+        node.style.background.as_deref(),
+        bindings,
+    );
+    let effective_bg = match bg_str.as_deref().and_then(parse_hex_rgba) {
         Some(bg) => composite_over(bg, parent_bg),
         None => parent_bg,
     };
@@ -194,14 +200,18 @@ fn collect_template_keys(
     strings: &BTreeMap<String, String>,
     out: &mut BTreeSet<String>,
 ) {
-    let raw = node
-        .text_key
-        .as_ref()
-        .and_then(|k| strings.get(k))
-        .map(String::as_str)
-        .or(node.text.as_deref());
-    if let Some(txt) = raw {
+    if let Some(txt) = node.bindings.get("text") {
         collect_template_keys_from_str(txt, out);
+    } else {
+        let raw = node
+            .text_key
+            .as_ref()
+            .and_then(|k| strings.get(k))
+            .map(String::as_str)
+            .or(node.text.as_deref());
+        if let Some(txt) = raw {
+            collect_template_keys_from_str(txt, out);
+        }
     }
     for child in &node.children {
         collect_template_keys(child, strings, out);
@@ -250,12 +260,30 @@ fn is_interactive_widget_kind(kind: UiNodeKind) -> bool {
     )
 }
 
-/// Audits a [`UiDocument`] across `viewports` for all 8 registered `ui-*` rules.
+/// Audits a [`UiDocument`] across `viewports` for all registered `ui-*` rules.
 pub fn audit_ui_layout(
     doc: &UiDocument,
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
     viewports: &[(f32, f32)],
+) -> Vec<UiAuditFinding> {
+    audit_ui_layout_with_options(
+        doc,
+        strings,
+        bindings,
+        viewports,
+        &UiLayoutOptions::default(),
+    )
+}
+
+/// Audits a [`UiDocument`] across `viewports` using explicit [`UiLayoutOptions`]
+/// (`defaultFontAsset` fallback and custom `UiFontMetrics`).
+pub fn audit_ui_layout_with_options(
+    doc: &UiDocument,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    viewports: &[(f32, f32)],
+    opts: &UiLayoutOptions<'_>,
 ) -> Vec<UiAuditFinding> {
     let mut findings = Vec::new();
     let audit_bindings = build_audit_bindings(doc, strings, bindings);
@@ -298,7 +326,10 @@ pub fn audit_ui_layout(
                         "ui-widget-invalid",
                         Some(&n.id),
                         "all",
-                        format!("slider '{}' requires finite min < max (got {mn}..{mx})", n.id),
+                        format!(
+                            "slider '{}' requires finite min < max (got {mn}..{mx})",
+                            n.id
+                        ),
                     );
                 }
                 if let Some(step) = n.step
@@ -347,7 +378,10 @@ pub fn audit_ui_layout(
                         "ui-widget-invalid",
                         Some(&n.id),
                         "all",
-                        format!("scroll-view '{}' scrollY {sy} must be finite and >= 0", n.id),
+                        format!(
+                            "scroll-view '{}' scrollY {sy} must be finite and >= 0",
+                            n.id
+                        ),
                     );
                 }
             }
@@ -391,10 +425,13 @@ pub fn audit_ui_layout(
             );
         }
         if meta.effective_visible && meta.resolved_text.as_deref().is_some_and(|t| !t.is_empty()) {
-            let fg = meta
-                .node
-                .style
-                .color
+            let fg_str = resolve_node_style_color(
+                meta.node,
+                "color",
+                meta.node.style.color.as_deref(),
+                &audit_bindings,
+            );
+            let fg = fg_str
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .unwrap_or(DEFAULT_FOREGROUND_RGBA);
@@ -419,7 +456,7 @@ pub fn audit_ui_layout(
     // Viewport-dependent layout rules.
     for &(vw, vh) in viewports {
         let vp_label = format!("{vw:.0}x{vh:.0}");
-        let Ok(layout) = layout_ui(doc, vw, vh, strings, &audit_bindings) else {
+        let Ok(layout) = layout_ui_with_options(doc, vw, vh, strings, &audit_bindings, opts) else {
             continue;
         };
         debug_assert_eq!(layout.nodes.len(), metas.len());
@@ -480,32 +517,24 @@ pub fn audit_ui_layout(
 
             if let Some(ref text) = cnode.text
                 && !text.is_empty()
-                && !matches!(cnode.kind, UiNodeKind::Toggle | UiNodeKind::Dropdown | UiNodeKind::TextInput)
+                && !matches!(
+                    cnode.kind,
+                    UiNodeKind::Toggle | UiNodeKind::Dropdown | UiNodeKind::TextInput
+                )
             {
-                let pad = style.padding.unwrap_or([0.0; 4]);
-                let pad_x = (if pad[1].is_finite() {
-                    pad[1].max(0.0)
-                } else {
-                    0.0
-                }) + (if pad[3].is_finite() {
-                    pad[3].max(0.0)
-                } else {
-                    0.0
-                });
-                let pad_y = (if pad[0].is_finite() {
-                    pad[0].max(0.0)
-                } else {
-                    0.0
-                }) + (if pad[2].is_finite() {
-                    pad[2].max(0.0)
-                } else {
-                    0.0
-                });
+                let pad = effective_padding(style);
+                let pad_x = pad[1] + pad[3];
+                let pad_y = pad[0] + pad[2];
                 let border_2 = cnode.border_width * 2.0;
                 let inner_w = (cnode.width - pad_x - border_2).max(0.0);
                 let inner_h = (cnode.height - pad_y - border_2).max(0.0);
                 let sample_text = text.clone();
-                let (tw, th) = measure_text_lines(&sample_text, cnode.font_size);
+                let (tw, th) = measure_text_lines_with_options(
+                    &sample_text,
+                    cnode.font_size,
+                    cnode.font_asset.as_deref(),
+                    opts,
+                );
                 if tw > inner_w + 2.0 || th > inner_h + 2.0 {
                     push_finding(
                         &mut findings,
@@ -515,6 +544,47 @@ pub fn audit_ui_layout(
                         format!(
                             "node '{}' text ({tw:.1}x{th:.1}px) overflows inner box ({inner_w:.1}x{inner_h:.1}px)",
                             cnode.id
+                        ),
+                    );
+                }
+            }
+
+            if let Some(slice) = style.slice
+                && (!meta.node.children.is_empty()
+                    || meta.node.text.is_some()
+                    || cnode.text.is_some())
+                && slice.iter().all(|v| v.is_finite())
+            {
+                let [t, r, b, l] = [
+                    slice[0].max(0.0),
+                    slice[1].max(0.0),
+                    slice[2].max(0.0),
+                    slice[3].max(0.0),
+                ];
+                let eff_pad = effective_padding(style);
+                let pad_too_small = style.slice_insets_content != Some(true)
+                    && (eff_pad[0] < t || eff_pad[1] < r || eff_pad[2] < b || eff_pad[3] < l);
+                let size_too_small = cnode.width + 0.01 < l + r
+                    || cnode.height + 0.01 < t + b
+                    || style
+                        .width
+                        .is_some_and(|w| w.is_finite() && w + 0.01 < l + r)
+                    || style
+                        .height
+                        .is_some_and(|h| h.is_finite() && h + 0.01 < t + b);
+                if pad_too_small || size_too_small {
+                    push_finding(
+                        &mut findings,
+                        "ui-slice-overlap",
+                        Some(&cnode.id),
+                        &vp_label,
+                        format!(
+                            "node '{}' 9-slice [{t}, {r}, {b}, {l}] overlaps content (padding={:?}, size={:.1}x{:.1}, sliceInsetsContent={})",
+                            cnode.id,
+                            eff_pad,
+                            cnode.width,
+                            cnode.height,
+                            style.slice_insets_content.unwrap_or(false)
                         ),
                     );
                 }
@@ -582,7 +652,10 @@ mod tests {
         assert_eq!(normalize_template_text("{speed_mps}"), "99.9");
         assert_eq!(normalize_template_text("{cp_count}"), "99/99");
         assert_eq!(normalize_template_text("{state.race.place}"), "1st");
-        assert_eq!(normalize_template_text("{state.race.statusBanner}"), "Status Text");
+        assert_eq!(
+            normalize_template_text("{state.race.statusBanner}"),
+            "Status Text"
+        );
         assert_eq!(normalize_template_text("{unknown}"), "000000");
         assert_eq!(normalize_template_text("plain text"), "plain text");
     }
@@ -618,7 +691,8 @@ mod tests {
             },
         };
         let empty = BTreeMap::new();
-        let narrow_findings = audit_ui_layout(&make_doc("iiii"), &empty, &empty, &[(1280.0, 720.0)]);
+        let narrow_findings =
+            audit_ui_layout(&make_doc("iiii"), &empty, &empty, &[(1280.0, 720.0)]);
         assert!(
             !narrow_findings.iter().any(|f| f.code == "ui-text-overflow"),
             "narrow 'iiii' should fit in 36px box: {narrow_findings:?}"

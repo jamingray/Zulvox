@@ -178,17 +178,11 @@ pub fn compute_agent_steering_with_seed(
             steer_patrol(agent_pos, comp, state, grid, speed, stop_dist, tick, seed)
         }
         NavAgentMode::Chase => steer_chase(
-            agent_pos,
-            comp,
-            state,
-            target_pos,
-            grid,
-            speed,
-            stop_dist,
-            tick,
-            seed,
+            agent_pos, comp, state, target_pos, grid, speed, stop_dist, tick, seed,
         ),
-        NavAgentMode::Flee => steer_flee(agent_pos, comp, state, target_pos, grid, speed, tick, seed),
+        NavAgentMode::Flee => {
+            steer_flee(agent_pos, comp, state, target_pos, grid, speed, tick, seed)
+        }
         NavAgentMode::Wander => steer_wander(agent_pos, state, grid, speed, tick, seed),
     }
 }
@@ -454,11 +448,7 @@ fn follow_path_to(
     let stuck = state.stuck_ticks > STUCK_REPATH_TICKS;
 
     // Avoid re-running A* every tick when the same goal was already found unreachable.
-    if state.cached_path.is_empty()
-        && !goal_shifted
-        && !stuck
-        && state.repath_cooldown_ticks > 0
-    {
+    if state.cached_path.is_empty() && !goal_shifted && !stuck && state.repath_cooldown_ticks > 0 {
         return NavSteerOutput::stopped(state.waypoint_idx, false);
     }
 
@@ -619,7 +609,15 @@ mod tests {
             max: [12.0, 4.0, 12.0],
         };
         let obstacles = [NavObstacle::new([-0.5, 0.0, -4.0], [0.5, 3.0, 4.0])];
-        let grid = NavGrid::build(SceneSpace::ThreeD, &bounds, 0.5, 0.35, &obstacles, None, 45.0);
+        let grid = NavGrid::build(
+            SceneSpace::ThreeD,
+            &bounds,
+            0.5,
+            0.35,
+            &obstacles,
+            None,
+            45.0,
+        );
 
         // 1. Static target around a wall: should call find_path only once!
         let chase = NavAgentComponent {
@@ -657,7 +655,10 @@ mod tests {
             pos[2] += out.velocity[2] * dt;
         }
         let static_calls = TEST_FIND_PATH_CALLS.with(|c| c.get());
-        assert!(arrived, "agent should reach static target around wall, pos={pos:?}");
+        assert!(
+            arrived,
+            "agent should reach static target around wall, pos={pos:?}"
+        );
         assert!(
             static_calls <= 2,
             "expected <= 2 find_path calls for static target, got {static_calls}"

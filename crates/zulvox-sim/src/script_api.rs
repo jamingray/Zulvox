@@ -64,5 +64,9 @@ pub trait ScriptEngine: Send {
     fn on_world_reset(&mut self, _world: &mut World) -> Result<(), String> {
         Ok(())
     }
+    /// Evaluates a sandboxed debug/REPL expression against the current `World` (outside `StateDigest`, `v3.4.0`).
+    fn eval_debug(&mut self, _world: &mut World, _expr: &str) -> Result<String, String> {
+        Err("debug REPL not supported by this ScriptEngine".to_string())
+    }
     fn stats(&self) -> ScriptStats;
 }

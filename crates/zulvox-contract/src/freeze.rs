@@ -11,6 +11,7 @@ use crate::behavior::BehaviorTreeDocument;
 use crate::components::BUILTIN_ASSETS;
 use crate::dialogue::DialogueDocument;
 use crate::explain::list_components;
+use crate::font::FontDocument;
 use crate::items::ItemDatabaseDocument;
 use crate::manifest::ProjectManifest;
 use crate::material::MaterialDocument;
@@ -63,6 +64,7 @@ pub fn build_contract_freeze_snapshot() -> ContractFreezeSnapshot {
     insert_schema::<SettingsDocument>(&mut schemas, "SettingsDocument");
     insert_schema::<StringsCatalog>(&mut schemas, "StringsCatalog");
     insert_schema::<UiDocument>(&mut schemas, "UiDocument");
+    insert_schema::<FontDocument>(&mut schemas, "FontDocument");
     insert_schema::<AssetGenHooksConfig>(&mut schemas, "AssetGenHooksConfig");
 
     let mut snapshot = ContractFreezeSnapshot {

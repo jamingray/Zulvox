@@ -156,6 +156,7 @@ export function update(ctx: ScriptContext, _dt: number): void {
             EntityDoc::new("probe", "Probe").with_component(Component::Script(ScriptComponent {
                 module: "scripts/rng.ts".to_string(),
                 props: Default::default(),
+                run_while_paused: false,
             })),
         );
         let mut w = World::from_scene(scene, None, seed);
@@ -297,18 +298,21 @@ export function update(ctx: ScriptContext, _dt: number): void {
         EntityDoc::new("bad_loop", "Bad Loop").with_component(Component::Script(ScriptComponent {
             module: "scripts/loop.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
     scene.entities.push(
         EntityDoc::new("bad_mem", "Bad Mem").with_component(Component::Script(ScriptComponent {
             module: "scripts/mem.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
     scene.entities.push(
         EntityDoc::new("ok_ent", "Healthy").with_component(Component::Script(ScriptComponent {
             module: "scripts/healthy.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
 
@@ -386,6 +390,7 @@ export function updateAll(
                 .with_component(Component::Script(ScriptComponent {
                     module: "scripts/drone.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 })),
         );
     }
@@ -456,6 +461,7 @@ export function update(ctx: ScriptContext, _dt: number): void {
                 ScriptComponent {
                     module: "scripts/counter.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 },
             )),
         );
@@ -566,6 +572,7 @@ export function update(ctx: ScriptContext, _dt: number): void {
                 ScriptComponent {
                     module: "scripts/graphics_ui.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 },
             )),
         );
@@ -673,6 +680,7 @@ export function update(ctx: ScriptContext, _dt: number): void {
         .insert(Component::Script(ScriptComponent {
             module: "scripts/pure_gfx.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         }));
     let mut w_baseline = World::from_scene(base_scene, None, 123);
     w_baseline.step_n(5);
@@ -1052,6 +1060,7 @@ export default {
                 Component::Script(ScriptComponent {
                     module: "scripts/batch_default.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 }),
             ),
         );
@@ -1060,12 +1069,14 @@ export default {
         EntityDoc::new("named_1", "Named").with_component(Component::Script(ScriptComponent {
             module: "scripts/named_actor.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
     scene.entities.push(
         EntityDoc::new("mixed_1", "Mixed").with_component(Component::Script(ScriptComponent {
             module: "scripts/mixed_actor.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
 
@@ -1140,6 +1151,7 @@ export function init(ctx: ScriptContext): void {
                 ScriptComponent {
                     module: "scripts/empty_helpers.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 },
             )),
         );
@@ -1150,6 +1162,7 @@ export function init(ctx: ScriptContext): void {
                 ScriptComponent {
                     module: "scripts/bad_default.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 },
             )),
         );
@@ -1160,6 +1173,7 @@ export function init(ctx: ScriptContext): void {
                 ScriptComponent {
                     module: "scripts/valid_then_empty.ts".to_string(),
                     props: Default::default(),
+                    run_while_paused: false,
                 },
             )),
         );
@@ -1257,6 +1271,7 @@ export function onEvent(ctx: ScriptContext, ev: SimEventData): void {
         EntityDoc::new("ui_mgr", "UI Manager").with_component(Component::Script(ScriptComponent {
             module: "scripts/ui_handler.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
     let mut world = World::from_scene(scene, None, 11);
@@ -1320,6 +1335,7 @@ export function onReset(ctx: ScriptContext): void {
         EntityDoc::new("mgr", "Manager").with_component(Component::Script(ScriptComponent {
             module: "scripts/reset_mgr.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
     let mut world = World::from_scene(scene, None, 17);
@@ -1423,6 +1439,7 @@ export function init(ctx: ScriptContext): void {
             ScriptComponent {
                 module: "scripts/display_ctrl.ts".to_string(),
                 props: Default::default(),
+                run_while_paused: false,
             },
         )),
     );
@@ -1549,7 +1566,12 @@ export function init(ctx: ScriptContext): void {
         EntityDoc::new("wall", "Wall")
             .with_position([0.0, 2.0, 0.0])
             .with_component(Component::RigidBody(static_rb()))
-            .with_component(Component::Collider(box_col([4.0, 4.0, 0.5], 1, u32::MAX, false))),
+            .with_component(Component::Collider(box_col(
+                [4.0, 4.0, 0.5],
+                1,
+                u32::MAX,
+                false,
+            ))),
     );
     scene.entities.push(
         EntityDoc::new("orb", "Orb")
@@ -1559,7 +1581,12 @@ export function init(ctx: ScriptContext): void {
     scene.entities.push(
         EntityDoc::new("probe", "Probe")
             .with_position([0.0, 2.0, -3.0])
-            .with_component(Component::Collider(box_col([1.0, 1.0, 1.0], 1, u32::MAX, true))),
+            .with_component(Component::Collider(box_col(
+                [1.0, 1.0, 1.0],
+                1,
+                u32::MAX,
+                true,
+            ))),
     );
     scene.entities.push(
         EntityDoc::new("post", "Post")
@@ -1601,6 +1628,7 @@ export function init(ctx: ScriptContext): void {
         EntityDoc::new("ctrl", "Ctrl").with_component(Component::Script(ScriptComponent {
             module: "scripts/ctrl.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
 
@@ -1707,6 +1735,7 @@ export function onEvent(ctx: ScriptContext, event: SimEventData): void {
         EntityDoc::new("ctrl", "Ctrl").with_component(Component::Script(ScriptComponent {
             module: "scripts/anim_ctrl.ts".to_string(),
             props: Default::default(),
+            run_while_paused: false,
         })),
     );
 
@@ -1795,6 +1824,7 @@ export function init(ctx: ScriptContext): void {
             .with_component(Component::Script(ScriptComponent {
                 module: "scripts/seq_ctrl.ts".to_string(),
                 props: Default::default(),
+                run_while_paused: false,
             })),
     );
     let mut world = World::from_scene(scene, None, 21);
@@ -1848,12 +1878,14 @@ export function init(ctx: ScriptContext): void {
         .unwrap();
         let mut props = std::collections::BTreeMap::new();
         props.insert("fire".to_string(), json!(fire));
-        s.entities.push(
-            EntityDoc::new("dj", "DJ").with_component(Component::Script(ScriptComponent {
-                module: "scripts/audio_ctrl.ts".to_string(),
-                props,
-            })),
-        );
+        s.entities
+            .push(
+                EntityDoc::new("dj", "DJ").with_component(Component::Script(ScriptComponent {
+                    module: "scripts/audio_ctrl.ts".to_string(),
+                    props,
+                    run_while_paused: false,
+                })),
+            );
         s
     };
 
@@ -1979,13 +2011,18 @@ export default {
     assert!(w.script_errors.is_empty(), "{:?}", w.script_errors);
     assert_eq!(
         w.ai_get_blackboard("guard", "mode"),
-        Some(zulvox_contract::BlackboardValue::String("chase".to_string()))
+        Some(zulvox_contract::BlackboardValue::String(
+            "chase".to_string()
+        ))
     );
     match w.entities["gate_obs"].components.get("navObstacle") {
         Some(Component::NavObstacle(no)) => assert!(!no.enabled),
         other => panic!("expected navObstacle, got {other:?}"),
     }
-    let mid_x = w.ai_get_blackboard("guard", "midX").and_then(|v| v.as_f32()).unwrap();
+    let mid_x = w
+        .ai_get_blackboard("guard", "midX")
+        .and_then(|v| v.as_f32())
+        .unwrap();
     assert!((mid_x - 4.0).abs() < 0.25, "expected midX~4.0, got {mid_x}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2102,16 +2139,18 @@ export function init(ctx: ScriptContext): void {
         }"#,
     )
     .unwrap();
-    scene.entities.push(
-        EntityDoc::new("vcam_close", "Close").with_component(Component::VirtualCamera(
-            VirtualCameraComponent {
-                enabled: false,
-                priority: 15,
-                target: Some("hero".to_string()),
-                ..Default::default()
-            },
-        )),
-    );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("vcam_close", "Close").with_component(Component::VirtualCamera(
+                VirtualCameraComponent {
+                    enabled: false,
+                    priority: 15,
+                    target: Some("hero".to_string()),
+                    ..Default::default()
+                },
+            )),
+        );
     let dlg = parse_dialogue_json(
         r#"{
             "schemaVersion": 1,
@@ -2203,11 +2242,12 @@ export function init(ctx: ScriptContext): void {
     )
     .unwrap();
     if let Some(hero) = scene.entity_mut("hero") {
-        hero.components.insert(Component::SpriteAnimator(SpriteAnimatorComponent {
-            sheet: "hero_sheet".to_string(),
-            clip: "idle".to_string(),
-            ..Default::default()
-        }));
+        hero.components
+            .insert(Component::SpriteAnimator(SpriteAnimatorComponent {
+                sheet: "hero_sheet".to_string(),
+                clip: "idle".to_string(),
+                ..Default::default()
+            }));
     }
     let sheet = parse_spritesheet_json(
         r#"{
@@ -2264,7 +2304,10 @@ export function init(ctx: ScriptContext): void {
     assert_eq!(w.drain_rumble_commands().len(), 1);
     w.step_n(1);
     assert_eq!(w.scene_generation, 1);
-    assert_eq!(w.active_scene_path.as_deref(), Some("scenes/next.scene.json"));
+    assert_eq!(
+        w.active_scene_path.as_deref(),
+        Some("scenes/next.scene.json")
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2310,6 +2353,7 @@ export function init(ctx: ScriptContext): void {
             .with_component(Component::Script(ScriptComponent {
                 module: "scripts/rpg.ts".to_string(),
                 props: Default::default(),
+                run_while_paused: false,
             }))
             .with_component(Component::Stats(StatsComponent {
                 hp: 100.0,
@@ -2325,18 +2369,22 @@ export function init(ctx: ScriptContext): void {
             })),
     );
     scene.entities.push(
-        EntityDoc::new("wind", "Wind").with_component(Component::ForceVolume(ForceVolumeComponent::default())),
+        EntityDoc::new("wind", "Wind")
+            .with_component(Component::ForceVolume(ForceVolumeComponent::default())),
     );
     scene.entities.push(
-        EntityDoc::new("skiff", "Skiff").with_component(Component::Vehicle(VehicleComponent::default())),
+        EntityDoc::new("skiff", "Skiff")
+            .with_component(Component::Vehicle(VehicleComponent::default())),
     );
     scene.entities.push(
-        EntityDoc::new("urn", "Urn").with_component(Component::Destructible(DestructibleComponent {
-            hp: 10.0,
-            max_hp: 10.0,
-            shard_count: 3,
-            ..Default::default()
-        })),
+        EntityDoc::new("urn", "Urn").with_component(Component::Destructible(
+            DestructibleComponent {
+                hp: 10.0,
+                max_hp: 10.0,
+                shard_count: 3,
+                ..Default::default()
+            },
+        )),
     );
     let db = parse_items_json(
         r##"{
@@ -2379,5 +2427,446 @@ export function init(ctx: ScriptContext): void {
     assert_eq!(st["vehOk"], json!(true));
     assert_eq!(st["vehState"]["throttle"], json!(0.75));
     assert_eq!(st["broken"], json!(true));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v34_ctx_ui_and_sprite_overrides_typecheck_and_leave_digest_invariant() {
+    use zulvox_contract::{
+        SpriteAnimatorComponent, SpriteComponent, UiDocument, UiNode, UiNodeKind,
+        parse_spritesheet_json,
+    };
+
+    let dir = temp_proj("v34-ui-sprite");
+    fs::write(
+        dir.join("scripts/ui_sprite.ts"),
+        r##"import type { ScriptContext } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  if (!ctx.ui.exists("label")) throw new Error("expected label");
+  ctx.ui.setVisible("label", false);
+  ctx.ui.setText("label", "Paused!");
+  ctx.ui.setImage("icon", "icon_alt");
+  ctx.ui.setValue("hp", 0.5);
+  ctx.ui.setStyle("label", { color: "#facc15", fontSize: 20, imageRendering: "pixelated" });
+  ctx.ui.focus("icon");
+
+  if (ctx.entity.spriteVisible) throw new Error("expected initial spriteVisible=false");
+  ctx.entity.setSpriteAsset("hero_alt", "hero_sheet");
+  ctx.entity.setSpriteFlip(true, false);
+  ctx.entity.setSpriteColor("#38bdf8", 0.8);
+  ctx.entity.setSpritePalette("lut_cool");
+  ctx.entity.setSpriteVisible(true);
+  if (!ctx.entity.spriteVisible) throw new Error("expected spriteVisible=true after override");
+}
+"##,
+    )
+    .unwrap();
+
+    let tc = typecheck_project(&dir, true);
+    assert_eq!(tc.engine, "tsc+oxc");
+    assert!(
+        tc.ok,
+        "v34 ui/sprite script failed typecheck: {:?}",
+        tc.diagnostics
+    );
+
+    let make_scene = |with_script: bool| {
+        let mut s = parse_scene_json(
+            r#"{
+                "schemaVersion": 1,
+                "meta": { "name": "V34UiSprite", "space": "2d" },
+                "assets": {},
+                "entities": []
+            }"#,
+        )
+        .unwrap();
+        let mut label = UiNode {
+            id: "label".to_string(),
+            kind: UiNodeKind::Text,
+            text: Some("Default".to_string()),
+            ..Default::default()
+        };
+        label
+            .bindings
+            .insert("text".to_string(), "{state.hero.t}".to_string());
+        let icon = UiNode {
+            id: "icon".to_string(),
+            kind: UiNodeKind::Image,
+            image_asset: Some("icon_base".to_string()),
+            ..Default::default()
+        };
+        let hp = UiNode {
+            id: "hp".to_string(),
+            kind: UiNodeKind::ProgressBar,
+            value: Some(1.0),
+            ..Default::default()
+        };
+        s.ui = Some(UiDocument {
+            schema_version: 1,
+            id: "hud".to_string(),
+            name: "HUD".to_string(),
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Container,
+                children: vec![label, icon, hp],
+                ..Default::default()
+            },
+        });
+        let mut hero = EntityDoc::new("hero", "Hero")
+            .with_component(Component::Sprite(SpriteComponent {
+                asset: Some("hero_base".to_string()),
+                visible: false,
+                ..Default::default()
+            }))
+            .with_component(Component::SpriteAnimator(SpriteAnimatorComponent {
+                sheet: "hero_sheet".to_string(),
+                clip: "idle".to_string(),
+                ..Default::default()
+            }));
+        if with_script {
+            hero.components.insert(Component::Script(ScriptComponent {
+                module: "scripts/ui_sprite.ts".to_string(),
+                props: Default::default(),
+                run_while_paused: false,
+            }));
+        }
+        s.entities.push(hero);
+        s
+    };
+
+    let sheet = parse_spritesheet_json(
+        r#"{
+            "schemaVersion": 1,
+            "id": "hero_sheet",
+            "name": "Hero",
+            "texture": "assets/h.png",
+            "sheetWidth": 32,
+            "sheetHeight": 16,
+            "frameWidth": 16,
+            "frameHeight": 16,
+            "columns": 2,
+            "rows": 1,
+            "clips": [
+                { "name": "idle", "frames": [0], "fps": 8.0, "loop": true }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut w_base = World::from_scene(make_scene(false), None, 9);
+    w_base.register_spritesheet("hero_sheet".to_string(), sheet.clone());
+
+    let mut w_script = World::from_scene(make_scene(true), None, 9);
+    w_script.register_spritesheet("hero_sheet".to_string(), sheet);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    w_script.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(
+        w_script.script_errors.is_empty(),
+        "{:?}",
+        w_script.script_errors
+    );
+
+    // StateDigest must be 100% bit-exact invariant.
+    assert_eq!(w_script.digest(), w_base.digest());
+    w_script.step_n(4);
+    w_base.step_n(4);
+    assert_eq!(w_script.digest(), w_base.digest());
+
+    // Verify overrides & focus drain.
+    assert_eq!(
+        w_script.take_pending_ui_focus(),
+        Some(Some("icon".to_string()))
+    );
+    let eff_ui = w_script.apply_ui_overrides(w_script.scene.ui.as_ref().unwrap());
+    assert!(!eff_ui.root.children[0].visible);
+    assert_eq!(eff_ui.root.children[0].text.as_deref(), Some("Paused!"));
+    assert!(eff_ui.root.children[0].bindings.is_empty());
+    assert_eq!(
+        eff_ui.root.children[0].style.color.as_deref(),
+        Some("#facc15")
+    );
+    assert_eq!(
+        eff_ui.root.children[1].image_asset.as_deref(),
+        Some("icon_alt")
+    );
+    assert_eq!(eff_ui.root.children[2].value, Some(0.5));
+
+    assert_eq!(w_script.effective_sprite_visible("hero"), Some(true));
+    assert_eq!(
+        w_script.sprite_overrides["hero"].asset,
+        Some(Some("hero_alt".to_string()))
+    );
+    assert_eq!(w_script.sprite_overrides["hero"].flip_x, Some(true));
+    assert_eq!(w_script.sprite_overrides["hero"].flip_y, Some(false));
+    assert_eq!(
+        w_script.sprite_overrides["hero"].color,
+        Some(Some("#38bdf8".to_string()))
+    );
+    assert_eq!(
+        w_script.sprite_overrides["hero"].palette_lut,
+        Some(Some("lut_cool".to_string()))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v34_audio_music_bus_stem_and_modal_pause_script_api() {
+    use zulvox_contract::{
+        AudioBus, ColliderComponent, ColliderShape, ControllerComponent, ControllerKind,
+        SpriteComponent,
+    };
+    use zulvox_sim::AudioDspCommand;
+
+    let dir = temp_proj("v34-audio-pause");
+    fs::write(
+        dir.join("scripts/pause_mgr.ts"),
+        r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.pausedTicks = 0;
+  ctx.state.livePaused = false;
+  ctx.state.maskedJump = true;
+  ctx.state.maskedAxis = [1, 1];
+  ctx.state.popped = null;
+  ctx.audio.playMusic("bgm_boss", {
+    bus: "music",
+    volume: 0.85,
+    loop: true,
+    loopStartS: 1.5,
+    loopEndS: 16.0,
+    persistent: true,
+  });
+  ctx.audio.stopBus("sfx");
+  ctx.audio.restartStem("drums");
+}
+
+export function update(ctx: ScriptContext, _dt: number): void {
+  if (ctx.time.simulationPaused) {
+    ctx.state.pausedTicks = (ctx.state.pausedTicks as number) + 1;
+    ctx.state.maskedJump = ctx.input.held("jump");
+    ctx.state.maskedAxis = ctx.input.axis("move");
+  }
+}
+
+export function onEvent(ctx: ScriptContext, ev: SimEventData): void {
+  if (ev.name === "enter-pause") {
+    ctx.time.setSimulationPaused(true);
+    ctx.state.livePaused = ctx.time.simulationPaused;
+    ctx.input.pushContext("pause_menu");
+  } else if (ev.name === "exit-pause") {
+    ctx.time.setSimulationPaused(false);
+    ctx.state.popped = ctx.input.popContext();
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("scripts/gameplay_ent.ts"),
+        r#"import type { ScriptContext, SimEventData } from "@zulvox/api";
+
+export function init(ctx: ScriptContext): void {
+  ctx.state.ticks = 0;
+  ctx.state.events = 0;
+}
+
+export function update(ctx: ScriptContext, _dt: number): void {
+  ctx.state.ticks = (ctx.state.ticks as number) + 1;
+}
+
+export function onEvent(ctx: ScriptContext, _ev: SimEventData): void {
+  ctx.state.events = (ctx.state.events as number) + 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let tc = typecheck_project(&dir, true);
+    assert_eq!(tc.engine, "tsc+oxc");
+    assert!(
+        tc.ok,
+        "v34 audio/pause script failed typecheck: {:?}",
+        tc.diagnostics
+    );
+
+    let mut scene = parse_scene_json(
+        r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "V34Pause", "space": "2d", "tickRate": 60 },
+            "assets": {},
+            "entities": []
+        }"#,
+    )
+    .unwrap();
+    scene.entities.push(
+        EntityDoc::new("pause_mgr", "PauseMgr").with_component(Component::Script(
+            ScriptComponent {
+                module: "scripts/pause_mgr.ts".to_string(),
+                props: Default::default(),
+                run_while_paused: true,
+            },
+        )),
+    );
+    scene.entities.push(
+        EntityDoc::new("enemy", "Enemy").with_component(Component::Script(ScriptComponent {
+            module: "scripts/gameplay_ent.ts".to_string(),
+            props: Default::default(),
+            run_while_paused: false,
+        })),
+    );
+    scene.entities.push(
+        EntityDoc::new("hero", "Hero")
+            .with_position([0.0, 1.0, 0.0])
+            .with_component(Component::Sprite(SpriteComponent {
+                asset: Some("hero".to_string()),
+                ..Default::default()
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Capsule2d,
+                size: None,
+                radius: Some(0.3),
+                height: Some(1.0),
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+            .with_component(Component::Controller(ControllerComponent {
+                kind: ControllerKind::Character2d,
+                speed: 6.0,
+                jump: 8.0,
+                ..Default::default()
+            })),
+    );
+
+    let mut world = World::from_scene(scene, None, 31);
+    let eng = QuickJsScriptEngine::new(Some(dir.clone()), ScriptConfig::default()).unwrap();
+    world.attach_script_engine(Box::new(eng)).unwrap();
+    assert!(world.script_errors.is_empty(), "{:?}", world.script_errors);
+
+    // Check GAP-6 audio commands queued during init.
+    let cmds = world.drain_audio_dsp_commands();
+    assert_eq!(
+        cmds,
+        vec![
+            AudioDspCommand::PlayMusic {
+                asset: "bgm_boss".to_string(),
+                bus: AudioBus::Music,
+                volume: 0.85,
+                looped: true,
+                loop_start_s: Some(1.5),
+                loop_end_s: Some(16.0),
+                persistent: true,
+            },
+            AudioDspCommand::StopBus { bus: AudioBus::Sfx },
+            AudioDspCommand::RestartStem {
+                stem: "drums".to_string(),
+            },
+        ]
+    );
+
+    // Run 2 unpaused ticks.
+    world.step_n(2);
+    assert_eq!(world.entities["enemy"].script_state["ticks"], json!(2));
+
+    // Pause via event -> pause_mgr sets simulationPaused = true and pushes "pause_menu".
+    world.emit_event("enter-pause", None, None, json!({}));
+    world.step_tick();
+    assert!(world.simulation_paused());
+    assert_eq!(
+        world.entities["pause_mgr"].script_state["livePaused"],
+        json!(true)
+    );
+    assert_eq!(world.input.context, "pause_menu");
+    // enemy's update runs on that tick BEFORE enter-pause event is handled in onEvent,
+    // and onEvent for enemy runs on that tick too (it wasn't paused yet at start of tick).
+    let enemy_ticks_at_pause = world.entities["enemy"].script_state["ticks"]
+        .as_i64()
+        .unwrap();
+    let enemy_events_at_pause = world.entities["enemy"].script_state["events"]
+        .as_i64()
+        .unwrap();
+    let hero_pos_at_pause = world.entities["hero"].transform.position;
+
+    // Now spawn a new !run_while_paused entity while paused: its init(ctx) MUST NOT run yet!
+    world
+        .spawn_entity(
+            EntityDoc::new("late_enemy", "LateEnemy").with_component(Component::Script(
+                ScriptComponent {
+                    module: "scripts/gameplay_ent.ts".to_string(),
+                    props: Default::default(),
+                    run_while_paused: false,
+                },
+            )),
+        )
+        .unwrap();
+
+    // Send gameplay inputs and targeted/broadcast events while paused:
+    world.apply_input(InputCommand {
+        action: "jump".to_string(),
+        pressed: Some(true),
+        axis: None,
+        frames: Some(10),
+    });
+    world.apply_input(InputCommand {
+        action: "move".to_string(),
+        pressed: None,
+        axis: Some([1.0, 0.0]),
+        frames: Some(10),
+    });
+    world.emit_targeted_event("ping", None, "enemy".to_string(), json!({}));
+    world.step_n(5);
+
+    // Verify enemy did NOT tick or receive targeted onEvent, late_enemy was NOT initialized,
+    // hero did NOT fall/move, pause_mgr DID tick, and jump/move were masked!
+    assert_eq!(
+        world.entities["enemy"].script_state["ticks"]
+            .as_i64()
+            .unwrap(),
+        enemy_ticks_at_pause
+    );
+    assert_eq!(
+        world.entities["enemy"].script_state["events"]
+            .as_i64()
+            .unwrap(),
+        enemy_events_at_pause
+    );
+    assert!(!world.script_initialized.contains("late_enemy"));
+    assert_eq!(world.entities["hero"].transform.position, hero_pos_at_pause);
+    assert_eq!(
+        world.entities["pause_mgr"].script_state["pausedTicks"],
+        json!(5)
+    );
+    assert_eq!(
+        world.entities["pause_mgr"].script_state["maskedJump"],
+        json!(false)
+    );
+    assert_eq!(
+        world.entities["pause_mgr"].script_state["maskedAxis"],
+        json!([0, 0])
+    );
+
+    // Unpause via event -> pops context back to "gameplay", enemy resumes & late_enemy initializes.
+    world.emit_event("exit-pause", None, None, json!({}));
+    world.step_tick();
+    assert!(!world.simulation_paused());
+    assert_eq!(world.input.context, "gameplay");
+    assert_eq!(
+        world.entities["pause_mgr"].script_state["popped"],
+        json!("gameplay")
+    );
+    world.step_tick();
+    assert!(world.script_initialized.contains("late_enemy"));
+    assert!(
+        world.entities["enemy"].script_state["ticks"]
+            .as_i64()
+            .unwrap()
+            > enemy_ticks_at_pause
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

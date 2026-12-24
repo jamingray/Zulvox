@@ -156,6 +156,17 @@ impl PlayerFrameInput {
     }
 }
 
+/// Slot entry broadcast inside [`NetPacket::LobbyState`] (`player_index: None` = spectator, `v3.4.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbySlotInfo {
+    pub slot_id: u8,
+    pub player_index: Option<u8>,
+    pub name: String,
+    pub ready: bool,
+    pub connected: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NetPacket {
@@ -196,6 +207,41 @@ pub enum NetPacket {
     },
     Disconnect {
         player_index: u8,
+    },
+    /// Broadcast on LAN discovery port (`v3.4.0`, `GAP-N2`).
+    LobbyAnnounce {
+        room_code: String,
+        host_addr: String,
+        scene_name: String,
+        players_connected: u8,
+        max_players: u8,
+        spectators: u8,
+        allow_late_join: bool,
+    },
+    LobbyJoin {
+        player_name: String,
+        spectator: bool,
+    },
+    LobbyState {
+        room_code: String,
+        slots: Vec<LobbySlotInfo>,
+        started: bool,
+    },
+    LobbyReady {
+        slot_id: u8,
+        ready: bool,
+    },
+    SnapshotRequest {
+        requester_id: u32,
+        spectator: bool,
+    },
+    SnapshotChunk {
+        transfer_id: u32,
+        tick: u64,
+        digest_overall: String,
+        chunk_index: u16,
+        total_chunks: u16,
+        data_b64: String,
     },
 }
 

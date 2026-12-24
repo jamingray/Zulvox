@@ -5,34 +5,32 @@ use std::collections::BTreeMap;
 use egui::{Align, Color32, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use zulvox_contract::{
     AdaptiveMusicComponent, AnimatorComponent, AssetKind, AudioAttenuation, AudioBus,
-    AudioComponent, AudioZoneComponent, AudioZoneShape,
-    BUILTIN_ASSETS, BehaviorComponent, BloomConfig, BoneSocketComponent, CameraBlendCurve,
-    CameraComponent, CameraKind, CameraProjection, ColliderComponent, ColliderShape, Component,
-    ControllerComponent, ControllerKind, DecalComponent, DeferredConfig, DestructibleComponent,
-    DialogueComponent, DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape,
-    FoliageAreaShape, FoliageScatterComponent, ForceVolumeComponent, ForceVolumeKind,
-    ForceVolumeShape, GpuParticlePreset, GpuParticlesComponent, GraphicsCapabilities,
-    GraphicsQualityPreset, GraphicsSettings,
-    HitboxComponent, HurtboxComponent, IblConfig, IblPreset, InventoryComponent, JointComponent,
-    JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind, LowLatencyMode,
-    MeshComponent, MotionBlurConfig, MovementSpace, NavCostZoneComponent, NavCostZoneShape,
-    NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape, OceanConfig,
-    OutlineConfig, Parallax2dComponent, PostFxConfig, PostFxVolumeComponent, PostFxVolumeShape,
-    PresentMode, RayTracingMode, ReflectionProbeComponent,
-    ReflectionProbeShape, ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig,
-    ScriptComponent, SequencerComponent, ShadowConfig, ShadowQuality, SplineComponent, SplineKind,
+    AudioComponent, AudioZoneComponent, AudioZoneShape, BUILTIN_ASSETS, BehaviorComponent,
+    BloomConfig, BoneSocketComponent, CameraBlendCurve, CameraComponent, CameraKind,
+    CameraProjection, ColliderComponent, ColliderShape, Component, ControllerComponent,
+    ControllerKind, DecalComponent, DeferredConfig, DestructibleComponent, DialogueComponent,
+    DofConfig, DxrConfig, FogConfig, FogVolumeComponent, FogVolumeShape, FoliageAreaShape,
+    FoliageScatterComponent, ForceVolumeComponent, ForceVolumeKind, ForceVolumeShape,
+    GpuParticlePreset, GpuParticlesComponent, GraphicsCapabilities, GraphicsQualityPreset,
+    GraphicsSettings, HitboxComponent, HurtboxComponent, IblConfig, IblPreset, InventoryComponent,
+    JointComponent, JointKind, Light2dComponent, Light2dKind, LightComponent, LightKind,
+    LowLatencyMode, MeshComponent, MotionBlurConfig, MovementSpace, NavCostZoneComponent,
+    NavCostZoneShape, NavLinkComponent, NavLinkKind, NavObstacleComponent, NavObstacleShape,
+    OceanConfig, OutlineConfig, Parallax2dComponent, PostFxConfig, PostFxVolumeComponent,
+    PostFxVolumeShape, PresentMode, RayTracingMode, ReflectionProbeComponent, ReflectionProbeShape,
+    ReverbPreset, RigidBodyComponent, RigidBodyKind, RtGiConfig, ScriptComponent,
+    SequencerComponent, ShadowConfig, ShadowQuality, SplineComponent, SplineKind,
     SpriteAnimatorComponent, SpriteComponent, SsaoConfig, SsrConfig, StatsComponent,
     StreamVolumeComponent, StreamVolumeShape, TerrainComponent, TrailComponent, TransformDoc,
-    UpscalerMode,
-    UpscalerQuality, VehicleComponent, VfxEmitterComponent, VirtualCameraComponent,
+    UpscalerMode, UpscalerQuality, VehicleComponent, VfxEmitterComponent, VirtualCameraComponent,
     VirtualCameraMode, VirtualGeometryConfig, VolumetricCloudsConfig,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
 
 use crate::app::{EditorApp, InspectorTab, PendingDialogKind, euler_deg_to_quat};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CARD, BG_INPUT, BORDER, FONT_SM, FONT_XS, GREEN,
-    GREEN_BG, RED, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, card_frame, component_badge, hex_color_row,
+    ACCENT, ACCENT_DIM, BG_CARD, BG_INPUT, BORDER, FONT_SM, FONT_XS, GREEN, GREEN_BG, RED,
+    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, card_frame, component_badge, hex_color_row,
     opt_hex_color_row, opt_slider_f32_row, pill, slider_f32_row, slider_u32_row, toolbar_toggle,
     vec3_grid_row,
 };
@@ -150,6 +148,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         "script" => Component::Script(ScriptComponent {
             module: "scripts/main.ts".to_string(),
             props: BTreeMap::new(),
+            run_while_paused: false,
         }),
         "audio" => Component::Audio(AudioComponent {
             asset: "audio_default".to_string(),
@@ -162,6 +161,11 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             attenuation: zulvox_contract::AudioAttenuation::Linear,
             ref_distance: None,
             rolloff: None,
+            loop_start_s: None,
+            loop_end_s: None,
+            loop_start_sample: None,
+            loop_end_sample: None,
+            persistent: false,
         }),
         "vfx" => Component::Vfx(VfxEmitterComponent {
             preset: Some("sparks".to_string()),
@@ -246,6 +250,8 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
             repeat_size: None,
             autoscroll: None,
             offset: None,
+            screen_anchor: None,
+            screen_offset_px: None,
         }),
         "joint" => Component::Joint(JointComponent {
             kind: JointKind::Hinge,
@@ -322,19 +328,7 @@ fn default_component_for_key(key: &str, is_2d: bool) -> Component {
         _ => Component::Sprite(SpriteComponent {
             asset: None,
             color: Some("#38bdf8".to_string()),
-            size: [1.0, 1.0],
-            pixels_per_unit: None,
-            anchor: [0.5, 0.5],
-            sort_layer: 0,
-            order: 0,
-            flip_x: false,
-            flip_y: false,
-            opacity: 1.0,
-            visible: true,
-            normal_map: None,
-            lit: false,
-            occluder: false,
-            outline: None,
+            ..SpriteComponent::default()
         }),
     }
 }
@@ -498,7 +492,9 @@ impl EditorApp {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .small_button(RichText::new("Save Prefab").color(ACCENT).size(FONT_XS))
+                                .small_button(
+                                    RichText::new("Save Prefab").color(ACCENT).size(FONT_XS),
+                                )
                                 .clicked()
                             {
                                 pending_save_prefab = true;
@@ -522,7 +518,12 @@ impl EditorApp {
                 let mut reset_transform = false;
                 card_frame(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("TRANSFORM").color(ACCENT).strong().size(FONT_XS));
+                        ui.label(
+                            RichText::new("TRANSFORM")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_XS),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .small_button(
@@ -533,7 +534,9 @@ impl EditorApp {
                                 commit_transform = true;
                             }
                             if ui
-                                .small_button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
+                                .small_button(
+                                    RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS),
+                                )
                                 .on_hover_text("Reset local transform to origin/identity")
                                 .clicked()
                             {
@@ -613,7 +616,12 @@ impl EditorApp {
                         ui.horizontal(|ui| {
                             let arrow = if collapsed { ">" } else { "v" };
                             if ui
-                                .small_button(RichText::new(arrow).monospace().color(TEXT_MUTED).size(FONT_XS))
+                                .small_button(
+                                    RichText::new(arrow)
+                                        .monospace()
+                                        .color(TEXT_MUTED)
+                                        .size(FONT_XS),
+                                )
                                 .clicked()
                             {
                                 if collapsed {
@@ -624,7 +632,12 @@ impl EditorApp {
                             }
                             let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36);
                             pill(ui, badge, bg, col, col);
-                            ui.label(RichText::new(&key).color(TEXT_PRIMARY).strong().size(FONT_SM));
+                            ui.label(
+                                RichText::new(&key)
+                                    .color(TEXT_PRIMARY)
+                                    .strong()
+                                    .size(FONT_SM),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .small_button(RichText::new("X").color(RED).size(FONT_XS))
@@ -636,7 +649,9 @@ impl EditorApp {
                                 if is_editable_component(&edited) {
                                     if ui
                                         .small_button(
-                                            RichText::new("Commit").color(Color32::WHITE).size(FONT_XS),
+                                            RichText::new("Commit")
+                                                .color(Color32::WHITE)
+                                                .size(FONT_XS),
                                         )
                                         .clicked()
                                     {
@@ -966,7 +981,12 @@ impl EditorApp {
             } else {
                 "Environment"
             };
-            ui.label(RichText::new(dirty_lbl).color(ACCENT).strong().size(FONT_SM));
+            ui.label(
+                RichText::new(dirty_lbl)
+                    .color(ACCENT)
+                    .strong()
+                    .size(FONT_SM),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button(RichText::new("Reset").color(TEXT_MUTED).size(FONT_XS))
@@ -975,7 +995,11 @@ impl EditorApp {
                     reset_env = true;
                 }
                 if ui
-                    .button(RichText::new("Commit Env").color(Color32::WHITE).size(FONT_XS))
+                    .button(
+                        RichText::new("Commit Env")
+                            .color(Color32::WHITE)
+                            .size(FONT_XS),
+                    )
                     .clicked()
                 {
                     commit_env = true;
@@ -1045,7 +1069,9 @@ impl EditorApp {
                         if let Some(ref mut sh) = env.shadows {
                             changed |= ui.checkbox(&mut sh.enabled, "Active").changed();
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Resolution").color(TEXT_MUTED).size(FONT_SM));
+                                ui.label(
+                                    RichText::new("Resolution").color(TEXT_MUTED).size(FONT_SM),
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("env_shadow_res")
                                         .selected_text(format!("{}", sh.resolution))
@@ -1674,7 +1700,11 @@ impl EditorApp {
                             save_disk = true;
                         }
                         if ui
-                            .button(RichText::new("Reset to Scene").color(TEXT_MUTED).size(FONT_SM))
+                            .button(
+                                RichText::new("Reset to Scene")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            )
                             .clicked()
                         {
                             reset_scene = true;
@@ -1949,24 +1979,33 @@ fn draw_mesh_editor(
     });
 
     if !m.shader_params.is_empty() {
-        egui::CollapsingHeader::new(RichText::new("Shader Params").color(TEXT_MUTED).size(FONT_XS))
-            .id_salt(("mesh_sh_params", sel_id))
-            .default_open(false)
-            .show(ui, |ui| {
-                for (pname, vals) in &mut m.shader_params {
-                    ui.label(RichText::new(pname).monospace().color(TEXT_DIM).size(FONT_XS));
-                    ui.horizontal(|ui| {
-                        for v in vals.iter_mut() {
-                            changed |= ui
-                                .add_sized(
-                                    Vec2::new(44.0, 17.0),
-                                    egui::DragValue::new(v).speed(0.05).max_decimals(2),
-                                )
-                                .changed();
-                        }
-                    });
-                }
-            });
+        egui::CollapsingHeader::new(
+            RichText::new("Shader Params")
+                .color(TEXT_MUTED)
+                .size(FONT_XS),
+        )
+        .id_salt(("mesh_sh_params", sel_id))
+        .default_open(false)
+        .show(ui, |ui| {
+            for (pname, vals) in &mut m.shader_params {
+                ui.label(
+                    RichText::new(pname)
+                        .monospace()
+                        .color(TEXT_DIM)
+                        .size(FONT_XS),
+                );
+                ui.horizontal(|ui| {
+                    for v in vals.iter_mut() {
+                        changed |= ui
+                            .add_sized(
+                                Vec2::new(44.0, 17.0),
+                                egui::DragValue::new(v).speed(0.05).max_decimals(2),
+                            )
+                            .changed();
+                    }
+                });
+            }
+        });
     }
     changed
 }
@@ -2073,42 +2112,58 @@ fn draw_camera_editor(ui: &mut Ui, sel_id: &str, c: &mut CameraComponent) -> boo
     changed |= opt_slider_f32_row(ui, "Far", &mut c.far, 150.0, 10.0..=1000.0);
     changed |= draw_player_index_row(ui, ("cam_pidx", sel_id), &mut c.player_index);
 
-    egui::CollapsingHeader::new(RichText::new("Controls & Orbit").color(TEXT_MUTED).size(FONT_XS))
-        .id_salt(("cam_controls", sel_id))
-        .default_open(matches!(
-            c.kind,
-            CameraKind::FirstPerson | CameraKind::ThirdPerson | CameraKind::Orbit
-        ))
-        .show(ui, |ui| {
-            let mut pb = c.collision_pullback.unwrap_or(true);
-            if ui.checkbox(&mut pb, "Spring-Arm Pullback").changed() {
-                c.collision_pullback = Some(pb);
-                changed = true;
-            }
-            let mut lock = c.lock_cursor.unwrap_or(c.kind == CameraKind::FirstPerson);
-            if ui.checkbox(&mut lock, "Lock Cursor in Play").changed() {
-                c.lock_cursor = Some(lock);
-                changed = true;
-            }
-            changed |= opt_slider_f32_row(ui, "Mouse Sens.", &mut c.mouse_sensitivity, 0.15, 0.02..=1.5);
-            changed |= opt_slider_f32_row(ui, "Min Pitch", &mut c.min_pitch_deg, -55.0, -89.0..=0.0);
-            changed |= opt_slider_f32_row(ui, "Max Pitch", &mut c.max_pitch_deg, 75.0, 0.0..=89.0);
-            changed |= opt_slider_f32_row(ui, "Orbit Yaw", &mut c.orbit_yaw_deg, 0.0, -180.0..=180.0);
-            changed |= opt_slider_f32_row(ui, "Orbit Pitch", &mut c.orbit_pitch_deg, 22.0, -80.0..=80.0);
-            let mut off_on = c.target_offset.is_some();
-            if ui.checkbox(&mut off_on, "Target Offset").changed() {
-                c.target_offset = off_on.then_some([0.0, 1.4, 0.0]);
-                changed = true;
-            }
-            if let Some(ref mut off) = c.target_offset {
-                egui::Grid::new(("cam_target_off", sel_id))
-                    .num_columns(4)
-                    .spacing(Vec2::new(3.0, 3.0))
-                    .show(ui, |ui| {
-                        changed |= vec3_grid_row(ui, "Offset", off, 0.05);
-                    });
-            }
-        });
+    egui::CollapsingHeader::new(
+        RichText::new("Controls & Orbit")
+            .color(TEXT_MUTED)
+            .size(FONT_XS),
+    )
+    .id_salt(("cam_controls", sel_id))
+    .default_open(matches!(
+        c.kind,
+        CameraKind::FirstPerson | CameraKind::ThirdPerson | CameraKind::Orbit
+    ))
+    .show(ui, |ui| {
+        let mut pb = c.collision_pullback.unwrap_or(true);
+        if ui.checkbox(&mut pb, "Spring-Arm Pullback").changed() {
+            c.collision_pullback = Some(pb);
+            changed = true;
+        }
+        let mut lock = c.lock_cursor.unwrap_or(c.kind == CameraKind::FirstPerson);
+        if ui.checkbox(&mut lock, "Lock Cursor in Play").changed() {
+            c.lock_cursor = Some(lock);
+            changed = true;
+        }
+        changed |= opt_slider_f32_row(
+            ui,
+            "Mouse Sens.",
+            &mut c.mouse_sensitivity,
+            0.15,
+            0.02..=1.5,
+        );
+        changed |= opt_slider_f32_row(ui, "Min Pitch", &mut c.min_pitch_deg, -55.0, -89.0..=0.0);
+        changed |= opt_slider_f32_row(ui, "Max Pitch", &mut c.max_pitch_deg, 75.0, 0.0..=89.0);
+        changed |= opt_slider_f32_row(ui, "Orbit Yaw", &mut c.orbit_yaw_deg, 0.0, -180.0..=180.0);
+        changed |= opt_slider_f32_row(
+            ui,
+            "Orbit Pitch",
+            &mut c.orbit_pitch_deg,
+            22.0,
+            -80.0..=80.0,
+        );
+        let mut off_on = c.target_offset.is_some();
+        if ui.checkbox(&mut off_on, "Target Offset").changed() {
+            c.target_offset = off_on.then_some([0.0, 1.4, 0.0]);
+            changed = true;
+        }
+        if let Some(ref mut off) = c.target_offset {
+            egui::Grid::new(("cam_target_off", sel_id))
+                .num_columns(4)
+                .spacing(Vec2::new(3.0, 3.0))
+                .show(ui, |ui| {
+                    changed |= vec3_grid_row(ui, "Offset", off, 0.05);
+                });
+        }
+    });
     changed
 }
 
@@ -2294,7 +2349,13 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
     changed |= slider_f32_row(ui, "Speed", &mut c.speed, 0.0..=25.0);
     changed |= slider_f32_row(ui, "Jump", &mut c.jump, 0.0..=25.0);
     changed |= opt_slider_f32_row(ui, "Step H.", &mut c.step_height, 0.4, 0.0..=2.0);
-    changed |= opt_slider_f32_row(ui, "Turn deg/s", &mut c.turn_speed_deg, 720.0, 60.0..=1440.0);
+    changed |= opt_slider_f32_row(
+        ui,
+        "Turn deg/s",
+        &mut c.turn_speed_deg,
+        720.0,
+        60.0..=1440.0,
+    );
     ui.horizontal(|ui| {
         ui.label(RichText::new("Move Space").color(TEXT_MUTED).size(FONT_XS));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2324,7 +2385,10 @@ fn draw_controller_editor(ui: &mut Ui, sel_id: &str, c: &mut ControllerComponent
         }
     });
     changed |= ui
-        .checkbox(&mut c.carry_on_moving_platforms, "Carry on Moving Platforms")
+        .checkbox(
+            &mut c.carry_on_moving_platforms,
+            "Carry on Moving Platforms",
+        )
         .changed();
     changed |= slider_f32_row(ui, "Coyote Time (s)", &mut c.coyote_time_s, 0.0..=0.5);
     changed |= slider_f32_row(ui, "Jump Buffer (s)", &mut c.jump_buffer_s, 0.0..=0.5);
@@ -2533,7 +2597,9 @@ fn draw_light2d_editor(ui: &mut Ui, sel_id: &str, l: &mut Light2dComponent) -> b
         changed |= opt_slider_f32_row(ui, "Cone°", &mut l.cone_angle_deg, 60.0, 5.0..=360.0);
     }
     changed |= opt_slider_f32_row(ui, "Height", &mut l.height, 1.2, 0.0..=10.0);
-    changed |= ui.checkbox(&mut l.cast_shadows, "Cast 2D Shadows").changed();
+    changed |= ui
+        .checkbox(&mut l.cast_shadows, "Cast 2D Shadows")
+        .changed();
     if l.cast_shadows {
         changed |= opt_slider_f32_row(ui, "Softness", &mut l.shadow_softness, 0.1, 0.0..=1.5);
     }
@@ -2543,7 +2609,11 @@ fn draw_light2d_editor(ui: &mut Ui, sel_id: &str, l: &mut Light2dComponent) -> b
 fn draw_parallax2d_editor(ui: &mut Ui, p: &mut Parallax2dComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Scroll Scale").color(TEXT_MUTED).size(FONT_XS));
+        ui.label(
+            RichText::new("Scroll Scale")
+                .color(TEXT_MUTED)
+                .size(FONT_XS),
+        );
         changed |= ui
             .add_sized(
                 Vec2::new(50.0, 18.0),
@@ -2666,7 +2736,13 @@ fn draw_joint_editor(ui: &mut Ui, sel_id: &str, j: &mut JointComponent) -> bool 
             j.axis = Some(ax);
             changed = true;
         }
-        changed |= opt_slider_f32_row(ui, "Motor Vel", &mut j.motor_target_velocity, 0.0, -20.0..=20.0);
+        changed |= opt_slider_f32_row(
+            ui,
+            "Motor Vel",
+            &mut j.motor_target_velocity,
+            0.0,
+            -20.0..=20.0,
+        );
         changed |= opt_slider_f32_row(
             ui,
             "Motor Pos",
@@ -2718,7 +2794,9 @@ fn draw_decal_editor(ui: &mut Ui, d: &mut DecalComponent, tex_assets: &[String])
     changed |= slider_f32_row(ui, "Angle Fade", &mut d.normal_angle_fade_deg, 1.0..=89.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Sort Order").color(TEXT_MUTED).size(FONT_XS));
-        changed |= ui.add(egui::DragValue::new(&mut d.sort_order).speed(1)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut d.sort_order).speed(1))
+            .changed();
     });
     changed
 }
@@ -2749,7 +2827,9 @@ fn draw_audio_zone_editor(ui: &mut Ui, sel_id: &str, az: &mut AudioZoneComponent
     changed |= slider_f32_row(ui, "Blend Dist", &mut az.blend_distance, 0.0..=16.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
-        changed |= ui.add(egui::DragValue::new(&mut az.priority).speed(1)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut az.priority).speed(1))
+            .changed();
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Reverb").color(TEXT_MUTED).size(FONT_XS));
@@ -2774,8 +2854,20 @@ fn draw_audio_zone_editor(ui: &mut Ui, sel_id: &str, az: &mut AudioZoneComponent
         });
     });
     changed |= slider_f32_row(ui, "Reverb Wet", &mut az.reverb_wet, 0.0..=1.0);
-    changed |= opt_slider_f32_row(ui, "Low-Pass Hz", &mut az.low_pass_hz, 6500.0, 80.0..=20000.0);
-    changed |= opt_slider_f32_row(ui, "High-Pass Hz", &mut az.high_pass_hz, 120.0, 20.0..=4000.0);
+    changed |= opt_slider_f32_row(
+        ui,
+        "Low-Pass Hz",
+        &mut az.low_pass_hz,
+        6500.0,
+        80.0..=20000.0,
+    );
+    changed |= opt_slider_f32_row(
+        ui,
+        "High-Pass Hz",
+        &mut az.high_pass_hz,
+        120.0,
+        20.0..=4000.0,
+    );
     changed |= opt_slider_f32_row(ui, "Ducking dB", &mut az.bus_ducking_db, -6.0, -24.0..=0.0);
     changed
 }
@@ -2823,7 +2915,9 @@ fn draw_fog_volume_editor(ui: &mut Ui, sel_id: &str, fv: &mut FogVolumeComponent
     changed |= slider_f32_row(ui, "Height Fade", &mut fv.height_fade, 0.0..=1.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
-        changed |= ui.add(egui::DragValue::new(&mut fv.priority).speed(1)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut fv.priority).speed(1))
+            .changed();
     });
     changed
 }
@@ -2856,7 +2950,11 @@ fn draw_behavior_editor(
     });
     changed |= slider_u32_row(ui, "Tick Interval", &mut b.tick_interval_ticks, 1..=60);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Running Node:").color(TEXT_MUTED).size(FONT_XS));
+        ui.label(
+            RichText::new("Running Node:")
+                .color(TEXT_MUTED)
+                .size(FONT_XS),
+        );
         if let Some(node_id) = running_node {
             pill(ui, node_id, GREEN_BG, GREEN, GREEN);
         } else {
@@ -3165,11 +3263,7 @@ fn draw_foliage_editor(
     changed
 }
 
-fn draw_adaptive_music_editor(
-    ui: &mut Ui,
-    sel_id: &str,
-    am: &mut AdaptiveMusicComponent,
-) -> bool {
+fn draw_adaptive_music_editor(ui: &mut Ui, sel_id: &str, am: &mut AdaptiveMusicComponent) -> bool {
     let mut changed = false;
     changed |= ui.checkbox(&mut am.playing, "Playing").changed();
     ui.horizontal(|ui| {
@@ -3251,7 +3345,9 @@ fn draw_reflection_probe_editor(
     changed |= slider_f32_row(ui, "Intensity", &mut rp.intensity, 0.0..=4.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
-        changed |= ui.add(egui::DragValue::new(&mut rp.priority).speed(1)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut rp.priority).speed(1))
+            .changed();
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Preset").color(TEXT_MUTED).size(FONT_XS));
@@ -3274,7 +3370,9 @@ fn draw_reflection_probe_editor(
         });
     });
     changed |= opt_hex_color_row(ui, "Tint", &mut rp.tint, "#ffe4b5");
-    changed |= ui.checkbox(&mut rp.box_projection, "Box Projection").changed();
+    changed |= ui
+        .checkbox(&mut rp.box_projection, "Box Projection")
+        .changed();
     changed |= slider_f32_row(ui, "Rotation", &mut rp.rotation_deg, -180.0..=180.0);
     changed |= slider_u32_row(ui, "Resolution", &mut rp.resolution, 32..=512);
     changed
@@ -3296,7 +3394,11 @@ fn draw_dialogue_editor(
     ui.horizontal(|ui| {
         ui.label(RichText::new("Graph").color(TEXT_MUTED).size(FONT_XS));
         egui::ComboBox::from_id_salt(("dlg_graph", sel_id))
-            .selected_text(if d.graph.is_empty() { "(none)" } else { &d.graph })
+            .selected_text(if d.graph.is_empty() {
+                "(none)"
+            } else {
+                &d.graph
+            })
             .width(120.0)
             .show_ui(ui, |ui| {
                 changed |= ui
@@ -3336,7 +3438,9 @@ fn draw_virtual_camera_editor(
     ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
         ui.label(RichText::new("Priority").color(TEXT_MUTED).size(FONT_XS));
-        changed |= ui.add(egui::DragValue::new(&mut vc.priority).speed(1)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut vc.priority).speed(1))
+            .changed();
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Mode").color(TEXT_MUTED).size(FONT_XS));
@@ -3350,14 +3454,19 @@ fn draw_virtual_camera_editor(
                     VirtualCameraMode::Rail,
                     VirtualCameraMode::Dolly,
                 ] {
-                    changed |= ui.selectable_value(&mut vc.mode, m, format!("{m:?}")).changed();
+                    changed |= ui
+                        .selectable_value(&mut vc.mode, m, format!("{m:?}"))
+                        .changed();
                 }
             });
     });
     ui.horizontal(|ui| {
         ui.label(RichText::new("Target").color(TEXT_MUTED).size(FONT_XS));
         let mut tgt = vc.target.clone().unwrap_or_default();
-        if ui.add(TextEdit::singleline(&mut tgt).desired_width(132.0)).changed() {
+        if ui
+            .add(TextEdit::singleline(&mut tgt).desired_width(132.0))
+            .changed()
+        {
             vc.target = (!tgt.trim().is_empty()).then(|| tgt.trim().to_string());
             changed = true;
         }
@@ -3413,13 +3522,17 @@ fn draw_virtual_camera_editor(
         changed |= ui
             .add_sized(
                 Vec2::new(48.0, 18.0),
-                egui::DragValue::new(&mut vc.deadzone[0]).speed(0.05).range(0.0..=10.0),
+                egui::DragValue::new(&mut vc.deadzone[0])
+                    .speed(0.05)
+                    .range(0.0..=10.0),
             )
             .changed();
         changed |= ui
             .add_sized(
                 Vec2::new(48.0, 18.0),
-                egui::DragValue::new(&mut vc.deadzone[1]).speed(0.05).range(0.0..=10.0),
+                egui::DragValue::new(&mut vc.deadzone[1])
+                    .speed(0.05)
+                    .range(0.0..=10.0),
             )
             .changed();
     });
@@ -3441,7 +3554,11 @@ fn draw_bone_socket_editor(ui: &mut Ui, sel_id: &str, bs: &mut BoneSocketCompone
     ui.horizontal(|ui| {
         ui.label(RichText::new("Bone").color(TEXT_MUTED).size(FONT_XS));
         egui::ComboBox::from_id_salt(("socket_bone", sel_id))
-            .selected_text(if bs.bone.is_empty() { "(none)" } else { &bs.bone })
+            .selected_text(if bs.bone.is_empty() {
+                "(none)"
+            } else {
+                &bs.bone
+            })
             .width(108.0)
             .show_ui(ui, |ui| {
                 for b in [
@@ -3495,7 +3612,9 @@ fn draw_stream_volume_editor(ui: &mut Ui, sel_id: &str, sv: &mut StreamVolumeCom
             .width(100.0)
             .show_ui(ui, |ui| {
                 for sh in [StreamVolumeShape::Box, StreamVolumeShape::Sphere] {
-                    changed |= ui.selectable_value(&mut sv.shape, sh, format!("{sh:?}")).changed();
+                    changed |= ui
+                        .selectable_value(&mut sv.shape, sh, format!("{sh:?}"))
+                        .changed();
                 }
             });
     });
@@ -3539,7 +3658,9 @@ fn draw_sprite_animator_editor(
     });
     ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut sa.auto_locomotion, "Auto Loco").changed();
-        changed |= ui.checkbox(&mut sa.flip_x_from_velocity, "FlipX Vel").changed();
+        changed |= ui
+            .checkbox(&mut sa.flip_x_from_velocity, "FlipX Vel")
+            .changed();
     });
     changed
 }
@@ -3620,7 +3741,10 @@ fn draw_force_volume_editor(ui: &mut Ui, fv: &mut ForceVolumeComponent) -> bool 
     });
     ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut fv.enabled, "Enabled").changed();
-        for (s, lbl) in [(ForceVolumeShape::Box, "Box"), (ForceVolumeShape::Sphere, "Sphere")] {
+        for (s, lbl) in [
+            (ForceVolumeShape::Box, "Box"),
+            (ForceVolumeShape::Sphere, "Sphere"),
+        ] {
             if toolbar_toggle(ui, lbl, fv.shape == s, ACCENT) {
                 fv.shape = s;
                 changed = true;
@@ -3684,11 +3808,7 @@ fn draw_outline_editor(
     changed
 }
 
-fn draw_gpu_particles_editor(
-    ui: &mut Ui,
-    sel_id: &str,
-    gp: &mut GpuParticlesComponent,
-) -> bool {
+fn draw_gpu_particles_editor(ui: &mut Ui, sel_id: &str, gp: &mut GpuParticlesComponent) -> bool {
     let mut changed = false;
     changed |= ui.checkbox(&mut gp.enabled, "Enabled").changed();
     ui.horizontal(|ui| {
@@ -3720,11 +3840,7 @@ fn draw_gpu_particles_editor(
     changed
 }
 
-fn draw_postfx_volume_editor(
-    ui: &mut Ui,
-    sel_id: &str,
-    pv: &mut PostFxVolumeComponent,
-) -> bool {
+fn draw_postfx_volume_editor(ui: &mut Ui, sel_id: &str, pv: &mut PostFxVolumeComponent) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         changed |= ui.checkbox(&mut pv.enabled, "Enabled").changed();
@@ -3894,7 +4010,12 @@ fn render_readonly_component_summary(ui: &mut Ui, comp: &Component) {
         _ => vec![],
     };
     for line in lines {
-        ui.label(RichText::new(line).monospace().color(TEXT_MUTED).size(FONT_XS));
+        ui.label(
+            RichText::new(line)
+                .monospace()
+                .color(TEXT_MUTED)
+                .size(FONT_XS),
+        );
     }
     let _ = ACCENT_DIM;
 }

@@ -134,7 +134,10 @@ fn build_lut(
                     pts.push(cubic_bezier_point(p0, p1, p2, p3, u));
                 }
             }
-            if closed && let (Some(&last), Some(&first)) = (pts.last(), pts.first()) && dist3(last, first) > 1e-4 {
+            if closed
+                && let (Some(&last), Some(&first)) = (pts.last(), pts.first())
+                && dist3(last, first) > 1e-4
+            {
                 for s in 1..=steps {
                     let u = s as f32 / steps as f32;
                     pts.push(scrub_vec3(add3(last, mul3(sub3(first, last), u))).0);

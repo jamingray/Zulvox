@@ -141,7 +141,12 @@ pub fn apply_tilemap_brush_cell(
     let cw = tilemap.cell_size[0].max(0.05);
     let ch = tilemap.cell_size[1].max(0.05);
     let rows = layer.rows.len();
-    let cols = layer.rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    let cols = layer
+        .rows
+        .iter()
+        .map(|r| r.chars().count())
+        .max()
+        .unwrap_or(0);
     if cols == 0 {
         return false;
     }
@@ -234,7 +239,14 @@ pub fn draw_painter_toolbar(ui: &mut Ui, state: &mut PainterState) {
             ViewportToolMode::TilemapBrush => {
                 ui.separator();
                 ui.label(RichText::new("Glyph:").color(TEXT_MUTED).size(FONT_XS));
-                for (lbl, g) in [("#", '#'), ("=", '='), ("T", 'T'), ("B", 'B'), (".", '.'), ("SP", ' ')] {
+                for (lbl, g) in [
+                    ("#", '#'),
+                    ("=", '='),
+                    ("T", 'T'),
+                    ("B", 'B'),
+                    (".", '.'),
+                    ("SP", ' '),
+                ] {
                     let active = !state.tilemap_erase && state.tilemap_glyph == g;
                     if toolbar_toggle(ui, lbl, active, AMBER) {
                         state.tilemap_erase = false;

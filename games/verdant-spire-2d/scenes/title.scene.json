@@ -23,11 +23,26 @@
     },
     "strings": {
       "hud.title": "Verdant Spire 2D",
-      "title.subtitle": "Canopy Flipbook Edition \u2014 v3.3.0",
+      "title.subtitle": "Canopy Flipbook Edition \u2014 v3.4.0",
       "title.play": "Play Spire",
       "title.canopy": "Enter Upper Canopy",
       "title.rebindJump": "Rebind Jump ({input.bind.jump})",
-      "title.resetKeys": "Reset Keybinds"
+      "title.resetKeys": "Reset Keybinds",
+      "title.lobbyTitle": "2P Co-op & Spectator Lobby",
+      "title.lobbyStatus": "Lobby: {net.mode} | Room: {net.room}",
+      "title.host2p": "Host 2P",
+      "title.spectate": "Spectate",
+      "title.leaveLobby": "Leave"
+    },
+    "multiplayer": {
+      "maxPlayers": 2,
+      "lobby": {
+        "roomCode": "VERDANT-COOP",
+        "allowLateJoin": true,
+        "maxSpectators": 4,
+        "lanDiscoveryPort": 7801,
+        "relayUrl": "ws://127.0.0.1:7802/ws/relay"
+      }
     },
     "input": {
       "defaultContext": "gameplay",
@@ -280,7 +295,7 @@
             "direction": "column",
             "position": "absolute",
             "left": 56.0,
-            "top": 170.0,
+            "top": 86.0,
             "width": 368.0,
             "padding": [
               20.0,
@@ -311,7 +326,7 @@
               "id": "t2_sub",
               "kind": "text",
               "visible": true,
-              "text": "Canopy Flipbook Edition \u2014 v3.2.0",
+              "text": "Canopy Flipbook Edition \u2014 v3.4.0",
               "textKey": "title.subtitle",
               "style": {
                 "color": "#6ee7b7",
@@ -424,6 +439,104 @@
                 "borderWidth": 1.0
               },
               "children": []
+            },
+            {
+              "id": "lobby_heading2",
+              "kind": "text",
+              "visible": true,
+              "text": "2P Co-op & Spectator Lobby",
+              "textKey": "title.lobbyTitle",
+              "style": {
+                "color": "#6ee7b7",
+                "fontSize": 13.0
+              },
+              "children": []
+            },
+            {
+              "id": "lobby_status2",
+              "kind": "text",
+              "visible": true,
+              "text": "Lobby: {net.mode} | Room: {net.room}",
+              "textKey": "title.lobbyStatus",
+              "style": {
+                "color": "#d1fae5",
+                "fontSize": 11.5
+              },
+              "children": []
+            },
+            {
+              "id": "lobby_row2",
+              "kind": "container",
+              "visible": true,
+              "style": {
+                "direction": "row",
+                "gap": 6.0,
+                "width": 324.0,
+                "height": 32.0
+              },
+              "children": [
+                {
+                  "id": "btn_host_2p2",
+                  "kind": "button",
+                  "visible": true,
+                  "text": "Host 2P",
+                  "textKey": "title.host2p",
+                  "action": "ui-net-host",
+                  "style": {
+                    "alignItems": "center",
+                    "justifyContent": "center",
+                    "width": 104.0,
+                    "height": 32.0,
+                    "background": "#047857",
+                    "color": "#ecfdf5",
+                    "fontSize": 12.0,
+                    "borderRadius": 6.0
+                  },
+                  "children": []
+                },
+                {
+                  "id": "btn_spectate2",
+                  "kind": "button",
+                  "visible": true,
+                  "text": "Spectate",
+                  "textKey": "title.spectate",
+                  "action": "ui-net-join:spectator:127.0.0.1:7802",
+                  "style": {
+                    "alignItems": "center",
+                    "justifyContent": "center",
+                    "width": 104.0,
+                    "height": 32.0,
+                    "background": "#064e3b",
+                    "color": "#6ee7b7",
+                    "fontSize": 12.0,
+                    "borderRadius": 6.0,
+                    "borderColor": "#34d39988",
+                    "borderWidth": 1.0
+                  },
+                  "children": []
+                },
+                {
+                  "id": "btn_leave_lobby2",
+                  "kind": "button",
+                  "visible": true,
+                  "text": "Leave",
+                  "textKey": "title.leaveLobby",
+                  "action": "ui-net-leave",
+                  "style": {
+                    "alignItems": "center",
+                    "justifyContent": "center",
+                    "width": 104.0,
+                    "height": 32.0,
+                    "background": "#022c22",
+                    "color": "#a7f3d0",
+                    "fontSize": 12.0,
+                    "borderRadius": 6.0,
+                    "borderColor": "#10b98166",
+                    "borderWidth": 1.0
+                  },
+                  "children": []
+                }
+              ]
             }
           ]
         }

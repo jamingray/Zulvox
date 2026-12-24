@@ -968,6 +968,45 @@ fn default_input_redundancy() -> u32 {
     6
 }
 
+fn default_lan_discovery_port() -> u16 {
+    7801
+}
+
+fn default_max_spectators() -> u8 {
+    4
+}
+
+/// Optional multiplayer lobby, LAN discovery, late-join & spectator settings (`v3.4.0`, `GAP-N2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NetLobbyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_lan_discovery_port")]
+    pub lan_discovery_port: u16,
+    #[serde(default = "default_max_spectators")]
+    pub max_spectators: u8,
+    #[serde(default = "default_true")]
+    pub allow_late_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_code: Option<String>,
+}
+
+impl Default for NetLobbyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lan_discovery_port: default_lan_discovery_port(),
+            max_spectators: default_max_spectators(),
+            allow_late_join: true,
+            relay_url: None,
+            room_code: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MultiplayerConfig {
@@ -983,6 +1022,8 @@ pub struct MultiplayerConfig {
     pub input_redundancy: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_screen: Option<SplitScreenConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lobby: Option<NetLobbyConfig>,
 }
 
 impl Default for MultiplayerConfig {
@@ -994,8 +1035,23 @@ impl Default for MultiplayerConfig {
             desync_check_interval: default_desync_check_interval(),
             input_redundancy: default_input_redundancy(),
             split_screen: None,
+            lobby: None,
         }
     }
+}
+
+/// High-level role of a scene used by validation and automated playtesting (`v3.4.0`, `GAP-8`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SceneKind {
+    #[default]
+    Gameplay,
+    Cutscene,
+    Menu,
+}
+
+fn is_default_scene_kind(kind: &SceneKind) -> bool {
+    *kind == SceneKind::Gameplay
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1003,6 +1059,8 @@ impl Default for MultiplayerConfig {
 pub struct SceneMeta {
     pub name: String,
     pub space: SceneSpace,
+    #[serde(default, skip_serializing_if = "is_default_scene_kind")]
+    pub scene_kind: SceneKind,
     /// Optional per-scene simulation tick rate override (`1..=240` Hz).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_rate: Option<u32>,

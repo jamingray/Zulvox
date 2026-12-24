@@ -49,19 +49,26 @@ flowchart TD
 zulvox-contract       (zero engine/IO runtime deps; serde, schemars, json-patch, glam)
 ├── zulvox-critic     (static rules [M0], UI critic & playtester [M4])
 ├── zulvox-workspace  (immutable revisions, atomic patches, journal, revert [M1]; daemon [M6])
+├── zulvox-anim       (glTF skinning, anim graphs, 2-bone IK [M5/v2.3])
+├── zulvox-terrain    (heightfield ops & 4-layer splat weights [M5/v3.3])
+├── zulvox-vfx        (deterministic particle & ribbon trail sim [M5/v2.6])
+├── zulvox-procgen    (seeded mesh, rigged char, texture, room, OBJ/FBX helpers [M4+])
 ├── zulvox-physics    (rapier3d + rapier2d enhanced-determinism [M1])
 │   └── zulvox-sim    (deterministic World, RNG, Clock, InputLog, Snapshot, Digest [M1])
 │       ├── zulvox-script   (TypeScript + rquickjs sandbox [M2])
 │       ├── zulvox-render   (wgpu 3D PBR + 2D sprite/tilemap + /inspect [M3])
 │       ├── zulvox-ui       (canonical UI Tree IR + taffy + wgpu [M4]; TSX/CSS [M6])
-│       ├── zulvox-audio    (spatial mixer + NullBackend + synth [M4])
+│       ├── zulvox-audio    (spatial mixer + DSP + adaptive music + synth [M4/v2.5])
 │       ├── zulvox-nav      (3D navmesh + 2D grid + NPC AI [M5])
+│       ├── zulvox-playtest (headless goal playtester & selftest runner [M4/M8])
 │       ├── zulvox-profiler (ring buffer, /profile/why, Perfetto export [M7])
-│       └── zulvox-query    (loopback axum HTTP/WS Query API + nonce guard [M1])
+│       ├── zulvox-net      (deterministic rollback, LAN lobby, late-join sync [v1.9/v3.4])
+│       └── zulvox-query    (loopback axum HTTP/WS Query API + WS relay [M1/v3.4])
 ├── zulvox-runtime    (zulvox CLI: project init, validate, docgen, run, self-test, replay [M0+])
+├── zulvox-player     (standalone .zpak player; headless --no-default-features [M8])
 ├── zulvox-mcp        (zulvox-mcp rmcp stdio/HTTP MCP server + worker supervisor [M1+])
-├── zulvox-editor     (native egui + wgpu Supervisor Editor [M6])
-└── zulvox-export     (Windows .exe, Linux native, Web/WASM packager [M8])
+├── zulvox-editor     (native egui + wgpu Supervisor Editor [M6+])
+└── zulvox-export     (Windows, Linux, macOS, Android, iOS, WebGPU/WASM packager [M8/v2.0+])
 ```
 
 Graphics and windowing crates (`wgpu`, `winit`, `egui`) are strictly isolated inside `zulvox-render` and `zulvox-editor`. Core contract, critic, simulation, physics, workspace, and MCP crates compile cleanly headless with zero GPU dependencies.
@@ -79,4 +86,4 @@ Graphics and windowing crates (`wgpu`, `winit`, `egui`) are strictly isolated in
    - `World::digest()` produces per-subsystem SHA-256 hashes (`overall`, `transforms`, `physics`, `goals`, `scripts`).
 5. **Progressive MCP Toolset Disclosure:** Default MCP tool list stays lean (≤40 core tools). Domain tools live behind `tools.enable` toolsets with documented token budgets.
 6. **Protocol Cleanliness on Stdio:** Both `zulvox run --serve` (`zulvox-ready` handshake on stdout) and `zulvox-mcp` (MCP JSON-RPC on stdout) send ALL logs exclusively to `stderr`.
-7. **Single-Player Through 1.0:** Core simulation is rollback-ready (`WorldSnapshot` / `World::restore` / deterministic input logs), while local split-screen and networked rollback multiplayer are explicitly deferred to post-1.0.
+7. **Deterministic Multiplayer & Local Split-Screen (`v1.9.0`–`v3.4.0`):** `zulvox-net` provides UDP deterministic rollback multiplayer over `WorldSnapshot` + `StateDigest` desync checks, local 2–4P split-screen (`2h`/`2v`/`3`/`4g`), UDP LAN discovery, chunked late-join snapshot sync, read-only spectators, and a pure-Rust WebSocket room relay (`zulvox net relay`) for browser WebGPU clients.

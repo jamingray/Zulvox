@@ -30,7 +30,9 @@ fn angle_diff(a: f32, b: f32) -> f32 {
 
 fn make_3d_control_scene(cam_kind: CameraKind) -> SceneDocument {
     let mut scene = generate_template(ProjectTemplate::ThreeDStarter, "Controls Test").scene;
-    scene.entities.retain(|e| e.id != "crate_01" && e.id != "goal_finish");
+    scene
+        .entities
+        .retain(|e| e.id != "crate_01" && e.id != "goal_finish");
     if let Some(cam) = scene.entity_mut("main_camera") {
         cam.components.insert(Component::Camera(CameraComponent {
             kind: cam_kind,
@@ -48,15 +50,17 @@ fn make_3d_control_scene(cam_kind: CameraKind) -> SceneDocument {
     }
     if let Some(player) = scene.entity_mut("player") {
         player.transform.position = [0.0, 1.0, 0.0];
-        player.components.insert(Component::Controller(ControllerComponent {
-            kind: ControllerKind::Character3d,
-            speed: 6.0,
-            jump: 7.0,
-            gravity: Some(18.0),
-            step_height: Some(0.3),
-            slope_limit_deg: Some(45.0),
-            ..ControllerComponent::default()
-        }));
+        player
+            .components
+            .insert(Component::Controller(ControllerComponent {
+                kind: ControllerKind::Character3d,
+                speed: 6.0,
+                jump: 7.0,
+                gravity: Some(18.0),
+                step_height: Some(0.3),
+                slope_limit_deg: Some(45.0),
+                ..ControllerComponent::default()
+            }));
     }
     scene
 }
@@ -78,7 +82,9 @@ fn first_person_mouse_look_clamped_pitch_and_camera_relative_strafing() {
     world.apply_player_look_delta(0, 450.0, -1000.0);
     world.step_tick();
 
-    let orbit = world.camera_orbit_angles("main_camera").expect("fp orbit angles");
+    let orbit = world
+        .camera_orbit_angles("main_camera")
+        .expect("fp orbit angles");
     assert!(
         angle_diff(orbit[0], -std::f32::consts::FRAC_PI_2).abs() < 1e-3,
         "expected yaw -90deg, got {}",
@@ -92,7 +98,10 @@ fn first_person_mouse_look_clamped_pitch_and_camera_relative_strafing() {
 
     // Player capsule stays upright (zero X/Z tilt) while matching yaw.
     let p_rot = world.entities["player"].transform.rotation;
-    assert!(p_rot[0].abs() < 1e-4 && p_rot[2].abs() < 1e-4, "capsule tilted: {p_rot:?}");
+    assert!(
+        p_rot[0].abs() < 1e-4 && p_rot[2].abs() < 1e-4,
+        "capsule tilted: {p_rot:?}"
+    );
     assert!(
         angle_diff(yaw_from_quat(p_rot), -std::f32::consts::FRAC_PI_2).abs() < 1e-2,
         "expected player yaw -90deg, got {}",
@@ -160,7 +169,10 @@ fn third_person_mouse_orbit_camera_relative_and_smooth_character_turn() {
 
     // Character should NOT have rotated just from orbiting camera.
     let yaw_idle = yaw_from_quat(world.entities["player"].transform.rotation);
-    assert!(yaw_idle.abs() < 1e-3, "player rotated on camera orbit: {yaw_idle}");
+    assert!(
+        yaw_idle.abs() < 1e-3,
+        "player rotated on camera orbit: {yaw_idle}"
+    );
 
     // Press W: moves toward +X (camera forward) and smoothly faces +X (-90 deg yaw).
     world.apply_input(InputCommand {
@@ -172,7 +184,10 @@ fn third_person_mouse_orbit_camera_relative_and_smooth_character_turn() {
     world.step_n(25);
     let p_after_w = world.entities["player"].transform.position;
     let yaw_after_w = yaw_from_quat(world.entities["player"].transform.rotation);
-    assert!(p_after_w[0] > 1.5, "expected +X movement, got {p_after_w:?}");
+    assert!(
+        p_after_w[0] > 1.5,
+        "expected +X movement, got {p_after_w:?}"
+    );
     assert!(
         angle_diff(yaw_after_w, -std::f32::consts::FRAC_PI_2).abs() < 0.05,
         "expected character facing +X (-90deg), got {}",
@@ -190,7 +205,10 @@ fn third_person_mouse_orbit_camera_relative_and_smooth_character_turn() {
     let p_after_s = world.entities["player"].transform.position;
     let yaw_after_s = yaw_from_quat(world.entities["player"].transform.rotation);
     let orb_after_s = world.camera_orbit_angles("main_camera").expect("tp orbit");
-    assert!(p_after_s[0] < p_after_w[0] - 1.5, "expected -X movement, got {p_after_s:?}");
+    assert!(
+        p_after_s[0] < p_after_w[0] - 1.5,
+        "expected -X movement, got {p_after_s:?}"
+    );
     assert!(
         angle_diff(yaw_after_s, std::f32::consts::FRAC_PI_2).abs() < 0.05,
         "expected character facing -X (+90deg), got {}",
@@ -214,9 +232,15 @@ fn third_person_mouse_orbit_camera_relative_and_smooth_character_turn() {
     });
     fresh.step_n(30);
     let fresh_yaw = yaw_from_quat(fresh.entities["player"].transform.rotation);
-    let fresh_orb = fresh.camera_orbit_angles("main_camera").expect("locked orbit");
+    let fresh_orb = fresh
+        .camera_orbit_angles("main_camera")
+        .expect("locked orbit");
     assert!(angle_diff(fresh_yaw, std::f32::consts::PI).abs() < 0.05);
-    assert!(fresh_orb[0].abs() < 1e-3, "camera yaw must stay 0: {}", fresh_orb[0]);
+    assert!(
+        fresh_orb[0].abs() < 1e-3,
+        "camera yaw must stay 0: {}",
+        fresh_orb[0]
+    );
 }
 
 #[test]
@@ -358,7 +382,9 @@ fn z08_walkable_narrow_bridges_and_platform_top_surfaces() {
         min: [-12.0, -4.0, -12.0],
         max: [12.0, 10.0, 12.0],
     });
-    scene.entities.retain(|e| e.id != "crate_01" && e.id != "goal_finish");
+    scene
+        .entities
+        .retain(|e| e.id != "crate_01" && e.id != "goal_finish");
 
     // Add a 1.0m tall walkable box platform from z=-2 to z=+2 (top y = 1.0).
     scene.entities.push(
@@ -524,4 +550,3 @@ fn world_snapshot_roundtrips_script_rotated_entities_and_omits_when_empty() {
         "restored tick must honor script_rotated_entities from snapshot"
     );
 }
-

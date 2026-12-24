@@ -133,17 +133,12 @@ pub fn solve_two_bone_ik(
     if !enabled {
         return false;
     }
-    let weight = override_opt
-        .and_then(|o| o.weight)
-        .unwrap_or(chain.weight);
+    let weight = override_opt.and_then(|o| o.weight).unwrap_or(chain.weight);
     if !weight.is_finite() || weight <= 1e-4 {
         return false;
     }
     let w = weight.clamp(0.0, 1.0);
-    let Some(world_target) = override_opt
-        .and_then(|o| o.target)
-        .or(chain.target)
-    else {
+    let Some(world_target) = override_opt.and_then(|o| o.target).or(chain.target) else {
         return false;
     };
     if !world_target.iter().all(|c| c.is_finite()) {

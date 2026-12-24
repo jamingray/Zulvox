@@ -2,15 +2,22 @@
 //! and an embedded crisp 8x12 ASCII bitmap font atlas (`32..=126`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
-use zulvox_contract::{UiDocument, UiNode, UiNodeKind};
+use zulvox_contract::{
+    AssetDecl, FontDocument, UiDocument, UiImageRendering, UiNode, UiNodeKind,
+    UiProgressOrientation, parse_font_json,
+};
 use zulvox_sim::World;
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use zulvox_ui::layout::glyph_advance_em;
-use zulvox_ui::{ComputedUiNode, LINE_HEIGHT_FACTOR, layout_ui, parse_hex_rgba};
+use zulvox_ui::{
+    ComputedUiNode, LINE_HEIGHT_FACTOR, UiFontMetrics, UiLayoutOptions, layout_ui_with_options,
+    measure_text_lines, parse_hex_rgba,
+};
 
 const ATLAS_COLS: u32 = 16;
 const CELL_W: u32 = 64;
@@ -348,11 +355,26 @@ const ATLAS_SLOTS_PER_PAGE: u32 = ATLAS_COLS * ATLAS_ROWS; // 128
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum UiBindTarget {
-    FontPage(usize),
-    Image(String),
+    DefaultFont {
+        page: usize,
+        anti_alias: bool,
+    },
+    CustomTtf {
+        key: String,
+        anti_alias: bool,
+        page: usize,
+    },
+    BitmapFont {
+        key: String,
+        anti_alias: bool,
+    },
+    Image {
+        key: String,
+        pixelated: bool,
+    },
 }
 
-struct UiExtraDraw {
+struct UiDrawBatch {
     bind: UiBindTarget,
     verts: Vec<UiVertex>,
     indices: Vec<u32>,
@@ -360,9 +382,541 @@ struct UiExtraDraw {
 
 struct UiImageTex {
     _tex: wgpu::Texture,
-    bg: wgpu::BindGroup,
+    bg_linear: wgpu::BindGroup,
+    bg_nearest: wgpu::BindGroup,
     width: u32,
     height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BitmapGlyph {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    x_offset: f32,
+    y_offset: f32,
+    x_advance: f32,
+}
+
+#[derive(Debug, Clone)]
+enum CpuFontData {
+    Ttf {
+        font: FontArc,
+    },
+    Bitmap {
+        tex_w: u32,
+        tex_h: u32,
+        rgba: Vec<u8>,
+        line_height: f32,
+        base_size: f32,
+        anti_alias: bool,
+        glyphs: HashMap<char, BitmapGlyph>,
+        fallback_advance: f32,
+    },
+}
+
+#[derive(Default)]
+struct UiFontLibraryInner {
+    project_root: Option<PathBuf>,
+    assets: BTreeMap<String, AssetDecl>,
+    fonts: HashMap<String, Option<CpuFontData>>,
+}
+
+/// CPU-side custom font & bitmap font loader and [`UiFontMetrics`] implementation (`v3.4.0`, `GAP-1`).
+pub struct UiFontLibrary {
+    inner: Mutex<UiFontLibraryInner>,
+}
+
+impl Default for UiFontLibrary {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl UiFontLibrary {
+    pub fn new(project_root: Option<PathBuf>) -> Self {
+        Self {
+            inner: Mutex::new(UiFontLibraryInner {
+                project_root,
+                assets: BTreeMap::new(),
+                fonts: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn set_project_root(&self, root: Option<PathBuf>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.project_root != root {
+            guard.project_root = root;
+            guard.fonts.clear();
+        }
+    }
+
+    pub fn sync_assets(&self, assets: &BTreeMap<String, AssetDecl>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.assets != *assets {
+            guard.assets = assets.clone();
+            guard.fonts.clear();
+        }
+    }
+
+    fn resolve_font(&self, font_ref: &str) -> Option<(String, CpuFontData)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let rel = guard
+            .assets
+            .get(font_ref)
+            .map(|d| d.path.as_str())
+            .unwrap_or(font_ref)
+            .trim()
+            .replace('\\', "/");
+        if rel.is_empty() || !is_safe_rel_path(&rel) {
+            return None;
+        }
+        if let Some(cached) = guard.fonts.get(&rel) {
+            return cached.clone().map(|d| (rel, d));
+        }
+        let loaded = guard
+            .project_root
+            .as_deref()
+            .and_then(|root| load_cpu_font(root, &guard.assets, &rel));
+        guard.fonts.insert(rel.clone(), loaded.clone());
+        loaded.map(|d| (rel, d))
+    }
+
+    pub fn measure_line_width(&self, line: &str, font_size: f32, font_asset: Option<&str>) -> f32 {
+        let fs = if font_size.is_finite() && font_size > 0.0 {
+            font_size
+        } else {
+            16.0
+        };
+        if let Some(fref) = font_asset
+            && let Some((_, data)) = self.resolve_font(fref)
+        {
+            return match data {
+                CpuFontData::Ttf { font } => {
+                    let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
+                    line.chars()
+                        .filter(|c| *c as u32 >= 0x20)
+                        .map(|ch| {
+                            let gid = font.glyph_id(ch);
+                            (scaled.h_advance(gid) / TTF_BAKE_PX) * fs
+                        })
+                        .sum()
+                }
+                CpuFontData::Bitmap {
+                    line_height,
+                    base_size,
+                    glyphs,
+                    fallback_advance,
+                    ..
+                } => {
+                    let base = if base_size > 0.0 {
+                        base_size
+                    } else {
+                        line_height.max(1.0)
+                    };
+                    let scale = fs / base;
+                    line.chars()
+                        .filter(|c| *c as u32 >= 0x20)
+                        .map(|ch| {
+                            let adv = glyphs
+                                .get(&ch)
+                                .map(|g| g.x_advance)
+                                .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
+                                .unwrap_or(fallback_advance);
+                            adv * scale
+                        })
+                        .sum()
+                }
+            };
+        }
+        line.chars().map(|ch| glyph_advance_em(ch) * fs).sum()
+    }
+}
+
+impl UiFontMetrics for UiFontLibrary {
+    fn measure_text(
+        &self,
+        text: &str,
+        font_size: f32,
+        font_asset: Option<&str>,
+    ) -> Option<(f32, f32)> {
+        let fref = font_asset?.trim();
+        if fref.is_empty() {
+            return None;
+        }
+        let (_, data) = self.resolve_font(fref)?;
+        if text.is_empty() {
+            return Some((0.0, 0.0));
+        }
+        let fs = if font_size.is_finite() && font_size > 0.0 {
+            font_size
+        } else {
+            16.0
+        };
+        let mut lines_count = 0usize;
+        let mut max_w = 0.0f32;
+        match data {
+            CpuFontData::Ttf { ref font } => {
+                let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
+                for line in text.split('\n') {
+                    lines_count += 1;
+                    let w: f32 = line
+                        .chars()
+                        .filter(|c| *c as u32 >= 0x20)
+                        .map(|ch| (scaled.h_advance(font.glyph_id(ch)) / TTF_BAKE_PX) * fs)
+                        .sum();
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+                Some((max_w, lines_count as f32 * fs * LINE_HEIGHT_FACTOR))
+            }
+            CpuFontData::Bitmap {
+                line_height,
+                base_size,
+                ref glyphs,
+                fallback_advance,
+                ..
+            } => {
+                let base = if base_size > 0.0 {
+                    base_size
+                } else {
+                    line_height.max(1.0)
+                };
+                let scale = fs / base;
+                let line_h = line_height * scale;
+                for line in text.split('\n') {
+                    lines_count += 1;
+                    let w: f32 = line
+                        .chars()
+                        .filter(|c| *c as u32 >= 0x20)
+                        .map(|ch| {
+                            let adv = glyphs
+                                .get(&ch)
+                                .map(|g| g.x_advance)
+                                .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
+                                .unwrap_or(fallback_advance);
+                            adv * scale
+                        })
+                        .sum();
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+                Some((max_w, lines_count as f32 * line_h))
+            }
+        }
+    }
+}
+
+fn is_safe_rel_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    path.split(['/', '\\']).all(|seg| seg != "..")
+}
+
+fn decode_image_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path).ok()?;
+    if crate::ktx2::is_ktx2_path(path) || crate::ktx2::is_ktx2_bytes(&bytes) {
+        let img = crate::ktx2::parse_ktx2(&bytes).ok()?;
+        crate::ktx2::decode_ktx2_level0_to_rgba(&img).ok()
+    } else {
+        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        Some((w, h, img.into_raw()))
+    }
+}
+
+fn resolve_font_texture_path(
+    project_root: &Path,
+    assets: &BTreeMap<String, AssetDecl>,
+    font_rel: &str,
+    tex_ref: &str,
+) -> Option<(String, PathBuf)> {
+    let trimmed = tex_ref.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(decl) = assets.get(trimmed) {
+        let rel = decl.path.replace('\\', "/");
+        if is_safe_rel_path(&rel) {
+            let full = project_root.join(&rel);
+            if full.is_file() {
+                return Some((rel, full));
+            }
+        }
+        return None;
+    }
+    if !is_safe_rel_path(trimmed) {
+        return None;
+    }
+    let font_dir = Path::new(font_rel).parent();
+    if let Some(dir) = font_dir {
+        let rel_candidate = dir.join(trimmed).to_string_lossy().replace('\\', "/");
+        if is_safe_rel_path(&rel_candidate) {
+            let full_candidate = project_root.join(&rel_candidate);
+            if full_candidate.is_file() {
+                return Some((rel_candidate, full_candidate));
+            }
+        }
+    }
+    let root_rel = trimmed.replace('\\', "/");
+    let full_root = project_root.join(&root_rel);
+    if full_root.is_file() {
+        return Some((root_rel, full_root));
+    }
+    None
+}
+
+fn parse_bmfont_kv_tokens(line: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        let key = &line[key_start..i];
+        i += 1; // skip '='
+        let val = if i < len && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            let s = &line[val_start..i];
+            if i < len && bytes[i] == b'"' {
+                i += 1;
+            }
+            s.to_string()
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            line[val_start..i].to_string()
+        };
+        map.insert(key.to_string(), val);
+    }
+    map
+}
+
+fn parse_glyph_key(key: &str) -> Option<char> {
+    let mut chars = key.chars();
+    if let Some(ch) = chars.next()
+        && chars.next().is_none()
+    {
+        return Some(ch);
+    }
+    key.parse::<u32>().ok().and_then(char::from_u32)
+}
+
+fn load_cpu_font(
+    project_root: &Path,
+    assets: &BTreeMap<String, AssetDecl>,
+    font_rel: &str,
+) -> Option<CpuFontData> {
+    let full = project_root.join(font_rel);
+    let lower = font_rel.to_ascii_lowercase();
+    if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+        let bytes = std::fs::read(&full).ok()?;
+        let font = FontArc::try_from_vec(bytes).ok()?;
+        return Some(CpuFontData::Ttf { font });
+    }
+    if lower.ends_with(".font.json") {
+        let raw = std::fs::read_to_string(&full).ok()?;
+        let doc: FontDocument = parse_font_json(&raw).ok()?;
+        let (_tex_rel_key, tex_full) =
+            resolve_font_texture_path(project_root, assets, font_rel, &doc.texture)?;
+        let (tex_w, tex_h, rgba) = decode_image_rgba(&tex_full)?;
+        let mut glyphs = HashMap::new();
+        if let Some(ref grid) = doc.grid {
+            let cols = grid.cols.max(1);
+            let adv = grid.advance_px.unwrap_or(grid.cell_width as f32);
+            for i in 0..grid.char_count {
+                let Some(code) = grid.first_char.checked_add(i) else {
+                    break;
+                };
+                if code > 0x10_FFFF {
+                    break;
+                }
+                let Some(ch) = char::from_u32(code) else {
+                    continue;
+                };
+                let col = i % cols;
+                let row = i / cols;
+                glyphs.insert(
+                    ch,
+                    BitmapGlyph {
+                        x: col * grid.cell_width,
+                        y: row * grid.cell_height,
+                        width: grid.cell_width,
+                        height: grid.cell_height,
+                        x_offset: 0.0,
+                        y_offset: 0.0,
+                        x_advance: adv,
+                    },
+                );
+            }
+        }
+        for (k, g) in &doc.glyphs {
+            if let Some(ch) = parse_glyph_key(k) {
+                glyphs.insert(
+                    ch,
+                    BitmapGlyph {
+                        x: g.x,
+                        y: g.y,
+                        width: g.width,
+                        height: g.height,
+                        x_offset: g.x_offset,
+                        y_offset: g.y_offset,
+                        x_advance: g.x_advance,
+                    },
+                );
+            }
+        }
+        let line_height = doc.line_height.max(1.0);
+        let base_size = doc.base_size.unwrap_or(line_height).max(1.0);
+        let fallback_advance = glyphs
+            .get(&' ')
+            .map(|g| g.x_advance)
+            .unwrap_or(base_size * 0.45);
+        return Some(CpuFontData::Bitmap {
+            tex_w,
+            tex_h,
+            rgba,
+            line_height,
+            base_size,
+            anti_alias: doc.anti_alias,
+            glyphs,
+            fallback_advance,
+        });
+    }
+    if lower.ends_with(".fnt") {
+        let raw = std::fs::read_to_string(&full).ok()?;
+        let mut line_height: Option<f32> = None;
+        let mut common_base: Option<f32> = None;
+        let mut info_size: Option<f32> = None;
+        let mut smooth_aa = true;
+        let mut page0_file: Option<String> = None;
+        let mut glyphs = HashMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("info ") {
+                let kv = parse_bmfont_kv_tokens(trimmed);
+                if let Some(sz) = kv.get("size").and_then(|s| s.parse::<f32>().ok())
+                    && sz.is_finite()
+                    && sz.abs() > 0.0
+                {
+                    info_size = Some(sz.abs());
+                }
+                if let Some(sm) = kv.get("smooth").and_then(|s| s.parse::<i32>().ok()) {
+                    smooth_aa = sm != 0;
+                }
+                if let Some(aa) = kv.get("aa").and_then(|s| s.parse::<i32>().ok())
+                    && aa == 0
+                {
+                    smooth_aa = false;
+                }
+            } else if trimmed.starts_with("common ") {
+                let kv = parse_bmfont_kv_tokens(trimmed);
+                if let Some(lh) = kv.get("lineHeight").and_then(|s| s.parse::<f32>().ok())
+                    && lh.is_finite()
+                    && lh > 0.0
+                {
+                    line_height = Some(lh);
+                }
+                if let Some(bs) = kv.get("base").and_then(|s| s.parse::<f32>().ok())
+                    && bs.is_finite()
+                    && bs > 0.0
+                {
+                    common_base = Some(bs);
+                }
+            } else if trimmed.starts_with("page ") {
+                let kv = parse_bmfont_kv_tokens(trimmed);
+                if kv.get("id").is_none_or(|id| id == "0")
+                    && let Some(file) = kv.get("file")
+                {
+                    page0_file = Some(file.clone());
+                }
+            } else if trimmed.starts_with("char ") {
+                let kv = parse_bmfont_kv_tokens(trimmed);
+                if let (Some(id), Some(x), Some(y), Some(w), Some(h), Some(xadv)) = (
+                    kv.get("id").and_then(|s| s.parse::<u32>().ok()),
+                    kv.get("x").and_then(|s| s.parse::<u32>().ok()),
+                    kv.get("y").and_then(|s| s.parse::<u32>().ok()),
+                    kv.get("width").and_then(|s| s.parse::<u32>().ok()),
+                    kv.get("height").and_then(|s| s.parse::<u32>().ok()),
+                    kv.get("xadvance").and_then(|s| s.parse::<f32>().ok()),
+                ) && let Some(ch) = char::from_u32(id)
+                {
+                    let xoff = kv
+                        .get("xoffset")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    let yoff = kv
+                        .get("yoffset")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    glyphs.insert(
+                        ch,
+                        BitmapGlyph {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            x_offset: xoff,
+                            y_offset: yoff,
+                            x_advance: xadv,
+                        },
+                    );
+                }
+            }
+        }
+        let lh = line_height?;
+        let page_file = page0_file?;
+        let (tex_rel_key, tex_full) =
+            resolve_font_texture_path(project_root, assets, font_rel, &page_file)?;
+        let _ = tex_rel_key;
+        let (tex_w, tex_h, rgba) = decode_image_rgba(&tex_full)?;
+        let base_size = info_size.or(common_base).unwrap_or(lh).max(1.0);
+        let fallback_advance = glyphs
+            .get(&' ')
+            .map(|g| g.x_advance)
+            .unwrap_or(base_size * 0.45);
+        return Some(CpuFontData::Bitmap {
+            tex_w,
+            tex_h,
+            rgba,
+            line_height: lh,
+            base_size,
+            anti_alias: smooth_aa,
+            glyphs,
+            fallback_advance,
+        });
+    }
+    None
 }
 
 struct FontAtlasPage {
@@ -376,7 +930,15 @@ struct FontAtlasPage {
 struct DynamicGlyphAtlas {
     pages: Vec<FontAtlasPage>,
     cache: HashMap<char, (usize, GlyphMetric)>,
-    fallback_fonts: Vec<ab_glyph::FontArc>,
+    primary_font: Option<FontArc>,
+    anti_alias: bool,
+    ascii_metrics: Option<[GlyphMetric; GLYPH_COUNT]>,
+    fallback_fonts: Vec<FontArc>,
+}
+
+struct BitmapFontGpu {
+    _tex: wgpu::Texture,
+    bg: wgpu::BindGroup,
 }
 
 fn load_fallback_fonts() -> Vec<ab_glyph::FontArc> {
@@ -404,11 +966,11 @@ fn load_fallback_fonts() -> Vec<ab_glyph::FontArc> {
     out
 }
 
-fn upload_font_page_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {
+fn upload_font_page_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8], mips: u32) {
     let mut cur_w = ATLAS_W;
     let mut cur_h = ATLAS_H;
     let mut cur_pixels = rgba.to_vec();
-    for mip in 0..ATLAS_MIPS {
+    for mip in 0..mips {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
@@ -428,7 +990,7 @@ fn upload_font_page_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) 
                 depth_or_array_layers: 1,
             },
         );
-        if mip + 1 < ATLAS_MIPS {
+        if mip + 1 < mips {
             let next_w = (cur_w / 2).max(1);
             let next_h = (cur_h / 2).max(1);
             let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
@@ -457,6 +1019,71 @@ fn upload_font_page_mips(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) 
     }
 }
 
+fn rasterize_glyph_with<F: Font>(
+    font: &F,
+    ch: char,
+    ox: u32,
+    oy: u32,
+    scale: PxScale,
+    anti_alias: bool,
+    pixels: &mut [u8],
+) -> Option<GlyphMetric> {
+    let gid = font.glyph_id(ch);
+    if gid.0 == 0 {
+        return None;
+    }
+    let advance_em = font.as_scaled(scale).h_advance(gid) / TTF_BAKE_PX;
+    let mut glyph = gid.with_scale(scale);
+    glyph.position = ab_glyph::point(0.0, 0.0);
+    let Some(outlined) = font.outline_glyph(glyph) else {
+        return Some(GlyphMetric {
+            advance_em,
+            ..GlyphMetric::default()
+        });
+    };
+    let bounds = outlined.px_bounds();
+    let gw: f32 = bounds.width().max(1.0);
+    let gh: f32 = bounds.height().max(1.0);
+    let fit_scale = (54.0_f32 / gw).min(112.0_f32 / gh).min(1.0_f32);
+    let x_pad = 4.0f32;
+    let target_base_y = TTF_BASELINE_IN_CELL;
+    outlined.draw(|gx, gy, cov| {
+        let px_f = x_pad + gx as f32 * fit_scale;
+        let py_f = target_base_y + (bounds.min.y + gy as f32) * fit_scale;
+        let px = ox + (px_f.round().clamp(2.0, (CELL_W - 3) as f32) as u32);
+        let py = oy + (py_f.round().clamp(2.0, (CELL_H - 3) as f32) as u32);
+        let a = if anti_alias {
+            (cov.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else if cov >= 0.5 {
+            255
+        } else {
+            0
+        };
+        let off = ((py * ATLAS_W + px) * 4) as usize;
+        pixels[off] = 255;
+        pixels[off + 1] = 255;
+        pixels[off + 2] = 255;
+        pixels[off + 3] = pixels[off + 3].max(a);
+    });
+    let y_top = (target_base_y + bounds.min.y * fit_scale).clamp(2.0, (CELL_H - 3) as f32);
+    Some(GlyphMetric {
+        advance_em,
+        offset_x_px: bounds.min.x * fit_scale - 0.5,
+        offset_y_px: bounds.min.y * fit_scale - 0.5,
+        tight_w_px: gw * fit_scale + 1.0,
+        tight_h_px: gh * fit_scale + 1.0,
+        uv0: [
+            (ox as f32 + x_pad - 0.5) / ATLAS_W as f32,
+            (oy as f32 + y_top - 0.5) / ATLAS_H as f32,
+        ],
+        uv1: [
+            (ox as f32 + x_pad + gw * fit_scale + 0.5) / ATLAS_W as f32,
+            (oy as f32 + y_top + gh * fit_scale + 0.5) / ATLAS_H as f32,
+        ],
+        drawable: true,
+    })
+}
+
 impl DynamicGlyphAtlas {
     fn new(
         device: &wgpu::Device,
@@ -480,7 +1107,7 @@ impl DynamicGlyphAtlas {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        upload_font_page_mips(queue, &tex, &base_pixels);
+        upload_font_page_mips(queue, &tex, &base_pixels, ATLAS_MIPS);
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("zulvox-ui-font-bg-p0"),
@@ -505,6 +1132,83 @@ impl DynamicGlyphAtlas {
                 dirty: false,
             }],
             cache: HashMap::new(),
+            primary_font: None,
+            anti_alias: true,
+            ascii_metrics: None,
+            fallback_fonts: load_fallback_fonts(),
+        }
+    }
+
+    fn from_font(
+        font: FontArc,
+        anti_alias: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let mut pixels = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
+        let mut metrics = [GlyphMetric::default(); GLYPH_COUNT];
+        let scale = PxScale::from(TTF_BAKE_PX);
+        let scaled = font.as_scaled(scale);
+        for code in 0x20u32..=0x7Eu32 {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            let idx = (code - 0x20) as usize;
+            let ox = ((idx as u32) % ATLAS_COLS) * CELL_W;
+            let oy = ((idx as u32) / ATLAS_COLS) * CELL_H;
+            if let Some(m) = rasterize_glyph_with(&font, ch, ox, oy, scale, anti_alias, &mut pixels)
+            {
+                metrics[idx] = m;
+            } else {
+                metrics[idx].advance_em = scaled.h_advance(font.glyph_id(ch)) / TTF_BAKE_PX;
+            }
+        }
+        let mips = if anti_alias { ATLAS_MIPS } else { 1 };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("zulvox-ui-custom-font-p0"),
+            size: wgpu::Extent3d {
+                width: ATLAS_W,
+                height: ATLAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        upload_font_page_mips(queue, &tex, &pixels, mips);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("zulvox-ui-custom-font-bg-p0"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            pages: vec![FontAtlasPage {
+                tex,
+                bg,
+                pixels,
+                next_slot: GLYPH_COUNT as u32,
+                dirty: false,
+            }],
+            cache: HashMap::new(),
+            primary_font: Some(font),
+            anti_alias,
+            ascii_metrics: Some(metrics),
             fallback_fonts: load_fallback_fonts(),
         }
     }
@@ -517,6 +1221,7 @@ impl DynamicGlyphAtlas {
     ) -> usize {
         let idx = self.pages.len();
         let pixels = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
+        let mips = if self.anti_alias { ATLAS_MIPS } else { 1 };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("zulvox-ui-font-atlas-page"),
             size: wgpu::Extent3d {
@@ -524,7 +1229,7 @@ impl DynamicGlyphAtlas {
                 height: ATLAS_H,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: ATLAS_MIPS,
+            mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -566,6 +1271,9 @@ impl DynamicGlyphAtlas {
     ) -> (usize, GlyphMetric) {
         let code = ch as u32;
         if (0x20..=0x7E).contains(&code) {
+            if let Some(ref metrics) = self.ascii_metrics {
+                return (0, metrics[(code - 0x20) as usize]);
+            }
             return (0, font_atlas_data().metrics[(code - 0x20) as usize]);
         }
         if let Some(&hit) = self.cache.get(&ch) {
@@ -585,89 +1293,53 @@ impl DynamicGlyphAtlas {
         let ox = (slot % ATLAS_COLS) * CELL_W;
         let oy = (slot / ATLAS_COLS) * CELL_H;
         let scale = PxScale::from(TTF_BAKE_PX);
-        let embedded = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
-            .expect("embedded UBUNTU_LIGHT TTF font must parse");
+        let anti_alias = self.anti_alias;
 
         let mut metric = None;
-        fn rasterize_with<F: Font>(
-            font: &F,
-            ch: char,
-            ox: u32,
-            oy: u32,
-            scale: PxScale,
-            pixels: &mut [u8],
-        ) -> Option<GlyphMetric> {
-            let gid = font.glyph_id(ch);
-            if gid.0 == 0 {
-                return None;
-            }
-            let advance_em = font.as_scaled(scale).h_advance(gid) / TTF_BAKE_PX;
-            let mut glyph = gid.with_scale(scale);
-            glyph.position = ab_glyph::point(0.0, 0.0);
-            let Some(outlined) = font.outline_glyph(glyph) else {
-                return Some(GlyphMetric {
-                    advance_em,
-                    ..GlyphMetric::default()
-                });
-            };
-            let bounds = outlined.px_bounds();
-            let gw: f32 = bounds.width().max(1.0);
-            let gh: f32 = bounds.height().max(1.0);
-            let fit_scale = (54.0_f32 / gw).min(112.0_f32 / gh).min(1.0_f32);
-            let x_pad = 4.0f32;
-            let target_base_y = TTF_BASELINE_IN_CELL;
-            outlined.draw(|gx, gy, cov| {
-                let px_f = x_pad + gx as f32 * fit_scale;
-                let py_f = target_base_y + (bounds.min.y + gy as f32) * fit_scale;
-                let px = ox + (px_f.round().clamp(2.0, (CELL_W - 3) as f32) as u32);
-                let py = oy + (py_f.round().clamp(2.0, (CELL_H - 3) as f32) as u32);
-                let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let off = ((py * ATLAS_W + px) * 4) as usize;
-                pixels[off] = 255;
-                pixels[off + 1] = 255;
-                pixels[off + 2] = 255;
-                pixels[off + 3] = pixels[off + 3].max(a);
-            });
-            let y_top = (target_base_y + bounds.min.y * fit_scale).clamp(2.0, (CELL_H - 3) as f32);
-            Some(GlyphMetric {
-                advance_em,
-                offset_x_px: bounds.min.x * fit_scale - 0.5,
-                offset_y_px: bounds.min.y * fit_scale - 0.5,
-                tight_w_px: gw * fit_scale + 1.0,
-                tight_h_px: gh * fit_scale + 1.0,
-                uv0: [
-                    (ox as f32 + x_pad - 0.5) / ATLAS_W as f32,
-                    (oy as f32 + y_top - 0.5) / ATLAS_H as f32,
-                ],
-                uv1: [
-                    (ox as f32 + x_pad + gw * fit_scale + 0.5) / ATLAS_W as f32,
-                    (oy as f32 + y_top + gh * fit_scale + 0.5) / ATLAS_H as f32,
-                ],
-                drawable: true,
-            })
-        }
-
-        let page_pixels = &mut self.pages[page_idx].pixels;
-        if let Some(m) = rasterize_with(&embedded, ch, ox, oy, scale, page_pixels) {
-            metric = Some(m);
-        } else {
-            for fb in &self.fallback_fonts {
-                if let Some(m) = rasterize_with(fb, ch, ox, oy, scale, page_pixels) {
+        {
+            let page_pixels = &mut self.pages[page_idx].pixels;
+            if let Some(ref pf) = self.primary_font {
+                if let Some(m) =
+                    rasterize_glyph_with(pf, ch, ox, oy, scale, anti_alias, page_pixels)
+                {
                     metric = Some(m);
-                    break;
+                }
+            } else {
+                let embedded = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
+                    .expect("embedded UBUNTU_LIGHT TTF font must parse");
+                if let Some(m) =
+                    rasterize_glyph_with(&embedded, ch, ox, oy, scale, anti_alias, page_pixels)
+                {
+                    metric = Some(m);
+                }
+            }
+            if metric.is_none() {
+                for fb in &self.fallback_fonts {
+                    if let Some(m) =
+                        rasterize_glyph_with(fb, ch, ox, oy, scale, anti_alias, page_pixels)
+                    {
+                        metric = Some(m);
+                        break;
+                    }
                 }
             }
         }
-        let final_metric = metric.unwrap_or_else(|| font_atlas_data().metrics[(b'?' - 0x20) as usize]);
+        let fallback_q = self
+            .ascii_metrics
+            .as_ref()
+            .map(|m| m[(b'?' - 0x20) as usize])
+            .unwrap_or_else(|| font_atlas_data().metrics[(b'?' - 0x20) as usize]);
+        let final_metric = metric.unwrap_or(fallback_q);
         self.pages[page_idx].dirty = true;
         self.cache.insert(ch, (page_idx, final_metric));
         (page_idx, final_metric)
     }
 
     fn flush_dirty(&mut self, queue: &wgpu::Queue) {
+        let mips = if self.anti_alias { ATLAS_MIPS } else { 1 };
         for page in &mut self.pages {
             if page.dirty {
-                upload_font_page_mips(queue, &page.tex, &page.pixels);
+                upload_font_page_mips(queue, &page.tex, &page.pixels, mips);
                 page.dirty = false;
             }
         }
@@ -731,8 +1403,11 @@ fn push_nine_slice_quads(
     }
 }
 
-fn push_extra_quad(extras: &mut Vec<UiExtraDraw>, bind: UiBindTarget, q: QuadSpec) {
-    if let Some(last) = extras.last_mut()
+fn push_batch_quad(draws: &mut Vec<UiDrawBatch>, bind: UiBindTarget, q: QuadSpec) {
+    if q.w <= 0.0 || q.h <= 0.0 {
+        return;
+    }
+    if let Some(last) = draws.last_mut()
         && last.bind == bind
     {
         push_quad(&mut last.verts, &mut last.indices, q);
@@ -741,43 +1416,55 @@ fn push_extra_quad(extras: &mut Vec<UiExtraDraw>, bind: UiBindTarget, q: QuadSpe
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     push_quad(&mut verts, &mut indices, q);
-    extras.push(UiExtraDraw {
+    draws.push(UiDrawBatch {
         bind,
         verts,
         indices,
     });
 }
 
-fn push_text(
-    verts: &mut Vec<UiVertex>,
-    indices: &mut Vec<u32>,
-    text: &str,
-    node: &ComputedUiNode,
-    padding: [f32; 4],
-    color: [f32; 4],
-    centered: bool,
-) {
-    push_text_paged(
-        verts, indices, text, node, padding, color, centered, None, None,
-    );
+fn push_flat_quad(draws: &mut Vec<UiDrawBatch>, q: QuadSpec) {
+    if q.w <= 0.0 || q.h <= 0.0 {
+        return;
+    }
+    if let Some(last) = draws.last_mut() {
+        push_quad(&mut last.verts, &mut last.indices, q);
+        return;
+    }
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    push_quad(&mut verts, &mut indices, q);
+    draws.push(UiDrawBatch {
+        bind: UiBindTarget::DefaultFont {
+            page: 0,
+            anti_alias: true,
+        },
+        verts,
+        indices,
+    });
+}
+
+struct UiFontRenderCtx<'a> {
+    font_library: &'a UiFontLibrary,
+    default_atlas: &'a mut DynamicGlyphAtlas,
+    custom_ttf: &'a mut HashMap<(String, bool), DynamicGlyphAtlas>,
+    bitmap_gpu: &'a mut HashMap<(String, bool), BitmapFontGpu>,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    bgl: &'a wgpu::BindGroupLayout,
+    linear_sampler: &'a wgpu::Sampler,
+    nearest_sampler: &'a wgpu::Sampler,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_text_paged(
-    verts: &mut Vec<UiVertex>,
-    indices: &mut Vec<u32>,
+fn push_text_unified(
+    draws: &mut Vec<UiDrawBatch>,
     text: &str,
     node: &ComputedUiNode,
     padding: [f32; 4],
     color: [f32; 4],
     centered: bool,
-    mut extra_draws: Option<&mut Vec<UiExtraDraw>>,
-    mut dyn_atlas: Option<(
-        &mut DynamicGlyphAtlas,
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
-        &wgpu::Sampler,
-    )>,
+    mut font_ctx: Option<&mut UiFontRenderCtx<'_>>,
 ) {
     if text.is_empty() {
         return;
@@ -787,27 +1474,371 @@ fn push_text_paged(
     } else {
         16.0
     };
-    let atlas = font_atlas_data();
-    let line_h = fs * LINE_HEIGHT_FACTOR;
-    let glyph_h = fs;
     let bw = node.border_width.max(0.0);
-
-    let lines: Vec<&str> = text.split('\n').collect();
-    let total_h = lines.len() as f32 * line_h;
-
     let inner_x = node.x + bw;
     let inner_y = node.y + bw;
     let inner_w = (node.width - 2.0 * bw).max(0.0);
     let inner_h = (node.height - 2.0 * bw).max(0.0);
+    let lines: Vec<&str> = text.split('\n').collect();
 
+    if let Some(ref mut fc) = font_ctx {
+        if let Some(ref font_ref) = node.font_asset
+            && let Some((resolved_key, cpu_font)) = fc.font_library.resolve_font(font_ref)
+        {
+            match cpu_font {
+                CpuFontData::Bitmap {
+                    tex_w,
+                    tex_h,
+                    rgba,
+                    line_height,
+                    base_size,
+                    anti_alias: doc_aa,
+                    glyphs,
+                    fallback_advance,
+                    ..
+                } => {
+                    let eff_aa = node.font_anti_alias.unwrap_or(doc_aa);
+                    let cache_key = (resolved_key.clone(), eff_aa);
+                    if !fc.bitmap_gpu.contains_key(&cache_key) {
+                        let tex = fc.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("zulvox-ui-bitmap-font"),
+                            size: wgpu::Extent3d {
+                                width: tex_w.max(1),
+                                height: tex_h.max(1),
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        });
+                        fc.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(tex_w * 4),
+                                rows_per_image: Some(tex_h),
+                            },
+                            wgpu::Extent3d {
+                                width: tex_w.max(1),
+                                height: tex_h.max(1),
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        let sampler = if eff_aa {
+                            fc.linear_sampler
+                        } else {
+                            fc.nearest_sampler
+                        };
+                        let bg = fc.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("zulvox-ui-bitmap-font-bg"),
+                            layout: fc.bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(sampler),
+                                },
+                            ],
+                        });
+                        fc.bitmap_gpu
+                            .insert(cache_key.clone(), BitmapFontGpu { _tex: tex, bg });
+                    }
+                    let base = if base_size > 0.0 {
+                        base_size
+                    } else {
+                        line_height.max(1.0)
+                    };
+                    let scale = fs / base;
+                    let line_h = line_height * scale;
+                    let total_h = lines.len() as f32 * line_h;
+                    let start_y = if centered {
+                        inner_y + (inner_h - total_h) * 0.5
+                    } else {
+                        inner_y + padding[0].max(0.0)
+                    };
+                    let tw = tex_w.max(1) as f32;
+                    let th = tex_h.max(1) as f32;
+                    let bind = UiBindTarget::BitmapFont {
+                        key: resolved_key,
+                        anti_alias: eff_aa,
+                    };
+                    for (li, line) in lines.iter().enumerate() {
+                        let line_w: f32 = line
+                            .chars()
+                            .filter(|c| *c as u32 >= 0x20)
+                            .map(|ch| {
+                                glyphs
+                                    .get(&ch)
+                                    .map(|g| g.x_advance)
+                                    .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
+                                    .unwrap_or(fallback_advance)
+                                    * scale
+                            })
+                            .sum();
+                        let start_x = if centered {
+                            inner_x + (inner_w - line_w) * 0.5
+                        } else {
+                            inner_x + padding[3].max(0.0)
+                        };
+                        let line_top = start_y + li as f32 * line_h;
+                        let mut cx = start_x;
+                        for ch in line.chars() {
+                            if (ch as u32) < 0x20 {
+                                continue;
+                            }
+                            if let Some(g) = glyphs.get(&ch) {
+                                if g.width > 0 && g.height > 0 {
+                                    let q = QuadSpec {
+                                        x: cx + g.x_offset * scale,
+                                        y: line_top + g.y_offset * scale,
+                                        w: g.width as f32 * scale,
+                                        h: g.height as f32 * scale,
+                                        uv0: [g.x as f32 / tw, g.y as f32 / th],
+                                        uv1: [
+                                            (g.x + g.width) as f32 / tw,
+                                            (g.y + g.height) as f32 / th,
+                                        ],
+                                        color,
+                                        border_color: [0.0; 4],
+                                        border_width: 0.0,
+                                        border_radius: 0.0,
+                                        mode: 2.0,
+                                        aa_width: 0.0,
+                                    };
+                                    push_batch_quad(draws, bind.clone(), q);
+                                }
+                                cx += g.x_advance * scale;
+                            } else {
+                                let adv = glyphs
+                                    .get(&' ')
+                                    .map(|g| g.x_advance)
+                                    .unwrap_or(fallback_advance);
+                                cx += adv * scale;
+                            }
+                        }
+                    }
+                    return;
+                }
+                CpuFontData::Ttf { font } => {
+                    let eff_aa = node.font_anti_alias.unwrap_or(true);
+                    let cache_key = (resolved_key.clone(), eff_aa);
+                    let sampler = if eff_aa {
+                        fc.linear_sampler
+                    } else {
+                        fc.nearest_sampler
+                    };
+                    let atlas_dyn = fc.custom_ttf.entry(cache_key).or_insert_with(|| {
+                        DynamicGlyphAtlas::from_font(
+                            font.clone(),
+                            eff_aa,
+                            fc.device,
+                            fc.queue,
+                            fc.bgl,
+                            sampler,
+                        )
+                    });
+                    let line_h = fs * LINE_HEIGHT_FACTOR;
+                    let total_h = lines.len() as f32 * line_h;
+                    let start_y = if centered {
+                        inner_y + (inner_h - total_h) * 0.5
+                    } else {
+                        inner_y + padding[0].max(0.0)
+                    };
+                    let bake_s = fs / TTF_BAKE_PX;
+                    let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
+                    for (li, line) in lines.iter().enumerate() {
+                        let line_w: f32 = line
+                            .chars()
+                            .filter(|c| *c as u32 >= 0x20)
+                            .map(|ch| (scaled.h_advance(font.glyph_id(ch)) / TTF_BAKE_PX) * fs)
+                            .sum();
+                        let start_x = if centered {
+                            inner_x + (inner_w - line_w) * 0.5
+                        } else {
+                            inner_x + padding[3].max(0.0)
+                        };
+                        let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+                        let baseline_y = cy + fs * 0.80;
+                        let mut cx = start_x;
+                        for ch in line.chars() {
+                            let code = ch as u32;
+                            if code < 0x20 {
+                                continue;
+                            }
+                            let (page_idx, metric) =
+                                atlas_dyn.get_or_rasterize(ch, fc.device, fc.bgl, sampler);
+                            if metric.drawable && code != 0x20 {
+                                let q = QuadSpec {
+                                    x: cx + metric.offset_x_px * bake_s,
+                                    y: baseline_y + metric.offset_y_px * bake_s,
+                                    w: metric.tight_w_px * bake_s,
+                                    h: metric.tight_h_px * bake_s,
+                                    uv0: metric.uv0,
+                                    uv1: metric.uv1,
+                                    color,
+                                    border_color: [0.0; 4],
+                                    border_width: 0.0,
+                                    border_radius: 0.0,
+                                    mode: 1.0,
+                                    aa_width: 0.75,
+                                };
+                                push_batch_quad(
+                                    draws,
+                                    UiBindTarget::CustomTtf {
+                                        key: resolved_key.clone(),
+                                        anti_alias: eff_aa,
+                                        page: page_idx,
+                                    },
+                                    q,
+                                );
+                            }
+                            cx += metric.advance_em * fs;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Default embedded UBUNTU_LIGHT path (anti-aliased or 1-bit pixel threshold when fontAntiAlias=false).
+        let eff_aa = node.font_anti_alias.unwrap_or(true);
+        let line_h = fs * LINE_HEIGHT_FACTOR;
+        let total_h = lines.len() as f32 * line_h;
+        let start_y = if centered {
+            inner_y + (inner_h - total_h) * 0.5
+        } else {
+            inner_y + padding[0].max(0.0)
+        };
+        let bake_s = fs / TTF_BAKE_PX;
+        if !eff_aa {
+            let cache_key = ("__default_ubuntu__".to_string(), false);
+            let sampler = fc.nearest_sampler;
+            let atlas_dyn = fc.custom_ttf.entry(cache_key).or_insert_with(|| {
+                let embedded = FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
+                    .expect("embedded UBUNTU_LIGHT TTF font must parse");
+                DynamicGlyphAtlas::from_font(embedded, false, fc.device, fc.queue, fc.bgl, sampler)
+            });
+            for (li, line) in lines.iter().enumerate() {
+                let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
+                let start_x = if centered {
+                    inner_x + (inner_w - line_w) * 0.5
+                } else {
+                    inner_x + padding[3].max(0.0)
+                };
+                let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+                let baseline_y = cy + fs * 0.80;
+                let mut cx = start_x;
+                for ch in line.chars() {
+                    let code = ch as u32;
+                    if code < 0x20 {
+                        continue;
+                    }
+                    let (page_idx, metric) =
+                        atlas_dyn.get_or_rasterize(ch, fc.device, fc.bgl, sampler);
+                    if metric.drawable && code != 0x20 {
+                        let q = QuadSpec {
+                            x: cx + metric.offset_x_px * bake_s,
+                            y: baseline_y + metric.offset_y_px * bake_s,
+                            w: metric.tight_w_px * bake_s,
+                            h: metric.tight_h_px * bake_s,
+                            uv0: metric.uv0,
+                            uv1: metric.uv1,
+                            color,
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 0.0,
+                            mode: 1.0,
+                            aa_width: 0.75,
+                        };
+                        push_batch_quad(
+                            draws,
+                            UiBindTarget::CustomTtf {
+                                key: "__default_ubuntu__".to_string(),
+                                anti_alias: false,
+                                page: page_idx,
+                            },
+                            q,
+                        );
+                    }
+                    cx += metric.advance_em * fs;
+                }
+            }
+            return;
+        }
+
+        for (li, line) in lines.iter().enumerate() {
+            let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
+            let start_x = if centered {
+                inner_x + (inner_w - line_w) * 0.5
+            } else {
+                inner_x + padding[3].max(0.0)
+            };
+            let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+            let baseline_y = cy + fs * 0.80;
+            let mut cx = start_x;
+            for ch in line.chars() {
+                let code = ch as u32;
+                if code < 0x20 {
+                    continue;
+                }
+                let (page_idx, metric) =
+                    fc.default_atlas
+                        .get_or_rasterize(ch, fc.device, fc.bgl, fc.linear_sampler);
+                if metric.drawable && code != 0x20 {
+                    let q = QuadSpec {
+                        x: cx + metric.offset_x_px * bake_s,
+                        y: baseline_y + metric.offset_y_px * bake_s,
+                        w: metric.tight_w_px * bake_s,
+                        h: metric.tight_h_px * bake_s,
+                        uv0: metric.uv0,
+                        uv1: metric.uv1,
+                        color,
+                        border_color: [0.0; 4],
+                        border_width: 0.0,
+                        border_radius: 0.0,
+                        mode: 1.0,
+                        aa_width: 0.75,
+                    };
+                    push_batch_quad(
+                        draws,
+                        UiBindTarget::DefaultFont {
+                            page: page_idx,
+                            anti_alias: true,
+                        },
+                        q,
+                    );
+                }
+                cx += metric.advance_em * fs;
+            }
+        }
+        return;
+    }
+
+    // Headless unit-test fallback (no GPU device).
+    let atlas = font_atlas_data();
+    let line_h = fs * LINE_HEIGHT_FACTOR;
+    let total_h = lines.len() as f32 * line_h;
     let start_y = if centered {
         inner_y + (inner_h - total_h) * 0.5
     } else {
         inner_y + padding[0].max(0.0)
     };
-
     let bake_s = fs / TTF_BAKE_PX;
-
     for (li, line) in lines.iter().enumerate() {
         let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
         let start_x = if centered {
@@ -815,7 +1846,7 @@ fn push_text_paged(
         } else {
             inner_x + padding[3].max(0.0)
         };
-        let cy = start_y + li as f32 * line_h + (line_h - glyph_h) * 0.5;
+        let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
         let baseline_y = cy + fs * 0.80;
         let mut cx = start_x;
         for ch in line.chars() {
@@ -823,28 +1854,18 @@ fn push_text_paged(
             if code < 0x20 {
                 continue;
             }
-            let (page_idx, metric) = if let Some((ref mut atlas_dyn, device, bgl, sampler)) =
-                dyn_atlas
-            {
-                atlas_dyn.get_or_rasterize(ch, device, bgl, sampler)
+            let glyph_idx = if (0x20..=0x7E).contains(&code) {
+                (code - 0x20) as usize
             } else {
-                let glyph_idx = if (0x20..=0x7E).contains(&code) {
-                    (code - 0x20) as usize
-                } else {
-                    (b'?' - 0x20) as usize
-                };
-                (0, atlas.metrics[glyph_idx])
+                (b'?' - 0x20) as usize
             };
+            let metric = atlas.metrics[glyph_idx];
             if metric.drawable && code != 0x20 {
-                let qw = metric.tight_w_px * bake_s;
-                let qh = metric.tight_h_px * bake_s;
-                let qx = cx + metric.offset_x_px * bake_s;
-                let qy = baseline_y + metric.offset_y_px * bake_s;
                 let q = QuadSpec {
-                    x: qx,
-                    y: qy,
-                    w: qw,
-                    h: qh,
+                    x: cx + metric.offset_x_px * bake_s,
+                    y: baseline_y + metric.offset_y_px * bake_s,
+                    w: metric.tight_w_px * bake_s,
+                    h: metric.tight_h_px * bake_s,
                     uv0: metric.uv0,
                     uv1: metric.uv1,
                     color,
@@ -854,19 +1875,66 @@ fn push_text_paged(
                     mode: 1.0,
                     aa_width: 0.75,
                 };
-                if page_idx == 0 {
-                    push_quad(verts, indices, q);
-                } else if let Some(ref mut extras) = extra_draws {
-                    push_extra_quad(extras, UiBindTarget::FontPage(page_idx), q);
-                }
+                push_batch_quad(
+                    draws,
+                    UiBindTarget::DefaultFont {
+                        page: 0,
+                        anti_alias: true,
+                    },
+                    q,
+                );
             }
             cx += metric.advance_em * fs;
         }
     }
 }
 
+#[cfg(test)]
+fn push_text(
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+    text: &str,
+    node: &ComputedUiNode,
+    padding: [f32; 4],
+    color: [f32; 4],
+    centered: bool,
+) {
+    let mut draws = Vec::new();
+    push_text_unified(&mut draws, text, node, padding, color, centered, None);
+    for b in draws {
+        let base = verts.len() as u32;
+        verts.extend(b.verts);
+        indices.extend(b.indices.into_iter().map(|i| i + base));
+    }
+}
+
+fn effective_node_padding(style: &zulvox_contract::UiStyle) -> [f32; 4] {
+    let raw_pad = style.padding.unwrap_or([0.0; 4]);
+    let mut pad = [0.0; 4];
+    for i in 0..4 {
+        pad[i] = if raw_pad[i].is_finite() {
+            raw_pad[i].max(0.0)
+        } else {
+            0.0
+        };
+    }
+    if style.slice_insets_content == Some(true)
+        && let Some(slice) = style.slice
+    {
+        for i in 0..4 {
+            let s = if slice[i].is_finite() {
+                slice[i].max(0.0)
+            } else {
+                0.0
+            };
+            pad[i] = pad[i].max(s);
+        }
+    }
+    pad
+}
+
 fn collect_paddings(node: &UiNode, out: &mut Vec<[f32; 4]>) {
-    out.push(node.style.padding.unwrap_or([0.0; 4]));
+    out.push(effective_node_padding(&node.style));
     for child in &node.children {
         collect_paddings(child, out);
     }
@@ -895,7 +1963,11 @@ fn lerp_rgba(a: [f32; 4], b: [f32; 4], alpha: f32) -> [f32; 4] {
     ]
 }
 
-fn transition_alpha(transitions: &[zulvox_contract::UiTransitionSpec], prop: &str, dt_ms: f32) -> f32 {
+fn transition_alpha(
+    transitions: &[zulvox_contract::UiTransitionSpec],
+    prop: &str,
+    dt_ms: f32,
+) -> f32 {
     let Some(spec) = transitions
         .iter()
         .find(|t| t.property == prop || t.property == "all")
@@ -952,13 +2024,11 @@ struct UiImageCtx<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     bgl: &'a wgpu::BindGroupLayout,
-    sampler: &'a wgpu::Sampler,
+    linear_sampler: &'a wgpu::Sampler,
+    nearest_sampler: &'a wgpu::Sampler,
 }
 
-fn ensure_ui_image(
-    ctx: &mut UiImageCtx<'_>,
-    raw_ref: &str,
-) -> Option<(String, u32, u32)> {
+fn ensure_ui_image(ctx: &mut UiImageCtx<'_>, raw_ref: &str) -> Option<(String, u32, u32)> {
     let rel = ctx
         .assets
         .and_then(|a| a.get(raw_ref))
@@ -969,7 +2039,7 @@ fn ensure_ui_image(
         return entry.as_ref().map(|t| (key, t.width, t.height));
     }
     let root = ctx.project_root?;
-    if key.contains("..") || key.starts_with('/') {
+    if !is_safe_rel_path(&key) {
         ctx.cache.insert(key, None);
         return None;
     }
@@ -1032,8 +2102,8 @@ fn ensure_ui_image(
         },
     );
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("zulvox-ui-image-bg"),
+    let bg_linear = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zulvox-ui-image-bg-linear"),
         layout: ctx.bgl,
         entries: &[
             wgpu::BindGroupEntry {
@@ -1042,7 +2112,21 @@ fn ensure_ui_image(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(ctx.sampler),
+                resource: wgpu::BindingResource::Sampler(ctx.linear_sampler),
+            },
+        ],
+    });
+    let bg_nearest = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("zulvox-ui-image-bg-nearest"),
+        layout: ctx.bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(ctx.nearest_sampler),
             },
         ],
     });
@@ -1050,7 +2134,8 @@ fn ensure_ui_image(
         key.clone(),
         Some(UiImageTex {
             _tex: tex,
-            bg,
+            bg_linear,
+            bg_nearest,
             width: w,
             height: h,
         }),
@@ -1066,6 +2151,7 @@ fn build_ui_geometry(
     ui_scale: f32,
     strings: &BTreeMap<String, String>,
     bindings: &BTreeMap<String, String>,
+    default_font_asset: Option<&str>,
     hovered_id: Option<&str>,
     pressed_id: Option<&str>,
     focused_id: Option<&str>,
@@ -1073,16 +2159,24 @@ fn build_ui_geometry(
     active_text_input_id: Option<&str>,
     transitions: Option<&mut HashMap<String, NodeTransitionState>>,
     render_dt_s: f32,
-    dyn_atlas: Option<(
-        &mut DynamicGlyphAtlas,
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
-        &wgpu::Sampler,
-    )>,
+    mut font_ctx: Option<&mut UiFontRenderCtx<'_>>,
     mut img_ctx: Option<&mut UiImageCtx<'_>>,
-) -> (Vec<UiVertex>, Vec<u32>, Vec<UiExtraDraw>) {
-    let Ok(layout) = layout_ui(doc, logical_width, logical_height, strings, bindings) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+) -> Vec<UiDrawBatch> {
+    let layout_opts = UiLayoutOptions {
+        default_font_asset,
+        font_metrics: font_ctx
+            .as_deref()
+            .map(|fc| fc.font_library as &dyn UiFontMetrics),
+    };
+    let Ok(layout) = layout_ui_with_options(
+        doc,
+        logical_width,
+        logical_height,
+        strings,
+        bindings,
+        &layout_opts,
+    ) else {
+        return Vec::new();
     };
     let aa_width = 0.75 / ui_scale.max(0.5);
     let dt_ms = (render_dt_s.clamp(0.0, 0.25)) * 1000.0;
@@ -1090,12 +2184,9 @@ fn build_ui_geometry(
     let mut paddings = Vec::with_capacity(layout.nodes.len());
     collect_paddings(&doc.root, &mut paddings);
 
-    let mut verts = Vec::new();
-    let mut indices = Vec::new();
-    let mut extras: Vec<UiExtraDraw> = Vec::new();
+    let mut draws: Vec<UiDrawBatch> = Vec::new();
     let mut deferred_dropdown: Option<&ComputedUiNode> = None;
     let mut trans_map = transitions;
-    let mut dyn_atlas = dyn_atlas;
 
     for (idx, node) in layout.nodes.iter().enumerate() {
         if !node.visible || node.width <= 0.0 || node.height <= 0.0 {
@@ -1223,11 +2314,13 @@ fn build_ui_geometry(
                     [0.0; 4]
                 };
 
+                let pixelated = node.image_rendering == Some(UiImageRendering::Pixelated);
                 let drawn_image = if let Some(ref img_ref) = node.image_asset
                     && let Some(ref mut ic) = img_ctx
                     && let Some((key, iw, ih)) = ensure_ui_image(ic, img_ref)
                 {
                     let tint = [1.0, 1.0, 1.0, node.opacity.clamp(0.0, 1.0)];
+                    let bind = UiBindTarget::Image { key, pixelated };
                     let mut iv = Vec::new();
                     let mut ii = Vec::new();
                     if let Some(slice) = node.slice {
@@ -1265,20 +2358,29 @@ fn build_ui_geometry(
                             },
                         );
                     }
-                    extras.push(UiExtraDraw {
-                        bind: UiBindTarget::Image(key),
-                        verts: iv,
-                        indices: ii,
-                    });
+                    if !ii.is_empty() {
+                        if let Some(last) = draws.last_mut()
+                            && last.bind == bind
+                        {
+                            let base = last.verts.len() as u32;
+                            last.verts.extend(iv);
+                            last.indices.extend(ii.into_iter().map(|i| i + base));
+                        } else {
+                            draws.push(UiDrawBatch {
+                                bind,
+                                verts: iv,
+                                indices: ii,
+                            });
+                        }
+                    }
                     true
                 } else {
                     false
                 };
 
                 if !drawn_image {
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x,
                             y: node.y,
@@ -1307,13 +2409,17 @@ fn build_ui_geometry(
                         let inner_h = (node.height - (st + sb) * 0.5).max(0.0);
                         if inner_w > 2.0 && inner_h > 2.0 {
                             let bevel = if eff_bw > 0.0 {
-                                [border[0], border[1], border[2], (border[3] * 0.35).clamp(0.0, 1.0)]
+                                [
+                                    border[0],
+                                    border[1],
+                                    border[2],
+                                    (border[3] * 0.35).clamp(0.0, 1.0),
+                                ]
                             } else {
                                 [0.58, 0.72, 0.90, 0.22 * node.opacity]
                             };
-                            push_quad(
-                                &mut verts,
-                                &mut indices,
+                            push_flat_quad(
+                                &mut draws,
                                 QuadSpec {
                                     x: inner_x,
                                     y: inner_y,
@@ -1340,19 +2446,14 @@ fn build_ui_geometry(
                         node.opacity,
                     );
                     let centered = matches!(node.kind, UiNodeKind::Button | UiNodeKind::Badge);
-                    let da = dyn_atlas
-                        .as_mut()
-                        .map(|(a, d, b, s)| (&mut **a, *d, *b, *s));
-                    push_text_paged(
-                        &mut verts,
-                        &mut indices,
+                    push_text_unified(
+                        &mut draws,
                         text,
                         node,
                         padding,
                         fg,
                         centered,
-                        Some(&mut extras),
-                        da,
+                        font_ctx.as_deref_mut(),
                     );
                 }
             }
@@ -1371,9 +2472,8 @@ fn build_ui_geometry(
                 } else {
                     [0.0; 4]
                 };
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: node.x,
                         y: node.y,
@@ -1397,26 +2497,94 @@ fn build_ui_geometry(
                 } else {
                     0.0
                 };
-                if ratio > 0.001 {
-                    let fill_x = node.x + bw;
-                    let fill_y = node.y + bw;
-                    let inner_w = (node.width - 2.0 * bw).max(0.0);
-                    let inner_h = (node.height - 2.0 * bw).max(0.0);
-                    let fill_w = inner_w * ratio;
-                    let fill_r = (br - bw).max(0.0);
+                let fill_x = node.x + bw;
+                let fill_y = node.y + bw;
+                let inner_w = (node.width - 2.0 * bw).max(0.0);
+                let inner_h = (node.height - 2.0 * bw).max(0.0);
+                let fill_r = (br - bw).max(0.0);
+                let orientation = node
+                    .orientation
+                    .unwrap_or(UiProgressOrientation::Horizontal);
+                if let Some(n) = node.segments.filter(|&n| n >= 1) {
+                    let gap = node.segment_gap_px.unwrap_or(2.0).max(0.0);
+                    let filled_count = (ratio * n as f32).floor().clamp(0.0, n as f32) as u32;
+                    let seg_col = parse_ui_color_linear(
+                        node.segment_color.as_deref().or(node.color.as_deref()),
+                        [0.133, 0.773, 0.369, 1.0], // #22c55e
+                        node.opacity,
+                    );
+                    let total_gap = gap * (n.saturating_sub(1)) as f32;
+                    match orientation {
+                        UiProgressOrientation::Horizontal => {
+                            let slot_w = ((inner_w - total_gap).max(0.0)) / n as f32;
+                            for i in 0..filled_count {
+                                let sx = fill_x + i as f32 * (slot_w + gap);
+                                push_flat_quad(
+                                    &mut draws,
+                                    QuadSpec {
+                                        x: sx,
+                                        y: fill_y,
+                                        w: slot_w,
+                                        h: inner_h,
+                                        uv0: [0.0, 0.0],
+                                        uv1: [1.0, 1.0],
+                                        color: seg_col,
+                                        border_color: [0.0; 4],
+                                        border_width: 0.0,
+                                        border_radius: fill_r,
+                                        mode: 0.0,
+                                        aa_width,
+                                    },
+                                );
+                            }
+                        }
+                        UiProgressOrientation::Vertical => {
+                            let slot_h = ((inner_h - total_gap).max(0.0)) / n as f32;
+                            for i in 0..filled_count {
+                                let sy =
+                                    fill_y + inner_h - (i + 1) as f32 * slot_h - i as f32 * gap;
+                                push_flat_quad(
+                                    &mut draws,
+                                    QuadSpec {
+                                        x: fill_x,
+                                        y: sy,
+                                        w: inner_w,
+                                        h: slot_h,
+                                        uv0: [0.0, 0.0],
+                                        uv1: [1.0, 1.0],
+                                        color: seg_col,
+                                        border_color: [0.0; 4],
+                                        border_width: 0.0,
+                                        border_radius: fill_r,
+                                        mode: 0.0,
+                                        aa_width,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else if ratio > 0.001 {
                     let fill_col = parse_ui_color_linear(
                         node.color.as_deref(),
                         [0.133, 0.773, 0.369, 1.0], // #22c55e
                         node.opacity,
                     );
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    let (fx, fy, fw, fh) = match orientation {
+                        UiProgressOrientation::Horizontal => {
+                            (fill_x, fill_y, inner_w * ratio, inner_h)
+                        }
+                        UiProgressOrientation::Vertical => {
+                            let fh = inner_h * ratio;
+                            (fill_x, fill_y + inner_h - fh, inner_w, fh)
+                        }
+                    };
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
-                            x: fill_x,
-                            y: fill_y,
-                            w: fill_w,
-                            h: inner_h,
+                            x: fx,
+                            y: fy,
+                            w: fw,
+                            h: fh,
                             uv0: [0.0, 0.0],
                             uv1: [1.0, 1.0],
                             color: fill_col,
@@ -1441,9 +2609,8 @@ fn build_ui_geometry(
                         [0.278, 0.333, 0.412, 1.0],
                         node.opacity,
                     );
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x,
                             y: node.y,
@@ -1466,19 +2633,14 @@ fn build_ui_geometry(
                         [0.973, 0.980, 0.988, 1.0],
                         node.opacity,
                     );
-                    let da = dyn_atlas
-                        .as_mut()
-                        .map(|(a, d, b, s)| (&mut **a, *d, *b, *s));
-                    push_text_paged(
-                        &mut verts,
-                        &mut indices,
+                    push_text_unified(
+                        &mut draws,
                         text,
                         node,
                         padding,
                         fg,
                         false,
-                        Some(&mut extras),
-                        da,
+                        font_ctx.as_deref_mut(),
                     );
                 }
             }
@@ -1499,14 +2661,18 @@ fn build_ui_geometry(
                     node.opacity,
                 );
                 let focus_col = if is_focused {
-                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                    [
+                        srgb_to_linear(0.22),
+                        srgb_to_linear(0.74),
+                        srgb_to_linear(0.97),
+                        node.opacity,
+                    ]
                 } else {
                     [0.0; 4]
                 };
                 if is_focused {
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x - 2.0,
                             y: node.y - 2.0,
@@ -1523,9 +2689,8 @@ fn build_ui_geometry(
                         },
                     );
                 }
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: node.x,
                         y: track_y,
@@ -1548,9 +2713,8 @@ fn build_ui_geometry(
                 );
                 let fill_w = (node.width * ratio).max(0.0);
                 if fill_w > 0.5 {
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x,
                             y: track_y,
@@ -1571,9 +2735,8 @@ fn build_ui_geometry(
                 let knob_x = (node.x + fill_w - knob_s * 0.5)
                     .clamp(node.x, (node.x + node.width - knob_s).max(node.x));
                 let knob_y = node.y + (node.height - knob_s) * 0.5;
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: knob_x,
                         y: knob_y,
@@ -1583,7 +2746,12 @@ fn build_ui_geometry(
                         uv1: [1.0, 1.0],
                         color: [0.95, 0.97, 0.99, node.opacity],
                         border_color: if is_focused || is_hovered {
-                            [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                            [
+                                srgb_to_linear(0.22),
+                                srgb_to_linear(0.74),
+                                srgb_to_linear(0.97),
+                                node.opacity,
+                            ]
                         } else {
                             [0.15, 0.20, 0.28, node.opacity]
                         },
@@ -1611,15 +2779,24 @@ fn build_ui_geometry(
                     node.opacity,
                 ];
                 let border = if is_focused {
-                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                    [
+                        srgb_to_linear(0.22),
+                        srgb_to_linear(0.74),
+                        srgb_to_linear(0.97),
+                        node.opacity,
+                    ]
                 } else if is_hovered {
-                    [srgb_to_linear(0.58), srgb_to_linear(0.77), srgb_to_linear(0.99), node.opacity]
+                    [
+                        srgb_to_linear(0.58),
+                        srgb_to_linear(0.77),
+                        srgb_to_linear(0.99),
+                        node.opacity,
+                    ]
                 } else {
                     [0.278, 0.333, 0.412, node.opacity]
                 };
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: node.x,
                         y: pill_y,
@@ -1641,9 +2818,8 @@ fn build_ui_geometry(
                 } else {
                     node.x + 2.0
                 };
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: knob_x,
                         y: pill_y + 2.0,
@@ -1668,7 +2844,15 @@ fn build_ui_geometry(
                     let mut lbl_node = node.clone();
                     lbl_node.x = node.x + pill_w + 8.0;
                     lbl_node.width = (node.width - pill_w - 8.0).max(0.0);
-                    push_text(&mut verts, &mut indices, text, &lbl_node, [0.0; 4], fg, false);
+                    push_text_unified(
+                        &mut draws,
+                        text,
+                        &lbl_node,
+                        [0.0; 4],
+                        fg,
+                        false,
+                        font_ctx.as_deref_mut(),
+                    );
                 }
             }
             UiNodeKind::Dropdown => {
@@ -1678,7 +2862,12 @@ fn build_ui_geometry(
                     node.opacity,
                 );
                 let border = if is_focused || open_dropdown_id == Some(node.id.as_str()) {
-                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                    [
+                        srgb_to_linear(0.22),
+                        srgb_to_linear(0.74),
+                        srgb_to_linear(0.97),
+                        node.opacity,
+                    ]
                 } else {
                     parse_ui_color_linear(
                         node.border_color.as_deref(),
@@ -1686,9 +2875,8 @@ fn build_ui_geometry(
                         node.opacity,
                     )
                 };
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: node.x,
                         y: node.y,
@@ -1716,19 +2904,32 @@ fn build_ui_geometry(
                     [0.95, 0.96, 0.98, 1.0],
                     node.opacity,
                 );
-                push_text(
-                    &mut verts,
-                    &mut indices,
+                push_text_unified(
+                    &mut draws,
                     cur_label,
                     node,
-                    [padding[0], (padding[1]).max(18.0), padding[2], (padding[3]).max(8.0)],
+                    [
+                        padding[0],
+                        (padding[1]).max(18.0),
+                        padding[2],
+                        (padding[3]).max(8.0),
+                    ],
                     fg,
                     false,
+                    font_ctx.as_deref_mut(),
                 );
                 let mut chev_node = node.clone();
                 chev_node.x = node.x + (node.width - 16.0).max(0.0);
                 chev_node.width = 14.0;
-                push_text(&mut verts, &mut indices, "v", &chev_node, [0.0; 4], fg, true);
+                push_text_unified(
+                    &mut draws,
+                    "v",
+                    &chev_node,
+                    [0.0; 4],
+                    fg,
+                    true,
+                    font_ctx.as_deref_mut(),
+                );
                 if open_dropdown_id == Some(node.id.as_str()) {
                     deferred_dropdown = layout.nodes.iter().find(|n| n.id == node.id);
                 }
@@ -1741,7 +2942,12 @@ fn build_ui_geometry(
                     node.opacity,
                 );
                 let border = if is_typing || is_focused {
-                    [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity]
+                    [
+                        srgb_to_linear(0.22),
+                        srgb_to_linear(0.74),
+                        srgb_to_linear(0.97),
+                        node.opacity,
+                    ]
                 } else {
                     parse_ui_color_linear(
                         node.border_color.as_deref(),
@@ -1749,9 +2955,8 @@ fn build_ui_geometry(
                         node.opacity,
                     )
                 };
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: node.x,
                         y: node.y,
@@ -1761,7 +2966,11 @@ fn build_ui_geometry(
                         uv1: [1.0, 1.0],
                         color: bg,
                         border_color: border,
-                        border_width: if is_typing || is_focused { 2.0 } else { bw.max(1.0) },
+                        border_width: if is_typing || is_focused {
+                            2.0
+                        } else {
+                            bw.max(1.0)
+                        },
                         border_radius: br.max(4.0),
                         mode: 0.0,
                         aa_width,
@@ -1771,7 +2980,11 @@ fn build_ui_geometry(
                 let (shown, fg) = if !raw_txt.is_empty() {
                     (
                         raw_txt,
-                        parse_ui_color_linear(node.color.as_deref(), [0.96, 0.97, 0.99, 1.0], node.opacity),
+                        parse_ui_color_linear(
+                            node.color.as_deref(),
+                            [0.96, 0.97, 0.99, 1.0],
+                            node.opacity,
+                        ),
                     )
                 } else {
                     (
@@ -1781,15 +2994,30 @@ fn build_ui_geometry(
                 };
                 let pad_l = padding[3].max(8.0);
                 if !shown.is_empty() {
-                    push_text(&mut verts, &mut indices, shown, node, [0.0, 4.0, 0.0, pad_l], fg, false);
+                    push_text_unified(
+                        &mut draws,
+                        shown,
+                        node,
+                        [0.0, 4.0, 0.0, pad_l],
+                        fg,
+                        false,
+                        font_ctx.as_deref_mut(),
+                    );
                 }
                 if is_typing {
-                    let tw: f32 = raw_txt.chars().map(|c| glyph_advance_em(c) * node.font_size).sum();
+                    let tw = if let Some(ref fc) = font_ctx {
+                        fc.font_library.measure_line_width(
+                            raw_txt,
+                            node.font_size,
+                            node.font_asset.as_deref(),
+                        )
+                    } else {
+                        measure_text_lines(raw_txt, node.font_size).0
+                    };
                     let cx = (node.x + pad_l + tw + 1.0).min(node.x + node.width - 4.0);
                     let ch = (node.font_size * 1.15).min(node.height - 6.0).max(8.0);
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: cx,
                             y: node.y + (node.height - ch) * 0.5,
@@ -1797,7 +3025,12 @@ fn build_ui_geometry(
                             h: ch,
                             uv0: [0.0, 0.0],
                             uv1: [1.0, 1.0],
-                            color: [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), node.opacity],
+                            color: [
+                                srgb_to_linear(0.22),
+                                srgb_to_linear(0.74),
+                                srgb_to_linear(0.97),
+                                node.opacity,
+                            ],
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: 0.0,
@@ -1821,9 +3054,8 @@ fn build_ui_geometry(
                         [0.278, 0.333, 0.412, 1.0],
                         node.opacity,
                     );
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x,
                             y: node.y,
@@ -1848,9 +3080,8 @@ fn build_ui_geometry(
                     let thumb_h = (node.height * (node.height / ch)).clamp(16.0, node.height);
                     let max_s = (ch - node.height).max(1.0);
                     let thumb_y = node.y + (sy / max_s) * (node.height - thumb_h);
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x + node.width - bar_w - 2.0,
                             y: thumb_y,
@@ -1869,12 +3100,14 @@ fn build_ui_geometry(
                 }
             }
             UiNodeKind::Container | UiNodeKind::Spacer | UiNodeKind::Image => {
+                let pixelated = node.image_rendering == Some(UiImageRendering::Pixelated);
                 let drawn_image = if node.kind == UiNodeKind::Image
                     && let Some(ref img_ref) = node.image_asset
                     && let Some(ref mut ic) = img_ctx
                     && let Some((key, iw, ih)) = ensure_ui_image(ic, img_ref)
                 {
                     let tint = [1.0, 1.0, 1.0, node.opacity.clamp(0.0, 1.0)];
+                    let bind = UiBindTarget::Image { key, pixelated };
                     let mut iv = Vec::new();
                     let mut ii = Vec::new();
                     if let Some(slice) = node.slice {
@@ -1912,11 +3145,21 @@ fn build_ui_geometry(
                             },
                         );
                     }
-                    extras.push(UiExtraDraw {
-                        bind: UiBindTarget::Image(key),
-                        verts: iv,
-                        indices: ii,
-                    });
+                    if !ii.is_empty() {
+                        if let Some(last) = draws.last_mut()
+                            && last.bind == bind
+                        {
+                            let base = last.verts.len() as u32;
+                            last.verts.extend(iv);
+                            last.indices.extend(ii.into_iter().map(|i| i + base));
+                        } else {
+                            draws.push(UiDrawBatch {
+                                bind,
+                                verts: iv,
+                                indices: ii,
+                            });
+                        }
+                    }
                     true
                 } else {
                     false
@@ -1938,9 +3181,8 @@ fn build_ui_geometry(
                     } else {
                         [0.0; 4]
                     };
-                    push_quad(
-                        &mut verts,
-                        &mut indices,
+                    push_flat_quad(
+                        &mut draws,
                         QuadSpec {
                             x: node.x,
                             y: node.y,
@@ -1969,9 +3211,8 @@ fn build_ui_geometry(
         } else {
             (dd.y - popup_h - 2.0).max(0.0)
         };
-        push_quad(
-            &mut verts,
-            &mut indices,
+        push_flat_quad(
+            &mut draws,
             QuadSpec {
                 x: dd.x,
                 y: popup_y,
@@ -1979,8 +3220,18 @@ fn build_ui_geometry(
                 h: popup_h,
                 uv0: [0.0, 0.0],
                 uv1: [1.0, 1.0],
-                color: [srgb_to_linear(0.06), srgb_to_linear(0.09), srgb_to_linear(0.16), 0.98],
-                border_color: [srgb_to_linear(0.22), srgb_to_linear(0.74), srgb_to_linear(0.97), 1.0],
+                color: [
+                    srgb_to_linear(0.06),
+                    srgb_to_linear(0.09),
+                    srgb_to_linear(0.16),
+                    0.98,
+                ],
+                border_color: [
+                    srgb_to_linear(0.22),
+                    srgb_to_linear(0.74),
+                    srgb_to_linear(0.97),
+                    1.0,
+                ],
                 border_width: 1.5,
                 border_radius: 4.0,
                 mode: 0.0,
@@ -1991,9 +3242,8 @@ fn build_ui_geometry(
             let oy = popup_y + oi as f32 * row_h;
             let sel = dd.selected_index == Some(oi);
             if sel {
-                push_quad(
-                    &mut verts,
-                    &mut indices,
+                push_flat_quad(
+                    &mut draws,
                     QuadSpec {
                         x: dd.x + 2.0,
                         y: oy + 2.0,
@@ -2001,7 +3251,12 @@ fn build_ui_geometry(
                         h: (row_h - 4.0).max(0.0),
                         uv0: [0.0, 0.0],
                         uv1: [1.0, 1.0],
-                        color: [srgb_to_linear(0.10), srgb_to_linear(0.25), srgb_to_linear(0.45), 0.95],
+                        color: [
+                            srgb_to_linear(0.10),
+                            srgb_to_linear(0.25),
+                            srgb_to_linear(0.45),
+                            0.95,
+                        ],
                         border_color: [0.0; 4],
                         border_width: 0.0,
                         border_radius: 3.0,
@@ -2013,20 +3268,20 @@ fn build_ui_geometry(
             let mut onode = dd.clone();
             onode.y = oy;
             onode.height = row_h;
-            push_text(
-                &mut verts,
-                &mut indices,
+            push_text_unified(
+                &mut draws,
                 opt,
                 &onode,
                 [0.0, 6.0, 0.0, 8.0],
                 [0.95, 0.97, 0.99, 1.0],
                 false,
+                font_ctx.as_deref_mut(),
             );
         }
     }
 
     let _ = clip_quad_to_rect;
-    (verts, indices, extras)
+    draws
 }
 
 struct UiLayerBuffers {
@@ -2110,12 +3365,17 @@ pub struct UiPass {
     uniform_bgl: wgpu::BindGroupLayout,
     font_bgl: wgpu::BindGroupLayout,
     font_sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     glyph_atlas: DynamicGlyphAtlas,
+    font_library: UiFontLibrary,
+    custom_ttf_atlases: HashMap<(String, bool), DynamicGlyphAtlas>,
+    bitmap_font_gpu: HashMap<(String, bool), BitmapFontGpu>,
+    default_font_asset: Option<String>,
     project_root: Option<std::path::PathBuf>,
     image_cache: HashMap<String, Option<UiImageTex>>,
     layers: Vec<UiLayerBuffers>,
-    extra_layers: Vec<UiLayerBuffers>,
+    slot_batches: Vec<Vec<UiLayerBuffers>>,
     pub focused_id: Option<String>,
     pub open_dropdown_id: Option<String>,
     pub active_text_input_id: Option<String>,
@@ -2179,6 +3439,15 @@ impl UiPass {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..wgpu::SamplerDescriptor::default()
         });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("zulvox-ui-nearest-sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..wgpu::SamplerDescriptor::default()
+        });
         let glyph_atlas = DynamicGlyphAtlas::new(device, queue, &font_bgl, &font_sampler);
         let layers = vec![UiLayerBuffers::new(device, &uniform_bgl, "0")];
 
@@ -2188,12 +3457,17 @@ impl UiPass {
             uniform_bgl,
             font_bgl,
             font_sampler,
+            nearest_sampler,
             pipelines: HashMap::new(),
             glyph_atlas,
+            font_library: UiFontLibrary::new(None),
+            custom_ttf_atlases: HashMap::new(),
+            bitmap_font_gpu: HashMap::new(),
+            default_font_asset: None,
             project_root: None,
             image_cache: HashMap::new(),
             layers,
-            extra_layers: Vec::new(),
+            slot_batches: vec![Vec::new()],
             focused_id: None,
             open_dropdown_id: None,
             active_text_input_id: None,
@@ -2202,10 +3476,13 @@ impl UiPass {
         }
     }
 
-    /// Sets the project root directory used for resolving `imageAsset` UI textures (PNG/JPG/KTX2).
+    /// Sets the project root directory used for resolving `imageAsset` and custom font UI assets.
     pub fn set_project_root(&mut self, root: Option<std::path::PathBuf>) {
+        self.font_library.set_project_root(root.clone());
         self.project_root = root;
         self.image_cache.clear();
+        self.custom_ttf_atlases.clear();
+        self.bitmap_font_gpu.clear();
     }
 
     /// Returns the number of allocated dynamic Unicode font atlas pages.
@@ -2344,6 +3621,14 @@ impl UiPass {
         };
         let logical_w = (width as f32 / eff_scale).max(1.0);
         let logical_h = (height as f32 / eff_scale).max(1.0);
+        if let Some(a) = assets {
+            self.font_library.sync_assets(a);
+        }
+        let default_font_opt = if slot == 0 {
+            self.default_font_asset.clone()
+        } else {
+            None
+        };
         let mut img_ctx = UiImageCtx {
             project_root: self.project_root.as_deref(),
             assets,
@@ -2351,15 +3636,28 @@ impl UiPass {
             device,
             queue,
             bgl: &self.font_bgl,
-            sampler: &self.font_sampler,
+            linear_sampler: &self.font_sampler,
+            nearest_sampler: &self.nearest_sampler,
         };
-        let (verts, indices, extras) = build_ui_geometry(
+        let mut font_ctx = UiFontRenderCtx {
+            font_library: &self.font_library,
+            default_atlas: &mut self.glyph_atlas,
+            custom_ttf: &mut self.custom_ttf_atlases,
+            bitmap_gpu: &mut self.bitmap_font_gpu,
+            device,
+            queue,
+            bgl: &self.font_bgl,
+            linear_sampler: &self.font_sampler,
+            nearest_sampler: &self.nearest_sampler,
+        };
+        let draws = build_ui_geometry(
             doc,
             logical_w,
             logical_h,
             eff_scale,
             strings,
             bindings,
+            default_font_opt.as_deref(),
             hovered_id,
             pressed_id,
             self.focused_id.as_deref(),
@@ -2367,16 +3665,14 @@ impl UiPass {
             self.active_text_input_id.as_deref(),
             Some(&mut self.transitions),
             self.render_dt_s,
-            Some((
-                &mut self.glyph_atlas,
-                device,
-                &self.font_bgl,
-                &self.font_sampler,
-            )),
+            Some(&mut font_ctx),
             Some(&mut img_ctx),
         );
         self.glyph_atlas.flush_dirty(queue);
-        if indices.is_empty() && extras.is_empty() {
+        for atlas in self.custom_ttf_atlases.values_mut() {
+            atlas.flush_dirty(queue);
+        }
+        if draws.is_empty() {
             return false;
         }
         self.ensure_pipeline(device, format);
@@ -2385,27 +3681,23 @@ impl UiPass {
             self.layers
                 .push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
         }
+        while self.slot_batches.len() <= slot {
+            self.slot_batches.push(Vec::new());
+        }
         let uni = UiUniforms {
             viewport: [logical_w, logical_h, eff_scale, 0.0],
         };
-        let layer = &mut self.layers[slot];
-        if !indices.is_empty() {
-            layer.ensure_capacity(device, verts.len(), indices.len());
-            queue.write_buffer(&layer.uniform_buf, 0, bytemuck::bytes_of(&uni));
-            queue.write_buffer(&layer.vb, 0, bytemuck::cast_slice(&verts));
-            queue.write_buffer(&layer.ib, 0, bytemuck::cast_slice(&indices));
+        queue.write_buffer(&self.layers[slot].uniform_buf, 0, bytemuck::bytes_of(&uni));
+        let batch_bufs = &mut self.slot_batches[slot];
+        while batch_bufs.len() < draws.len() {
+            let suffix = format!("s{slot}-b{}", batch_bufs.len());
+            batch_bufs.push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
         }
-        while self.extra_layers.len() < extras.len() {
-            let suffix = format!("extra-{}", self.extra_layers.len());
-            self.extra_layers
-                .push(UiLayerBuffers::new(device, &self.uniform_bgl, &suffix));
-        }
-        for (ei, extra) in extras.iter().enumerate() {
-            let el = &mut self.extra_layers[ei];
-            el.ensure_capacity(device, extra.verts.len(), extra.indices.len());
-            queue.write_buffer(&el.uniform_buf, 0, bytemuck::bytes_of(&uni));
-            queue.write_buffer(&el.vb, 0, bytemuck::cast_slice(&extra.verts));
-            queue.write_buffer(&el.ib, 0, bytemuck::cast_slice(&extra.indices));
+        for (bi, batch) in draws.iter().enumerate() {
+            let bl = &mut batch_bufs[bi];
+            bl.ensure_capacity(device, batch.verts.len(), batch.indices.len());
+            queue.write_buffer(&bl.vb, 0, bytemuck::cast_slice(&batch.verts));
+            queue.write_buffer(&bl.ib, 0, bytemuck::cast_slice(&batch.indices));
         }
 
         let pipe = &self.pipelines[&format];
@@ -2430,28 +3722,49 @@ impl UiPass {
             multiview_mask: None,
         });
         pass.set_pipeline(pipe);
-        if !indices.is_empty() {
-            pass.set_bind_group(0, &self.layers[slot].uniform_bg, &[]);
-            pass.set_bind_group(1, &self.glyph_atlas.pages[0].bg, &[]);
-            pass.set_vertex_buffer(0, self.layers[slot].vb.slice(..));
-            pass.set_index_buffer(self.layers[slot].ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
-        }
-        for (ei, extra) in extras.iter().enumerate() {
-            let bg = match extra.bind {
-                UiBindTarget::FontPage(p) => self.glyph_atlas.pages.get(p).map(|pg| &pg.bg),
-                UiBindTarget::Image(ref k) => self
-                    .image_cache
-                    .get(k)
-                    .and_then(|o| o.as_ref().map(|t| &t.bg)),
+        pass.set_bind_group(0, &self.layers[slot].uniform_bg, &[]);
+        for (bi, batch) in draws.iter().enumerate() {
+            if batch.indices.is_empty() {
+                continue;
+            }
+            let bg = match batch.bind {
+                UiBindTarget::DefaultFont { page, .. } => {
+                    self.glyph_atlas.pages.get(page).map(|pg| &pg.bg)
+                }
+                UiBindTarget::CustomTtf {
+                    ref key,
+                    anti_alias,
+                    page,
+                } => self
+                    .custom_ttf_atlases
+                    .get(&(key.clone(), anti_alias))
+                    .and_then(|a| a.pages.get(page))
+                    .map(|pg| &pg.bg),
+                UiBindTarget::BitmapFont {
+                    ref key,
+                    anti_alias,
+                } => self
+                    .bitmap_font_gpu
+                    .get(&(key.clone(), anti_alias))
+                    .map(|bf| &bf.bg),
+                UiBindTarget::Image { ref key, pixelated } => {
+                    self.image_cache.get(key).and_then(|o| {
+                        o.as_ref().map(|t| {
+                            if pixelated {
+                                &t.bg_nearest
+                            } else {
+                                &t.bg_linear
+                            }
+                        })
+                    })
+                }
             };
             if let Some(bg) = bg {
-                let el = &self.extra_layers[ei];
-                pass.set_bind_group(0, &el.uniform_bg, &[]);
+                let bl = &self.slot_batches[slot][bi];
                 pass.set_bind_group(1, bg, &[]);
-                pass.set_vertex_buffer(0, el.vb.slice(..));
-                pass.set_index_buffer(el.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..extra.indices.len() as u32, 0, 0..1);
+                pass.set_vertex_buffer(0, bl.vb.slice(..));
+                pass.set_index_buffer(bl.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..batch.indices.len() as u32, 0, 0..1);
             }
         }
         true
@@ -2495,6 +3808,7 @@ impl UiPass {
         let Some(ref raw_doc) = world.scene.ui else {
             return false;
         };
+        self.default_font_asset = world.ui_config.default_font_asset.clone();
         let doc = world.apply_ui_overrides(raw_doc);
         let bindings = world.ui_bindings();
         self.encode_document_slot_scaled_with_assets(
@@ -2565,6 +3879,13 @@ mod tests {
             offset_y: 0.0,
             slice: None,
             image_asset: None,
+            font_asset: None,
+            font_anti_alias: None,
+            image_rendering: None,
+            segments: None,
+            segment_gap_px: None,
+            orientation: None,
+            segment_color: None,
             font_size: 20.0,
             background: None,
             border_color: None,
@@ -2576,15 +3897,34 @@ mod tests {
         };
         let mut v_i = Vec::new();
         let mut i_i = Vec::new();
-        push_text(&mut v_i, &mut i_i, "iiii", &dummy_node, [0.0; 4], [1.0; 4], false);
+        push_text(
+            &mut v_i,
+            &mut i_i,
+            "iiii",
+            &dummy_node,
+            [0.0; 4],
+            [1.0; 4],
+            false,
+        );
 
         let mut v_w = Vec::new();
         let mut i_w = Vec::new();
-        push_text(&mut v_w, &mut i_w, "WWWW", &dummy_node, [0.0; 4], [1.0; 4], false);
+        push_text(
+            &mut v_w,
+            &mut i_w,
+            "WWWW",
+            &dummy_node,
+            [0.0; 4],
+            [1.0; 4],
+            false,
+        );
 
         let span_x = |verts: &[UiVertex]| -> f32 {
             let min_x = verts.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
-            let max_x = verts.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+            let max_x = verts
+                .iter()
+                .map(|v| v.pos[0])
+                .fold(f32::NEG_INFINITY, f32::max);
             max_x - min_x
         };
         assert!(
@@ -2593,5 +3933,229 @@ mod tests {
             span_x(&v_i),
             span_x(&v_w)
         );
+    }
+
+    #[test]
+    fn segmented_progress_bar_emits_expected_horizontal_and_vertical_quads() {
+        use zulvox_contract::UiStyle;
+
+        let make_doc = |orient: UiProgressOrientation| UiDocument {
+            schema_version: 1,
+            id: "seg_test".to_string(),
+            name: "SegTest".to_string(),
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Container,
+                style: UiStyle {
+                    width: Some(200.0),
+                    height: Some(200.0),
+                    ..UiStyle::default()
+                },
+                children: vec![UiNode {
+                    id: "bar".to_string(),
+                    kind: UiNodeKind::ProgressBar,
+                    value: Some(0.65), // floor(0.65 * 5) = 3 segments
+                    max: Some(1.0),
+                    segments: Some(5),
+                    segment_gap_px: Some(4.0),
+                    orientation: Some(orient),
+                    segment_color: Some("#38bdf8".to_string()),
+                    style: UiStyle {
+                        position: Some("absolute".to_string()),
+                        left: Some(10.0),
+                        top: Some(20.0),
+                        width: Some(116.0), // 5 * 20 + 4 * 4 = 116
+                        height: Some(116.0),
+                        ..UiStyle::default()
+                    },
+                    ..UiNode::default()
+                }],
+                ..UiNode::default()
+            },
+        };
+
+        let empty = BTreeMap::new();
+        let h_draws = build_ui_geometry(
+            &make_doc(UiProgressOrientation::Horizontal),
+            200.0,
+            200.0,
+            1.0,
+            &empty,
+            &empty,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0.0,
+            None,
+            None,
+        );
+        // 1 track background quad + 3 filled segment quads = 4 quads = 16 vertices
+        let total_h_verts: usize = h_draws.iter().map(|d| d.verts.len()).sum();
+        assert_eq!(
+            total_h_verts, 16,
+            "expected 1 track + 3 horizontal segment quads"
+        );
+        let seg0_x0 = h_draws[0].verts[4].pos[0];
+        let seg2_x0 = h_draws[0].verts[12].pos[0];
+        assert!((seg0_x0 - 10.0).abs() < 1e-3);
+        assert!((seg2_x0 - (10.0 + 2.0 * 24.0)).abs() < 1e-3);
+
+        let v_draws = build_ui_geometry(
+            &make_doc(UiProgressOrientation::Vertical),
+            200.0,
+            200.0,
+            1.0,
+            &empty,
+            &empty,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0.0,
+            None,
+            None,
+        );
+        let total_v_verts: usize = v_draws.iter().map(|d| d.verts.len()).sum();
+        assert_eq!(
+            total_v_verts, 16,
+            "expected 1 track + 3 vertical segment quads"
+        );
+        // Bottom-to-top: segment 0 is at the bottom (y = 20 + 116 - 20 = 116), segment 1 higher up.
+        let vseg0_y0 = v_draws[0].verts[4].pos[1];
+        let vseg1_y0 = v_draws[0].verts[8].pos[1];
+        assert!((vseg0_y0 - 116.0).abs() < 1e-3, "vseg0_y0={vseg0_y0}");
+        assert!((vseg1_y0 - 92.0).abs() < 1e-3, "vseg1_y0={vseg1_y0}");
+    }
+
+    #[test]
+    fn font_library_parses_font_json_and_bmfont_fnt_and_measures_metrics() {
+        use zulvox_contract::{AssetKind, UiStyle};
+
+        let dir = std::env::temp_dir().join(format!("zulvox-uifont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/fonts")).unwrap();
+
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        img.save(dir.join("assets/fonts/atlas.png")).unwrap();
+
+        std::fs::write(
+            dir.join("assets/fonts/pixel.font.json"),
+            r#"{
+                "schemaVersion": 1,
+                "texture": "atlas.png",
+                "lineHeight": 16,
+                "baseSize": 16,
+                "antiAlias": false,
+                "grid": {
+                    "cellWidth": 8,
+                    "cellHeight": 12,
+                    "cols": 8,
+                    "firstChar": 32,
+                    "charCount": 95,
+                    "advancePx": 10
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("assets/fonts/bm.fnt"),
+            "info face=\"BM\" size=16 bold=0 italic=0 smooth=0\n\
+             common lineHeight=20 base=16 scaleW=64 scaleH=64 pages=1\n\
+             page id=0 file=\"atlas.png\"\n\
+             chars count=2\n\
+             char id=65 x=0 y=0 width=10 height=14 xoffset=1 yoffset=2 xadvance=12 page=0 chnl=15\n\
+             char id=66 x=10 y=0 width=10 height=14 xoffset=0 yoffset=2 xadvance=14 page=0 chnl=15\n",
+        )
+        .unwrap();
+
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "pixel_font".to_string(),
+            AssetDecl {
+                kind: AssetKind::Font,
+                path: "assets/fonts/pixel.font.json".to_string(),
+            },
+        );
+        assets.insert(
+            "bm_font".to_string(),
+            AssetDecl {
+                kind: AssetKind::Font,
+                path: "assets/fonts/bm.fnt".to_string(),
+            },
+        );
+
+        let lib = UiFontLibrary::new(Some(dir.clone()));
+        lib.sync_assets(&assets);
+
+        // .font.json at fontSize=32 (2x baseSize=16): "ABC" -> 3 * 10 * 2 = 60, height = 16 * 2 = 32.
+        let m_json = lib.measure_text("ABC", 32.0, Some("pixel_font")).unwrap();
+        assert!((m_json.0 - 60.0).abs() < 1e-3, "got {:?}", m_json);
+        assert!((m_json.1 - 32.0).abs() < 1e-3, "got {:?}", m_json);
+
+        // .fnt at fontSize=16: "AB" -> (12 + 14) = 26, height = 20.
+        let m_fnt = lib.measure_text("AB", 16.0, Some("bm_font")).unwrap();
+        assert!((m_fnt.0 - 26.0).abs() < 1e-3, "got {:?}", m_fnt);
+        assert!((m_fnt.1 - 20.0).abs() < 1e-3, "got {:?}", m_fnt);
+
+        // Path traversal must be rejected.
+        assert!(
+            lib.measure_text("AB", 16.0, Some("../secret.fnt"))
+                .is_none()
+        );
+
+        // Layout integration with UiLayoutOptions.
+        let doc = UiDocument {
+            schema_version: 1,
+            id: "f_doc".to_string(),
+            name: "FontDoc".to_string(),
+            root: UiNode {
+                id: "root".to_string(),
+                kind: UiNodeKind::Container,
+                style: UiStyle {
+                    align_items: Some("start".to_string()),
+                    width: Some(200.0),
+                    height: Some(100.0),
+                    ..UiStyle::default()
+                },
+                children: vec![UiNode {
+                    id: "lbl".to_string(),
+                    kind: UiNodeKind::Text,
+                    text: Some("AB".to_string()),
+                    style: UiStyle {
+                        font_size: Some(16.0),
+                        ..UiStyle::default()
+                    },
+                    ..UiNode::default()
+                }],
+                ..UiNode::default()
+            },
+        };
+        let empty = BTreeMap::new();
+        let res = layout_ui_with_options(
+            &doc,
+            200.0,
+            100.0,
+            &empty,
+            &empty,
+            &UiLayoutOptions {
+                default_font_asset: Some("bm_font"),
+                font_metrics: Some(&lib),
+            },
+        )
+        .unwrap();
+        let lbl = res.nodes.iter().find(|n| n.id == "lbl").unwrap();
+        assert!((lbl.width - 26.0).abs() < 1e-3);
+        assert!((lbl.height - 20.0).abs() < 1e-3);
+        assert_eq!(lbl.font_asset.as_deref(), Some("bm_font"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

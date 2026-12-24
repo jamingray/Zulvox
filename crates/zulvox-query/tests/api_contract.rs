@@ -1286,3 +1286,172 @@ async fn ui_click_display_and_render_resolution_syncs_world_and_renderer() {
     server.trigger_shutdown();
     server.wait().await;
 }
+
+#[tokio::test]
+async fn query_ui_overrides_effective_visible_and_simulation_paused() {
+    let mut scene = zulvox_contract::parse_scene_json(
+        r##"{
+          "schemaVersion": 1,
+          "meta": { "name": "QueryM6", "space": "2d", "sceneKind": "menu" },
+          "assets": { "tex_a": { "kind": "texture", "path": "assets/a.png" } },
+          "entities": [
+            {
+              "id": "cam",
+              "name": "Cam",
+              "transform": { "position": [0.0, 0.0, 10.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+              "components": {
+                "camera": { "kind": "fixed", "projection": "orthographic", "orthoSize": 5.0, "primary": true, "near": 0.1, "far": 100.0 }
+              }
+            },
+            {
+              "id": "actor_sprite",
+              "name": "ActorSprite",
+              "transform": { "position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+              "components": {
+                "sprite": { "asset": "tex_a", "visible": false }
+              }
+            }
+          ]
+        }"##,
+    )
+    .expect("parse scene");
+    scene.ui = Some(
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "id": "m6_hud",
+            "name": "M6 HUD",
+            "root": {
+                "id": "root",
+                "kind": "container",
+                "style": { "display": "flex", "direction": "row", "gap": 8.0 },
+                "children": [
+                    {
+                        "id": "btn_dyn",
+                        "kind": "button",
+                        "visible": false,
+                        "text": "Initial",
+                        "action": "dyn_click",
+                        "style": { "width": 120.0, "height": 40.0 }
+                    },
+                    {
+                        "id": "icon_dyn",
+                        "kind": "image",
+                        "imageAsset": "tex_a",
+                        "style": { "width": 32.0, "height": 32.0 }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    );
+
+    let mut world = World::from_scene(scene, None, 1);
+    world.clock.simulation_paused = true;
+    assert!(world.ui_set_visible("btn_dyn", true));
+    assert!(world.ui_set_text("btn_dyn", "Updated".to_string()));
+    assert!(world.ui_set_image("icon_dyn", Some("tex_b".to_string())));
+
+    let world = Arc::new(Mutex::new(world));
+    let mut cfg = QueryServerConfig::test_worker("ses_m6".to_string(), 0);
+    cfg.print_ready_line = false;
+    let server = start_query_server(world.clone(), cfg)
+        .await
+        .expect("start server");
+    let hs = server.handshake.clone();
+    let client = reqwest::Client::new();
+
+    // GET /state includes simulationPaused
+    let st: serde_json::Value = client
+        .get(format!("{}/state", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["simulationPaused"], true);
+
+    // GET /entity/actor_sprite & GET /entities reflect spriteVisible=false & effectiveVisible=false
+    let ent_before: serde_json::Value = client
+        .get(format!("{}/entity/actor_sprite", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ent_before["spriteVisible"], false);
+    assert_eq!(ent_before["effectiveVisible"], false);
+
+    {
+        let mut w = world.lock().await;
+        assert!(w.set_sprite_visible("actor_sprite", true));
+    }
+
+    let ent_after: serde_json::Value = client
+        .get(format!("{}/entity/actor_sprite", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ent_after["spriteVisible"], true);
+    assert_eq!(ent_after["effectiveVisible"], true);
+
+    let step_resp: serde_json::Value = client
+        .post(format!("{}/step", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "ticks": 1, "returnEntities": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(step_resp["simulationPaused"], true);
+    let actor_step = step_resp["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "actor_sprite")
+        .unwrap();
+    assert_eq!(actor_step["spriteVisible"], true);
+    assert_eq!(actor_step["effectiveVisible"], true);
+
+    // GET /ui/layout applies ctx.ui overrides
+    let layout_resp: serde_json::Value = client
+        .get(format!("{}/ui/layout?width=1280&height=720", hs.http_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nodes = layout_resp["layout"]["nodes"].as_array().unwrap();
+    let btn = nodes.iter().find(|n| n["id"] == "btn_dyn").unwrap();
+    assert_eq!(btn["visible"], true);
+    assert_eq!(btn["text"], "Updated");
+    let icon = nodes.iter().find(|n| n["id"] == "icon_dyn").unwrap();
+    assert_eq!(icon["imageAsset"], "tex_b");
+
+    // POST /ui/click hits dynamically shown button and reports simulationPaused
+    let click_resp: serde_json::Value = client
+        .post(format!("{}/ui/click", hs.http_url))
+        .header("x-zulvox-session", &hs.session_id)
+        .header("x-zulvox-nonce", &hs.nonce)
+        .json(&json!({ "nodeId": "btn_dyn" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(click_resp["clicked"], true);
+    assert_eq!(click_resp["nodeId"], "btn_dyn");
+    assert_eq!(click_resp["simulationPaused"], true);
+
+    server.trigger_shutdown();
+    server.wait().await;
+}

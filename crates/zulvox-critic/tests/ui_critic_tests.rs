@@ -133,7 +133,10 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
 
     let (vps, bindings) = resolve_ui_validation_config(Some(&generated.manifest));
     assert_eq!(vps, vec![(1600.0, 900.0), (1024.0, 768.0)]);
-    assert_eq!(bindings.get("state.mgr.label").map(String::as_str), Some("Ready"));
+    assert_eq!(
+        bindings.get("state.mgr.label").map(String::as_str),
+        Some("Ready")
+    );
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "zulvox-ui-critic-unhandled-{}",
@@ -155,6 +158,7 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
             ScriptComponent {
                 module: "scripts/handled.ts".to_string(),
                 props: Default::default(),
+                run_while_paused: false,
             },
         )),
     );
@@ -235,4 +239,76 @@ fn validate_scene_ui_with_project_uses_manifest_ui_config_and_warns_unhandled_ac
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn gap1_and_gap11_ui_critic_default_font_and_slice_overlap() {
+    let mut generated = generate_template(ProjectTemplate::TwoDStarter, "UiGapTest");
+    generated.manifest.ui = Some(ProjectUiConfig {
+        default_font_asset: Some("pixel_font".to_string()),
+        ..ProjectUiConfig::default()
+    });
+    let mut scene = generated.scene;
+    scene.ui = Some(UiDocument {
+        schema_version: 1,
+        id: "hud".to_string(),
+        name: "HUD".to_string(),
+        root: UiNode {
+            id: "root".to_string(),
+            kind: UiNodeKind::Container,
+            style: UiStyle {
+                padding: Some([16.0, 16.0, 16.0, 16.0]),
+                ..UiStyle::default()
+            },
+            children: vec![UiNode {
+                id: "sliced_btn".to_string(),
+                kind: UiNodeKind::Button,
+                text: Some("Play".to_string()),
+                action: Some("ui-reset".to_string()),
+                image_asset: Some("btn_bg".to_string()),
+                style: UiStyle {
+                    width: Some(120.0),
+                    height: Some(44.0),
+                    padding: Some([4.0, 4.0, 4.0, 4.0]),
+                    slice: Some([12.0, 12.0, 12.0, 12.0]),
+                    background: Some("#1e293b".to_string()),
+                    color: Some("#f8fafc".to_string()),
+                    ..UiStyle::default()
+                },
+                ..UiNode::default()
+            }],
+            ..UiNode::default()
+        },
+    });
+
+    let rep = validate_scene_ui_with_project(
+        &scene,
+        Some(&generated.manifest),
+        None,
+        &BTreeMap::new(),
+        Some(&[(1280.0, 720.0)]),
+    );
+    assert!(
+        rep.ok,
+        "ui-slice-overlap should be a warning, got: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.has_code("ui-slice-overlap"),
+        "expected ui-slice-overlap warning, got: {:?}",
+        rep.findings
+    );
+
+    scene.ui.as_mut().unwrap().root.children[0]
+        .style
+        .slice_insets_content = Some(true);
+    let rep_fixed = validate_scene_ui_with_project(
+        &scene,
+        Some(&generated.manifest),
+        None,
+        &BTreeMap::new(),
+        Some(&[(1280.0, 720.0)]),
+    );
+    assert!(rep_fixed.ok);
+    assert!(!rep_fixed.has_code("ui-slice-overlap"));
 }

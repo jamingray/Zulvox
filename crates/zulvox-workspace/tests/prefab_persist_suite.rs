@@ -77,7 +77,7 @@ fn prefab_create_list_read_instantiate_and_revert() {
         transmission: None,
         ior: None,
         double_sided: None,
-            outline: None,
+        outline: None,
     }));
     proj.ws
         .entity_add("tester", None, root, Some("add crate root"))
@@ -109,7 +109,7 @@ fn prefab_create_list_read_instantiate_and_revert() {
         transmission: None,
         ior: None,
         double_sided: None,
-            outline: None,
+        outline: None,
     }));
     proj.ws
         .entity_add("tester", None, child, Some("add crate lid"))
@@ -717,7 +717,10 @@ fn rename_asset_updates_scenes_prefabs_and_commits_revision() {
 
     let scene = proj.ws.read_scene(None).expect("read renamed scene");
     assert_eq!(scene.assets["panel_tex"].path, new_rel);
-    let prefab_after = proj.ws.read_prefab(prefab_rel).expect("read renamed prefab");
+    let prefab_after = proj
+        .ws
+        .read_prefab(prefab_rel)
+        .expect("read renamed prefab");
     assert_eq!(prefab_after.assets["panel_tex"].path, new_rel);
 
     let activity = proj.ws.activity(5, None).expect("activity");

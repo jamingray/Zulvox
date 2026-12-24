@@ -809,7 +809,10 @@ mod tests {
             1,
             "contiguous LOD0 clusters should coalesce to 1 span"
         );
-        assert_eq!(coalesced[0].index_count, stats_close.triangles_submitted * 3);
+        assert_eq!(
+            coalesced[0].index_count,
+            stats_close.triangles_submitted * 3
+        );
     }
 
     #[test]

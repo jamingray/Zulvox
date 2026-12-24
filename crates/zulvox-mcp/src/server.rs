@@ -356,21 +356,50 @@ impl ZulvoxMcpServer {
         rel: &str,
     ) -> Result<std::path::PathBuf, String> {
         use std::path::Component as PathComp;
-        let p = std::path::Path::new(rel);
+        let trimmed = rel.trim();
+        if trimmed.is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+        if trimmed.contains('\0') {
+            return Err(format!("path '{rel}' contains invalid NUL character"));
+        }
+        if trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || (trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':')
+        {
+            return Err(format!("path '{rel}' must be project-relative"));
+        }
+        let p = std::path::Path::new(trimmed);
         if p.is_absolute() {
             return Err(format!("path '{rel}' must be project-relative"));
         }
+        let mut has_normal = false;
         for c in p.components() {
-            if matches!(
-                c,
-                PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_)
-            ) {
-                return Err(format!(
-                    "path '{rel}' must stay inside the project workspace"
-                ));
+            match c {
+                PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_) => {
+                    return Err(format!(
+                        "path '{rel}' must stay inside the project workspace"
+                    ));
+                }
+                PathComp::Normal(_) => has_normal = true,
+                PathComp::CurDir => {}
             }
         }
-        Ok(root.join(p))
+        if !has_normal {
+            return Err(format!(
+                "path '{rel}' must point to a file inside the workspace"
+            ));
+        }
+        let joined = root.join(p);
+        if let (Ok(canon_root), Ok(canon_target)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(&joined))
+            && !canon_target.starts_with(&canon_root)
+        {
+            return Err(format!("path '{rel}' escapes the project workspace"));
+        }
+        Ok(joined)
     }
 
     async fn load_world_from_revision(
@@ -875,6 +904,7 @@ impl ZulvoxMcpServer {
             "critic_selftest" => {
                 let scenario = Self::arg_opt_str(&args, "scenario").unwrap_or("smoke");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+                let scene = Self::arg_opt_str(&args, "scene");
                 let project_dir = {
                     let st = self.state.lock().await;
                     let Some(ref ws) = st.workspace else {
@@ -885,19 +915,27 @@ impl ZulvoxMcpServer {
                     };
                     ws.root().to_path_buf()
                 };
+                if let Some(sc) = scene
+                    && let Err(e) = Self::resolve_project_rel_path(&project_dir, sc)
+                {
+                    return Ok(Self::err_json("invalid_args", e));
+                }
                 let bin = match ManagedWorker::resolve_zulvox_bin() {
                     Ok(b) => b,
                     Err(e) => return Ok(Self::err_json("worker_missing", e)),
                 };
-                let out = Command::new(bin)
-                    .arg("run")
+                let mut cmd = Command::new(bin);
+                cmd.arg("run")
                     .arg(&project_dir)
                     .arg("--headless")
                     .arg("--seed")
                     .arg(seed.to_string())
                     .arg("--self-test")
-                    .arg(scenario)
-                    .output();
+                    .arg(scenario);
+                if let Some(sc) = scene {
+                    cmd.arg("--scene").arg(sc);
+                }
+                let out = cmd.output();
                 match out {
                     Ok(res) => {
                         let stdout = String::from_utf8_lossy(&res.stdout);
@@ -3505,7 +3543,10 @@ impl ZulvoxMcpServer {
                     ));
                 };
                 let target_path = if let Some(scene_rel) = Self::arg_opt_str(&args, "scene") {
-                    ws.root().join(scene_rel)
+                    match Self::resolve_project_rel_path(ws.root(), scene_rel) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(Self::err_json("invalid_args", e)),
+                    }
                 } else {
                     ws.root().to_path_buf()
                 };

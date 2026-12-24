@@ -331,6 +331,7 @@ fn controller_goal_tick_input_string_script_and_unlit_rules() {
             EntityDoc::new("sc", "SC").with_component(Component::Script(ScriptComponent {
                 module: "scripts/does_not_exist.ts".to_string(),
                 props: BTreeMap::new(),
+                run_while_paused: false,
             })),
         );
     s.entities.retain(|e| e.id != "sun");
@@ -1698,6 +1699,7 @@ fn v19_multiplayer_config_validation() {
             divider_color: "#0f172a".to_string(),
             show_player_badges: true,
         }),
+        lobby: None,
     });
     if let Some(Component::Camera(c)) = good
         .entities
@@ -1754,6 +1756,7 @@ fn v19_multiplayer_config_validation() {
             divider_color: "not-hex".to_string(),
             show_player_badges: true,
         }),
+        lobby: None,
     });
     if let Some(Component::Camera(c)) = bad
         .entities
@@ -1874,6 +1877,11 @@ fn v21_window_audio_and_graphics_settings_validation() {
             attenuation: AudioAttenuation::Inverse,
             ref_distance: Some(1.5),
             rolloff: Some(0.0),
+            loop_start_s: None,
+            loop_end_s: None,
+            loop_start_sample: None,
+            loop_end_sample: None,
+            persistent: false,
         })),
     );
     let rep_ok = validate_scene(&scene, None, Some(&manifest));
@@ -1922,6 +1930,11 @@ fn v21_window_audio_and_graphics_settings_validation() {
                     attenuation: AudioAttenuation::Exponential,
                     ref_distance: Some(-1.0),
                     rolloff: Some(f32::NAN),
+                    loop_start_s: None,
+                    loop_end_s: None,
+                    loop_start_sample: None,
+                    loop_end_sample: None,
+                    persistent: false,
                 },
             )),
         );
@@ -1968,7 +1981,9 @@ fn v21_window_audio_and_graphics_settings_validation() {
 
 #[test]
 fn v22_light2d_parallax2d_joint_and_collision_layer_rules() {
-    use zulvox_contract::{JointComponent, JointKind, Light2dComponent, Light2dKind, Parallax2dComponent};
+    use zulvox_contract::{
+        JointComponent, JointKind, Light2dComponent, Light2dKind, Parallax2dComponent,
+    };
 
     // Valid 2D scene with light2d, parallax2d, collisionLayer=4/mask=0, and joint linking two bodies.
     let mut s2 = base_2d();
@@ -1991,32 +2006,38 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_rules() {
             repeat_size: Some([16.0, 0.0]),
             autoscroll: Some([0.1, 0.0]),
             offset: Some([0.0, 1.0]),
+            screen_anchor: None,
+            screen_offset_px: None,
         })),
     );
     s2.entities.push(
-        EntityDoc::new("sensor_orb", "Orb").with_component(Component::Collider(ColliderComponent {
-            shape: ColliderShape::Circle2d,
-            size: None,
-            radius: Some(0.5),
-            height: None,
-            center: [0.0, 0.0, 0.0],
-            is_trigger: true,
-            friction: None,
-            restitution: None,
-            collision_layer: 4,
-            collision_mask: 0, // raycast-only target is allowed
-        })),
+        EntityDoc::new("sensor_orb", "Orb").with_component(Component::Collider(
+            ColliderComponent {
+                shape: ColliderShape::Circle2d,
+                size: None,
+                radius: Some(0.5),
+                height: None,
+                center: [0.0, 0.0, 0.0],
+                is_trigger: true,
+                friction: None,
+                restitution: None,
+                collision_layer: 4,
+                collision_mask: 0, // raycast-only target is allowed
+            },
+        )),
     );
     s2.entities.push(
-        EntityDoc::new("anchor", "Anchor").with_component(Component::RigidBody(RigidBodyComponent {
-            kind: RigidBodyKind::Static,
-            mass: None,
-            friction: None,
-            restitution: None,
-            ccd: false,
-            lock_axes: None,
-            gravity_scale: 1.0,
-        })),
+        EntityDoc::new("anchor", "Anchor").with_component(Component::RigidBody(
+            RigidBodyComponent {
+                kind: RigidBodyKind::Static,
+                mass: None,
+                friction: None,
+                restitution: None,
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            },
+        )),
     );
     s2.entities.push(
         EntityDoc::new("bob", "Bob")
@@ -2078,52 +2099,60 @@ fn v22_light2d_parallax2d_joint_and_collision_layer_rules() {
             height: Some(-1.0),
         })),
     );
+    s3_bad
+        .entities
+        .push(
+            EntityDoc::new("bad_p2d", "BadP2d").with_component(Component::Parallax2d(
+                Parallax2dComponent {
+                    scroll_scale: [f32::NAN, 1.0],
+                    repeat_size: Some([-2.0, 0.0]),
+                    autoscroll: Some([f32::INFINITY, 0.0]),
+                    offset: Some([0.0, f32::NAN]),
+                    screen_anchor: None,
+                    screen_offset_px: None,
+                },
+            )),
+        );
     s3_bad.entities.push(
-        EntityDoc::new("bad_p2d", "BadP2d").with_component(Component::Parallax2d(
-            Parallax2dComponent {
-                scroll_scale: [f32::NAN, 1.0],
-                repeat_size: Some([-2.0, 0.0]),
-                autoscroll: Some([f32::INFINITY, 0.0]),
-                offset: Some([0.0, f32::NAN]),
+        EntityDoc::new("bad_col", "BadCol").with_component(Component::Collider(
+            ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([1.0, 1.0, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0, 0.0, 0.0],
+                is_trigger: false,
+                friction: None,
+                restitution: None,
+                collision_layer: 0,
+                collision_mask: u32::MAX,
             },
         )),
     );
-    s3_bad.entities.push(
-        EntityDoc::new("bad_col", "BadCol").with_component(Component::Collider(ColliderComponent {
-            shape: ColliderShape::Box,
-            size: Some([1.0, 1.0, 1.0]),
-            radius: None,
-            height: None,
-            center: [0.0, 0.0, 0.0],
-            is_trigger: false,
-            friction: None,
-            restitution: None,
-            collision_layer: 0,
-            collision_mask: u32::MAX,
-        })),
-    );
-    s3_bad.entities.push(
-        EntityDoc::new("bad_joint_self", "BadJoint").with_component(Component::Joint(
-            JointComponent {
-                kind: JointKind::Slider,
-                target_entity: "bad_joint_self".to_string(),
-                local_anchor_a: [f32::NAN, 0.0, 0.0],
-                local_anchor_b: [0.0, 0.0, 0.0],
-                axis: Some([0.0, 0.0, 0.0]),
-                limits: Some([2.0, 1.0]),
-                motor_target_velocity: None,
-                motor_target_position: None,
-                motor_stiffness: Some(-1.0),
-                motor_damping: None,
-                motor_max_force: Some(-5.0),
-                rest_length: Some(-1.0),
-                stiffness: Some(-2.0),
-                damping: Some(-3.0),
-                contacts_enabled: false,
-                enabled: true,
-            },
-        )),
-    );
+    s3_bad
+        .entities
+        .push(
+            EntityDoc::new("bad_joint_self", "BadJoint").with_component(Component::Joint(
+                JointComponent {
+                    kind: JointKind::Slider,
+                    target_entity: "bad_joint_self".to_string(),
+                    local_anchor_a: [f32::NAN, 0.0, 0.0],
+                    local_anchor_b: [0.0, 0.0, 0.0],
+                    axis: Some([0.0, 0.0, 0.0]),
+                    limits: Some([2.0, 1.0]),
+                    motor_target_velocity: None,
+                    motor_target_position: None,
+                    motor_stiffness: Some(-1.0),
+                    motor_damping: None,
+                    motor_max_force: Some(-5.0),
+                    rest_length: Some(-1.0),
+                    stiffness: Some(-2.0),
+                    damping: Some(-3.0),
+                    contacts_enabled: false,
+                    enabled: true,
+                },
+            )),
+        );
     let mut s3_missing_body = s3_bad;
     s3_missing_body.entities.push(
         EntityDoc::new("empty_a", "A").with_component(Component::Joint(JointComponent {
@@ -2242,22 +2271,25 @@ fn v23_anim_graph_ik_decal_and_probe_validation() {
             sort_order: 0,
         })),
     );
-    s_ok.entities.push(EntityDoc::new("probe_ok", "Probe").with_component(
-        Component::ReflectionProbe(ReflectionProbeComponent {
-            shape: ReflectionProbeShape::Box,
-            extents: [5.0, 3.0, 5.0],
-            radius: 5.0,
-            blend_distance: 1.0,
-            intensity: 1.0,
-            priority: 1,
-            preset: IblPreset::Studio,
-            tint: Some("#ffe4b5".to_string()),
-            box_projection: true,
-            rotation_deg: 0.0,
-            resolution: 64,
-            enabled: true,
-        }),
-    ));
+    s_ok.entities
+        .push(
+            EntityDoc::new("probe_ok", "Probe").with_component(Component::ReflectionProbe(
+                ReflectionProbeComponent {
+                    shape: ReflectionProbeShape::Box,
+                    extents: [5.0, 3.0, 5.0],
+                    radius: 5.0,
+                    blend_distance: 1.0,
+                    intensity: 1.0,
+                    priority: 1,
+                    preset: IblPreset::Studio,
+                    tint: Some("#ffe4b5".to_string()),
+                    box_projection: true,
+                    rotation_deg: 0.0,
+                    resolution: 64,
+                    enabled: true,
+                },
+            )),
+        );
     let rep_ok = validate_scene(&s_ok, Some(&dir), None);
     assert!(rep_ok.ok, "unexpected findings: {:?}", rep_ok.findings);
 
@@ -2270,31 +2302,33 @@ fn v23_anim_graph_ik_decal_and_probe_validation() {
             path: "assets/bad.anim.json".to_string(),
         },
     );
-    s_bad.entities.push(
-        EntityDoc::new("actor_bad", "Bad Actor").with_component(Component::Animator(
-            AnimatorComponent {
-                clip: "idle".to_string(),
-                playing: true,
-                looped: true,
-                speed: 1.0,
-                blend_s: 0.15,
-                auto_locomotion: true,
-                run_speed_threshold: None,
-                graph: Some("bad_g".to_string()),
-                ik_chains: vec![IkChainSpec {
-                    name: "".to_string(),
-                    root_joint: "".to_string(),
-                    mid_joint: None,
-                    tip_joint: "".to_string(),
-                    tip_offset: Some([f32::NAN, 0.0, 0.0]),
-                    pole_vector: None,
-                    target: None,
-                    weight: 1.5,
-                    enabled: true,
-                }],
-            },
-        )),
-    );
+    s_bad
+        .entities
+        .push(
+            EntityDoc::new("actor_bad", "Bad Actor").with_component(Component::Animator(
+                AnimatorComponent {
+                    clip: "idle".to_string(),
+                    playing: true,
+                    looped: true,
+                    speed: 1.0,
+                    blend_s: 0.15,
+                    auto_locomotion: true,
+                    run_speed_threshold: None,
+                    graph: Some("bad_g".to_string()),
+                    ik_chains: vec![IkChainSpec {
+                        name: "".to_string(),
+                        root_joint: "".to_string(),
+                        mid_joint: None,
+                        tip_joint: "".to_string(),
+                        tip_offset: Some([f32::NAN, 0.0, 0.0]),
+                        pole_vector: None,
+                        target: None,
+                        weight: 1.5,
+                        enabled: true,
+                    }],
+                },
+            )),
+        );
     s_bad.entities.push(
         EntityDoc::new("decal_bad", "Bad Decal").with_component(Component::Decal(DecalComponent {
             texture: Some("missing_tex".to_string()),
@@ -2306,22 +2340,26 @@ fn v23_anim_graph_ik_decal_and_probe_validation() {
             sort_order: 0,
         })),
     );
-    s_bad.entities.push(EntityDoc::new("probe_bad", "Bad Probe").with_component(
-        Component::ReflectionProbe(ReflectionProbeComponent {
-            shape: ReflectionProbeShape::Sphere,
-            extents: [0.0, 1.0, 1.0],
-            radius: -2.0,
-            blend_distance: -0.5,
-            intensity: -1.0,
-            priority: 0,
-            preset: IblPreset::Night,
-            tint: Some("bad".to_string()),
-            box_projection: false,
-            rotation_deg: f32::NAN,
-            resolution: 8,
-            enabled: true,
-        }),
-    ));
+    s_bad
+        .entities
+        .push(
+            EntityDoc::new("probe_bad", "Bad Probe").with_component(Component::ReflectionProbe(
+                ReflectionProbeComponent {
+                    shape: ReflectionProbeShape::Sphere,
+                    extents: [0.0, 1.0, 1.0],
+                    radius: -2.0,
+                    blend_distance: -0.5,
+                    intensity: -1.0,
+                    priority: 0,
+                    preset: IblPreset::Night,
+                    tint: Some("bad".to_string()),
+                    box_projection: false,
+                    rotation_deg: f32::NAN,
+                    resolution: 8,
+                    enabled: true,
+                },
+            )),
+        );
     let rep_bad = validate_scene(&s_bad, Some(&dir), None);
     assert!(!rep_bad.ok);
     assert!(rep_bad.has_code("anim-graph-invalid"));
@@ -2362,41 +2400,51 @@ fn v25_audio_zone_adaptive_music_and_ktx2_rules_validate() {
             path: "mus.wav".to_string(),
         },
     );
-    scene.entities.push(
-        EntityDoc::new("zone_bad", "Bad Zone").with_component(Component::AudioZone(
-            AudioZoneComponent {
-                shape: AudioZoneShape::Sphere,
-                radius: -1.0,
-                extents: [0.0, 2.0, 2.0],
-                blend_distance: -0.5,
-                priority: 0,
-                reverb_preset: ReverbPreset::Cavern,
-                reverb_wet: 1.5,
-                low_pass_hz: Some(500.0),
-                high_pass_hz: Some(2000.0),
-                bus_ducking_db: None,
-                enabled: true,
-            },
-        )),
-    );
-    scene.entities.push(
-        EntityDoc::new("music_bad", "Bad Music").with_component(Component::AdaptiveMusic(
-            AdaptiveMusicComponent {
-                bus: AudioBus::Music,
-                bpm: 10.0,
-                beats_per_bar: 0,
-                crossfade_beats: -1.0,
-                active_state: "explore".to_string(),
-                playing: true,
-                volume: 2.0,
-                stems: vec![AdaptiveMusicStem {
-                    name: "s1".to_string(),
-                    asset: "missing_audio".to_string(),
-                    states: BTreeMap::from([("explore".to_string(), 1.5)]),
-                }],
-            },
-        )),
-    );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("zone_bad", "Bad Zone").with_component(Component::AudioZone(
+                AudioZoneComponent {
+                    shape: AudioZoneShape::Sphere,
+                    radius: -1.0,
+                    extents: [0.0, 2.0, 2.0],
+                    blend_distance: -0.5,
+                    priority: 0,
+                    reverb_preset: ReverbPreset::Cavern,
+                    reverb_wet: 1.5,
+                    low_pass_hz: Some(500.0),
+                    high_pass_hz: Some(2000.0),
+                    bus_ducking_db: None,
+                    enabled: true,
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("music_bad", "Bad Music").with_component(Component::AdaptiveMusic(
+                AdaptiveMusicComponent {
+                    bus: AudioBus::Music,
+                    bpm: 10.0,
+                    beats_per_bar: 0,
+                    crossfade_beats: -1.0,
+                    active_state: "explore".to_string(),
+                    playing: true,
+                    volume: 2.0,
+                    persistent: false,
+                    stems: vec![AdaptiveMusicStem {
+                        name: "s1".to_string(),
+                        asset: "missing_audio".to_string(),
+                        states: BTreeMap::from([("explore".to_string(), 1.5)]),
+                        sync_mode: Default::default(),
+                        loop_start_s: None,
+                        loop_end_s: None,
+                        loop_start_sample: None,
+                        loop_end_sample: None,
+                    }],
+                },
+            )),
+        );
     let rep = validate_scene(&scene, Some(&dir), None);
     assert!(!rep.ok);
     assert!(rep.has_code("audio-zone-invalid"));
@@ -2561,7 +2609,11 @@ fn v27_behavior_nav_spline_foliage_rules_validate() {
         "spline-invalid",
         "foliage-invalid",
     ] {
-        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+        assert!(
+            rep.has_code(code),
+            "missing rule code {code}: {:?}",
+            rep.findings
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2600,33 +2652,39 @@ fn v30_dialogue_vcam_bone_socket_rules_validate() {
         },
     );
     scene.entities.push(
-        EntityDoc::new("npc_dlg", "NpcDlg").with_component(Component::Dialogue(DialogueComponent {
-            graph: "missing_dlg".to_string(),
-            auto_start: false,
-            enabled: true,
-        })),
-    );
-    scene.entities.push(
-        EntityDoc::new("bad_vcam", "BadVCam").with_component(Component::VirtualCamera(
-            VirtualCameraComponent {
-                mode: VirtualCameraMode::Rail,
-                distance: -1.0,
-                fov: Some(200.0),
-                rail_spline: Some("missing_spline".to_string()),
-                ..Default::default()
+        EntityDoc::new("npc_dlg", "NpcDlg").with_component(Component::Dialogue(
+            DialogueComponent {
+                graph: "missing_dlg".to_string(),
+                auto_start: false,
+                enabled: true,
             },
         )),
     );
-    scene.entities.push(
-        EntityDoc::new("bad_sock", "BadSock").with_component(Component::BoneSocket(
-            BoneSocketComponent {
-                target_entity: "bad_sock".to_string(),
-                bone: "".to_string(),
-                scale: [0.0, 1.0, 1.0],
-                ..Default::default()
-            },
-        )),
-    );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("bad_vcam", "BadVCam").with_component(Component::VirtualCamera(
+                VirtualCameraComponent {
+                    mode: VirtualCameraMode::Rail,
+                    distance: -1.0,
+                    fov: Some(200.0),
+                    rail_spline: Some("missing_spline".to_string()),
+                    ..Default::default()
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("bad_sock", "BadSock").with_component(Component::BoneSocket(
+                BoneSocketComponent {
+                    target_entity: "bad_sock".to_string(),
+                    bone: "".to_string(),
+                    scale: [0.0, 1.0, 1.0],
+                    ..Default::default()
+                },
+            )),
+        );
 
     let rep = validate_scene(&scene, Some(&dir), None);
     assert!(!rep.ok);
@@ -2635,7 +2693,11 @@ fn v30_dialogue_vcam_bone_socket_rules_validate() {
         "virtual-camera-invalid",
         "bone-socket-invalid",
     ] {
-        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+        assert!(
+            rep.has_code(code),
+            "missing rule code {code}: {:?}",
+            rep.findings
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2675,36 +2737,42 @@ fn v31_stream_spritesheet_input_rules_validate() {
         },
     );
     scene.meta.input = Some(imap);
-    scene.entities.push(
-        EntityDoc::new("bad_stream", "BadStream").with_component(Component::StreamVolume(
-            StreamVolumeComponent {
-                sub_scene: "../escape.scene.json".to_string(),
-                prefix: "bad prefix!".to_string(),
-                load_radius: 10.0,
-                unload_radius: 4.0,
-                ..Default::default()
-            },
-        )),
-    );
-    scene.entities.push(
-        EntityDoc::new("bad_sa", "BadSA").with_component(Component::SpriteAnimator(
-            SpriteAnimatorComponent {
-                sheet: "missing_sheet".to_string(),
-                speed: -1.0,
-                ..Default::default()
-            },
-        )),
-    );
-    scene.entities.push(
-        EntityDoc::new("bad_ctrl", "BadCtrl").with_component(Component::Controller(
-            ControllerComponent {
-                kind: ControllerKind::Character2d,
-                coyote_time_s: 5.0,
-                jump_buffer_s: -1.0,
-                ..Default::default()
-            },
-        )),
-    );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("bad_stream", "BadStream").with_component(Component::StreamVolume(
+                StreamVolumeComponent {
+                    sub_scene: "../escape.scene.json".to_string(),
+                    prefix: "bad prefix!".to_string(),
+                    load_radius: 10.0,
+                    unload_radius: 4.0,
+                    ..Default::default()
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("bad_sa", "BadSA").with_component(Component::SpriteAnimator(
+                SpriteAnimatorComponent {
+                    sheet: "missing_sheet".to_string(),
+                    speed: -1.0,
+                    ..Default::default()
+                },
+            )),
+        );
+    scene
+        .entities
+        .push(
+            EntityDoc::new("bad_ctrl", "BadCtrl").with_component(Component::Controller(
+                ControllerComponent {
+                    kind: ControllerKind::Character2d,
+                    coyote_time_s: 5.0,
+                    jump_buffer_s: -1.0,
+                    ..Default::default()
+                },
+            )),
+        );
 
     let rep = validate_scene(&scene, Some(&dir), None);
     assert!(!rep.ok);
@@ -2714,7 +2782,11 @@ fn v31_stream_spritesheet_input_rules_validate() {
         "spritesheet-invalid",
         "input-binding-invalid",
     ] {
-        assert!(rep.has_code(code), "missing rule code {code}: {:?}", rep.findings);
+        assert!(
+            rep.has_code(code),
+            "missing rule code {code}: {:?}",
+            rep.findings
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2900,5 +2972,455 @@ fn v33_gpu_particles_splat_postfx_outline_rules_validate() {
             rep.findings
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v34_net_lobby_config_validation() {
+    use zulvox_contract::{MultiplayerConfig, NetLobbyConfig};
+
+    let mut good = base_3d();
+    good.meta.multiplayer = Some(MultiplayerConfig {
+        lobby: Some(NetLobbyConfig {
+            enabled: true,
+            lan_discovery_port: 7801,
+            max_spectators: 4,
+            allow_late_join: true,
+            relay_url: Some("ws://127.0.0.1:7802".to_string()),
+            room_code: Some("ROOM_01".to_string()),
+        }),
+        ..MultiplayerConfig::default()
+    });
+    assert!(validate_scene(&good, None, None).ok);
+
+    let mut bad = base_3d();
+    bad.meta.multiplayer = Some(MultiplayerConfig {
+        lobby: Some(NetLobbyConfig {
+            enabled: true,
+            lan_discovery_port: 80,
+            max_spectators: 24,
+            allow_late_join: true,
+            relay_url: Some("http://invalid".to_string()),
+            room_code: Some("bad room!".to_string()),
+        }),
+        ..MultiplayerConfig::default()
+    });
+    let rep = validate_scene(&bad, None, None);
+    assert_eq!(
+        rep.findings
+            .iter()
+            .filter(|f| f.code == "net-lobby-config-invalid")
+            .count(),
+        4,
+        "findings: {:?}",
+        rep.findings
+    );
+}
+
+fn minimal_valid_sfnt() -> Vec<u8> {
+    // Minimal SFNT header: 1 table ('head') pointing to valid 54-byte slice inside file.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // TrueType sfntVersion
+    bytes.extend_from_slice(&1u16.to_be_bytes()); // numTables = 1
+    bytes.extend_from_slice(&16u16.to_be_bytes()); // searchRange
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+    bytes.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    // Table record: tag='head', checksum=0, offset=28, length=54
+    bytes.extend_from_slice(b"head");
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&28u32.to_be_bytes());
+    bytes.extend_from_slice(&54u32.to_be_bytes());
+    bytes.resize(28 + 54, 0);
+    bytes
+}
+
+#[test]
+fn gap1_font_invalid_rule_validates_ttf_font_json_bmfont_and_ui_refs() {
+    use zulvox_contract::{ProjectUiConfig, UiDocument, UiNode, UiNodeKind, UiStyle};
+
+    let dir = std::env::temp_dir().join(format!("zulvox-gap1-font-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/fonts")).unwrap();
+    std::fs::write(dir.join("assets/fonts/atlas.png"), b"PNG_PLACEHOLDER").unwrap();
+    std::fs::write(dir.join("assets/fonts/good.ttf"), minimal_valid_sfnt()).unwrap();
+    std::fs::write(
+        dir.join("assets/fonts/good.font.json"),
+        r#"{
+            "schemaVersion": 1,
+            "texture": "font_atlas",
+            "lineHeight": 16,
+            "baseSize": 16,
+            "antiAlias": false,
+            "grid": { "cellWidth": 8, "cellHeight": 16, "cols": 16 }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("assets/fonts/good.fnt"),
+        "info face=\"Pixel\" size=16\ncommon lineHeight=16 base=12 scaleW=128 scaleH=128 pages=1\npage id=0 file=\"atlas.png\"\nchar id=65 x=0 y=0 width=8 height=16 xoffset=0 yoffset=0 xadvance=8 page=0 chnl=15\n",
+    )
+    .unwrap();
+
+    let tpl = generate_template(ProjectTemplate::TwoDStarter, "FontTest");
+    let mut manifest = tpl.manifest;
+    manifest.ui = Some(ProjectUiConfig {
+        default_font_asset: Some("pixel_json".to_string()),
+        ..ProjectUiConfig::default()
+    });
+    let mut scene = tpl.scene;
+    scene.assets.insert(
+        "font_atlas".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/fonts/atlas.png".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "ttf_font".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/good.ttf".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "pixel_json".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/good.font.json".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "bm_font".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/good.fnt".to_string(),
+        },
+    );
+    scene.ui = Some(UiDocument {
+        schema_version: 1,
+        id: "hud".to_string(),
+        name: "HUD".to_string(),
+        root: UiNode {
+            id: "root".to_string(),
+            kind: UiNodeKind::Container,
+            children: vec![UiNode {
+                id: "lbl".to_string(),
+                kind: UiNodeKind::Text,
+                text: Some("Hi".to_string()),
+                style: UiStyle {
+                    font_asset: Some("bm_font".to_string()),
+                    ..UiStyle::default()
+                },
+                ..UiNode::default()
+            }],
+            ..UiNode::default()
+        },
+    });
+    let rep_ok = validate_scene(&scene, Some(&dir), Some(&manifest));
+    assert!(
+        rep_ok.ok,
+        "expected valid fonts to pass, got: {:?}",
+        rep_ok.findings
+    );
+
+    // Invalid TTF, malformed .font.json, traversal .fnt, and dangling UI/manifest font refs.
+    std::fs::write(dir.join("assets/fonts/bad.ttf"), b"not-a-ttf-file").unwrap();
+    std::fs::write(
+        dir.join("assets/fonts/bad.font.json"),
+        r#"{ "schemaVersion": 1, "texture": "../escape.png", "lineHeight": 0 }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("assets/fonts/bad.fnt"),
+        "common lineHeight=16\npage id=0 file=\"../secret.png\"\n",
+    )
+    .unwrap();
+
+    let mut bad_scene = scene.clone();
+    bad_scene.assets.insert(
+        "bad_ttf".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/bad.ttf".to_string(),
+        },
+    );
+    bad_scene.assets.insert(
+        "bad_json".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/bad.font.json".to_string(),
+        },
+    );
+    bad_scene.assets.insert(
+        "bad_fnt".to_string(),
+        AssetDecl {
+            kind: AssetKind::Font,
+            path: "assets/fonts/bad.fnt".to_string(),
+        },
+    );
+    bad_scene.ui.as_mut().unwrap().root.children[0]
+        .style
+        .font_asset = Some("missing_font_key".to_string());
+    let mut bad_manifest = manifest.clone();
+    bad_manifest.ui.as_mut().unwrap().default_font_asset = Some("../outside.ttf".to_string());
+
+    let rep_bad = validate_scene(&bad_scene, Some(&dir), Some(&bad_manifest));
+    assert!(!rep_bad.ok);
+    let font_errs: Vec<_> = rep_bad
+        .findings
+        .iter()
+        .filter(|f| f.code == "font-invalid")
+        .collect();
+    assert!(
+        font_errs.len() >= 5,
+        "expected >= 5 font-invalid errors, got {}: {font_errs:?}",
+        font_errs.len()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gap4_sprite_shader_params_and_palette_lut_validation() {
+    use zulvox_contract::SpriteComponent;
+    use zulvox_critic::validate_wgsl_source;
+
+    let dir = std::env::temp_dir().join(format!("zulvox-gap4-sprite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets/shaders")).unwrap();
+    let valid_wgsl = r#"
+        fn shade_surface(in: SurfaceInput) -> vec4<f32> {
+            return vec4<f32>(in.base_color.rgb * in.p0.rgb, in.base_color.a);
+        }
+    "#;
+    std::fs::write(dir.join("assets/shaders/tint.wgsl"), valid_wgsl).unwrap();
+    std::fs::write(dir.join("assets/lut.png"), b"PNG").unwrap();
+    std::fs::write(dir.join("assets/hero.png"), b"PNG").unwrap();
+
+    // Verify custom WGSL passes naga validation through compose_custom_pbr_wgsl
+    let wgsl_rep = validate_wgsl_source(valid_wgsl, Some("assets/shaders/tint.wgsl"));
+    assert!(
+        wgsl_rep.ok,
+        "valid sprite shader failed naga: {:?}",
+        wgsl_rep.findings
+    );
+
+    let mut scene = base_2d();
+    scene.assets.insert(
+        "hero_tex".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/hero.png".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "lut_tex".to_string(),
+        AssetDecl {
+            kind: AssetKind::Texture,
+            path: "assets/lut.png".to_string(),
+        },
+    );
+    scene.assets.insert(
+        "tint_shader".to_string(),
+        AssetDecl {
+            kind: AssetKind::Shader,
+            path: "assets/shaders/tint.wgsl".to_string(),
+        },
+    );
+    scene.entities.push(
+        EntityDoc::new("fx_sprite", "FXSprite").with_component(Component::Sprite(
+            SpriteComponent {
+                asset: Some("hero_tex".to_string()),
+                shader: Some("tint_shader".to_string()),
+                shader_params: BTreeMap::from([("tint".to_string(), [1.0, 0.5, 0.25, 1.0])]),
+                palette_lut: Some("lut_tex".to_string()),
+                ..SpriteComponent::default()
+            },
+        )),
+    );
+    let rep_ok = validate_scene(&scene, Some(&dir), None);
+    assert!(
+        rep_ok.ok,
+        "expected valid sprite shader/lut, got: {:?}",
+        rep_ok.findings
+    );
+
+    // Invalid shader ref, non-finite shader_params, wrong kind palette_lut
+    let mut bad_scene = scene.clone();
+    std::fs::write(dir.join("assets/shaders/bad.wgsl"), "fn not_valid( { }").unwrap();
+    bad_scene.assets.insert(
+        "bad_shader".to_string(),
+        AssetDecl {
+            kind: AssetKind::Shader,
+            path: "assets/shaders/bad.wgsl".to_string(),
+        },
+    );
+    bad_scene
+        .entities
+        .push(
+            EntityDoc::new("bad_sprite", "BadSprite").with_component(Component::Sprite(
+                SpriteComponent {
+                    shader: Some("bad_shader".to_string()),
+                    shader_params: BTreeMap::from([("bad".to_string(), [f32::NAN, 0.0, 0.0, 1.0])]),
+                    palette_lut: Some("tint_shader".to_string()), // Shader instead of Texture
+                    ..SpriteComponent::default()
+                },
+            )),
+        );
+    let rep_bad = validate_scene(&bad_scene, Some(&dir), None);
+    assert!(!rep_bad.ok);
+    assert!(rep_bad.has_code("shader-invalid"));
+    assert!(rep_bad.has_code("dangling-asset"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gap5_parallax2d_screen_anchor_and_offset_validation() {
+    use zulvox_contract::Parallax2dComponent;
+
+    let mut ok_scene = base_2d();
+    ok_scene
+        .entities
+        .push(
+            EntityDoc::new("hud_bg", "HudBg").with_component(Component::Parallax2d(
+                Parallax2dComponent {
+                    scroll_scale: [0.0, 0.0],
+                    repeat_size: None,
+                    autoscroll: None,
+                    offset: None,
+                    screen_anchor: Some([0.0, 1.0]),
+                    screen_offset_px: Some([16.0, -16.0]),
+                },
+            )),
+        );
+    let rep_ok = validate_scene(&ok_scene, None, None);
+    assert!(
+        rep_ok.ok,
+        "valid screenAnchor failed: {:?}",
+        rep_ok.findings
+    );
+
+    let mut bad_scene = base_2d();
+    bad_scene
+        .entities
+        .push(
+            EntityDoc::new("bad_bg", "BadBg").with_component(Component::Parallax2d(
+                Parallax2dComponent {
+                    scroll_scale: [0.0, 0.0],
+                    repeat_size: None,
+                    autoscroll: None,
+                    offset: None,
+                    screen_anchor: Some([f32::NAN, 1.0]),
+                    screen_offset_px: Some([16.0, f32::INFINITY]),
+                },
+            )),
+        );
+    let rep_bad = validate_scene(&bad_scene, None, None);
+    assert!(!rep_bad.ok);
+    assert_eq!(
+        rep_bad
+            .findings
+            .iter()
+            .filter(|f| f.code == "parallax2d-config-invalid")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn gap8_scene_kind_exempts_player_spawn_for_cutscene_and_menu_only() {
+    use zulvox_contract::SceneKind;
+
+    for kind in [SceneKind::Cutscene, SceneKind::Menu] {
+        let mut s = base_3d();
+        s.meta.scene_kind = kind;
+        s.entities.retain(|e| e.id != "player");
+        for ent in &mut s.entities {
+            if let Some(Component::Camera(cam)) = ent.components.0.get_mut("camera") {
+                cam.target = None;
+            }
+        }
+        let rep = validate_scene(&s, None, None);
+        assert!(
+            rep.ok,
+            "sceneKind={kind:?} should pass without player spawn: {:?}",
+            rep.findings
+        );
+        assert!(!rep.has_code("player-spawn"));
+
+        // Still enforces primary-camera on cutscene & menu scenes
+        s.entities.retain(|e| e.id != "main_camera");
+        let rep_no_cam = validate_scene(&s, None, None);
+        assert!(!rep_no_cam.ok);
+        assert!(rep_no_cam.has_code("primary-camera"));
+        assert!(!rep_no_cam.has_code("player-spawn"));
+    }
+
+    // Gameplay still requires player-spawn
+    let mut gameplay = base_3d();
+    gameplay.meta.scene_kind = SceneKind::Gameplay;
+    gameplay.entities.retain(|e| e.id != "player");
+    let rep_gp = validate_scene(&gameplay, None, None);
+    assert!(!rep_gp.ok);
+    assert!(rep_gp.has_code("player-spawn"));
+}
+
+#[test]
+fn gap10_sprite_hidden_with_script_warning() {
+    use zulvox_contract::SpriteComponent;
+
+    let dir = std::env::temp_dir().join(format!("zulvox-gap10-sprite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("scripts/no_reveal.ts"),
+        "export function onTick() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts/reveals.ts"),
+        "export function onEvent(ctx: any) { ctx.self.setSpriteVisible(true); }\n",
+    )
+    .unwrap();
+
+    let mut scene = base_2d();
+    scene.entities.push(
+        EntityDoc::new("secret_prop", "Secret")
+            .with_component(Component::Sprite(SpriteComponent {
+                visible: false,
+                ..SpriteComponent::default()
+            }))
+            .with_component(Component::Script(ScriptComponent {
+                module: "scripts/no_reveal.ts".to_string(),
+                props: BTreeMap::new(),
+                run_while_paused: false,
+            })),
+    );
+    let rep_warn = validate_scene(&scene, Some(&dir), None);
+    assert!(rep_warn.ok, "warning must not fail validation");
+    assert!(
+        rep_warn.has_code("sprite-hidden-with-script"),
+        "expected sprite-hidden-with-script warning: {:?}",
+        rep_warn.findings
+    );
+
+    let mut scene_revealed = base_2d();
+    scene_revealed.entities.push(
+        EntityDoc::new("revealed_prop", "Revealed")
+            .with_component(Component::Sprite(SpriteComponent {
+                visible: false,
+                ..SpriteComponent::default()
+            }))
+            .with_component(Component::Script(ScriptComponent {
+                module: "scripts/reveals.ts".to_string(),
+                props: BTreeMap::new(),
+                run_while_paused: false,
+            })),
+    );
+    let rep_clean = validate_scene(&scene_revealed, Some(&dir), None);
+    assert!(rep_clean.ok);
+    assert!(!rep_clean.has_code("sprite-hidden-with-script"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

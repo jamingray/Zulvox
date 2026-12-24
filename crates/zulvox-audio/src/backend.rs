@@ -20,6 +20,10 @@ pub trait AudioBackend: Send + Sync {
     fn play(&self, req: PlayRequest) -> u64;
     fn play_with_options(&self, req: PlayRequest, opts: AudioPlayOptions) -> u64;
     fn stop(&self, id: u64) -> bool;
+    fn stop_bus(&self, bus: AudioBus);
+    fn stop_non_persistent(&self);
+    fn restart_voice(&self, voice_id: u64);
+    fn restart_adaptive_stem(&self, stem_name: &str) -> bool;
     fn set_listener(&self, listener: Listener);
     fn set_master_volume(&self, volume: f32);
     fn set_muted(&self, muted: bool);
@@ -30,7 +34,21 @@ pub trait AudioBackend: Send + Sync {
     fn clear_sidechain_duck(&self, target_bus: AudioBus);
     fn set_adaptive_music(&self, ctrl: Option<AdaptiveMusicController>);
     fn set_adaptive_music_state(&self, state: &str);
-    fn play_stream(&self, source: AudioStreamSource, label: &str, volume: f32, bus: AudioBus) -> u64;
+    fn play_stream(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+    ) -> u64;
+    fn play_stream_with_options(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+        opts: AudioPlayOptions,
+    ) -> u64;
     fn status(&self) -> AudioStatus;
 }
 
@@ -70,6 +88,22 @@ impl AudioBackend for NullAudioBackend {
 
     fn stop(&self, id: u64) -> bool {
         lock_unpoisoned(&self.engine).stop(id)
+    }
+
+    fn stop_bus(&self, bus: AudioBus) {
+        lock_unpoisoned(&self.engine).stop_bus(bus);
+    }
+
+    fn stop_non_persistent(&self) {
+        lock_unpoisoned(&self.engine).stop_non_persistent();
+    }
+
+    fn restart_voice(&self, voice_id: u64) {
+        lock_unpoisoned(&self.engine).restart_voice(voice_id);
+    }
+
+    fn restart_adaptive_stem(&self, stem_name: &str) -> bool {
+        lock_unpoisoned(&self.engine).restart_adaptive_stem(stem_name)
     }
 
     fn set_listener(&self, listener: Listener) {
@@ -119,7 +153,27 @@ impl AudioBackend for NullAudioBackend {
         volume: f32,
         bus: AudioBus,
     ) -> u64 {
-        lock_unpoisoned(&self.engine).play_stream(source, label, volume, bus)
+        self.play_stream_with_options(
+            source,
+            label,
+            volume,
+            bus,
+            AudioPlayOptions {
+                bus,
+                ..AudioPlayOptions::default()
+            },
+        )
+    }
+
+    fn play_stream_with_options(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+        opts: AudioPlayOptions,
+    ) -> u64 {
+        lock_unpoisoned(&self.engine).play_stream_with_options(source, label, volume, bus, opts)
     }
 
     fn status(&self) -> AudioStatus {
@@ -206,6 +260,22 @@ impl AudioBackend for CpalAudioBackend {
         lock_unpoisoned(&self.engine).stop(id)
     }
 
+    fn stop_bus(&self, bus: AudioBus) {
+        lock_unpoisoned(&self.engine).stop_bus(bus);
+    }
+
+    fn stop_non_persistent(&self) {
+        lock_unpoisoned(&self.engine).stop_non_persistent();
+    }
+
+    fn restart_voice(&self, voice_id: u64) {
+        lock_unpoisoned(&self.engine).restart_voice(voice_id);
+    }
+
+    fn restart_adaptive_stem(&self, stem_name: &str) -> bool {
+        lock_unpoisoned(&self.engine).restart_adaptive_stem(stem_name)
+    }
+
     fn set_listener(&self, listener: Listener) {
         lock_unpoisoned(&self.engine).set_listener(listener);
     }
@@ -253,7 +323,27 @@ impl AudioBackend for CpalAudioBackend {
         volume: f32,
         bus: AudioBus,
     ) -> u64 {
-        lock_unpoisoned(&self.engine).play_stream(source, label, volume, bus)
+        self.play_stream_with_options(
+            source,
+            label,
+            volume,
+            bus,
+            AudioPlayOptions {
+                bus,
+                ..AudioPlayOptions::default()
+            },
+        )
+    }
+
+    fn play_stream_with_options(
+        &self,
+        source: AudioStreamSource,
+        label: &str,
+        volume: f32,
+        bus: AudioBus,
+        opts: AudioPlayOptions,
+    ) -> u64 {
+        lock_unpoisoned(&self.engine).play_stream_with_options(source, label, volume, bus, opts)
     }
 
     fn status(&self) -> AudioStatus {

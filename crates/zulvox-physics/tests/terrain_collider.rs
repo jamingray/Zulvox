@@ -1,6 +1,6 @@
 use zulvox_contract::{
     ColliderComponent, ColliderShape, Component, EntityDoc, RigidBodyComponent, RigidBodyKind,
-    SceneDocument, SceneMeta, SceneSpace, TerrainComponent, TerrainOp, TransformDoc,
+    SceneDocument, SceneKind, SceneMeta, SceneSpace, TerrainComponent, TerrainOp, TransformDoc,
 };
 use zulvox_physics::PhysicsWorld;
 use zulvox_terrain::evaluate_terrain;
@@ -159,6 +159,7 @@ fn build_from_scene_registers_terrain_and_supports_character_controller() {
         meta: SceneMeta {
             name: "TerrainScene".to_string(),
             space: SceneSpace::ThreeD,
+            scene_kind: SceneKind::Gameplay,
             tick_rate: Some(60),
             bounds: None,
             gravity: Some([0.0, -9.81, 0.0]),

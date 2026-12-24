@@ -506,16 +506,20 @@ mod tests {
         assert!(CLOUDS_SHADER_WGSL.contains("transmittance < 0.02"));
         assert!(CLOUDS_SHADER_WGSL.contains("clamp(i32(round(cu.misc_params.x)), 8, 24)"));
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
-        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("zulvox-clouds-test-dev"),
-            ..Default::default()
-        })) else {
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("zulvox-clouds-test-dev"),
+                ..Default::default()
+            }))
+        else {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);

@@ -8,7 +8,9 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{ColliderShape, Component, ControllerKind, RigidBodyKind, RuleSeverity};
+use zulvox_contract::{
+    ColliderShape, Component, ControllerKind, RigidBodyKind, RuleSeverity, SceneKind,
+};
 use zulvox_critic::Finding;
 use zulvox_sim::{InputCommand, StateDigest, World};
 
@@ -18,6 +20,7 @@ pub use feel::{FeelReport, measure_character_feel};
 pub use selftest::{
     ActionStep, AxisStep, FramesStep, SelfTestExpect, SelfTestReport, SelfTestScenario,
     SelfTestStep, TeleportStep, WaitEventStep, execute_self_test, load_scenario,
+    seed_world_from_scenario,
 };
 
 const DEFAULT_MAX_TICKS: u64 = 900;
@@ -497,6 +500,27 @@ pub fn run_playtest(world: &mut World, cfg: &PlaytestConfig) -> PlaytestReport {
     let mut stuck_events = 0usize;
 
     let Some((player_id, ctrl_kind)) = find_player(world) else {
+        if world.scene.meta.scene_kind != SceneKind::Gameplay {
+            let smoke_limit = cfg.max_ticks.min(SMOKE_TICK_CAP);
+            let mut elapsed = 0u64;
+            while elapsed < smoke_limit {
+                world.step_tick();
+                elapsed += 1;
+            }
+            trace.push(format!(
+                "smoke: non-gameplay sceneKind ({:?}) ran {elapsed} tick(s) without player",
+                world.scene.meta.scene_kind
+            ));
+            return finalize_report(
+                world,
+                elapsed,
+                goals_total,
+                visited_pickups,
+                stuck_events,
+                findings,
+                trace,
+            );
+        }
         findings.push(make_finding(
             "playtest-no-player",
             "no alive entity with a `controller` component was found".to_string(),

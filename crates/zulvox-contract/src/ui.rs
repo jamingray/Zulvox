@@ -1,5 +1,7 @@
 //! Declarative UI tree IR for HUDs, menus, overlays, and diagnostics (Milestone 4).
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +58,24 @@ pub struct UiTransitionSpec {
     pub duration_ms: f32,
     #[serde(default = "default_ease_out")]
     pub easing: String,
+}
+
+/// Image sampling mode for `image` and 9-slice `panel`/`button` UI nodes (`v3.4.0`, `GAP-1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UiImageRendering {
+    #[default]
+    Auto,
+    Pixelated,
+}
+
+/// Fill axis orientation for `progress-bar` UI nodes (`v3.4.0`, `GAP-1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UiProgressOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
 }
 
 /// Flexbox layout and visual styling properties for a [`UiNode`].
@@ -134,6 +154,18 @@ pub struct UiStyle {
     /// Optional 9-slice border insets `[top, right, bottom, left]` in pixels (`v2.5.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice: Option<[f32; 4]>,
+    /// Optional `AssetKind::Font` key or relative font path overriding `ui.defaultFontAsset` (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_asset: Option<String>,
+    /// Optional font anti-aliasing toggle (`true` by default; `false` forces crisp 1-bit pixel fonts, `v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_anti_alias: Option<bool>,
+    /// Optional texture sampling mode for `imageAsset` / 9-slice panels (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_rendering: Option<UiImageRendering>,
+    /// When `true`, enforces `padding[i] >= slice[i]` in layout (`v3.4.0`, `GAP-11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_insets_content: Option<bool>,
 }
 
 /// Single node in a declarative UI tree.
@@ -177,6 +209,21 @@ pub struct UiNode {
     /// Optional texture asset key or relative path for `image` / 9-slice `panel` nodes (`v2.5.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_asset: Option<String>,
+    /// Optional discrete segment count for `progress-bar` widgets (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u32>,
+    /// Gap in logical pixels between discrete `progress-bar` segments (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_gap_px: Option<f32>,
+    /// Fill axis orientation for `progress-bar` widgets (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<UiProgressOrientation>,
+    /// Optional fill color override for `progress-bar` segments (`v3.4.0`, `GAP-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_color: Option<String>,
+    /// Declarative reactive property bindings (`{ "visible": "{state.pause.open}", ... }`, `v3.4.0`, `GAP-2`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
     #[serde(default)]
     pub style: UiStyle,
     #[serde(default)]
@@ -205,6 +252,11 @@ impl Default for UiNode {
             focusable: None,
             focus_neighbors: None,
             image_asset: None,
+            segments: None,
+            segment_gap_px: None,
+            orientation: None,
+            segment_color: None,
+            bindings: BTreeMap::new(),
             style: UiStyle::default(),
             children: Vec::new(),
         }
@@ -331,6 +383,26 @@ pub const BUILTIN_UI_ACTIONS: &[BuiltinUiActionMeta] = &[
         pattern: "ui-input-rebind-reset",
         summary: "Clear all runtime input rebinding overrides and restore manifest defaults (`v3.1.0`).",
     },
+    BuiltinUiActionMeta {
+        action: "ui-net-host",
+        pattern: "ui-net-host",
+        summary: "Open or start hosting a multiplayer lobby session (non-digested, `v3.4.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-net-join:*",
+        pattern: "ui-net-join:<addr>",
+        summary: "Join a multiplayer host (`host:port`, `spectator:host:port`, or `ws://`/`wss://` relay room; non-digested, `v3.4.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-net-ready",
+        pattern: "ui-net-ready",
+        summary: "Toggle ready state inside the active multiplayer lobby (non-digested, `v3.4.0`).",
+    },
+    BuiltinUiActionMeta {
+        action: "ui-net-leave",
+        pattern: "ui-net-leave",
+        summary: "Leave the active multiplayer lobby or spectator session (non-digested, `v3.4.0`).",
+    },
 ];
 
 fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
@@ -364,8 +436,22 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
             | "ui-dialogue-advance"
             | "ui-dialogue-close"
             | "ui-input-rebind-reset"
+            | "ui-net-host"
+            | "ui-net-ready"
+            | "ui-net-leave"
     ) {
         return true;
+    }
+    if let Some(addr) = action.strip_prefix("ui-net-join:") {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let target = trimmed.strip_prefix("spectator:").unwrap_or(trimmed);
+        return !target.is_empty()
+            && (target.starts_with("ws://")
+                || target.starts_with("wss://")
+                || target.contains(':'));
     }
     if let Some(idx_s) = action.strip_prefix("ui-dialogue-choose:") {
         return !idx_s.is_empty()
@@ -378,7 +464,9 @@ pub fn is_builtin_ui_action(action: &str) -> bool {
             && !scene_path.starts_with('/')
             && !scene_path.contains('\\')
             && !scene_path.contains(':')
-            && !scene_path.split('/').any(|seg| seg.is_empty() || seg == "..");
+            && !scene_path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "..");
     }
     if let Some(act) = action.strip_prefix("ui-input-rebind:") {
         return !act.is_empty()

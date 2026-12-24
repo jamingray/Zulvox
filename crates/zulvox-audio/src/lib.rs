@@ -25,7 +25,7 @@ pub use synth::{
     SynthReport, SynthSpec, Waveform, list_presets, preset_spec, synthesize, synthesize_to_wav_file,
 };
 pub use wav::{AudioClip, decode_wav, encode_wav_pcm16, load_wav_file};
-pub use zulvox_contract::{AudioAttenuation, AudioBus, ReverbPreset};
+pub use zulvox_contract::{AdaptiveStemSyncMode, AudioAttenuation, AudioBus, ReverbPreset};
 
 /// Errors produced by WAV decoding, synthesis, or audio output backends.
 #[derive(Debug, thiserror::Error)]

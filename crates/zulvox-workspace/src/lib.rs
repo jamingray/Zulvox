@@ -26,9 +26,7 @@ use zulvox_contract::{
     SceneDocument, TransformDoc, UiDocument, apply_scene_patch, generate_template,
     parse_manifest_json, parse_scene_json,
 };
-use zulvox_critic::{
-    ValidationReport, validate_scene, validate_scene_ui_with_project,
-};
+use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui_with_project};
 
 pub use client::{
     ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
@@ -526,6 +524,44 @@ impl Workspace {
             actor,
             "shader.write",
             msg,
+            vec![clean.clone()],
+            BTreeMap::new(),
+            prev_files,
+            None,
+        )?;
+        Ok(ScriptWriteOutcome {
+            revision_id,
+            path: clean,
+        })
+    }
+
+    /// Validates, atomically writes, and commits a JSON asset under `assets/` as a revertible revision (`v3.4.0`).
+    pub fn write_json_asset(
+        &mut self,
+        rel_path: &str,
+        json_text: &str,
+        actor: &str,
+        summary: &str,
+    ) -> Result<ScriptWriteOutcome, WorkspaceError> {
+        let clean = normalize_rel_path(rel_path)?;
+        if !clean.starts_with("assets/") || !clean.ends_with(".json") {
+            return Err(WorkspaceError::InvalidPath(rel_path.to_string()));
+        }
+        let _: serde_json::Value = serde_json::from_str(json_text)?;
+        let full = self.root.join(&clean);
+        let prev = if full.is_file() {
+            Some(fs::read_to_string(&full)?)
+        } else {
+            None
+        };
+        write_atomic(&full, json_text.as_bytes())?;
+
+        let mut prev_files = BTreeMap::new();
+        prev_files.insert(clean.clone(), prev);
+        let revision_id = self.commit_revision(
+            actor,
+            "asset.json.write",
+            summary.to_string(),
             vec![clean.clone()],
             BTreeMap::new(),
             prev_files,
@@ -1052,7 +1088,8 @@ impl Workspace {
                 || p.starts_with('/')
                 || p.starts_with(".zulvox")
                 || p.contains(':')
-                || p.split('/').any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+                || p.split('/')
+                    .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
             {
                 return Err(WorkspaceError::InvalidPath(p.to_string()));
             }

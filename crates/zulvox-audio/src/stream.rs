@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use crate::AudioError;
 
-/// Streaming audio source supporting fixed-window chunked reads, looping, and frame seeking.
+/// Streaming audio source supporting fixed-window chunked reads, sample-accurate looping,
+/// persistence, and frame seeking.
 #[derive(Debug)]
 pub struct AudioStreamSource {
     pub path: PathBuf,
@@ -15,6 +16,9 @@ pub struct AudioStreamSource {
     pub channels: u16,
     pub total_frames: u64,
     pub looped: bool,
+    pub loop_start_frame: u64,
+    pub loop_end_frame: Option<u64>,
+    pub persistent: bool,
     data_offset: u64,
     bits_per_sample: u16,
     file: File,
@@ -82,11 +86,55 @@ impl AudioStreamSource {
             channels,
             total_frames,
             looped,
+            loop_start_frame: 0,
+            loop_end_frame: None,
+            persistent: false,
             data_offset,
             bits_per_sample,
             file,
             cursor_frame: 0,
         })
+    }
+
+    pub fn cursor_frame(&self) -> u64 {
+        self.cursor_frame
+    }
+
+    /// Configures loop start/end points using this stream's own `sample_rate`.
+    /// Explicit sample counts take precedence over seconds when both are provided.
+    pub fn set_loop_points(
+        &mut self,
+        loop_start_s: Option<f32>,
+        loop_end_s: Option<f32>,
+        loop_start_sample: Option<u64>,
+        loop_end_sample: Option<u64>,
+    ) {
+        let (start, end) = resolve_loop_frames(
+            self.sample_rate,
+            loop_start_s,
+            loop_end_s,
+            loop_start_sample,
+            loop_end_sample,
+        );
+        if loop_start_sample.is_some() || loop_start_s.is_some() {
+            self.loop_start_frame = start;
+        }
+        if loop_end_sample.is_some() || loop_end_s.is_some() {
+            self.loop_end_frame = end;
+        }
+    }
+
+    pub fn effective_loop_bounds(&self) -> (u64, u64) {
+        if self.total_frames == 0 {
+            return (0, 0);
+        }
+        let eff_end = self
+            .loop_end_frame
+            .unwrap_or(self.total_frames)
+            .min(self.total_frames)
+            .max(1);
+        let eff_start = self.loop_start_frame.min(eff_end.saturating_sub(1));
+        (eff_start, eff_end)
     }
 
     pub fn seek_frame(&mut self, frame: u64) -> Result<(), AudioError> {
@@ -108,17 +156,23 @@ impl AudioStreamSource {
         let mut produced = 0usize;
         let mut byte_buf = vec![0u8; req_frames.min(1024) * ch * 2];
 
+        let (eff_start, eff_end) = if self.looped {
+            self.effective_loop_bounds()
+        } else {
+            (0, self.total_frames)
+        };
+
         while produced < req_frames {
-            if self.cursor_frame >= self.total_frames {
+            if self.cursor_frame >= eff_end {
                 if self.looped {
-                    if self.seek_frame(0).is_err() {
+                    if self.seek_frame(eff_start).is_err() {
                         break;
                     }
                 } else {
                     break;
                 }
             }
-            let remain_file = (self.total_frames - self.cursor_frame) as usize;
+            let remain_file = (eff_end - self.cursor_frame) as usize;
             let take = (req_frames - produced).min(1024).min(remain_file);
             let want_bytes = take * ch * 2;
             let slice = &mut byte_buf[..want_bytes];
@@ -141,4 +195,39 @@ impl AudioStreamSource {
         }
         produced
     }
+}
+
+/// Converts loop point seconds/samples into frame indices using `sample_rate`.
+/// Explicit sample indices take precedence over seconds.
+pub(crate) fn resolve_loop_frames(
+    sample_rate: u32,
+    loop_start_s: Option<f32>,
+    loop_end_s: Option<f32>,
+    loop_start_sample: Option<u64>,
+    loop_end_sample: Option<u64>,
+) -> (u64, Option<u64>) {
+    let sr = sample_rate.max(1) as f32;
+    let start = if let Some(s) = loop_start_sample {
+        s
+    } else if let Some(sec) = loop_start_s {
+        if sec.is_finite() && sec > 0.0 {
+            (sec * sr).round() as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let end = if let Some(e) = loop_end_sample {
+        Some(e)
+    } else if let Some(sec) = loop_end_s {
+        if sec.is_finite() && sec > 0.0 {
+            Some((sec * sr).round() as u64)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (start, end)
 }

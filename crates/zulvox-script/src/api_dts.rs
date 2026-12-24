@@ -104,6 +104,12 @@ declare module "@zulvox/api" {
     stopSpriteAnim(): boolean;
     readonly spriteAnimClip: string | null;
     readonly spriteAnimFrame: number | null;
+    setSpriteAsset(textureKey: string, sheetKey?: string): boolean;
+    setSpriteFlip(flipX: boolean, flipY?: boolean): boolean;
+    setSpriteColor(hex: string, opacity?: number): boolean;
+    setSpritePalette(paletteAssetKey: string | null): boolean;
+    setSpriteVisible(visible: boolean): boolean;
+    readonly spriteVisible: boolean;
     despawn(): boolean;
   }
 
@@ -209,6 +215,8 @@ declare module "@zulvox/api" {
     rebind(action: string, keys: string[]): boolean;
     getBindings(): Record<string, string[]>;
     resetBindings(): void;
+    pushContext(context: string): void;
+    popContext(): string | null;
     player(index: number): InputView;
   }
 
@@ -233,6 +241,8 @@ declare module "@zulvox/api" {
     readonly dt: number;
     readonly simTime: number;
     readonly timeScale: number;
+    readonly simulationPaused: boolean;
+    setSimulationPaused(paused: boolean): void;
   }
 
   export type GraphicsQualityPreset = "low" | "medium" | "high" | "ultra" | "custom";
@@ -324,11 +334,69 @@ declare module "@zulvox/api" {
     threshold?: number;
   }
 
+  export interface PlayMusicOptions {
+    bus?: AudioBusName;
+    volume?: number;
+    loop?: boolean;
+    loopStartS?: number;
+    loopEndS?: number;
+    persistent?: boolean;
+  }
+
   export interface AudioView {
     setMusicState(state: string): boolean;
     setBusFilter(bus: AudioBusName, opts: AudioFilterOptions): boolean;
     setBusReverb(bus: AudioBusName, preset: ReverbPresetName, wet?: number): boolean;
     setBusDucking(sourceBus: AudioBusName, targetBus: AudioBusName, opts?: AudioDuckingOptions): boolean;
+    playMusic(asset: string, opts?: PlayMusicOptions): boolean;
+    stopBus(bus: AudioBusName): boolean;
+    restartStem(stemName: string): boolean;
+  }
+
+  export interface UiStyle {
+    display?: "flex" | "none";
+    direction?: "row" | "column";
+    alignItems?: "start" | "center" | "end" | "stretch";
+    justifyContent?: "start" | "center" | "end" | "space-between" | "space-around" | "space-evenly" | "stretch";
+    position?: "relative" | "absolute";
+    top?: number;
+    right?: number;
+    bottom?: number;
+    left?: number;
+    width?: number;
+    height?: number;
+    minWidth?: number;
+    minHeight?: number;
+    widthPct?: number;
+    heightPct?: number;
+    flexGrow?: number;
+    padding?: [number, number, number, number];
+    gap?: number;
+    background?: string;
+    borderColor?: string;
+    color?: string;
+    borderWidth?: number;
+    borderRadius?: number;
+    fontSize?: number;
+    opacity?: number;
+    overflowY?: "visible" | "scroll" | "auto";
+    offsetX?: number;
+    offsetY?: number;
+    slice?: [number, number, number, number];
+    fontAsset?: string;
+    fontAntiAlias?: boolean;
+    imageRendering?: "auto" | "pixelated";
+    sliceInsetsContent?: boolean;
+  }
+
+  export interface UiView {
+    exists(nodeId: string): boolean;
+    setVisible(nodeId: string, visible: boolean): boolean;
+    setText(nodeId: string, text: string): boolean;
+    setImage(nodeId: string, imageAsset: string | null): boolean;
+    setValue(nodeId: string, value: number): boolean;
+    setStyle(nodeId: string, patch: Partial<UiStyle>): boolean;
+    focus(nodeId: string | null): boolean;
   }
 
   export interface RngHandle {
@@ -359,6 +427,7 @@ declare module "@zulvox/api" {
     readonly combat: CombatView;
     readonly inventory: InventoryView;
     readonly vehicle: VehicleView;
+    readonly ui: UiView;
     log(message: string, data?: unknown): void;
   }
 

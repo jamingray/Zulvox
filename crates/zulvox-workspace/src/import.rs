@@ -473,7 +473,13 @@ pub fn probe_import_tools() -> ImportToolsStatus {
     ImportToolsStatus {
         native_mesh_formats: vec!["glb".into(), "gltf".into(), "obj".into(), "fbx".into()],
         native_audio_formats: vec!["wav".into(), "ogg".into(), "oga".into(), "mp3".into()],
-        native_texture_formats: vec!["png".into(), "jpg".into(), "jpeg".into(), "hdr".into(), "ktx2".into()],
+        native_texture_formats: vec![
+            "png".into(),
+            "jpg".into(),
+            "jpeg".into(),
+            "hdr".into(),
+            "ktx2".into(),
+        ],
         bridge_mesh_formats: vec!["blend".into()],
         blender,
         assimp,

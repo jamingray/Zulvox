@@ -342,7 +342,20 @@ fn shade_lit_2d(in: VertexOut) -> HdrFragmentOut {
     let d = draws[in.draw_idx];
     let tex_sample = textureSample(t_albedo, s_albedo, in.uv);
     let normal_sample = textureSample(t_normal, s_pbr, in.uv);
-    let albedo_rgba = mix(vec4<f32>(1.0), tex_sample, d.pbr_flags.w) * d.base_color * in.vert_color;
+    var eff_tex = tex_sample;
+    if (d.map_flags.w > 0.5) {
+        let r_lin = clamp(tex_sample.r, 0.0, 1.0);
+        let idx = select(
+            r_lin * 12.92,
+            1.055 * pow(r_lin, 1.0 / 2.4) - 0.055,
+            r_lin > 0.0031308,
+        );
+        let lut_w = max(d.custom_params[3].x, 1.0);
+        let lut_u = (clamp(idx, 0.0, 1.0) * (lut_w - 1.0) + 0.5) / lut_w;
+        let lut_col = textureSampleLevel(t_emissive, s_albedo, vec2<f32>(lut_u, 0.5), 0.0);
+        eff_tex = vec4<f32>(lut_col.rgb, lut_col.a * tex_sample.a);
+    }
+    let albedo_rgba = mix(vec4<f32>(1.0), eff_tex, d.pbr_flags.w) * d.base_color * in.vert_color;
     if (albedo_rgba.a < 0.01) {
         discard;
     }
@@ -561,7 +574,12 @@ impl Light2dPass {
         let entry_point = if is_hdr_mrt { "fs_main_hdr" } else { "fs_main" };
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("zulvox-light2d-layout"),
-            bind_group_layouts: &[Some(frame_bgl), Some(draws_bgl), Some(tex_bgl), Some(&self.group3_layout)],
+            bind_group_layouts: &[
+                Some(frame_bgl),
+                Some(draws_bgl),
+                Some(tex_bgl),
+                Some(&self.group3_layout),
+            ],
             immediate_size: 0,
         });
         let make = |label: &str, alpha_blend: bool, depth_write: bool| {

@@ -408,7 +408,10 @@ fn row_label_and_value(
             "Render Resolution",
             match (settings.render_width, settings.render_height) {
                 (Some(w), Some(h)) => format!("{w}x{h}"),
-                _ => format!("Auto ({:.0}% Scale)", settings.effective_render_scale() * 100.0),
+                _ => format!(
+                    "Auto ({:.0}% Scale)",
+                    settings.effective_render_scale() * 100.0
+                ),
             },
         ),
         _ => ("", String::new()),
@@ -566,9 +569,10 @@ fn adjust_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
         }
         17 => {
             let cur = (state.window_width, state.window_height);
-            let next = if let Some(idx) = DISPLAY_RESOLUTION_PRESETS.iter().position(|x| *x == cur) {
-                let n = (idx as i32 + dir).rem_euclid(DISPLAY_RESOLUTION_PRESETS.len() as i32)
-                    as usize;
+            let next = if let Some(idx) = DISPLAY_RESOLUTION_PRESETS.iter().position(|x| *x == cur)
+            {
+                let n =
+                    (idx as i32 + dir).rem_euclid(DISPLAY_RESOLUTION_PRESETS.len() as i32) as usize;
                 DISPLAY_RESOLUTION_PRESETS[n]
             } else if dir >= 0 {
                 DISPLAY_RESOLUTION_PRESETS
@@ -703,7 +707,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
-            ..UiNode::default()
+        ..UiNode::default()
     });
     children.push(UiNode {
         id: "gfx_subtitle".to_string(),
@@ -722,7 +726,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
-            ..UiNode::default()
+        ..UiNode::default()
     });
 
     for row in 0..SETTINGS_ROW_COUNT {
@@ -898,7 +902,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
-            ..UiNode::default()
+        ..UiNode::default()
     });
 
     let footer_btn = |id: &str, label: &str, action: &str, bg: &str, border: &str| UiNode {
@@ -922,7 +926,7 @@ pub fn build_settings_overlay_doc(
             ..UiStyle::default()
         },
         children: Vec::new(),
-            ..UiNode::default()
+        ..UiNode::default()
     };
 
     children.push(UiNode {
@@ -949,7 +953,7 @@ pub fn build_settings_overlay_doc(
             footer_btn("gfx_close_btn", "Resume", "gfx-close", "#1e293b", "#38bdf8"),
             footer_btn("gfx_quit_btn", "Quit", "gfx-quit", "#7f1d1d", "#ef4444"),
         ],
-            ..UiNode::default()
+        ..UiNode::default()
     });
 
     UiDocument {
@@ -1190,11 +1194,19 @@ mod tests {
 
         let ready_caps = sample_caps(true, true, true);
         let doc_ready = build_settings_overlay_doc(&state, &ready_caps);
-        assert!(serde_json::to_string(&doc_ready).unwrap().contains("Streamline: Ready"));
+        assert!(
+            serde_json::to_string(&doc_ready)
+                .unwrap()
+                .contains("Streamline: Ready")
+        );
 
         let fallback_caps = sample_caps(true, false, false);
         let doc_fb = build_settings_overlay_doc(&state, &fallback_caps);
-        assert!(serde_json::to_string(&doc_fb).unwrap().contains("Streamline: Fallback"));
+        assert!(
+            serde_json::to_string(&doc_fb)
+                .unwrap()
+                .contains("Streamline: Fallback")
+        );
     }
 
     #[test]

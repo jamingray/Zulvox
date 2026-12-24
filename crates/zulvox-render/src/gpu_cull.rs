@@ -563,7 +563,7 @@ impl GpuCullPass {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<GpuClusterUniforms>() as u64
+                            std::mem::size_of::<GpuClusterUniforms>() as u64,
                         ),
                     },
                     count: None,

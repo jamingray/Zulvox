@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::UiNodeKind;
 use zulvox_sim::{InputCommand, StateDigest, World};
-use zulvox_ui::layout_ui;
+use zulvox_ui::{UiLayoutOptions, layout_ui_with_options};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -13,6 +13,12 @@ pub struct SelfTestScenario {
     pub self_test: u32,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub scene: Option<String>,
+    #[serde(default)]
+    pub seed_state: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
+    #[serde(default)]
+    pub save_data: Option<BTreeMap<String, BTreeMap<String, serde_json::Value>>>,
 
     #[serde(default = "default_max_frames")]
     pub max_frames: u64,
@@ -131,6 +137,14 @@ pub struct SelfTestExpect {
     pub paused: Option<bool>,
     #[serde(default)]
     pub ui_text_contains: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub sprite_anim_clip: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub entity_visible: Option<BTreeMap<String, bool>>,
+    #[serde(default)]
+    pub ui_visible: Option<BTreeMap<String, bool>>,
+    #[serde(default)]
+    pub ui_image_asset: Option<BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +196,9 @@ pub fn load_scenario(
                     description:
                         "Built-in smoke scenario: 180 fixed ticks, zero non-finite scrubs."
                             .to_string(),
+                    scene: None,
+                    seed_state: None,
+                    save_data: None,
                     max_frames: 600,
                     steps: vec![SelfTestStep::Frames(FramesStep { frames: 180 })],
                     expect: SelfTestExpect {
@@ -195,6 +212,10 @@ pub fn load_scenario(
                         overlay_open: None,
                         paused: None,
                         ui_text_contains: None,
+                        sprite_anim_clip: None,
+                        entity_visible: None,
+                        ui_visible: None,
+                        ui_image_asset: None,
                     },
                 },
             ));
@@ -213,6 +234,57 @@ pub fn load_scenario(
         ));
     }
     Ok((scenario_arg.to_string(), scenario))
+}
+
+/// Seeds `scenario.save_data` and `scenario.seed_state` into `world`.
+///
+/// Call this BEFORE `attach_script_engine` and `capture_initial_snapshot` so both
+/// `init(ctx)` and initial reset snapshots observe the seeded state.
+pub fn seed_world_from_scenario(
+    world: &mut World,
+    scenario: &SelfTestScenario,
+) -> Result<(), String> {
+    if let Some(ref save_data) = scenario.save_data {
+        for (slot, data) in save_data {
+            world.save_write(slot, data.clone())?;
+        }
+    }
+    if let Some(ref seed_state) = scenario.seed_state {
+        for (eid, fields) in seed_state {
+            let Some(ent) = world.entities.get_mut(eid) else {
+                return Err(format!(
+                    "selfTest seedState references unknown entity '{eid}'"
+                ));
+            };
+            for (k, v) in fields {
+                ent.script_state.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn layout_world_ui(
+    world: &World,
+    doc: &zulvox_contract::UiDocument,
+    width: f32,
+    height: f32,
+) -> Result<zulvox_ui::UiLayoutResult, String> {
+    let eff_doc = world.apply_ui_overrides(doc);
+    let bindings = world.ui_bindings();
+    let opts = UiLayoutOptions {
+        default_font_asset: world.ui_config.default_font_asset.as_deref(),
+        font_metrics: None,
+    };
+    layout_ui_with_options(
+        &eff_doc,
+        width,
+        height,
+        &world.scene.meta.strings,
+        &bindings,
+        &opts,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn execute_self_test(
@@ -296,8 +368,7 @@ pub fn execute_self_test(
                 };
                 let w = s.width.unwrap_or(1280.0);
                 let h = s.height.unwrap_or(720.0);
-                let bindings = world.ui_bindings();
-                let layout = match layout_ui(doc, w, h, &world.scene.meta.strings, &bindings) {
+                let layout = match layout_world_ui(world, doc, w, h) {
                     Ok(l) => l,
                     Err(e) => {
                         failures.push(format!("uiClick '{}' layout failed: {e}", s.ui_click));
@@ -437,31 +508,101 @@ pub fn execute_self_test(
         ));
     }
 
-    if let Some(ref text_checks) = scenario.expect.ui_text_contains {
+    if let Some(ref clip_checks) = scenario.expect.sprite_anim_clip {
+        for (eid, expected_clip) in clip_checks {
+            let Some(ent) = world.entities.get(eid) else {
+                failures.push(format!("spriteAnimClip references unknown entity '{eid}'"));
+                continue;
+            };
+            let actual = ent.sprite_anim_state.as_ref().map(|s| s.clip.as_str());
+            if actual != Some(expected_clip.as_str()) {
+                failures.push(format!(
+                    "spriteAnimClip['{eid}'] expected '{expected_clip}', got {:?}",
+                    actual
+                ));
+            }
+        }
+    }
+
+    if let Some(ref vis_checks) = scenario.expect.entity_visible {
+        for (eid, expected_vis) in vis_checks {
+            match world.effective_entity_visible(eid) {
+                Some(actual) => {
+                    if actual != *expected_vis {
+                        failures.push(format!(
+                            "entityVisible['{eid}'] expected {expected_vis}, got {actual}"
+                        ));
+                    }
+                }
+                None => failures.push(format!("entityVisible references unknown entity '{eid}'")),
+            }
+        }
+    }
+
+    let need_ui_layout = scenario.expect.ui_text_contains.is_some()
+        || scenario.expect.ui_visible.is_some()
+        || scenario.expect.ui_image_asset.is_some();
+
+    if need_ui_layout {
         if let Some(doc) = world.scene.ui.as_ref() {
-            let bindings = world.ui_bindings();
-            match layout_ui(doc, 1280.0, 720.0, &world.scene.meta.strings, &bindings) {
+            match layout_world_ui(world, doc, 1280.0, 720.0) {
                 Ok(layout) => {
-                    for (node_id, needle) in text_checks {
-                        match layout.nodes.iter().find(|n| n.id == *node_id) {
-                            Some(n) => {
-                                let actual = n.text.as_deref().unwrap_or("");
-                                if !actual.contains(needle.as_str()) {
-                                    failures.push(format!(
-                                        "uiTextContains['{node_id}'] expected '{needle}', got '{actual}'"
-                                    ));
+                    if let Some(ref text_checks) = scenario.expect.ui_text_contains {
+                        for (node_id, needle) in text_checks {
+                            match layout.nodes.iter().find(|n| n.id == *node_id) {
+                                Some(n) => {
+                                    let actual = n.text.as_deref().unwrap_or("");
+                                    if !actual.contains(needle.as_str()) {
+                                        failures.push(format!(
+                                            "uiTextContains['{node_id}'] expected '{needle}', got '{actual}'"
+                                        ));
+                                    }
                                 }
+                                None => failures.push(format!(
+                                    "uiTextContains references unknown UI node '{node_id}'"
+                                )),
                             }
-                            None => failures.push(format!(
-                                "uiTextContains references unknown UI node '{node_id}'"
-                            )),
+                        }
+                    }
+                    if let Some(ref vis_checks) = scenario.expect.ui_visible {
+                        for (node_id, expected_vis) in vis_checks {
+                            match layout.nodes.iter().find(|n| n.id == *node_id) {
+                                Some(n) => {
+                                    if n.visible != *expected_vis {
+                                        failures.push(format!(
+                                            "uiVisible['{node_id}'] expected {expected_vis}, got {}",
+                                            n.visible
+                                        ));
+                                    }
+                                }
+                                None => failures.push(format!(
+                                    "uiVisible references unknown UI node '{node_id}'"
+                                )),
+                            }
+                        }
+                    }
+                    if let Some(ref img_checks) = scenario.expect.ui_image_asset {
+                        for (node_id, expected_img) in img_checks {
+                            match layout.nodes.iter().find(|n| n.id == *node_id) {
+                                Some(n) => {
+                                    if n.image_asset != *expected_img {
+                                        failures.push(format!(
+                                            "uiImageAsset['{node_id}'] expected {:?}, got {:?}",
+                                            expected_img, n.image_asset
+                                        ));
+                                    }
+                                }
+                                None => failures.push(format!(
+                                    "uiImageAsset references unknown UI node '{node_id}'"
+                                )),
+                            }
                         }
                     }
                 }
-                Err(e) => failures.push(format!("uiTextContains layout failed: {e}")),
+                Err(e) => failures.push(format!("ui expect layout failed: {e}")),
             }
         } else {
-            failures.push("uiTextContains failed: scene has no ui document".to_string());
+            failures.push("ui expect check failed: scene has no ui document".to_string());
         }
     }
 

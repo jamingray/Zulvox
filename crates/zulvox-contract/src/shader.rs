@@ -369,6 +369,15 @@ fn shade_custom_internal(in: VertexOut, apply_tonemap: bool) -> HdrFragmentOut {
     surf.p3 = d.custom_params[3];
 
     let shaded = shade_surface(surf);
+    if (d.pbr_flags.z >= 0.5) {{
+        if (shaded.a < 0.01) {{
+            discard;
+        }}
+        var out_2d: HdrFragmentOut;
+        out_2d.color = vec4<f32>(shaded.rgb, clamp(shaded.a, 0.0, 1.0));
+        out_2d.normal_rough = vec4<f32>(0.0, 0.0, -1.0, 0.0);
+        return out_2d;
+    }}
     var color = shaded.rgb * ao;
 
     let light_count = frame.light_count_pad.x;
@@ -656,6 +665,12 @@ Any additional keys fill remaining unset slots in deterministic sorted key order
             tpl.params.join(", ")
         ));
     }
+    out.push_str("\n## 2D Sprite Custom Shaders & Palette LUTs\n\n");
+    out.push_str(
+        "Attach a `\"kind\": \"shader\"` asset key to `sprite.shader` with optional `sprite.shaderParams` (`p0`..`p3`). \
+In the unlit-2D branch (`d.pbr_flags.z >= 0.5`), `shade_surface(surf)` is returned directly with alpha blending (discarding fragments with `shaded.a < 0.01`), bypassing 3D lighting, shadows, IBL, fog, and ACES tonemapping.\n\n\
+For indexed palette swaps without a custom shader, assign a 1D palette LUT texture asset key to `sprite.paletteLut` (sampled by the sprite's red channel in the standard 2D sprite shader). Swap palettes at runtime via `entity.setSpritePalette(assetKey | null)`.\n",
+    );
     out
 }
 

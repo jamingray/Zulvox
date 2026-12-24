@@ -10,8 +10,8 @@ use zulvox_script::{transpile_ts, typecheck_project};
 
 use crate::app::{EditorApp, SupervisorTab};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS,
-    GREEN, GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill,
+    ACCENT, ACCENT_DIM, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, FONT_SECTION, FONT_SM, FONT_XS, GREEN,
+    GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

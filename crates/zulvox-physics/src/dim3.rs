@@ -265,7 +265,8 @@ impl Physics3D {
             } else {
                 let rotated_center =
                     pose.rotation * Vec3::new(col.center[0], col.center[1], col.center[2]);
-                let world_pose = Pose3::from_parts(pose.translation + rotated_center, pose.rotation);
+                let world_pose =
+                    Pose3::from_parts(pose.translation + rotated_center, pose.rotation);
                 cb = cb.position(world_pose);
                 self.colliders.insert(cb.build())
             };
@@ -595,7 +596,13 @@ impl Physics3D {
 
     pub fn collider_layer(&self, id: &str) -> Option<u32> {
         let &ch = self.entity_colliders.get(id)?;
-        Some(self.colliders.get(ch)?.collision_groups().memberships.bits())
+        Some(
+            self.colliders
+                .get(ch)?
+                .collision_groups()
+                .memberships
+                .bits(),
+        )
     }
 
     pub fn set_pose(&mut self, id: &str, position: [f32; 3], rotation: [f32; 4]) {
@@ -800,7 +807,11 @@ impl Physics3D {
             velocity: [v.x, v.y, v.z],
             grounded: movement.grounded,
             ground_normal,
-            ground_entity: if movement.grounded { ground_entity } else { None },
+            ground_entity: if movement.grounded {
+                ground_entity
+            } else {
+                None
+            },
         })
     }
 

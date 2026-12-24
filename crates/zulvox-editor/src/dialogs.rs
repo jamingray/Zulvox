@@ -83,14 +83,11 @@ impl FileDialogProvider for NativeFileDialogProvider {
     fn pick_project_file(&self, owner_hwnd: Option<isize>) -> Option<PathBuf> {
         #[cfg(windows)]
         {
-            let filters = [DialogFilter::new("Zulvox Project (zulvox.project.json)", &["json"])];
-            win32::open_file_dialog(
-                "Open Zulvox Project",
-                &filters,
-                None,
-                false,
-                owner_hwnd,
-            )
+            let filters = [DialogFilter::new(
+                "Zulvox Project (zulvox.project.json)",
+                &["json"],
+            )];
+            win32::open_file_dialog("Open Zulvox Project", &filters, None, false, owner_hwnd)
         }
         #[cfg(not(windows))]
         {
@@ -600,7 +597,9 @@ mod win32 {
         }
     }
 
-    fn build_com_filters(filters: &[DialogFilter]) -> (Vec<(Vec<u16>, Vec<u16>)>, Vec<ComDlgFilterSpec>) {
+    fn build_com_filters(
+        filters: &[DialogFilter],
+    ) -> (Vec<(Vec<u16>, Vec<u16>)>, Vec<ComDlgFilterSpec>) {
         let mut storage = Vec::with_capacity(filters.len());
         for f in filters {
             let spec = f
@@ -702,7 +701,9 @@ mod win32 {
         let mut display = vec![0u16; 260];
         let title_w = to_wide_null(title);
         let mut bi = BrowseInfoW {
-            hwndOwner: owner_hwnd.map(|h| h as *mut c_void).unwrap_or(ptr::null_mut()),
+            hwndOwner: owner_hwnd
+                .map(|h| h as *mut c_void)
+                .unwrap_or(ptr::null_mut()),
             pidlRoot: ptr::null_mut(),
             pszDisplayName: display.as_mut_ptr(),
             lpszTitle: title_w.as_ptr(),
@@ -721,7 +722,10 @@ mod win32 {
         if ok == 0 {
             return None;
         }
-        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        let len = path_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(path_buf.len());
         if len == 0 {
             return None;
         }
@@ -879,7 +883,9 @@ mod win32 {
             }
         }
 
-        let hwnd = owner_hwnd.map(|h| h as *mut c_void).unwrap_or(ptr::null_mut());
+        let hwnd = owner_hwnd
+            .map(|h| h as *mut c_void)
+            .unwrap_or(ptr::null_mut());
         let mut show_hr = unsafe { com_show(dialog, hwnd) };
         if show_hr < 0 && show_hr != HRESULT_ERROR_CANCELLED && owner_hwnd.is_some() {
             tracing::warn!(
@@ -937,7 +943,9 @@ mod win32 {
 
         let mut ofn = OpenFileNameW {
             lStructSize: core::mem::size_of::<OpenFileNameW>() as u32,
-            hwndOwner: owner_hwnd.map(|h| h as *mut c_void).unwrap_or(ptr::null_mut()),
+            hwndOwner: owner_hwnd
+                .map(|h| h as *mut c_void)
+                .unwrap_or(ptr::null_mut()),
             hInstance: ptr::null_mut(),
             lpstrFilter: filter_w.as_ptr(),
             lpstrCustomFilter: ptr::null_mut(),

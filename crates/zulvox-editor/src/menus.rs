@@ -15,8 +15,8 @@ use crate::gizmo::GizmoMode;
 use crate::settings::{SettingsModalKind, draw_streamline_banner};
 use crate::theme::{
     ACCENT, ACCENT_DIM, AMBER, BG_BASE, BG_CARD, BG_ELEVATED, BG_INPUT, BG_PANEL, BG_SURFACE,
-    BORDER, BORDER_SUBTLE, FONT_BODY, FONT_HERO, FONT_SECTION, FONT_SM, FONT_TITLE, FONT_XS,
-    GREEN, GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, card_frame, pill,
+    BORDER, BORDER_SUBTLE, FONT_BODY, FONT_HERO, FONT_SECTION, FONT_SM, FONT_TITLE, FONT_XS, GREEN,
+    GREEN_BG, RED, RED_BG, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, YELLOW, card_frame, pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +106,12 @@ fn template_card_meta(tpl: &str) -> (&'static str, &'static str, &'static str, C
             "Minimal 2D workspace with orthographic camera & player spawn point.",
             TEXT_MUTED,
         ),
-        _ => ("Template", "3D", "Canonical Zulvox project template.", ACCENT),
+        _ => (
+            "Template",
+            "3D",
+            "Canonical Zulvox project template.",
+            ACCENT,
+        ),
     }
 }
 
@@ -120,7 +125,10 @@ impl EditorApp {
         {
             for idx in 2..=999u32 {
                 let candidate = format!("My Zulvox Game {idx}");
-                let dir = self.new_project_modal.location_dir.join(slugify(&candidate));
+                let dir = self
+                    .new_project_modal
+                    .location_dir
+                    .join(slugify(&candidate));
                 if !dir.join("zulvox.project.json").is_file() {
                     self.new_project_modal.project_name = candidate;
                     break;
@@ -158,12 +166,11 @@ impl EditorApp {
             return Err(msg);
         }
 
-        Workspace::create(&target_dir, &tpl, Some(&name))
-            .map_err(|e| {
-                let msg = format!("Failed to create project: {e}");
-                self.new_project_modal.error = Some(msg.clone());
-                msg
-            })?;
+        Workspace::create(&target_dir, &tpl, Some(&name)).map_err(|e| {
+            let msg = format!("Failed to create project: {e}");
+            self.new_project_modal.error = Some(msg.clone());
+            msg
+        })?;
 
         self.open_workspace(&target_dir).map_err(|e| {
             self.new_project_modal.error = Some(e.clone());
@@ -178,10 +185,11 @@ impl EditorApp {
     pub fn trigger_wizard_browse_location(&mut self) {
         let initial = self.new_project_modal.location_dir.clone();
         let initial_ref = initial.exists().then_some(initial.as_path());
-        if let Some(folder) =
-            self.dialog_provider
-                .pick_folder("Select Project Parent Directory", initial_ref, self.owner_hwnd)
-        {
+        if let Some(folder) = self.dialog_provider.pick_folder(
+            "Select Project Parent Directory",
+            initial_ref,
+            self.owner_hwnd,
+        ) {
             self.new_project_modal.location_dir = folder;
             self.new_project_modal.error = None;
         }
@@ -198,15 +206,9 @@ impl EditorApp {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("zulvox.project.json"))
         {
-            picked
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(picked)
+            picked.parent().map(Path::to_path_buf).unwrap_or(picked)
         } else {
-            picked
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(picked)
+            picked.parent().map(Path::to_path_buf).unwrap_or(picked)
         };
         self.open_workspace(&project_dir)?;
         Ok(true)
@@ -268,216 +270,234 @@ impl EditorApp {
         let has_rev = has_ws && self.selected_revision.is_some();
 
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button(RichText::new("File").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                if menu_item(ui, "New Project...", "Ctrl+N", true) {
-                    ui.close();
-                    self.open_new_project_wizard();
-                }
-                if menu_item(ui, "Open Project...", "Ctrl+O", true) {
-                    ui.close();
-                    self.request_dialog(PendingDialogKind::OpenProject);
-                }
-                ui.menu_button("Open Recent", |ui| {
-                    let recents = self.prefs.recent_projects.clone();
-                    if recents.is_empty() {
-                        ui.label(
-                            RichText::new("No recent projects")
-                                .color(TEXT_DIM)
-                                .size(FONT_SM),
-                        );
-                    } else {
-                        for path_str in recents {
-                            let label = Path::new(&path_str)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&path_str);
-                            if ui
-                                .button(format!("{label}  ({path_str})"))
-                                .clicked()
-                            {
-                                ui.close();
-                                if let Err(e) = self.open_workspace(Path::new(&path_str)) {
-                                    self.set_status(e, true);
+            ui.menu_button(
+                RichText::new("File").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    if menu_item(ui, "New Project...", "Ctrl+N", true) {
+                        ui.close();
+                        self.open_new_project_wizard();
+                    }
+                    if menu_item(ui, "Open Project...", "Ctrl+O", true) {
+                        ui.close();
+                        self.request_dialog(PendingDialogKind::OpenProject);
+                    }
+                    ui.menu_button("Open Recent", |ui| {
+                        let recents = self.prefs.recent_projects.clone();
+                        if recents.is_empty() {
+                            ui.label(
+                                RichText::new("No recent projects")
+                                    .color(TEXT_DIM)
+                                    .size(FONT_SM),
+                            );
+                        } else {
+                            for path_str in recents {
+                                let label = Path::new(&path_str)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&path_str);
+                                if ui.button(format!("{label}  ({path_str})")).clicked() {
+                                    ui.close();
+                                    if let Err(e) = self.open_workspace(Path::new(&path_str)) {
+                                        self.set_status(e, true);
+                                    }
                                 }
                             }
                         }
-                    }
-                });
-                ui.separator();
-                if menu_item(ui, "Open Scene...", "", has_ws) {
-                    ui.close();
-                    self.request_dialog(PendingDialogKind::OpenScene);
-                }
-                if menu_item(ui, "Save Scene", "Ctrl+S", has_ws) {
-                    ui.close();
-                    self.save_active_scene();
-                }
-                if menu_item(ui, "Import Asset...", "Ctrl+I", has_ws) {
-                    ui.close();
-                    self.request_dialog(PendingDialogKind::ImportAsset {
-                        entity_id: None,
-                        target_comp: None,
                     });
-                }
-                ui.separator();
-                if menu_item(ui, "Welcome Screen", "", true) {
-                    ui.close();
-                    self.show_welcome_overlay = true;
-                }
-                if menu_item(ui, "Exit", "", true) {
-                    ui.close();
-                    self.request_exit = true;
-                }
-            });
-
-            ui.menu_button(RichText::new("Edit").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                if menu_item(ui, "Undo / Revert Last Revision", "Ctrl+Z", has_rev) {
-                    ui.close();
-                    if let Some(rev) = self.selected_revision.clone() {
-                        self.revert_revision(&rev);
-                    }
-                }
-                if menu_item(ui, "Duplicate Selected", "Ctrl+D", has_sel) {
-                    ui.close();
-                    self.duplicate_selected_entity();
-                }
-                if menu_item(ui, "Delete Selected", "Del", has_sel) {
-                    ui.close();
-                    self.delete_selected_entity();
-                }
-                if menu_item(ui, "Focus Camera on Selected", "F", has_sel) {
-                    ui.close();
-                    self.focus_selected_entity();
-                }
-                ui.separator();
-                if menu_item(ui, "Editor Preferences...", "", true) {
-                    ui.close();
-                    self.open_settings_modal(SettingsModalKind::EditorPreferences);
-                }
-            });
-
-            ui.menu_button(RichText::new("View").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                if ui
-                    .checkbox(&mut self.show_hierarchy_panel, "Scene Hierarchy")
-                    .changed()
-                {
-                    ui.close();
-                }
-                if ui
-                    .checkbox(&mut self.show_inspector_panel, "Inspector")
-                    .changed()
-                {
-                    ui.close();
-                }
-                if ui
-                    .checkbox(&mut self.show_supervisor_panel, "Supervisor / Browser")
-                    .changed()
-                {
-                    ui.close();
-                }
-                ui.separator();
-                ui.checkbox(&mut self.prefs.show_grid, "Viewport Grid");
-                ui.checkbox(&mut self.prefs.show_bounds, "Entity Bounds");
-                ui.checkbox(&mut self.prefs.show_stats_hud, "Viewport Perf HUD");
-                ui.separator();
-                if ui
-                    .selectable_label(self.gizmo_mode == GizmoMode::Translate, "Gizmo: Move (W)")
-                    .clicked()
-                {
-                    self.gizmo_mode = GizmoMode::Translate;
-                    ui.close();
-                }
-                if ui
-                    .selectable_label(self.gizmo_mode == GizmoMode::Rotate, "Gizmo: Rotate (E)")
-                    .clicked()
-                {
-                    self.gizmo_mode = GizmoMode::Rotate;
-                    ui.close();
-                }
-                if ui
-                    .selectable_label(self.gizmo_mode == GizmoMode::Scale, "Gizmo: Scale (R)")
-                    .clicked()
-                {
-                    self.gizmo_mode = GizmoMode::Scale;
-                    ui.close();
-                }
-                if ui
-                    .checkbox(&mut self.gizmo_local_space, "Local Gizmo Space")
-                    .changed()
-                {
-                    ui.close();
-                }
-                if ui.checkbox(&mut self.snap_enabled, "Grid Snap").changed() {
-                    self.prefs.grid_snap = self.snap_enabled;
-                }
-                ui.separator();
-                if menu_item(ui, "Reset Layout", "", true) {
-                    ui.close();
-                    self.reset_layout();
-                }
-            });
-
-            ui.menu_button(RichText::new("Project").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                if menu_item(ui, "Project Settings...", "", has_ws) {
-                    ui.close();
-                    self.open_settings_modal(SettingsModalKind::ProjectSettings);
-                }
-                if menu_item(ui, "Graphics & Render Settings...", "", has_ws) {
-                    ui.close();
-                    self.open_settings_modal(SettingsModalKind::GraphicsSettings);
-                }
-                ui.separator();
-                if menu_item(ui, "Validate Scene", "F7", has_ws) {
-                    ui.close();
-                    self.run_validation_now();
-                }
-                if menu_item(ui, "Run Automated Playtest", "", has_ws) {
-                    ui.close();
-                    self.run_scene_playtest();
-                }
-                let play_lbl = if self.mode == EditorMode::Play {
-                    "Stop Play Mode"
-                } else {
-                    "Enter Play Mode"
-                };
-                if menu_item(ui, play_lbl, "F5", has_ws) {
-                    ui.close();
-                    self.toggle_play_mode();
-                }
-            });
-
-            ui.menu_button(RichText::new("Entity").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                for (label, kind) in [
-                    ("Empty Entity", EntityCreateKind::Empty),
-                    ("Box Mesh", EntityCreateKind::Box),
-                    ("Sphere Mesh", EntityCreateKind::Sphere),
-                    ("Capsule Mesh", EntityCreateKind::Capsule),
-                    ("Point Light", EntityCreateKind::PointLight),
-                    ("Directional Light", EntityCreateKind::DirectionalLight),
-                    ("Camera", EntityCreateKind::Camera),
-                    ("Trigger Volume", EntityCreateKind::Trigger),
-                ] {
-                    if menu_item(ui, label, "", has_ws) {
+                    ui.separator();
+                    if menu_item(ui, "Open Scene...", "", has_ws) {
                         ui.close();
-                        self.create_entity_preset(kind, None);
+                        self.request_dialog(PendingDialogKind::OpenScene);
                     }
-                }
-            });
+                    if menu_item(ui, "Save Scene", "Ctrl+S", has_ws) {
+                        ui.close();
+                        self.save_active_scene();
+                    }
+                    if menu_item(ui, "Import Asset...", "Ctrl+I", has_ws) {
+                        ui.close();
+                        self.request_dialog(PendingDialogKind::ImportAsset {
+                            entity_id: None,
+                            target_comp: None,
+                        });
+                    }
+                    ui.separator();
+                    if menu_item(ui, "Welcome Screen", "", true) {
+                        ui.close();
+                        self.show_welcome_overlay = true;
+                    }
+                    if menu_item(ui, "Exit", "", true) {
+                        ui.close();
+                        self.request_exit = true;
+                    }
+                },
+            );
 
-            ui.menu_button(RichText::new("Help").color(TEXT_PRIMARY).size(FONT_SM), |ui| {
-                if menu_item(ui, "Controls & Shortcuts", "", true) {
-                    ui.close();
-                    self.help_modal = Some(HelpModalKind::Controls);
-                }
-                if menu_item(ui, "GPU & Streamline Info", "", true) {
-                    ui.close();
-                    self.help_modal = Some(HelpModalKind::GpuInfo);
-                }
-                if menu_item(ui, "About Zulvox Editor", "", true) {
-                    ui.close();
-                    self.help_modal = Some(HelpModalKind::About);
-                }
-            });
+            ui.menu_button(
+                RichText::new("Edit").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    if menu_item(ui, "Undo / Revert Last Revision", "Ctrl+Z", has_rev) {
+                        ui.close();
+                        if let Some(rev) = self.selected_revision.clone() {
+                            self.revert_revision(&rev);
+                        }
+                    }
+                    if menu_item(ui, "Duplicate Selected", "Ctrl+D", has_sel) {
+                        ui.close();
+                        self.duplicate_selected_entity();
+                    }
+                    if menu_item(ui, "Delete Selected", "Del", has_sel) {
+                        ui.close();
+                        self.delete_selected_entity();
+                    }
+                    if menu_item(ui, "Focus Camera on Selected", "F", has_sel) {
+                        ui.close();
+                        self.focus_selected_entity();
+                    }
+                    ui.separator();
+                    if menu_item(ui, "Editor Preferences...", "", true) {
+                        ui.close();
+                        self.open_settings_modal(SettingsModalKind::EditorPreferences);
+                    }
+                },
+            );
+
+            ui.menu_button(
+                RichText::new("View").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    if ui
+                        .checkbox(&mut self.show_hierarchy_panel, "Scene Hierarchy")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.show_inspector_panel, "Inspector")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.show_supervisor_panel, "Supervisor / Browser")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.prefs.show_grid, "Viewport Grid");
+                    ui.checkbox(&mut self.prefs.show_bounds, "Entity Bounds");
+                    ui.checkbox(&mut self.prefs.show_stats_hud, "Viewport Perf HUD");
+                    ui.separator();
+                    if ui
+                        .selectable_label(
+                            self.gizmo_mode == GizmoMode::Translate,
+                            "Gizmo: Move (W)",
+                        )
+                        .clicked()
+                    {
+                        self.gizmo_mode = GizmoMode::Translate;
+                        ui.close();
+                    }
+                    if ui
+                        .selectable_label(self.gizmo_mode == GizmoMode::Rotate, "Gizmo: Rotate (E)")
+                        .clicked()
+                    {
+                        self.gizmo_mode = GizmoMode::Rotate;
+                        ui.close();
+                    }
+                    if ui
+                        .selectable_label(self.gizmo_mode == GizmoMode::Scale, "Gizmo: Scale (R)")
+                        .clicked()
+                    {
+                        self.gizmo_mode = GizmoMode::Scale;
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.gizmo_local_space, "Local Gizmo Space")
+                        .changed()
+                    {
+                        ui.close();
+                    }
+                    if ui.checkbox(&mut self.snap_enabled, "Grid Snap").changed() {
+                        self.prefs.grid_snap = self.snap_enabled;
+                    }
+                    ui.separator();
+                    if menu_item(ui, "Reset Layout", "", true) {
+                        ui.close();
+                        self.reset_layout();
+                    }
+                },
+            );
+
+            ui.menu_button(
+                RichText::new("Project").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    if menu_item(ui, "Project Settings...", "", has_ws) {
+                        ui.close();
+                        self.open_settings_modal(SettingsModalKind::ProjectSettings);
+                    }
+                    if menu_item(ui, "Graphics & Render Settings...", "", has_ws) {
+                        ui.close();
+                        self.open_settings_modal(SettingsModalKind::GraphicsSettings);
+                    }
+                    ui.separator();
+                    if menu_item(ui, "Validate Scene", "F7", has_ws) {
+                        ui.close();
+                        self.run_validation_now();
+                    }
+                    if menu_item(ui, "Run Automated Playtest", "", has_ws) {
+                        ui.close();
+                        self.run_scene_playtest();
+                    }
+                    let play_lbl = if self.mode == EditorMode::Play {
+                        "Stop Play Mode"
+                    } else {
+                        "Enter Play Mode"
+                    };
+                    if menu_item(ui, play_lbl, "F5", has_ws) {
+                        ui.close();
+                        self.toggle_play_mode();
+                    }
+                },
+            );
+
+            ui.menu_button(
+                RichText::new("Entity").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    for (label, kind) in [
+                        ("Empty Entity", EntityCreateKind::Empty),
+                        ("Box Mesh", EntityCreateKind::Box),
+                        ("Sphere Mesh", EntityCreateKind::Sphere),
+                        ("Capsule Mesh", EntityCreateKind::Capsule),
+                        ("Point Light", EntityCreateKind::PointLight),
+                        ("Directional Light", EntityCreateKind::DirectionalLight),
+                        ("Camera", EntityCreateKind::Camera),
+                        ("Trigger Volume", EntityCreateKind::Trigger),
+                    ] {
+                        if menu_item(ui, label, "", has_ws) {
+                            ui.close();
+                            self.create_entity_preset(kind, None);
+                        }
+                    }
+                },
+            );
+
+            ui.menu_button(
+                RichText::new("Help").color(TEXT_PRIMARY).size(FONT_SM),
+                |ui| {
+                    if menu_item(ui, "Controls & Shortcuts", "", true) {
+                        ui.close();
+                        self.help_modal = Some(HelpModalKind::Controls);
+                    }
+                    if menu_item(ui, "GPU & Streamline Info", "", true) {
+                        ui.close();
+                        self.help_modal = Some(HelpModalKind::GpuInfo);
+                    }
+                    if menu_item(ui, "About Zulvox Editor", "", true) {
+                        ui.close();
+                        self.help_modal = Some(HelpModalKind::About);
+                    }
+                },
+            );
 
             // Right-aligned active project/scene status.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -975,11 +995,7 @@ impl EditorApp {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Location")
-                                        .color(TEXT_MUTED)
-                                        .size(FONT_SM),
-                                );
+                                ui.label(RichText::new("Location").color(TEXT_MUTED).size(FONT_SM));
                                 let mut loc_str = self
                                     .new_project_modal
                                     .location_dir
@@ -997,11 +1013,7 @@ impl EditorApp {
                                     self.new_project_modal.error = None;
                                 }
                                 if ui
-                                    .button(
-                                        RichText::new("Browse...")
-                                            .color(ACCENT)
-                                            .size(FONT_SM),
-                                    )
+                                    .button(RichText::new("Browse...").color(ACCENT).size(FONT_SM))
                                     .clicked()
                                 {
                                     trigger_browse = true;
@@ -1073,9 +1085,7 @@ impl EditorApp {
                                             );
                                         }
                                     });
-                                    ui.label(
-                                        RichText::new(desc).color(TEXT_MUTED).size(FONT_XS),
-                                    );
+                                    ui.label(RichText::new(desc).color(TEXT_MUTED).size(FONT_XS));
                                 })
                                 .response
                                 .interact(Sense::click())

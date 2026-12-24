@@ -3122,10 +3122,12 @@ mod tests {
     #[test]
     fn pt_shaders_validate_with_naga_wgpu() {
         let instance = crate::create_wgpu_instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
             return;
         };
         if let Ok((device, _)) =
@@ -3154,13 +3156,15 @@ mod tests {
             required_limits.max_storage_textures_per_shader_stage = required_limits
                 .max_storage_textures_per_shader_stage
                 .max(adapter.limits().max_storage_textures_per_shader_stage);
-            if let Ok((device, _)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("zulvox-pt-trace-test-dev"),
-                required_features: rq_features,
-                required_limits,
-                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-                ..wgpu::DeviceDescriptor::default()
-            })) {
+            if let Ok((device, _)) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("zulvox-pt-trace-test-dev"),
+                    required_features: rq_features,
+                    required_limits,
+                    experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                    ..wgpu::DeviceDescriptor::default()
+                }))
+            {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("PT_TRACE_WGSL"),

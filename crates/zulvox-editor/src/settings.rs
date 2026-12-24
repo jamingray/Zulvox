@@ -68,7 +68,9 @@ impl EditorPreferences {
     /// external `dirs` crate dependencies.
     pub fn prefs_path() -> PathBuf {
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            return PathBuf::from(appdata).join("Zulvox").join("editor_prefs.json");
+            return PathBuf::from(appdata)
+                .join("Zulvox")
+                .join("editor_prefs.json");
         }
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(xdg).join("Zulvox").join("editor_prefs.json");
@@ -82,7 +84,9 @@ impl EditorPreferences {
                 .join("Zulvox")
                 .join("editor_prefs.json");
         }
-        std::env::temp_dir().join("Zulvox").join("editor_prefs.json")
+        std::env::temp_dir()
+            .join("Zulvox")
+            .join("editor_prefs.json")
     }
 
     pub fn load() -> Self {
@@ -177,7 +181,10 @@ pub struct ProjectSettingsModalState {
 
 impl ProjectSettingsModalState {
     pub fn from_manifest(manifest: &ProjectManifest) -> Self {
-        let selected_context = if manifest.input.contexts.contains_key(&manifest.input.default_context)
+        let selected_context = if manifest
+            .input
+            .contexts
+            .contains_key(&manifest.input.default_context)
         {
             manifest.input.default_context.clone()
         } else {
@@ -321,13 +328,15 @@ impl EditorApp {
                     if ui
                         .add_enabled(
                             has_ws,
-                            egui::Button::new(RichText::new("Project Settings").size(FONT_SM).color(
-                                if kind == SettingsModalKind::ProjectSettings {
-                                    Color32::WHITE
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            ))
+                            egui::Button::new(
+                                RichText::new("Project Settings").size(FONT_SM).color(
+                                    if kind == SettingsModalKind::ProjectSettings {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_MUTED
+                                    },
+                                ),
+                            )
                             .fill(if kind == SettingsModalKind::ProjectSettings {
                                 ACCENT_DIM
                             } else {
@@ -495,7 +504,11 @@ impl EditorApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .button(RichText::new("Reset Defaults").color(TEXT_MUTED).size(FONT_SM))
+                .button(
+                    RichText::new("Reset Defaults")
+                        .color(TEXT_MUTED)
+                        .size(FONT_SM),
+                )
                 .clicked()
             {
                 let recent = self.prefs.recent_projects.clone();
@@ -563,13 +576,28 @@ impl EditorApp {
             .show(ui, |ui| match state.tab {
                 ProjectSettingsTab::General => {
                     card_frame(ui, |ui| {
-                        ui.label(RichText::new("PROJECT IDENTITY").color(ACCENT).strong().size(FONT_SM));
+                        ui.label(
+                            RichText::new("PROJECT IDENTITY")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_SM),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Project Name").color(TEXT_MUTED).size(FONT_SM));
-                            ui.add(TextEdit::singleline(&mut state.draft.name).desired_width(240.0));
+                            ui.label(
+                                RichText::new("Project Name")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut state.draft.name).desired_width(240.0),
+                            );
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Project Kind").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Project Kind")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             egui::ComboBox::from_id_salt("proj_kind_combo")
                                 .selected_text(format!("{:?}", state.draft.kind))
                                 .show_ui(ui, |ui| {
@@ -578,28 +606,49 @@ impl EditorApp {
                                         ProjectKind::TwoD,
                                         ProjectKind::Hybrid,
                                     ] {
-                                        ui.selectable_value(&mut state.draft.kind, k, format!("{k:?}"));
+                                        ui.selectable_value(
+                                            &mut state.draft.kind,
+                                            k,
+                                            format!("{k:?}"),
+                                        );
                                     }
                                 });
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Startup Scene").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Startup Scene")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.draft.startup_scene)
                                     .desired_width(240.0),
                             );
                         });
                         ui.separator();
-                        ui.label(RichText::new("APPLICATION METADATA").color(ACCENT).strong().size(FONT_XS));
+                        ui.label(
+                            RichText::new("APPLICATION METADATA")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_XS),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Display Name").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Display Name")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.draft.application.display_name)
                                     .desired_width(240.0),
                             );
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Bundle / App ID").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Bundle / App ID")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.draft.application.id)
                                     .desired_width(240.0),
@@ -616,7 +665,12 @@ impl EditorApp {
                 }
                 ProjectSettingsTab::Physics => {
                     card_frame(ui, |ui| {
-                        ui.label(RichText::new("SIMULATION & GRAVITY").color(ACCENT).strong().size(FONT_SM));
+                        ui.label(
+                            RichText::new("SIMULATION & GRAVITY")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_SM),
+                        );
                         egui::Grid::new("proj_physics_grid")
                             .num_columns(4)
                             .spacing(Vec2::new(4.0, 4.0))
@@ -633,16 +687,30 @@ impl EditorApp {
                 }
                 ProjectSettingsTab::WindowDisplay => {
                     card_frame(ui, |ui| {
-                        ui.label(RichText::new("WINDOW & PRESENTATION").color(ACCENT).strong().size(FONT_SM));
+                        ui.label(
+                            RichText::new("WINDOW & PRESENTATION")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_SM),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Window Title").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Window Title")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.draft.window.title)
                                     .desired_width(240.0),
                             );
                         });
                         slider_u32_row(ui, "Width (px)", &mut state.draft.window.width, 64..=7680);
-                        slider_u32_row(ui, "Height (px)", &mut state.draft.window.height, 64..=4320);
+                        slider_u32_row(
+                            ui,
+                            "Height (px)",
+                            &mut state.draft.window.height,
+                            64..=4320,
+                        );
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Window Mode").color(TEXT_MUTED).size(FONT_SM));
                             egui::ComboBox::from_id_salt("proj_window_mode_combo")
@@ -718,7 +786,11 @@ impl EditorApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Present Mode").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Present Mode")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             egui::ComboBox::from_id_salt("proj_present_combo")
                                 .selected_text(format!("{:?}", state.draft.window.present_mode))
                                 .show_ui(ui, |ui| {
@@ -745,7 +817,11 @@ impl EditorApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("In-Game Gfx Overlay").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("In-Game Gfx Overlay")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             let cur = state
                                 .draft
                                 .window
@@ -759,9 +835,7 @@ impl EditorApp {
                                         BuiltinGraphicsOverlayMode::HotkeyOnly,
                                         BuiltinGraphicsOverlayMode::Disabled,
                                     ] {
-                                        if ui
-                                            .selectable_label(cur == m, format!("{m:?}"))
-                                            .clicked()
+                                        if ui.selectable_label(cur == m, format!("{m:?}")).clicked()
                                         {
                                             state.draft.window.builtin_graphics_overlay = Some(m);
                                         }
@@ -772,7 +846,12 @@ impl EditorApp {
                 }
                 ProjectSettingsTab::Render => {
                     card_frame(ui, |ui| {
-                        ui.label(RichText::new("RENDER PROFILE").color(ACCENT).strong().size(FONT_SM));
+                        ui.label(
+                            RichText::new("RENDER PROFILE")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_SM),
+                        );
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Profile").color(TEXT_MUTED).size(FONT_SM));
                             for prof in ["standard", "hd"] {
@@ -813,19 +892,33 @@ impl EditorApp {
                 }
                 ProjectSettingsTab::InputMap => {
                     card_frame(ui, |ui| {
-                        ui.label(RichText::new("INPUT CONTEXTS & ACTIONS").color(ACCENT).strong().size(FONT_SM));
+                        ui.label(
+                            RichText::new("INPUT CONTEXTS & ACTIONS")
+                                .color(ACCENT)
+                                .strong()
+                                .size(FONT_SM),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Default Context").color(TEXT_MUTED).size(FONT_SM));
+                            ui.label(
+                                RichText::new("Default Context")
+                                    .color(TEXT_MUTED)
+                                    .size(FONT_SM),
+                            );
                             ui.add(
                                 TextEdit::singleline(&mut state.draft.input.default_context)
                                     .desired_width(140.0),
                             );
                         });
-                        let ctx_names: Vec<String> = state.draft.input.contexts.keys().cloned().collect();
+                        let ctx_names: Vec<String> =
+                            state.draft.input.contexts.keys().cloned().collect();
                         ui.horizontal_wrapped(|ui| {
                             for cname in &ctx_names {
-                                if toolbar_toggle(ui, cname, &state.selected_context == cname, ACCENT)
-                                {
+                                if toolbar_toggle(
+                                    ui,
+                                    cname,
+                                    &state.selected_context == cname,
+                                    ACCENT,
+                                ) {
                                     state.selected_context = cname.clone();
                                 }
                             }
@@ -841,7 +934,11 @@ impl EditorApp {
                         for (aname, decl) in actions.iter_mut() {
                             ui.horizontal(|ui| {
                                 pill(ui, aname, BG_ELEVATED, BORDER, ACCENT);
-                                ui.label(RichText::new(format!("{:?}", decl.kind)).color(TEXT_DIM).size(FONT_XS));
+                                ui.label(
+                                    RichText::new(format!("{:?}", decl.kind))
+                                        .color(TEXT_DIM)
+                                        .size(FONT_XS),
+                                );
                                 let mut keys_str = decl.keys.join(", ");
                                 if ui
                                     .add(TextEdit::singleline(&mut keys_str).desired_width(160.0))
@@ -854,12 +951,27 @@ impl EditorApp {
                                         .collect();
                                 }
                                 if let Some(ref m) = decl.mouse {
-                                    pill(ui, &format!("mouse:{m}"), BG_INPUT, BORDER_SUBTLE, TEXT_MUTED);
+                                    pill(
+                                        ui,
+                                        &format!("mouse:{m}"),
+                                        BG_INPUT,
+                                        BORDER_SUBTLE,
+                                        TEXT_MUTED,
+                                    );
                                 }
                                 if let Some(ref g) = decl.gamepad {
-                                    pill(ui, &format!("pad:{g}"), BG_INPUT, BORDER_SUBTLE, TEXT_MUTED);
+                                    pill(
+                                        ui,
+                                        &format!("pad:{g}"),
+                                        BG_INPUT,
+                                        BORDER_SUBTLE,
+                                        TEXT_MUTED,
+                                    );
                                 }
-                                if ui.small_button(RichText::new("X").color(RED).size(FONT_XS)).clicked() {
+                                if ui
+                                    .small_button(RichText::new("X").color(RED).size(FONT_XS))
+                                    .clicked()
+                                {
                                     remove_action = Some(aname.clone());
                                 }
                             });
@@ -903,7 +1015,10 @@ impl EditorApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(RichText::new("Cancel").color(TEXT_MUTED).size(FONT_SM)).clicked() {
+                if ui
+                    .button(RichText::new("Cancel").color(TEXT_MUTED).size(FONT_SM))
+                    .clicked()
+                {
                     close = true;
                 }
                 if ui
@@ -962,10 +1077,19 @@ impl EditorApp {
                     ui.add_space(6.0);
                 }
                 card_frame(ui, |ui| {
-                    ui.label(RichText::new("QUALITY PRESETS").color(ACCENT).strong().size(FONT_SM));
+                    ui.label(
+                        RichText::new("QUALITY PRESETS")
+                            .color(ACCENT)
+                            .strong()
+                            .size(FONT_SM),
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        if toolbar_toggle(ui, "Scene Default", self.graphics_override.is_none(), ACCENT)
-                        {
+                        if toolbar_toggle(
+                            ui,
+                            "Scene Default",
+                            self.graphics_override.is_none(),
+                            ACCENT,
+                        ) {
                             reset_scene = true;
                         }
                         for (preset, lbl) in [
@@ -974,7 +1098,8 @@ impl EditorApp {
                             (GraphicsQualityPreset::High, "High"),
                             (GraphicsQualityPreset::Ultra, "Ultra"),
                         ] {
-                            if toolbar_toggle(ui, lbl, self.graphics_preset == Some(preset), GREEN) {
+                            if toolbar_toggle(ui, lbl, self.graphics_preset == Some(preset), GREEN)
+                            {
                                 settings = GraphicsSettings::from_preset(preset);
                                 self.graphics_preset = Some(preset);
                                 changed = true;
@@ -985,7 +1110,12 @@ impl EditorApp {
                 ui.add_space(6.0);
 
                 card_frame(ui, |ui| {
-                    ui.label(RichText::new("PIPELINE & UPSCALER").color(ACCENT).strong().size(FONT_SM));
+                    ui.label(
+                        RichText::new("PIPELINE & UPSCALER")
+                            .color(ACCENT)
+                            .strong()
+                            .size(FONT_SM),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Ray Tracing").color(TEXT_MUTED).size(FONT_SM));
                         egui::ComboBox::from_id_salt("modal_gfx_rt")
@@ -999,7 +1129,11 @@ impl EditorApp {
                                     RayTracingMode::PathTracing,
                                 ] {
                                     if ui
-                                        .selectable_value(&mut settings.ray_tracing, m, format!("{m:?}"))
+                                        .selectable_value(
+                                            &mut settings.ray_tracing,
+                                            m,
+                                            format!("{m:?}"),
+                                        )
                                         .changed()
                                     {
                                         settings.quality_preset = GraphicsQualityPreset::Custom;
@@ -1013,9 +1147,14 @@ impl EditorApp {
                         egui::ComboBox::from_id_salt("modal_gfx_upscaler")
                             .selected_text(format!("{:?}", settings.upscaler))
                             .show_ui(ui, |ui| {
-                                for u in [UpscalerMode::Off, UpscalerMode::Tsr, UpscalerMode::Dlss] {
+                                for u in [UpscalerMode::Off, UpscalerMode::Tsr, UpscalerMode::Dlss]
+                                {
                                     if ui
-                                        .selectable_value(&mut settings.upscaler, u, format!("{u:?}"))
+                                        .selectable_value(
+                                            &mut settings.upscaler,
+                                            u,
+                                            format!("{u:?}"),
+                                        )
                                         .changed()
                                     {
                                         settings.quality_preset = GraphicsQualityPreset::Custom;
@@ -1025,7 +1164,11 @@ impl EditorApp {
                             });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Upscaler Quality").color(TEXT_MUTED).size(FONT_SM));
+                        ui.label(
+                            RichText::new("Upscaler Quality")
+                                .color(TEXT_MUTED)
+                                .size(FONT_SM),
+                        );
                         if settings.render_width.is_some() && settings.render_height.is_some() {
                             ui.label(
                                 RichText::new("N/A (Fixed Render Res)")
@@ -1033,7 +1176,11 @@ impl EditorApp {
                                     .size(FONT_XS),
                             );
                         } else if settings.upscaler == UpscalerMode::Off {
-                            ui.label(RichText::new("N/A (Upscaler Off)").color(TEXT_DIM).size(FONT_XS));
+                            ui.label(
+                                RichText::new("N/A (Upscaler Off)")
+                                    .color(TEXT_DIM)
+                                    .size(FONT_XS),
+                            );
                         } else {
                             egui::ComboBox::from_id_salt("modal_gfx_up_q")
                                 .selected_text(format!("{:?}", settings.upscaler_quality))
@@ -1061,7 +1208,11 @@ impl EditorApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Shadow Quality").color(TEXT_MUTED).size(FONT_SM));
+                        ui.label(
+                            RichText::new("Shadow Quality")
+                                .color(TEXT_MUTED)
+                                .size(FONT_SM),
+                        );
                         egui::ComboBox::from_id_salt("modal_gfx_shadow")
                             .selected_text(format!("{:?}", settings.shadow_quality))
                             .show_ui(ui, |ui| {
@@ -1087,7 +1238,11 @@ impl EditorApp {
                             });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Reflex Low Latency").color(TEXT_MUTED).size(FONT_SM));
+                        ui.label(
+                            RichText::new("Reflex Low Latency")
+                                .color(TEXT_MUTED)
+                                .size(FONT_SM),
+                        );
                         egui::ComboBox::from_id_salt("modal_gfx_ll")
                             .selected_text(format!("{:?}", settings.low_latency))
                             .show_ui(ui, |ui| {
@@ -1097,7 +1252,11 @@ impl EditorApp {
                                     LowLatencyMode::Boost,
                                 ] {
                                     if ui
-                                        .selectable_value(&mut settings.low_latency, l, format!("{l:?}"))
+                                        .selectable_value(
+                                            &mut settings.low_latency,
+                                            l,
+                                            format!("{l:?}"),
+                                        )
                                         .changed()
                                     {
                                         settings.quality_preset = GraphicsQualityPreset::Custom;
@@ -1149,8 +1308,8 @@ impl EditorApp {
                             (1920, 1080, "1920x1080"),
                             (2560, 1440, "2560x1440"),
                         ] {
-                            let active =
-                                settings.render_width == Some(pw) && settings.render_height == Some(ph);
+                            let active = settings.render_width == Some(pw)
+                                && settings.render_height == Some(ph);
                             if toolbar_toggle(ui, lbl, active, ACCENT) {
                                 settings.render_width = Some(pw);
                                 settings.render_height = Some(ph);
@@ -1165,11 +1324,17 @@ impl EditorApp {
                         flags_changed |= ui.checkbox(&mut settings.ssao, "SSAO").changed();
                         flags_changed |= ui.checkbox(&mut settings.ssr, "SSR").changed();
                         flags_changed |= ui.checkbox(&mut settings.bloom, "Bloom").changed();
-                        flags_changed |= ui.checkbox(&mut settings.volumetric_clouds, "Clouds").changed();
+                        flags_changed |= ui
+                            .checkbox(&mut settings.volumetric_clouds, "Clouds")
+                            .changed();
                         flags_changed |= ui.checkbox(&mut settings.ocean, "Ocean").changed();
                         flags_changed |= ui.checkbox(&mut settings.dof, "DoF").changed();
-                        flags_changed |= ui.checkbox(&mut settings.motion_blur, "Motion Blur").changed();
-                        flags_changed |= ui.checkbox(&mut settings.frame_gen, "DLSS FrameGen").changed();
+                        flags_changed |= ui
+                            .checkbox(&mut settings.motion_blur, "Motion Blur")
+                            .changed();
+                        flags_changed |= ui
+                            .checkbox(&mut settings.frame_gen, "DLSS FrameGen")
+                            .changed();
                     });
                     if flags_changed {
                         settings.quality_preset = GraphicsQualityPreset::Custom;
@@ -1191,7 +1356,11 @@ impl EditorApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .button(RichText::new("Reset to Scene").color(TEXT_MUTED).size(FONT_SM))
+                .button(
+                    RichText::new("Reset to Scene")
+                        .color(TEXT_MUTED)
+                        .size(FONT_SM),
+                )
                 .clicked()
             {
                 self.graphics_preset = None;
@@ -1199,7 +1368,10 @@ impl EditorApp {
                 self.graphics_dirty = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(RichText::new("Close").color(TEXT_MUTED).size(FONT_SM)).clicked() {
+                if ui
+                    .button(RichText::new("Close").color(TEXT_MUTED).size(FONT_SM))
+                    .clicked()
+                {
                     self.active_settings_modal = None;
                 }
                 if ui

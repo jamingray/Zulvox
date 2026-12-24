@@ -65,7 +65,10 @@ fn v33_cube_lut_parser_positive_and_negative() {
     assert_eq!(lut17.size, 17);
     assert_eq!(lut17.rgba.len(), 17 * 17 * 17 * 4);
 
-    assert!(parse_cube_lut("0.0 0.0 0.0\n").is_err(), "missing LUT_3D_SIZE");
+    assert!(
+        parse_cube_lut("0.0 0.0 0.0\n").is_err(),
+        "missing LUT_3D_SIZE"
+    );
     assert!(
         parse_cube_lut("LUT_3D_SIZE 2\n0.0 0.0 0.0\n").is_err(),
         "entry count mismatch"
@@ -275,28 +278,30 @@ fn v33_gpu_particles_splat_postfx_and_outlines_render_outside_digest() {
 
     // 3. Add postFxVolume + .cube LUT.
     let mut scene_pfx = scene_gp.clone();
-    scene_pfx.entities.push(
-        EntityDoc::new("grade", "Grade").with_component(Component::PostFxVolume(
-            PostFxVolumeComponent {
-                enabled: true,
-                shape: PostFxVolumeShape::Box,
-                global: true,
-                extents: [10.0, 10.0, 10.0],
-                radius: 10.0,
-                blend_distance: 2.0,
-                priority: 1,
-                exposure: Some(1.05),
-                bloom_intensity: None,
-                vignette: Some(0.15),
-                saturation: Some(1.1),
-                contrast: Some(1.08),
-                temperature: Some(0.35),
-                tint: Some(0.05),
-                lut_asset: Some("lut_warm".to_string()),
-                lut_intensity: 0.9,
-            },
-        )),
-    );
+    scene_pfx
+        .entities
+        .push(
+            EntityDoc::new("grade", "Grade").with_component(Component::PostFxVolume(
+                PostFxVolumeComponent {
+                    enabled: true,
+                    shape: PostFxVolumeShape::Box,
+                    global: true,
+                    extents: [10.0, 10.0, 10.0],
+                    radius: 10.0,
+                    blend_distance: 2.0,
+                    priority: 1,
+                    exposure: Some(1.05),
+                    bloom_intensity: None,
+                    vignette: Some(0.15),
+                    saturation: Some(1.1),
+                    contrast: Some(1.08),
+                    temperature: Some(0.35),
+                    tint: Some(0.05),
+                    lut_asset: Some("lut_warm".to_string()),
+                    lut_intensity: 0.9,
+                },
+            )),
+        );
     let world_pfx = World::from_scene(scene_pfx.clone(), None, 1);
     let img_pfx = render_rgba(&mut renderer, &world_pfx, 320, 180);
     assert!(
@@ -417,52 +422,56 @@ fn v33_gpu_particles_splat_postfx_and_outlines_render_outside_digest() {
             width_px: 4.0,
         });
     }
-    scene_2d_fx.entities.push(
-        EntityDoc::new("spores", "Spores").with_component(Component::GpuParticles(
-            GpuParticlesComponent {
-                enabled: true,
-                preset: GpuParticlePreset::Spores,
-                count: 2048,
-                bounds_extents: [6.0, 4.0, 1.0],
-                gravity: 0.0,
-                velocity: [0.2, 0.3, 0.0],
-                turbulence_strength: 0.9,
-                turbulence_frequency: 0.5,
-                size_range: [0.15, 0.3],
-                lifetime_range: [2.0, 4.0],
-                color_start: "#9effbb".to_string(),
-                color_end: "#22aa66".to_string(),
-                texture: None,
-                flipbook_grid: None,
-                soft_depth_fade: 0.5,
-                depth_collision: false,
-                collision_bounce: 0.2,
-                seed: 5,
-            },
-        )),
-    );
-    scene_2d_fx.entities.push(
-        EntityDoc::new("grade2d", "Grade2D").with_component(Component::PostFxVolume(
-            PostFxVolumeComponent {
-                enabled: true,
-                shape: PostFxVolumeShape::Box,
-                global: true,
-                extents: [10.0, 10.0, 10.0],
-                radius: 10.0,
-                blend_distance: 1.0,
-                priority: 1,
-                exposure: Some(1.05),
-                bloom_intensity: None,
-                vignette: Some(0.1),
-                saturation: Some(1.05),
-                contrast: Some(1.05),
-                temperature: Some(0.25),
-                tint: None,
-                lut_asset: Some("lut_warm".to_string()),
-                lut_intensity: 0.85,
-            },
-        )),
-    );
+    scene_2d_fx
+        .entities
+        .push(
+            EntityDoc::new("spores", "Spores").with_component(Component::GpuParticles(
+                GpuParticlesComponent {
+                    enabled: true,
+                    preset: GpuParticlePreset::Spores,
+                    count: 2048,
+                    bounds_extents: [6.0, 4.0, 1.0],
+                    gravity: 0.0,
+                    velocity: [0.2, 0.3, 0.0],
+                    turbulence_strength: 0.9,
+                    turbulence_frequency: 0.5,
+                    size_range: [0.15, 0.3],
+                    lifetime_range: [2.0, 4.0],
+                    color_start: "#9effbb".to_string(),
+                    color_end: "#22aa66".to_string(),
+                    texture: None,
+                    flipbook_grid: None,
+                    soft_depth_fade: 0.5,
+                    depth_collision: false,
+                    collision_bounce: 0.2,
+                    seed: 5,
+                },
+            )),
+        );
+    scene_2d_fx
+        .entities
+        .push(
+            EntityDoc::new("grade2d", "Grade2D").with_component(Component::PostFxVolume(
+                PostFxVolumeComponent {
+                    enabled: true,
+                    shape: PostFxVolumeShape::Box,
+                    global: true,
+                    extents: [10.0, 10.0, 10.0],
+                    radius: 10.0,
+                    blend_distance: 1.0,
+                    priority: 1,
+                    exposure: Some(1.05),
+                    bloom_intensity: None,
+                    vignette: Some(0.1),
+                    saturation: Some(1.05),
+                    contrast: Some(1.05),
+                    temperature: Some(0.25),
+                    tint: None,
+                    lut_asset: Some("lut_warm".to_string()),
+                    lut_intensity: 0.85,
+                },
+            )),
+        );
     let world_2d_fx = World::from_scene(scene_2d_fx, None, 1);
     let img_2d_fx = render_rgba(&mut renderer, &world_2d_fx, 320, 180);
     assert!(

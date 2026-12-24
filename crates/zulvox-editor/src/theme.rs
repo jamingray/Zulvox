@@ -84,21 +84,26 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
 
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
-        style
-            .text_styles
-            .insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(FONT_BODY, FontFamily::Proportional));
-        style
-            .text_styles
-            .insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
-        style
-            .text_styles
-            .insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
-        style
-            .text_styles
-            .insert(TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(11.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(FONT_BODY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.5, FontFamily::Monospace),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(18.0, FontFamily::Proportional),
+        );
         style.spacing.item_spacing = Vec2::new(7.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 5.0);
         style.spacing.interact_size.y = 26.0;
@@ -239,7 +244,10 @@ pub fn axis_pill(ui: &mut Ui, label: &str, color: Color32) {
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140)))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140),
+        ))
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(4, 1))
         .show(ui, |ui| {

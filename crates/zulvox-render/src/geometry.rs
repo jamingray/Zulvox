@@ -875,7 +875,9 @@ pub fn load_gltf_mesh(path: &Path) -> Result<CpuMesh, String> {
     for other in meshes {
         let base_v = merged.vertices.len() as u32;
         merged.vertices.extend(other.vertices);
-        merged.indices.extend(other.indices.into_iter().map(|i| base_v + i));
+        merged
+            .indices
+            .extend(other.indices.into_iter().map(|i| base_v + i));
     }
     Ok(merged)
 }

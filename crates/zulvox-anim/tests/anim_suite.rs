@@ -240,9 +240,17 @@ fn rigged_characters_face_canonical_neg_z_forward() {
             }
             // Anatomical L (joints 3=arm_l, 5=leg_l) stays on -X; R (4=arm_r, 6=leg_r) stays on +X.
             if j == 3 || j == 5 {
-                assert!(pos[0] < 0.0, "{style} left joint {j} had non-negative x={}", pos[0]);
+                assert!(
+                    pos[0] < 0.0,
+                    "{style} left joint {j} had non-negative x={}",
+                    pos[0]
+                );
             } else if j == 4 || j == 6 {
-                assert!(pos[0] > 0.0, "{style} right joint {j} had non-positive x={}", pos[0]);
+                assert!(
+                    pos[0] > 0.0,
+                    "{style} right joint {j} had non-positive x={}",
+                    pos[0]
+                );
             }
         }
         assert!(
@@ -279,7 +287,10 @@ fn rigged_characters_face_canonical_neg_z_forward() {
                 leg_l_min_z = leg_l_min_z.min(pos[2]);
             }
         }
-        assert!(hand_count > 0, "{style} expected raised hands above y=1.5 in jump");
+        assert!(
+            hand_count > 0,
+            "{style} expected raised hands above y=1.5 in jump"
+        );
         avg_hand_z /= hand_count as f32;
         assert!(
             avg_hand_z < 0.0,

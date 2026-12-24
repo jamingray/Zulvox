@@ -186,8 +186,14 @@ fn compute_2d_weights(
     if children.len() == 1 {
         return vec![(0, 1.0)];
     }
-    let px = params.get(param_x).and_then(|v| v.as_float()).unwrap_or(0.0);
-    let py = params.get(param_y).and_then(|v| v.as_float()).unwrap_or(0.0);
+    let px = params
+        .get(param_x)
+        .and_then(|v| v.as_float())
+        .unwrap_or(0.0);
+    let py = params
+        .get(param_y)
+        .and_then(|v| v.as_float())
+        .unwrap_or(0.0);
     for (i, c) in children.iter().enumerate() {
         let d2 = (px - c.position[0]).powi(2) + (py - c.position[1]).powi(2);
         if d2 <= 1e-8 {
@@ -366,7 +372,11 @@ pub fn step_anim_graph(
         {
             continue;
         }
-        if tr.conditions.iter().all(|c| eval_condition(c, &state.params)) {
+        if tr
+            .conditions
+            .iter()
+            .all(|c| eval_condition(c, &state.params))
+        {
             state.prev_state = Some(state.current_state.clone());
             state.prev_time_s = state.state_time_s;
             state.crossfade_duration = tr.crossfade_s.max(0.0);

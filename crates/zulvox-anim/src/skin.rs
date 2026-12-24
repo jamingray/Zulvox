@@ -388,7 +388,10 @@ mod tests {
         let m1 = joint_world_transform(&asset, &p1, "hand_r").expect("hand_r at t=0.35");
         let (_, _, t0) = m0.to_scale_rotation_translation();
         let (_, _, t1) = m1.to_scale_rotation_translation();
-        assert!((t1 - t0).length() > 0.01, "expected hand_r to move in walk clip");
+        assert!(
+            (t1 - t0).length() > 0.01,
+            "expected hand_r to move in walk clip"
+        );
 
         let mut hit_pose = p0.clone();
         let torso_idx = resolve_joint_index(&asset, "torso").expect("torso");
