@@ -275,23 +275,46 @@ pub fn apply_custom_ui_graphics_action(
 
 fn key_code_name(code: KeyCode) -> Option<&'static str> {
     match code {
-        KeyCode::KeyW => Some("KeyW"),
         KeyCode::KeyA => Some("KeyA"),
-        KeyCode::KeyS => Some("KeyS"),
+        KeyCode::KeyB => Some("KeyB"),
+        KeyCode::KeyC => Some("KeyC"),
         KeyCode::KeyD => Some("KeyD"),
         KeyCode::KeyE => Some("KeyE"),
-        KeyCode::KeyC => Some("KeyC"),
-        KeyCode::KeyR => Some("KeyR"),
         KeyCode::KeyF => Some("KeyF"),
-        KeyCode::KeyQ => Some("KeyQ"),
         KeyCode::KeyG => Some("KeyG"),
-        KeyCode::Tab => Some("Tab"),
+        KeyCode::KeyH => Some("KeyH"),
+        KeyCode::KeyI => Some("KeyI"),
+        KeyCode::KeyJ => Some("KeyJ"),
+        KeyCode::KeyK => Some("KeyK"),
+        KeyCode::KeyL => Some("KeyL"),
+        KeyCode::KeyM => Some("KeyM"),
+        KeyCode::KeyN => Some("KeyN"),
+        KeyCode::KeyO => Some("KeyO"),
+        KeyCode::KeyP => Some("KeyP"),
+        KeyCode::KeyQ => Some("KeyQ"),
+        KeyCode::KeyR => Some("KeyR"),
+        KeyCode::KeyS => Some("KeyS"),
+        KeyCode::KeyT => Some("KeyT"),
+        KeyCode::KeyU => Some("KeyU"),
+        KeyCode::KeyV => Some("KeyV"),
+        KeyCode::KeyW => Some("KeyW"),
+        KeyCode::KeyX => Some("KeyX"),
+        KeyCode::KeyY => Some("KeyY"),
+        KeyCode::KeyZ => Some("KeyZ"),
+        KeyCode::Digit0 => Some("Digit0"),
         KeyCode::Digit1 => Some("Digit1"),
         KeyCode::Digit2 => Some("Digit2"),
         KeyCode::Digit3 => Some("Digit3"),
         KeyCode::Digit4 => Some("Digit4"),
         KeyCode::Digit5 => Some("Digit5"),
         KeyCode::Digit6 => Some("Digit6"),
+        KeyCode::Digit7 => Some("Digit7"),
+        KeyCode::Digit8 => Some("Digit8"),
+        KeyCode::Digit9 => Some("Digit9"),
+        KeyCode::Tab => Some("Tab"),
+        KeyCode::Backspace => Some("Backspace"),
+        KeyCode::Minus => Some("Minus"),
+        KeyCode::Equal => Some("Equal"),
         KeyCode::ArrowUp => Some("ArrowUp"),
         KeyCode::ArrowDown => Some("ArrowDown"),
         KeyCode::ArrowLeft => Some("ArrowLeft"),
@@ -303,12 +326,6 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::ControlLeft => Some("ControlLeft"),
         KeyCode::ControlRight => Some("ControlRight"),
         KeyCode::Slash => Some("Slash"),
-        KeyCode::KeyI => Some("KeyI"),
-        KeyCode::KeyJ => Some("KeyJ"),
-        KeyCode::KeyK => Some("KeyK"),
-        KeyCode::KeyL => Some("KeyL"),
-        KeyCode::KeyU => Some("KeyU"),
-        KeyCode::KeyO => Some("KeyO"),
         KeyCode::Numpad8 => Some("Numpad8"),
         KeyCode::Numpad4 => Some("Numpad4"),
         KeyCode::Numpad5 => Some("Numpad5"),
@@ -316,6 +333,186 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
         KeyCode::Numpad0 => Some("Numpad0"),
         KeyCode::NumpadEnter => Some("NumpadEnter"),
         _ => None,
+    }
+}
+
+const XINPUT_DPAD_UP: u16 = 0x0001;
+const XINPUT_DPAD_DOWN: u16 = 0x0002;
+const XINPUT_DPAD_LEFT: u16 = 0x0004;
+const XINPUT_DPAD_RIGHT: u16 = 0x0008;
+const XINPUT_START: u16 = 0x0010;
+const XINPUT_BACK: u16 = 0x0020;
+const XINPUT_LEFT_SHOULDER: u16 = 0x0100;
+const XINPUT_RIGHT_SHOULDER: u16 = 0x0200;
+const XINPUT_A: u16 = 0x1000;
+const XINPUT_B: u16 = 0x2000;
+const XINPUT_X: u16 = 0x4000;
+const XINPUT_Y: u16 = 0x8000;
+const XINPUT_LEFT_THUMB_DEADZONE: i32 = 7849;
+
+const GAMEPAD_BUTTON_BINDINGS: &[(u16, &str)] = &[
+    (XINPUT_A, "south"),
+    (XINPUT_X, "west"),
+    (XINPUT_B, "east"),
+    (XINPUT_Y, "north"),
+    (XINPUT_LEFT_SHOULDER, "left-bumper"),
+    (XINPUT_RIGHT_SHOULDER, "right-bumper"),
+    (XINPUT_START, "start"),
+];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GamepadSnapshot {
+    buttons: u16,
+    thumb_lx: i16,
+    thumb_ly: i16,
+}
+
+fn xinput_thumb_axis(raw: i16) -> f32 {
+    if (raw as i32).abs() <= XINPUT_LEFT_THUMB_DEADZONE {
+        0.0
+    } else {
+        (raw as f32 / 32767.0).clamp(-1.0, 1.0)
+    }
+}
+
+fn xinput_move_axis(snap: GamepadSnapshot) -> [f32; 2] {
+    let mut x = xinput_thumb_axis(snap.thumb_lx);
+    let mut y = xinput_thumb_axis(snap.thumb_ly);
+    if (snap.buttons & XINPUT_DPAD_RIGHT) != 0 {
+        x += 1.0;
+    }
+    if (snap.buttons & XINPUT_DPAD_LEFT) != 0 {
+        x -= 1.0;
+    }
+    if (snap.buttons & XINPUT_DPAD_UP) != 0 {
+        y += 1.0;
+    }
+    if (snap.buttons & XINPUT_DPAD_DOWN) != 0 {
+        y -= 1.0;
+    }
+    [x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)]
+}
+
+fn resolve_button_action(
+    input_map: &InputMapConfig,
+    active_context: &str,
+    rebind_overrides: &BTreeMap<String, Vec<String>>,
+    key_name: &str,
+) -> Option<String> {
+    let ctx_name = if active_context.is_empty() {
+        input_map.default_context.as_str()
+    } else {
+        active_context
+    };
+    let ctx = input_map
+        .contexts
+        .get(ctx_name)
+        .or_else(|| input_map.contexts.get(&input_map.default_context))?;
+    for (action_name, keys) in rebind_overrides {
+        if action_name != "move"
+            && ctx.contains_key(action_name)
+            && keys.iter().any(|k| k == key_name)
+        {
+            return Some(action_name.clone());
+        }
+    }
+    for (action_name, decl) in ctx {
+        if action_name != "move"
+            && !rebind_overrides.contains_key(action_name)
+            && decl.keys.iter().any(|k| k == key_name)
+        {
+            return Some(action_name.clone());
+        }
+    }
+    None
+}
+
+fn resolve_gamepad_button_action(
+    input_map: &InputMapConfig,
+    active_context: &str,
+    gamepad_binding: &str,
+) -> Option<String> {
+    let ctx_name = if active_context.is_empty() {
+        input_map.default_context.as_str()
+    } else {
+        active_context
+    };
+    let ctx = input_map
+        .contexts
+        .get(ctx_name)
+        .or_else(|| input_map.contexts.get(&input_map.default_context))?;
+    for (action_name, decl) in ctx {
+        if action_name != "move" && decl.gamepad.as_deref() == Some(gamepad_binding) {
+            return Some(action_name.clone());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+mod xinput {
+    use core::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct XInputGamepad {
+        pub w_buttons: u16,
+        pub b_left_trigger: u8,
+        pub b_right_trigger: u8,
+        pub s_thumb_lx: i16,
+        pub s_thumb_ly: i16,
+        pub s_thumb_rx: i16,
+        pub s_thumb_ry: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct XInputState {
+        pub dw_packet_number: u32,
+        pub gamepad: XInputGamepad,
+    }
+
+    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    static XINPUT_GET_STATE: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+
+    fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+        *XINPUT_GET_STATE.get_or_init(|| unsafe {
+            for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
+                let h = LoadLibraryA(dll.as_ptr());
+                if !h.is_null() {
+                    let proc = GetProcAddress(h, b"XInputGetState\0".as_ptr());
+                    if !proc.is_null() {
+                        return Some(core::mem::transmute::<*mut c_void, XInputGetStateFn>(proc));
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    pub fn poll_first_connected() -> Option<super::GamepadSnapshot> {
+        let get_state = resolve_xinput_get_state()?;
+        for slot in 0..4u32 {
+            let mut state = XInputState::default();
+            // SAFETY: `state` is properly aligned and initialized for `XInputGetState`.
+            let res = unsafe { get_state(slot, &mut state) };
+            if res == 0 {
+                return Some(super::GamepadSnapshot {
+                    buttons: state.gamepad.w_buttons,
+                    thumb_lx: state.gamepad.s_thumb_lx,
+                    thumb_ly: state.gamepad.s_thumb_ly,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -594,10 +791,16 @@ struct PlayApp {
     world: Arc<Mutex<World>>,
     project_root: Option<PathBuf>,
     input_map: InputMapConfig,
+    active_input_context: String,
     opts: WindowRunOptions,
     gpu: Option<WindowGpu>,
     pressed_keys: BTreeSet<String>,
+    active_key_actions: BTreeMap<String, (u8, String)>,
     input_rebind_overrides: BTreeMap<String, Vec<String>>,
+    prev_gamepad_buttons: u16,
+    prev_gamepad_move: [f32; 2],
+    last_gamepad_move: [f32; 2],
+    active_gamepad_actions: BTreeMap<u16, String>,
     cursor_pos: (f32, f32),
     hovered_ui: Option<String>,
     active_ui: Option<String>,
@@ -1552,6 +1755,11 @@ impl PlayApp {
             }
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
+            self.active_input_context = if w.input.context.is_empty() {
+                self.input_map.default_context.clone()
+            } else {
+                w.input.context.clone()
+            };
             (outcome, gfx_cmds, audio_vols)
         };
         for (bus, vol) in audio_vols {
@@ -1667,7 +1875,12 @@ impl PlayApp {
         }
         let mut w = self.world.blocking_lock();
         if self.local_split_players <= 1 {
-            let axis = self.local_move_axis(0);
+            let kb = self.local_move_axis(0);
+            let gp = self.last_gamepad_move;
+            let axis = [
+                (kb[0] + gp[0]).clamp(-1.0, 1.0),
+                (kb[1] + gp[1]).clamp(-1.0, 1.0),
+            ];
             w.apply_input(InputCommand {
                 action: "move".to_string(),
                 pressed: None,
@@ -1708,24 +1921,12 @@ impl PlayApp {
     }
 
     fn map_button_action(&self, key_name: &str) -> Option<String> {
-        for (action_name, keys) in &self.input_rebind_overrides {
-            if action_name != "move" && keys.iter().any(|k| k == key_name) {
-                return Some(action_name.clone());
-            }
-        }
-        let ctx = self
-            .input_map
-            .contexts
-            .get(&self.input_map.default_context)?;
-        for (action_name, decl) in ctx {
-            if action_name != "move"
-                && !self.input_rebind_overrides.contains_key(action_name)
-                && decl.keys.iter().any(|k| k == key_name)
-            {
-                return Some(action_name.clone());
-            }
-        }
-        None
+        resolve_button_action(
+            &self.input_map,
+            &self.active_input_context,
+            &self.input_rebind_overrides,
+            key_name,
+        )
     }
 
     fn render_tick(&mut self, event_loop: &ActiveEventLoop) {
@@ -1744,6 +1945,11 @@ impl PlayApp {
         self.last_frame = now;
         self.accum_s += frame_dt;
 
+        #[cfg(target_os = "windows")]
+        let polled_gamepad = xinput::poll_first_connected();
+        #[cfg(not(target_os = "windows"))]
+        let polled_gamepad: Option<GamepadSnapshot> = None;
+
         let (
             alpha,
             tick_rate,
@@ -1759,6 +1965,90 @@ impl PlayApp {
             pending_ui_focus,
         ) = {
             let mut w = self.world.blocking_lock();
+            self.active_input_context = if w.input.context.is_empty() {
+                self.input_map.default_context.clone()
+            } else {
+                w.input.context.clone()
+            };
+            if !self.overlay_state.open && self.net_session.is_none() && self.local_split_players <= 1
+            {
+                let (curr_buttons, gp_move) = match polled_gamepad {
+                    Some(snap) => (snap.buttons, xinput_move_axis(snap)),
+                    None => (0u16, [0.0, 0.0]),
+                };
+                self.last_gamepad_move = gp_move;
+                if gp_move != self.prev_gamepad_move {
+                    self.prev_gamepad_move = gp_move;
+                    let kb = self.local_move_axis(0);
+                    let combined = [
+                        (kb[0] + gp_move[0]).clamp(-1.0, 1.0),
+                        (kb[1] + gp_move[1]).clamp(-1.0, 1.0),
+                    ];
+                    w.apply_player_input(
+                        0,
+                        InputCommand {
+                            action: "move".to_string(),
+                            pressed: None,
+                            axis: Some(combined),
+                            frames: None,
+                        },
+                    );
+                }
+                let changed = self.prev_gamepad_buttons ^ curr_buttons;
+                self.prev_gamepad_buttons = curr_buttons;
+                if changed != 0 {
+                    if (changed & XINPUT_BACK) != 0
+                        && (curr_buttons & XINPUT_BACK) != 0
+                        && self.opts.builtin_graphics_overlay
+                            == BuiltinGraphicsOverlayMode::Disabled
+                    {
+                        w.emit_event("ui-escape", Some("ui".to_string()), None, json!({}));
+                    }
+                    for &(mask, binding_name) in GAMEPAD_BUTTON_BINDINGS {
+                        if (changed & mask) == 0 {
+                            continue;
+                        }
+                        if (curr_buttons & mask) != 0 {
+                            if let Some(action) = resolve_gamepad_button_action(
+                                &self.input_map,
+                                &self.active_input_context,
+                                binding_name,
+                            ) {
+                                self.active_gamepad_actions.insert(mask, action.clone());
+                                w.apply_player_input(
+                                    0,
+                                    InputCommand {
+                                        action,
+                                        pressed: Some(true),
+                                        axis: None,
+                                        frames: None,
+                                    },
+                                );
+                            }
+                        } else if let Some(action) = self
+                            .active_gamepad_actions
+                            .remove(&mask)
+                            .or_else(|| {
+                                resolve_gamepad_button_action(
+                                    &self.input_map,
+                                    &self.active_input_context,
+                                    binding_name,
+                                )
+                            })
+                        {
+                            w.apply_player_input(
+                                0,
+                                InputCommand {
+                                    action,
+                                    pressed: Some(false),
+                                    axis: None,
+                                    frames: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
             let _rumble_cmds = w.drain_rumble_commands();
@@ -1790,6 +2080,11 @@ impl PlayApp {
                     self.accum_s -= fixed_dt;
                 }
             }
+            self.active_input_context = if w.input.context.is_empty() {
+                self.input_map.default_context.clone()
+            } else {
+                w.input.context.clone()
+            };
             let audio_dsp_cmds: Vec<(AudioDspCommand, Option<String>)> = w
                 .drain_audio_dsp_commands()
                 .into_iter()
@@ -3163,10 +3458,17 @@ impl ApplicationHandler for PlayApp {
                                 }
                             } else if let Some(focused_id) = self.ui_focus.focused_id.clone() {
                                 if code == KeyCode::Escape {
-                                    self.ui_focus.open_dropdown_id = None;
+                                    if self.ui_focus.open_dropdown_id.take().is_some() {
+                                        return;
+                                    }
                                     self.ui_focus.focused_id = None;
-                                    return;
-                                }
+                                    if self.overlay_state.open
+                                        || self.opts.builtin_graphics_overlay
+                                            != BuiltinGraphicsOverlayMode::Disabled
+                                    {
+                                        return;
+                                    }
+                                } else {
                                 let (vw, vh) = self
                                     .logical_viewport_and_cursor()
                                     .map(|(w, h, _, _)| (w, h))
@@ -3330,6 +3632,7 @@ impl ApplicationHandler for PlayApp {
                                         }
                                     }
                                 }
+                                }
                             }
                         }
                         let overlay_disabled = !self.overlay_state.open
@@ -3382,6 +3685,8 @@ impl ApplicationHandler for PlayApp {
                                         self.map_player_button_action(name)
                                     && self.net_session.is_none()
                                 {
+                                    self.active_key_actions
+                                        .insert(name.to_string(), (pidx, action.clone()));
                                     let mut w = self.world.blocking_lock();
                                     w.apply_player_input(
                                         pidx,
@@ -3396,8 +3701,10 @@ impl ApplicationHandler for PlayApp {
                             }
                             ElementState::Released => {
                                 if self.pressed_keys.remove(name)
-                                    && let Some((pidx, action)) =
-                                        self.map_player_button_action(name)
+                                    && let Some((pidx, action)) = self
+                                        .active_key_actions
+                                        .remove(name)
+                                        .or_else(|| self.map_player_button_action(name))
                                     && self.net_session.is_none()
                                 {
                                     let mut w = self.world.blocking_lock();
@@ -3639,7 +3946,7 @@ pub fn run_play_window(
         .and_then(|raw| zulvox_contract::parse_manifest_json(&raw).ok())
         .map(|m| m.window.resizable)
         .unwrap_or(true);
-    let (overlay_state, effective_resizable) = {
+    let initial_input_context = {
         let mut w = world.blocking_lock();
         let (state, resizable) = resolve_initial_overlay_state(
             &w,
@@ -3652,8 +3959,14 @@ pub fn run_play_window(
         w.sync_display_presentation(state.window_mode, state.window_width, state.window_height);
         w.sync_graphics_presentation(state.settings.clone(), None);
         w.input_rebind_overrides = settings_doc.input_bindings.clone();
-        (state, resizable)
+        let active_ctx = if w.input.context.is_empty() {
+            input_map.default_context.clone()
+        } else {
+            w.input.context.clone()
+        };
+        (state, resizable, active_ctx)
     };
+    let (overlay_state, effective_resizable, active_input_context) = initial_input_context;
     let effective_mode = overlay_state.window_mode;
     let effective_w = overlay_state.window_width;
     let effective_h = overlay_state.window_height;
@@ -3663,10 +3976,16 @@ pub fn run_play_window(
         world,
         project_root,
         input_map,
+        active_input_context,
         opts,
         gpu: None,
         pressed_keys: BTreeSet::new(),
+        active_key_actions: BTreeMap::new(),
         input_rebind_overrides: initial_rebinds,
+        prev_gamepad_buttons: 0,
+        prev_gamepad_move: [0.0, 0.0],
+        last_gamepad_move: [0.0, 0.0],
+        active_gamepad_actions: BTreeMap::new(),
         cursor_pos: (-1.0, -1.0),
         hovered_ui: None,
         active_ui: None,
@@ -3802,5 +4121,257 @@ mod tests {
 
         // Subsequent empty delta is a no-op.
         assert!(!submit_look_delta_to_world(&mut world, &mut pending));
+    }
+
+    #[test]
+    fn key_code_name_maps_all_required_keys() {
+        assert_eq!(key_code_name(KeyCode::KeyP), Some("KeyP"));
+        assert_eq!(key_code_name(KeyCode::KeyZ), Some("KeyZ"));
+        assert_eq!(key_code_name(KeyCode::KeyX), Some("KeyX"));
+        assert_eq!(key_code_name(KeyCode::KeyM), Some("KeyM"));
+        assert_eq!(key_code_name(KeyCode::KeyB), Some("KeyB"));
+        assert_eq!(key_code_name(KeyCode::KeyH), Some("KeyH"));
+        assert_eq!(key_code_name(KeyCode::KeyN), Some("KeyN"));
+        assert_eq!(key_code_name(KeyCode::KeyT), Some("KeyT"));
+        assert_eq!(key_code_name(KeyCode::KeyV), Some("KeyV"));
+        assert_eq!(key_code_name(KeyCode::KeyY), Some("KeyY"));
+        assert_eq!(key_code_name(KeyCode::Digit0), Some("Digit0"));
+        assert_eq!(key_code_name(KeyCode::Digit7), Some("Digit7"));
+        assert_eq!(key_code_name(KeyCode::Digit8), Some("Digit8"));
+        assert_eq!(key_code_name(KeyCode::Digit9), Some("Digit9"));
+        assert_eq!(key_code_name(KeyCode::Backspace), Some("Backspace"));
+        assert_eq!(key_code_name(KeyCode::Minus), Some("Minus"));
+        assert_eq!(key_code_name(KeyCode::Equal), Some("Equal"));
+        assert_eq!(key_code_name(KeyCode::Enter), Some("Enter"));
+        assert_eq!(key_code_name(KeyCode::Space), Some("Space"));
+        assert_eq!(key_code_name(KeyCode::Tab), Some("Tab"));
+        assert_eq!(key_code_name(KeyCode::ArrowUp), Some("ArrowUp"));
+        assert_eq!(key_code_name(KeyCode::ArrowDown), Some("ArrowDown"));
+        assert_eq!(key_code_name(KeyCode::ArrowLeft), Some("ArrowLeft"));
+        assert_eq!(key_code_name(KeyCode::ArrowRight), Some("ArrowRight"));
+    }
+
+    fn make_platformer_input_map() -> InputMapConfig {
+        use zulvox_contract::{InputActionDecl, InputActionKind};
+
+        let mut gameplay = BTreeMap::new();
+        gameplay.insert(
+            "move".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Axis2,
+                keys: vec![
+                    "ArrowUp".to_string(),
+                    "ArrowDown".to_string(),
+                    "ArrowLeft".to_string(),
+                    "ArrowRight".to_string(),
+                ],
+                mouse: None,
+                gamepad: Some("left-stick".to_string()),
+            },
+        );
+        gameplay.insert(
+            "jump".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Button,
+                keys: vec!["Space".to_string(), "KeyK".to_string(), "KeyX".to_string()],
+                mouse: None,
+                gamepad: Some("south".to_string()),
+            },
+        );
+        gameplay.insert(
+            "shoot".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Button,
+                keys: vec!["KeyJ".to_string(), "KeyZ".to_string()],
+                mouse: None,
+                gamepad: Some("west".to_string()),
+            },
+        );
+        gameplay.insert(
+            "pauseMenu".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Button,
+                keys: vec!["KeyP".to_string(), "Tab".to_string()],
+                mouse: None,
+                gamepad: Some("start".to_string()),
+            },
+        );
+
+        let mut pause_menu = BTreeMap::new();
+        pause_menu.insert(
+            "move".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Axis2,
+                keys: vec![
+                    "ArrowUp".to_string(),
+                    "ArrowDown".to_string(),
+                    "ArrowLeft".to_string(),
+                    "ArrowRight".to_string(),
+                ],
+                mouse: None,
+                gamepad: Some("left-stick".to_string()),
+            },
+        );
+        pause_menu.insert(
+            "shoot".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Button,
+                keys: vec!["KeyJ".to_string(), "KeyZ".to_string()],
+                mouse: None,
+                gamepad: Some("west".to_string()),
+            },
+        );
+        pause_menu.insert(
+            "pauseMenu".to_string(),
+            InputActionDecl {
+                kind: InputActionKind::Button,
+                keys: vec!["KeyP".to_string(), "Tab".to_string()],
+                mouse: None,
+                gamepad: Some("start".to_string()),
+            },
+        );
+
+        let mut contexts = BTreeMap::new();
+        contexts.insert("gameplay".to_string(), gameplay);
+        contexts.insert("pause_menu".to_string(), pause_menu);
+        InputMapConfig {
+            default_context: "gameplay".to_string(),
+            contexts,
+            action_triggers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn map_button_action_honors_active_input_context() {
+        let input_map = make_platformer_input_map();
+        let rebinds = BTreeMap::new();
+
+        // In gameplay, jump keys and pauseMenu/shoot keys resolve.
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &rebinds, "Space").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &rebinds, "KeyK").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &rebinds, "KeyX").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &rebinds, "KeyP").as_deref(),
+            Some("pauseMenu")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &rebinds, "KeyZ").as_deref(),
+            Some("shoot")
+        );
+
+        // In pause_menu, jump is omitted so Space/KeyK/KeyX are masked, while pauseMenu/shoot work.
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "Space"),
+            None
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "KeyK"),
+            None
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "KeyX"),
+            None
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "KeyP").as_deref(),
+            Some("pauseMenu")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "Tab").as_deref(),
+            Some("pauseMenu")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &rebinds, "KeyZ").as_deref(),
+            Some("shoot")
+        );
+
+        // Empty or unknown context falls back to default_context ("gameplay").
+        assert_eq!(
+            resolve_button_action(&input_map, "", &rebinds, "Space").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "unknown", &rebinds, "Space").as_deref(),
+            Some("jump")
+        );
+
+        // Rebind overrides still obey context masking.
+        let mut custom_rebinds = BTreeMap::new();
+        custom_rebinds.insert("jump".to_string(), vec!["KeyM".to_string()]);
+        assert_eq!(
+            resolve_button_action(&input_map, "gameplay", &custom_rebinds, "KeyM").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_button_action(&input_map, "pause_menu", &custom_rebinds, "KeyM"),
+            None
+        );
+    }
+
+    #[test]
+    fn xinput_mapping_handles_deadzone_dpad_and_buttons() {
+        // Inside deadzone (<= 7849) produces zero.
+        let dead = xinput_move_axis(GamepadSnapshot {
+            buttons: 0,
+            thumb_lx: 7849,
+            thumb_ly: -7849,
+        });
+        assert_eq!(dead, [0.0, 0.0]);
+
+        // Above deadzone scales by 32767.0 and clamps to [-1, 1].
+        let right_full = xinput_move_axis(GamepadSnapshot {
+            buttons: 0,
+            thumb_lx: 32767,
+            thumb_ly: -32768,
+        });
+        assert_eq!(right_full, [1.0, -1.0]);
+
+        let half = xinput_move_axis(GamepadSnapshot {
+            buttons: 0,
+            thumb_lx: 16384,
+            thumb_ly: 0,
+        });
+        assert!((half[0] - (16384.0 / 32767.0)).abs() < 1e-5);
+        assert_eq!(half[1], 0.0);
+
+        // D-pad combines cleanly and clamps to [-1, 1].
+        let dpad = xinput_move_axis(GamepadSnapshot {
+            buttons: XINPUT_DPAD_LEFT | XINPUT_DPAD_UP,
+            thumb_lx: -16000,
+            thumb_ly: 0,
+        });
+        assert_eq!(dpad, [-1.0, 1.0]);
+
+        // Gamepad button mapping honors active context.
+        let input_map = make_platformer_input_map();
+        assert_eq!(
+            resolve_gamepad_button_action(&input_map, "gameplay", "south").as_deref(),
+            Some("jump")
+        );
+        assert_eq!(
+            resolve_gamepad_button_action(&input_map, "gameplay", "west").as_deref(),
+            Some("shoot")
+        );
+        assert_eq!(
+            resolve_gamepad_button_action(&input_map, "gameplay", "start").as_deref(),
+            Some("pauseMenu")
+        );
+        assert_eq!(
+            resolve_gamepad_button_action(&input_map, "pause_menu", "south"),
+            None
+        );
+        assert_eq!(
+            resolve_gamepad_button_action(&input_map, "pause_menu", "start").as_deref(),
+            Some("pauseMenu")
+        );
     }
 }
