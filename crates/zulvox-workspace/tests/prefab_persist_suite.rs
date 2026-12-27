@@ -445,7 +445,8 @@ fn strings_set_audit_fix_and_revert() {
     proj.ws
         .set_string("en", "goal.finish", "Reach the Goal", "tester", "set goal")
         .expect("set en goal");
-    proj.ws
+    let rev_es_goal = proj
+        .ws
         .set_string(
             "es",
             "goal.finish",
@@ -515,7 +516,15 @@ fn strings_set_audit_fix_and_revert() {
         Some("Isla del Cielo")
     );
 
-    // Reverting creation removes catalog file completely.
+    // Reverting creation out-of-order while rev_es_goal is still active must fail with Conflict;
+    // reverting rev_es_goal first then rev_es_1 removes the catalog file cleanly.
+    assert!(matches!(
+        proj.ws.revert("tester", &rev_es_1),
+        Err(WorkspaceError::Conflict { .. })
+    ));
+    proj.ws
+        .revert("tester", &rev_es_goal)
+        .expect("revert es goal");
     proj.ws
         .revert("tester", &rev_es_1)
         .expect("revert es create");
@@ -726,4 +735,287 @@ fn rename_asset_updates_scenes_prefabs_and_commits_revision() {
     let activity = proj.ws.activity(5, None).expect("activity");
     assert_eq!(activity[0].action, "asset_rename");
     assert_eq!(activity[0].revision_id, report.revision_id);
+}
+
+#[test]
+fn w3_backup_recovery_and_corrupt_primary_error() {
+    let proj = TempProject::create("w3_backup");
+
+    // 1. Write save v1 -> write save v2 -> .bak contains v1.
+    let save_v1 = SaveSlotDocument {
+        schema_version: SCHEMA_VERSION,
+        slot: "slot_bak".to_string(),
+        scene: proj.ws.active_scene_path().to_string(),
+        tick: 100,
+        seed: 1,
+        timestamp_unix_s: 1_700_000_001,
+        goals_reached: vec!["g1".to_string()],
+        player_position: Some([1.0, 2.0, 3.0]),
+        data: BTreeMap::new(),
+        state_digest: Some("v1".to_string()),
+        checksum: String::new(),
+    };
+    let (save_path, saved_v1) = proj.ws.write_save(&save_v1).expect("write v1 save");
+    let bak_save_path = zulvox_contract::storage::StoragePaths::backup_path(&save_path);
+    assert!(!bak_save_path.exists());
+
+    let mut save_v2 = save_v1.clone();
+    save_v2.tick = 200;
+    save_v2.state_digest = Some("v2".to_string());
+    let (_, saved_v2) = proj.ws.write_save(&save_v2).expect("write v2 save");
+    assert!(bak_save_path.is_file());
+    assert_eq!(saved_v2.tick, 200);
+
+    // Truncate primary save -> read_save recovers v1 from .bak cleanly.
+    fs::write(&save_path, b"{\"slot\": ").expect("truncate primary save");
+    let (recovered_save, valid) = proj.ws.read_save("slot_bak").expect("recover from .bak");
+    assert!(valid);
+    assert_eq!(recovered_save, saved_v1);
+
+    // Schema-corrupt primary (`{}`) -> also recovers v1 from .bak cleanly.
+    fs::write(&save_path, b"{}").expect("schema-corrupt primary save");
+    let (recovered_schema, valid_schema) = proj
+        .ws
+        .read_save("slot_bak")
+        .expect("recover from .bak on schema corrupt");
+    assert!(valid_schema);
+    assert_eq!(recovered_schema, saved_v1);
+
+    // Writing v3 while primary is corrupt must NOT clobber valid v1 .bak with `{}`.
+    let mut save_v3 = save_v1.clone();
+    save_v3.tick = 300;
+    proj.ws.write_save(&save_v3).expect("write v3 save");
+    let bak_doc: SaveSlotDocument =
+        serde_json::from_slice(&fs::read(&bak_save_path).unwrap()).unwrap();
+    assert_eq!(bak_doc.tick, 100);
+
+    // Corrupt both primary and .bak -> explicit error (never silently default).
+    fs::write(&save_path, b"{corrupt").unwrap();
+    fs::write(&bak_save_path, b"{also_corrupt").unwrap();
+    assert!(proj.ws.read_save("slot_bak").is_err());
+
+    // delete_save removes both primary and .bak so slot is not resurrected.
+    assert!(proj.ws.delete_save("slot_bak").expect("delete save"));
+    assert!(!save_path.exists());
+    assert!(!bak_save_path.exists());
+    assert!(matches!(
+        proj.ws.read_save("slot_bak"),
+        Err(WorkspaceError::SaveMissing(_))
+    ));
+
+    // 2. Settings backup recovery and explicit error when both primary & backup fail.
+    let s1 = SettingsDocument {
+        audio_master: 0.4,
+        locale: "en".to_string(),
+        ..SettingsDocument::default()
+    };
+    let (settings_path, written_s1) = proj.ws.write_settings(&s1).expect("write settings v1");
+    let bak_settings_path = zulvox_contract::storage::StoragePaths::backup_path(&settings_path);
+    let s2 = SettingsDocument {
+        audio_master: 0.8,
+        locale: "fr".to_string(),
+        ..SettingsDocument::default()
+    };
+    proj.ws.write_settings(&s2).expect("write settings v2");
+    assert!(bak_settings_path.is_file());
+
+    fs::write(&settings_path, b"{\"audioMaster\":").expect("truncate settings");
+    let recovered_settings = proj.ws.read_settings().expect("recover settings from .bak");
+    assert_eq!(recovered_settings, written_s1);
+
+    fs::write(&settings_path, b"{bad").unwrap();
+    fs::write(&bak_settings_path, b"{also_bad").unwrap();
+    assert!(proj.ws.read_settings().is_err());
+}
+
+#[test]
+fn w3_save_slot_migration_and_one_time_legacy_migration() {
+    let proj = TempProject::create("w3_migration");
+    let dev_paths = proj.ws.dev_storage_paths(None).unwrap();
+    fs::create_dir_all(dev_paths.saves_dir()).unwrap();
+
+    // Legacy v0 save slot with empty checksum migrates to SCHEMA_VERSION with valid checksum.
+    let legacy_v0 = SaveSlotDocument {
+        schema_version: 0,
+        slot: "legacy_ok".to_string(),
+        scene: proj.ws.active_scene_path().to_string(),
+        tick: 55,
+        seed: 9,
+        timestamp_unix_s: 1_700_000_100,
+        goals_reached: vec!["goal_1".to_string()],
+        player_position: Some([0.0, 1.0, 0.0]),
+        data: BTreeMap::new(),
+        state_digest: None,
+        checksum: String::new(),
+    };
+    fs::write(
+        dev_paths.save_slot_path("legacy_ok").unwrap(),
+        serde_json::to_string_pretty(&legacy_v0).unwrap(),
+    )
+    .unwrap();
+    let (migrated, valid) = proj.ws.read_save("legacy_ok").expect("read legacy v0 save");
+    assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+    assert!(valid);
+
+    // Tampered v0 save with non-empty bogus checksum must NOT be re-signed.
+    let tampered_v0 = SaveSlotDocument {
+        slot: "legacy_bad".to_string(),
+        checksum: "deadbeef".to_string(),
+        ..legacy_v0
+    };
+    fs::write(
+        dev_paths.save_slot_path("legacy_bad").unwrap(),
+        serde_json::to_string_pretty(&tampered_v0).unwrap(),
+    )
+    .unwrap();
+    let (tampered_loaded, tampered_valid) = proj
+        .ws
+        .read_save("legacy_bad")
+        .expect("read tampered v0 save");
+    assert_eq!(tampered_loaded.schema_version, SCHEMA_VERSION);
+    assert!(!tampered_valid);
+
+    // Write settings into legacy `.zulvox/settings.json` and run one-time migration into user storage.
+    proj.ws
+        .write_settings(&SettingsDocument {
+            audio_master: 0.33,
+            locale: "ja".to_string(),
+            ..SettingsDocument::default()
+        })
+        .unwrap();
+
+    let user_base = proj.dir.join("_user_base");
+    let target_paths = proj
+        .ws
+        .user_storage_paths_with_base(None, None, None, &user_base)
+        .unwrap();
+    fs::create_dir_all(&target_paths.user_data_dir).unwrap();
+    // Seed a conflicting settings.json at destination so migration refuses to overwrite it.
+    let target_settings = SettingsDocument {
+        audio_master: 0.99,
+        locale: "de".to_string(),
+        ..SettingsDocument::default()
+    };
+    zulvox_workspace::persistence::write_settings_in(&target_paths, &target_settings).unwrap();
+
+    let report = proj
+        .ws
+        .migrate_legacy_user_data(&target_paths, "v340")
+        .expect("migrate legacy user data");
+    assert!(!report.already_migrated);
+    assert_eq!(report.conflicts, vec!["settings.json".to_string()]);
+    assert!(
+        report
+            .migrated_files
+            .contains(&"saves/legacy_ok.save.json".to_string())
+    );
+    // Conflicting settings.json preserved; legacy originals preserved untouched.
+    assert_eq!(
+        zulvox_workspace::persistence::read_settings_in(&target_paths)
+            .unwrap()
+            .locale,
+        "de"
+    );
+    assert_eq!(proj.ws.read_settings().unwrap().locale, "ja");
+    assert!(dev_paths.save_slot_path("legacy_ok").unwrap().is_file());
+
+    // Second migration call is gated by marker.
+    let report2 = proj
+        .ws
+        .migrate_legacy_user_data(&target_paths, "v340")
+        .expect("second migration");
+    assert!(report2.already_migrated);
+    assert!(report2.migrated_files.is_empty());
+}
+
+#[test]
+fn w3_dev_id_warning_and_equal_display_name_isolation() {
+    let base_tmp = std::env::temp_dir().join(format!(
+        "zulvox_ws_w3_iso_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let dir_default = base_tmp.join("default_app");
+    let dir_a = base_tmp.join("proj_a");
+    let dir_b = base_tmp.join("proj_b");
+    let user_base = base_tmp.join("user_data_base");
+
+    // 1. Default application.id ("dev.zulvox.game") emits warning.
+    let ws_default = Workspace::create(&dir_default, "3d-starter", Some("Game")).unwrap();
+    let check_default = ws_default.validate_application_id().unwrap();
+    assert!(check_default.is_default_id);
+    assert!(
+        check_default
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("dev.zulvox.game"))
+    );
+
+    // 2. Two projects with identical displayName ("Same Title") and distinct application.id stay isolated.
+    let _ = Workspace::create(&dir_a, "3d-starter", Some("Same Title")).unwrap();
+    let _ = Workspace::create(&dir_b, "3d-starter", Some("Same Title")).unwrap();
+    for (dir, app_id) in [(&dir_a, "com.studio.alpha"), (&dir_b, "com.studio.beta")] {
+        let m_path = dir.join("zulvox.project.json");
+        let mut m_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&m_path).unwrap()).unwrap();
+        m_val["application"]["id"] = json!(app_id);
+        m_val["application"]["displayName"] = json!("Same Title");
+        fs::write(&m_path, serde_json::to_string_pretty(&m_val).unwrap()).unwrap();
+    }
+    let ws_a = Workspace::open(&dir_a).unwrap();
+    let ws_b = Workspace::open(&dir_b).unwrap();
+    assert!(!ws_a.validate_application_id().unwrap().is_default_id);
+    assert!(ws_a.validate_application_id().unwrap().warning.is_none());
+
+    let paths_a = ws_a
+        .user_storage_paths_with_base(None, None, None, &user_base)
+        .unwrap();
+    let paths_b = ws_b
+        .user_storage_paths_with_base(None, None, None, &user_base)
+        .unwrap();
+    let paths_b_p2 = ws_b
+        .user_storage_paths_with_base(Some("player2"), None, None, &user_base)
+        .unwrap();
+
+    assert_ne!(paths_a.user_data_dir, paths_b.user_data_dir);
+    assert_ne!(paths_b.user_data_dir, paths_b_p2.user_data_dir);
+
+    zulvox_workspace::persistence::write_settings_in(
+        &paths_a,
+        &SettingsDocument {
+            locale: "en".to_string(),
+            audio_master: 0.25,
+            ..SettingsDocument::default()
+        },
+    )
+    .unwrap();
+    zulvox_workspace::persistence::write_settings_in(
+        &paths_b,
+        &SettingsDocument {
+            locale: "es".to_string(),
+            audio_master: 0.75,
+            ..SettingsDocument::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        zulvox_workspace::persistence::read_settings_in(&paths_a)
+            .unwrap()
+            .locale,
+        "en"
+    );
+    assert_eq!(
+        zulvox_workspace::persistence::read_settings_in(&paths_b)
+            .unwrap()
+            .locale,
+        "es"
+    );
+    assert_eq!(
+        zulvox_workspace::persistence::read_settings_in(&paths_b_p2)
+            .unwrap()
+            .locale,
+        "en"
+    );
+
+    let _ = fs::remove_dir_all(&base_tmp);
 }

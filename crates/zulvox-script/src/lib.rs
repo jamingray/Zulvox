@@ -17,4 +17,4 @@ pub mod vm;
 pub use api_dts::{ZULVOX_API_DTS, render_api_dts, sync_project_ts_declarations};
 pub use transpile::{ScriptDiagnostic, TranspileOutput, transpile_ts};
 pub use typecheck::{TscCommand, TypecheckReport, find_tsc, typecheck_project};
-pub use vm::{QuickJsScriptEngine, ScriptConfig};
+pub use vm::{QuickJsScriptEngine, QuickJsScriptEngineFactory, ScriptConfig};

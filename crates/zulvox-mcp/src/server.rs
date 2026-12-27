@@ -36,16 +36,16 @@ use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
     MeshGenSpec, RoomGenSpec, TextureGenSpec, generate_mesh, generate_room, generate_texture,
 };
-use zulvox_script::{QuickJsScriptEngine, ScriptConfig, render_api_dts, typecheck_project};
+use zulvox_script::{QuickJsScriptEngineFactory, ScriptConfig, render_api_dts, typecheck_project};
 use zulvox_sim::{
-    DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, ReplayFile, World, diff_profiles,
-    verify_replay_world,
+    ContentLoadReport, DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, ReplayFile, World,
+    diff_profiles, verify_replay_world,
 };
 use zulvox_ui::{compile_tsx_ui, parse_hex_rgba, render_ui_dts};
 use zulvox_vfx::list_presets as list_vfx_presets;
 use zulvox_workspace::{
     ImportAssetOptions, ImportBackend, PresenceHeartbeatRequest, PresenceKind, Workspace,
-    WorkspaceError, WorkspaceServiceClient, probe_import_tools,
+    WorkspaceError, WorkspaceServiceClient, WriteOptions, probe_import_tools,
 };
 
 use crate::tools::{
@@ -206,13 +206,103 @@ impl ZulvoxMcpServer {
         }
     }
 
-    fn service_error_response(fallback_code: &str, err: WorkspaceError) -> CallToolResponse {
+    fn workspace_error_response(fallback_code: &str, err: WorkspaceError) -> CallToolResponse {
         match err {
+            WorkspaceError::Conflict {
+                expected,
+                actual,
+                detail,
+            } => {
+                let val = json!({
+                    "error": {
+                        "code": "conflict",
+                        "message": detail,
+                        "expectedRevision": expected,
+                        "actualRevision": actual,
+                    }
+                });
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                CallToolResult::error(vec![ContentBlock::text(text)]).into()
+            }
+            WorkspaceError::ValidationRefused(rep) => Self::err_json(
+                "validation_refused",
+                serde_json::to_string(&rep).unwrap_or_default(),
+            ),
             WorkspaceError::Service(msg) if msg.contains("validation_refused") => {
                 Self::err_json("validation_refused", msg)
             }
+            WorkspaceError::Service(msg) if msg.contains("asset_gen_disabled") => {
+                Self::err_json("asset-gen-disabled", msg)
+            }
+            WorkspaceError::Service(msg) if msg.contains("asset_gen_provider_missing") => {
+                Self::err_json("asset_gen_provider_missing", msg)
+            }
+            WorkspaceError::Service(msg) if msg.contains("import_tool_missing") => {
+                Self::err_json("import_tool_missing", msg)
+            }
+            WorkspaceError::AssetGenDisabled(msg) => Self::err_json("asset-gen-disabled", msg),
+            WorkspaceError::AssetGenProviderMissing(msg) => {
+                Self::err_json("asset_gen_provider_missing", msg)
+            }
+            WorkspaceError::AssetGenFailed(msg) => Self::err_json("asset_gen_failed", msg),
+            WorkspaceError::ImportToolMissing(msg) => Self::err_json("import_tool_missing", msg),
+            WorkspaceError::ImportFailed(msg) => Self::err_json("import_failed", msg),
             other => Self::err_json(fallback_code, other.to_string()),
         }
+    }
+
+    fn service_error_response(fallback_code: &str, err: WorkspaceError) -> CallToolResponse {
+        Self::workspace_error_response(fallback_code, err)
+    }
+
+    async fn write_binary_asset_tx(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        summary: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<String, Box<CallToolResponse>> {
+        let actor = {
+            let st = self.state.lock().await;
+            if st.workspace.is_none() {
+                return Err(Box::new(Self::err_json(
+                    "no_project",
+                    "Call project_open or project_create first.",
+                )));
+            }
+            st.actor.clone()
+        };
+        if let Some((client, client_id, active_scene, root)) = self.ensure_service_client().await {
+            match client
+                .write_binary_asset(rel_path, bytes, &actor, summary, expected_revision)
+                .await
+            {
+                Ok(outcome) => {
+                    self.refresh_local_workspace(&root, &active_scene).await;
+                    self.heartbeat_editing(&client, &client_id, &active_scene, summary)
+                        .await;
+                    return Ok(outcome.revision_id);
+                }
+                Err(WorkspaceError::Http(_)) => {
+                    self.clear_service_if_url(client.http_url()).await;
+                }
+                Err(err) => {
+                    return Err(Box::new(Self::workspace_error_response(
+                        "asset_write_failed",
+                        err,
+                    )));
+                }
+            }
+        }
+        let mut st = self.state.lock().await;
+        let Some(ref mut ws) = st.workspace else {
+            return Err(Box::new(Self::err_json(
+                "no_project",
+                "Call project_open or project_create first.",
+            )));
+        };
+        ws.write_binary_asset_with_expected(rel_path, bytes, &actor, summary, expected_revision)
+            .map_err(|e| Box::new(Self::workspace_error_response("asset_write_failed", e)))
     }
 
     async fn write_ui_doc(
@@ -220,21 +310,24 @@ impl ZulvoxMcpServer {
         scene: Option<&str>,
         doc: UiDocument,
         summary: &str,
+        expected_revision: Option<&str>,
     ) -> Result<zulvox_workspace::EditOutcome, Box<CallToolResponse>> {
         let (actor, original, root, manifest, rel) = {
-            let st = self.state.lock().await;
-            let Some(ref ws) = st.workspace else {
+            let mut st = self.state.lock().await;
+            let actor = st.actor.clone();
+            let Some(ref mut ws) = st.workspace else {
                 return Err(Box::new(Self::err_json(
                     "no_project",
                     "Call project_open or project_create first.",
                 )));
             };
+            let _ = ws.refresh_from_disk();
             let rel = scene.unwrap_or(ws.active_scene_path()).to_string();
             let original = ws
                 .read_scene(Some(&rel))
                 .map_err(|e| Box::new(Self::err_json("ui_write_failed", e.to_string())))?;
             (
-                st.actor.clone(),
+                actor,
                 original,
                 ws.root().to_path_buf(),
                 ws.manifest().clone(),
@@ -270,7 +363,17 @@ impl ZulvoxMcpServer {
 
         if let Some((client, client_id, active_scene, ws_root)) = self.ensure_service_client().await
         {
-            match client.patch_scene(Some(&rel), &ops, &actor, summary).await {
+            match client
+                .patch_scene_with_expected(
+                    Some(&rel),
+                    &ops,
+                    &actor,
+                    summary,
+                    expected_revision,
+                    None,
+                )
+                .await
+            {
                 Ok(mut out) => {
                     out.validation = report;
                     self.refresh_local_workspace(&ws_root, &active_scene).await;
@@ -297,14 +400,8 @@ impl ZulvoxMcpServer {
                 "Call project_open or project_create first.",
             )));
         };
-        match ws.write_ui(scene, doc, &actor, summary) {
-            Ok(out) => Ok(out),
-            Err(WorkspaceError::ValidationRefused(rep)) => Err(Box::new(Self::err_json(
-                "validation_refused",
-                serde_json::to_string(&rep).unwrap_or_default(),
-            ))),
-            Err(e) => Err(Box::new(Self::err_json("ui_write_failed", e.to_string()))),
-        }
+        ws.write_ui_with_expected(scene, doc, &actor, summary, expected_revision)
+            .map_err(|e| Box::new(Self::workspace_error_response("ui_write_failed", e)))
     }
 
     fn ok_json(value: Value) -> CallToolResponse {
@@ -402,41 +499,147 @@ impl ZulvoxMcpServer {
         Ok(joined)
     }
 
-    async fn load_world_from_revision(
+    async fn resolve_revision_root_and_scene(
         &self,
         scene_rel: Option<&str>,
+        revision_id: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf, String, zulvox_contract::ProjectManifest), (&'static str, String)>
+    {
+        let mut st = self.state.lock().await;
+        let Some(ref mut ws) = st.workspace else {
+            return Err((
+                "no_project",
+                "Call project_open or project_create first.".to_string(),
+            ));
+        };
+        let _ = ws.refresh_from_disk();
+        let target_rel = scene_rel
+            .unwrap_or_else(|| ws.active_scene_path())
+            .replace('\\', "/");
+        let target_rev_id = revision_id
+            .map(ToOwned::to_owned)
+            .or_else(|| ws.head_revision().map(ToOwned::to_owned));
+
+        if let Some(ref rev_id) = target_rev_id {
+            let rec = ws
+                .read_revision(rev_id)
+                .map_err(|e| ("revision_missing", e.to_string()))?;
+            if !rec.manifest_files.is_empty() {
+                let mat_root = ws
+                    .materialize_revision_root(Some(rev_id))
+                    .map_err(|e| ("revision_materialize_failed", e.to_string()))?;
+                let scene_path = Self::resolve_project_rel_path(&mat_root, &target_rel)
+                    .map_err(|e| ("scene_missing", e))?;
+                if !scene_path.is_file() {
+                    return Err((
+                        "scene_missing",
+                        format!("scene '{target_rel}' not found in revision '{rev_id}'"),
+                    ));
+                }
+                let manifest = fs::read_to_string(mat_root.join("zulvox.project.json"))
+                    .ok()
+                    .and_then(|raw| zulvox_contract::parse_manifest_json(&raw).ok())
+                    .unwrap_or_else(|| ws.manifest().clone());
+                return Ok((mat_root, scene_path, target_rel, manifest));
+            }
+            // Legacy pre-W1 revision (empty manifest_files): pair the workspace root with
+            // either the legacy revision snapshot (when explicitly requested) or live scene.
+            let effective_root = ws.root().to_path_buf();
+            let scene_path = if revision_id.is_some() {
+                let legacy_rel = Self::resolve_project_rel_path(
+                    &effective_root
+                        .join(".zulvox")
+                        .join("revisions")
+                        .join(rev_id)
+                        .join("files"),
+                    &target_rel,
+                )
+                .map_err(|e| ("scene_missing", e))?;
+                if legacy_rel.is_file() {
+                    legacy_rel
+                } else {
+                    Self::resolve_project_rel_path(&effective_root, &target_rel)
+                        .map_err(|e| ("scene_missing", e))?
+                }
+            } else {
+                Self::resolve_project_rel_path(&effective_root, &target_rel)
+                    .map_err(|e| ("scene_missing", e))?
+            };
+            if !scene_path.is_file() {
+                return Err(("scene_missing", format!("scene not found: {target_rel}")));
+            }
+            return Ok((
+                effective_root,
+                scene_path,
+                target_rel,
+                ws.manifest().clone(),
+            ));
+        }
+
+        let effective_root = ws.root().to_path_buf();
+        let scene_path = Self::resolve_project_rel_path(&effective_root, &target_rel)
+            .map_err(|e| ("scene_missing", e))?;
+        if !scene_path.is_file() {
+            return Err(("scene_missing", format!("scene not found: {target_rel}")));
+        }
+        Ok((
+            effective_root,
+            scene_path,
+            target_rel,
+            ws.manifest().clone(),
+        ))
+    }
+
+    pub async fn load_world_from_revision_with_report(
+        &self,
+        scene_rel: Option<&str>,
+        revision_id: Option<&str>,
+        seed: u64,
+        attach_scripts: bool,
+        tick_rate_override: Option<u32>,
+    ) -> Result<(World, ContentLoadReport), (&'static str, String)> {
+        let (effective_root, snap_path, target_rel, manifest) = self
+            .resolve_revision_root_and_scene(scene_rel, revision_id)
+            .await?;
+        let raw =
+            fs::read_to_string(&snap_path).map_err(|e| ("scene_read_failed", e.to_string()))?;
+        let mut scene = parse_scene_json(&raw).map_err(|e| ("scene_invalid", e.to_string()))?;
+        if let Some(tr) = tick_rate_override {
+            scene.meta.tick_rate = Some(tr);
+        }
+        let mut world = World::from_scene(scene, Some(&manifest), seed);
+        world.set_active_scene_path(target_rel);
+        world.set_project_save_root(None, false);
+        world.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+            ScriptConfig::default(),
+        )));
+        let report = world
+            .load_project_content(&effective_root)
+            .map_err(|e| ("content_load_failed", e))?;
+        if attach_scripts && world.needs_scripts() {
+            world
+                .ensure_script_engine()
+                .map_err(|e| ("script_init_failed", e))?;
+        }
+        Ok((world, report))
+    }
+
+    pub async fn load_world_from_revision(
+        &self,
+        scene_rel: Option<&str>,
+        revision_id: Option<&str>,
         seed: u64,
         attach_scripts: bool,
     ) -> Result<World, (&'static str, String)> {
-        let (snap_path, project_root, manifest) = {
-            let st = self.state.lock().await;
-            let Some(ref ws) = st.workspace else {
-                return Err((
-                    "no_project",
-                    "Call project_open or project_create first.".to_string(),
-                ));
-            };
-            match ws.snapshot_scene_path(scene_rel) {
-                Ok(p) => (p, ws.root().to_path_buf(), ws.manifest().clone()),
-                Err(e) => return Err(("scene_missing", e.to_string())),
-            }
-        };
-        let raw =
-            fs::read_to_string(&snap_path).map_err(|e| ("scene_read_failed", e.to_string()))?;
-        let scene = parse_scene_json(&raw).map_err(|e| ("scene_invalid", e.to_string()))?;
-        let has_scripts = scene
-            .entities
-            .iter()
-            .any(|e| e.components.contains_key("script"));
-        let mut world = World::from_scene(scene, Some(&manifest), seed);
-        if attach_scripts && has_scripts {
-            let eng = QuickJsScriptEngine::new(Some(project_root), ScriptConfig::default())
-                .map_err(|e| ("script_init_failed", e))?;
-            world
-                .attach_script_engine(Box::new(eng))
-                .map_err(|e| ("script_init_failed", e))?;
-        }
-        Ok(world)
+        self.load_world_from_revision_with_report(
+            scene_rel,
+            revision_id,
+            seed,
+            attach_scripts,
+            None,
+        )
+        .await
+        .map(|(w, _)| w)
     }
 
     fn srgb_to_linear(c: f32) -> f32 {
@@ -491,9 +694,100 @@ impl ZulvoxMcpServer {
         }
     }
 
+    fn supports_expected_revision(canonical_tool: &str) -> bool {
+        matches!(
+            canonical_tool,
+            "scene_patch"
+                | "entity_add"
+                | "entity_delete"
+                | "entity_set_component"
+                | "entity_reparent"
+                | "revert"
+                | "script_write"
+                | "ui_write"
+                | "ui_compile_tsx"
+                | "terrain_add_op"
+                | "audio_synth"
+                | "procgen_mesh"
+                | "procgen_texture"
+                | "procgen_room"
+                | "prefab_create"
+                | "prefab_instantiate"
+                | "strings_set"
+                | "assets_generate"
+                | "assets_import"
+        )
+    }
+
+    fn supports_revision_id_override(canonical_tool: &str) -> bool {
+        matches!(
+            canonical_tool,
+            "replay_verify"
+                | "play_start"
+                | "critic_play"
+                | "critic_feel"
+                | "nav_path"
+                | "nav_summary"
+                | "terrain_sample"
+        )
+    }
+
+    fn extract_optional_string_field(args: &Value, key: &str) -> Result<Option<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("argument '{key}' must be a string")),
+        }
+    }
+
     async fn dispatch_tool(&self, name: &str, args: Value) -> Result<CallToolResponse, McpError> {
         let canonical = name.replace('.', "_");
-        if let Err(err) = validate_tool_args(&canonical, &args) {
+        let expected_revision = if Self::supports_expected_revision(&canonical) {
+            match Self::extract_optional_string_field(&args, "expectedRevision") {
+                Ok(v) => v,
+                Err(err) => return Ok(Self::err_json("invalid_args", err)),
+            }
+        } else {
+            None
+        };
+        let revision_id_override = if Self::supports_revision_id_override(&canonical) {
+            match Self::extract_optional_string_field(&args, "revisionId") {
+                Ok(v) => v,
+                Err(err) => return Ok(Self::err_json("invalid_args", err)),
+            }
+        } else {
+            None
+        };
+        let expected_entity_id = if canonical == "scene_patch" {
+            match Self::extract_optional_string_field(&args, "expectedEntityId") {
+                Ok(v) => v,
+                Err(err) => return Ok(Self::err_json("invalid_args", err)),
+            }
+        } else {
+            None
+        };
+        let schema_args = if args.as_object().is_some_and(|m| {
+            (Self::supports_expected_revision(&canonical) && m.contains_key("expectedRevision"))
+                || (Self::supports_revision_id_override(&canonical) && m.contains_key("revisionId"))
+                || (canonical == "scene_patch" && m.contains_key("expectedEntityId"))
+        }) {
+            let mut filtered = args.clone();
+            if let Some(obj) = filtered.as_object_mut() {
+                if Self::supports_expected_revision(&canonical) {
+                    obj.remove("expectedRevision");
+                }
+                if Self::supports_revision_id_override(&canonical) {
+                    obj.remove("revisionId");
+                }
+                if canonical == "scene_patch" {
+                    obj.remove("expectedEntityId");
+                }
+            }
+            filtered
+        } else {
+            args.clone()
+        };
+        if let Err(err) = validate_tool_args(&canonical, &schema_args) {
             return Ok(Self::err_json("invalid_args", err));
         }
         // Auto-enable toolset when calling one of its tools directly.
@@ -632,7 +926,17 @@ impl ZulvoxMcpServer {
                 if let Some((client, client_id, active_scene, root)) =
                     self.ensure_service_client().await
                 {
-                    match client.patch_scene(scene, &ops, &actor, summary).await {
+                    match client
+                        .patch_scene_with_expected(
+                            scene,
+                            &ops,
+                            &actor,
+                            summary,
+                            expected_revision.as_deref(),
+                            expected_entity_id.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(out) => {
                             self.refresh_local_workspace(&root, &active_scene).await;
                             self.heartbeat_editing(&client, &client_id, &active_scene, summary)
@@ -656,15 +960,22 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.apply_scene_patch(&actor, scene, &ops, summary, false) {
+                let write_opts = WriteOptions {
+                    expected_revision,
+                    expected_entity_id,
+                };
+                match ws.apply_scene_patch_with_options(
+                    &actor,
+                    scene,
+                    &ops,
+                    summary,
+                    false,
+                    &write_opts,
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("outcome serializes"),
                     )),
-                    Err(WorkspaceError::ValidationRefused(rep)) => Ok(Self::err_json(
-                        "validation_refused",
-                        serde_json::to_string(&rep).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(Self::err_json("scene_patch_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("scene_patch_failed", e)),
                 }
             }
             "entity_add" => {
@@ -682,7 +993,16 @@ impl ZulvoxMcpServer {
                 if let Some((client, client_id, active_scene, root)) =
                     self.ensure_service_client().await
                 {
-                    match client.entity_add(scene, &entity, &actor, summary).await {
+                    match client
+                        .entity_add_with_expected(
+                            scene,
+                            &entity,
+                            &actor,
+                            summary,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(out) => {
                             let label = summary
                                 .map(ToOwned::to_owned)
@@ -709,11 +1029,17 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.entity_add(&actor, scene, entity, summary) {
+                match ws.entity_add_with_expected(
+                    &actor,
+                    scene,
+                    entity,
+                    summary,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("outcome serializes"),
                     )),
-                    Err(e) => Ok(Self::err_json("entity_add_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("entity_add_failed", e)),
                 }
             }
             "entity_delete" => {
@@ -727,7 +1053,16 @@ impl ZulvoxMcpServer {
                 if let Some((client, client_id, active_scene, root)) =
                     self.ensure_service_client().await
                 {
-                    match client.entity_delete(scene, id, &actor, summary).await {
+                    match client
+                        .entity_delete_with_expected(
+                            scene,
+                            id,
+                            &actor,
+                            summary,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(out) => {
                             let label = summary
                                 .map(ToOwned::to_owned)
@@ -754,11 +1089,17 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.entity_delete(&actor, scene, id, summary) {
+                match ws.entity_delete_with_expected(
+                    &actor,
+                    scene,
+                    id,
+                    summary,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("outcome serializes"),
                     )),
-                    Err(e) => Ok(Self::err_json("entity_delete_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("entity_delete_failed", e)),
                 }
             }
             "entity_set_component" => {
@@ -781,7 +1122,15 @@ impl ZulvoxMcpServer {
                     self.ensure_service_client().await
                 {
                     match client
-                        .entity_set_component(scene, id, component, value.clone(), &actor, summary)
+                        .entity_set_component_with_expected(
+                            scene,
+                            id,
+                            component,
+                            value.clone(),
+                            &actor,
+                            summary,
+                            expected_revision.as_deref(),
+                        )
                         .await
                     {
                         Ok(out) => {
@@ -810,11 +1159,19 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.entity_set_component(&actor, scene, id, component, value, summary) {
+                match ws.entity_set_component_with_expected(
+                    &actor,
+                    scene,
+                    id,
+                    component,
+                    value,
+                    summary,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("outcome serializes"),
                     )),
-                    Err(e) => Ok(Self::err_json("set_component_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("set_component_failed", e)),
                 }
             }
             "entity_reparent" => {
@@ -851,7 +1208,17 @@ impl ZulvoxMcpServer {
                     let label = summary
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| format!("Reparented entity '{id}'"));
-                    match client.patch_scene(scene, &ops, &actor, &label).await {
+                    match client
+                        .patch_scene_with_expected(
+                            scene,
+                            &ops,
+                            &actor,
+                            &label,
+                            expected_revision.as_deref(),
+                            Some(id),
+                        )
+                        .await
+                    {
                         Ok(out) => {
                             self.refresh_local_workspace(&root, &active_scene).await;
                             self.heartbeat_editing(&client, &client_id, &active_scene, &label)
@@ -875,11 +1242,18 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.entity_reparent(&actor, scene, id, parent, summary) {
+                match ws.entity_reparent_with_expected(
+                    &actor,
+                    scene,
+                    id,
+                    parent,
+                    summary,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("outcome serializes"),
                     )),
-                    Err(e) => Ok(Self::err_json("reparent_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("reparent_failed", e)),
                 }
             }
             "critic_check" => {
@@ -981,7 +1355,10 @@ impl ZulvoxMcpServer {
                 if let Some((client, client_id, active_scene, root)) =
                     self.ensure_service_client().await
                 {
-                    match client.revert(rev_id, &actor).await {
+                    match client
+                        .revert_with_expected(rev_id, &actor, expected_revision.as_deref(), false)
+                        .await
+                    {
                         Ok(res) => {
                             self.refresh_local_workspace(&root, &active_scene).await;
                             self.heartbeat_editing(
@@ -1012,13 +1389,13 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.revert(&actor, rev_id) {
+                match ws.revert_with_options(&actor, rev_id, expected_revision.as_deref(), false) {
                     Ok(new_rev) => Ok(Self::ok_json(json!({
                         "ok": true,
                         "revertedRevision": rev_id,
                         "newRevisionId": new_rev,
                     }))),
-                    Err(e) => Ok(Self::err_json("revert_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("revert_failed", e)),
                 }
             }
             "notes_read" => {
@@ -1073,18 +1450,12 @@ impl ZulvoxMcpServer {
             "play_start" => {
                 let scene = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let (target_path, project_root) = {
-                    let st = self.state.lock().await;
-                    let Some(ref ws) = st.workspace else {
-                        return Ok(Self::err_json(
-                            "no_project",
-                            "Call project_open or project_create first.",
-                        ));
-                    };
-                    match ws.snapshot_scene_path(scene) {
-                        Ok(p) => (p, ws.root().to_path_buf()),
-                        Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
-                    }
+                let (project_root, target_path, _, _) = match self
+                    .resolve_revision_root_and_scene(scene, revision_id_override.as_deref())
+                    .await
+                {
+                    Ok(res) => res,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
                 let offscreen = args
                     .get("offscreen")
@@ -1286,9 +1657,48 @@ impl ZulvoxMcpServer {
                     Err(e) => return Ok(Self::err_json("invalid_args", e)),
                 };
                 let summary = Self::arg_opt_str(&args, "summary");
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .write_script(&actor, path, content, summary, expected_revision.as_deref())
+                        .await
+                    {
+                        Ok(outcome) => {
+                            let label = summary
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("Wrote script '{path}'"));
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(&client, &client_id, &active_scene, &label)
+                                .await;
+                            let tc = typecheck_project(&root, false);
+                            return Ok(Self::ok_json(json!({
+                                "ok": tc.ok,
+                                "revisionId": outcome.revision_id,
+                                "path": outcome.path,
+                                "typecheck": tc,
+                            })));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response("script_write_failed", err));
+                        }
+                    }
+                }
                 let (write_res, root) = {
                     let mut st = self.state.lock().await;
-                    let actor = st.actor.clone();
                     let Some(ref mut ws) = st.workspace else {
                         return Ok(Self::err_json(
                             "no_project",
@@ -1296,7 +1706,13 @@ impl ZulvoxMcpServer {
                         ));
                     };
                     (
-                        ws.write_script(&actor, path, content, summary),
+                        ws.write_script_with_expected(
+                            &actor,
+                            path,
+                            content,
+                            summary,
+                            expected_revision.as_deref(),
+                        ),
                         ws.root().to_path_buf(),
                     )
                 };
@@ -1310,7 +1726,7 @@ impl ZulvoxMcpServer {
                             "typecheck": tc,
                         })))
                     }
-                    Err(e) => Ok(Self::err_json("script_write_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("script_write_failed", e)),
                 }
             }
             "script_check" => {
@@ -1571,17 +1987,6 @@ impl ZulvoxMcpServer {
                     Err(e) => return Ok(Self::err_json("invalid_args", e)),
                 };
                 let scene_rel = Self::arg_opt_str(&args, "scene");
-                let st = self.state.lock().await;
-                let Some(ref ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
-                let mut scene = match ws.read_scene(scene_rel) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
-                };
                 let raw = match fs::read_to_string(replay_path) {
                     Ok(r) => r,
                     Err(e) => return Ok(Self::err_json("replay_read_failed", e.to_string())),
@@ -1590,25 +1995,19 @@ impl ZulvoxMcpServer {
                     Ok(r) => r,
                     Err(e) => return Ok(Self::err_json("replay_invalid", e.to_string())),
                 };
-                scene.meta.tick_rate = Some(replay.tick_rate);
-                let has_scripts = scene
-                    .entities
-                    .iter()
-                    .any(|e| e.components.contains_key("script"));
-                let mut world = World::from_scene(scene, Some(ws.manifest()), replay.seed);
-                if has_scripts {
-                    match QuickJsScriptEngine::new(
-                        Some(ws.root().to_path_buf()),
-                        ScriptConfig::default(),
-                    ) {
-                        Ok(eng) => {
-                            if let Err(e) = world.attach_script_engine(Box::new(eng)) {
-                                return Ok(Self::err_json("script_init_failed", e));
-                            }
-                        }
-                        Err(e) => return Ok(Self::err_json("script_init_failed", e)),
-                    }
-                }
+                let (mut world, _load_report) = match self
+                    .load_world_from_revision_with_report(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        replay.seed,
+                        true,
+                        Some(replay.tick_rate),
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
+                };
                 let res = verify_replay_world(&mut world, &replay);
                 Ok(Self::ok_json(
                     serde_json::to_value(res).expect("replay result serializes"),
@@ -1642,7 +2041,10 @@ impl ZulvoxMcpServer {
                 };
                 let scene = Self::arg_opt_str(&args, "scene");
                 let summary = Self::arg_opt_str(&args, "summary").unwrap_or("Updated scene UI");
-                match self.write_ui_doc(scene, doc, summary).await {
+                match self
+                    .write_ui_doc(scene, doc, summary, expected_revision.as_deref())
+                    .await
+                {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("ui write outcome serializes"),
                     )),
@@ -1720,7 +2122,10 @@ impl ZulvoxMcpServer {
                     let scene = Self::arg_opt_str(&args, "scene");
                     let summary =
                         Self::arg_opt_str(&args, "summary").unwrap_or("Compiled TSX UI to scene");
-                    match self.write_ui_doc(scene, doc.clone(), summary).await {
+                    match self
+                        .write_ui_doc(scene, doc.clone(), summary, expected_revision.as_deref())
+                        .await
+                    {
                         Ok(out) => Ok(Self::ok_json(json!({
                             "ok": true,
                             "ui": doc,
@@ -1821,15 +2226,15 @@ impl ZulvoxMcpServer {
                         return Ok(Self::err_json("audio_synth_io", e.to_string()));
                     }
                 };
-                let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
-                let Some(ref mut ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
-                match ws.write_binary_asset(&rel_path, &wav_bytes, &actor, &summary) {
+                match self
+                    .write_binary_asset_tx(
+                        &rel_path,
+                        &wav_bytes,
+                        &summary,
+                        expected_revision.as_deref(),
+                    )
+                    .await
+                {
                     Ok(rev_id) => {
                         report.path = rel_path.replace('\\', "/");
                         let mut out =
@@ -1838,7 +2243,7 @@ impl ZulvoxMcpServer {
                         out["revisionId"] = Value::String(rev_id);
                         Ok(Self::ok_json(out))
                     }
-                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                    Err(resp) => Ok(*resp),
                 }
             }
             "procgen_mesh" => {
@@ -1889,15 +2294,15 @@ impl ZulvoxMcpServer {
                 let summary = Self::arg_opt_str(&args, "summary")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Generated mesh '{}' at '{rel_path}'", spec.kind));
-                let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
-                let Some(ref mut ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
-                match ws.write_binary_asset(&rel_path, &mesh.glb_bytes, &actor, &summary) {
+                match self
+                    .write_binary_asset_tx(
+                        &rel_path,
+                        &mesh.glb_bytes,
+                        &summary,
+                        expected_revision.as_deref(),
+                    )
+                    .await
+                {
                     Ok(rev_id) => Ok(Self::ok_json(json!({
                         "ok": true,
                         "revisionId": rev_id,
@@ -1909,7 +2314,7 @@ impl ZulvoxMcpServer {
                         "boundsMax": mesh.bounds_max,
                         "bytes": mesh.glb_bytes.len(),
                     }))),
-                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                    Err(resp) => Ok(*resp),
                 }
             }
             "procgen_texture" => {
@@ -1940,15 +2345,15 @@ impl ZulvoxMcpServer {
                     .unwrap_or_else(|| {
                         format!("Generated texture '{}' at '{rel_path}'", spec.kind)
                     });
-                let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
-                let Some(ref mut ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
-                match ws.write_binary_asset(&rel_path, &tex.png_bytes, &actor, &summary) {
+                match self
+                    .write_binary_asset_tx(
+                        &rel_path,
+                        &tex.png_bytes,
+                        &summary,
+                        expected_revision.as_deref(),
+                    )
+                    .await
+                {
                     Ok(rev_id) => Ok(Self::ok_json(json!({
                         "ok": true,
                         "revisionId": rev_id,
@@ -1958,7 +2363,7 @@ impl ZulvoxMcpServer {
                         "height": tex.height,
                         "bytes": tex.png_bytes.len(),
                     }))),
-                    Err(e) => Ok(Self::err_json("asset_write_failed", e.to_string())),
+                    Err(resp) => Ok(*resp),
                 }
             }
             "procgen_room" => {
@@ -1994,25 +2399,21 @@ impl ZulvoxMcpServer {
                 if let Some(save_path) = Self::arg_opt_str(&args, "savePath") {
                     let bytes =
                         serde_json::to_vec_pretty(&room).expect("room pretty JSON serializes");
-                    let mut st = self.state.lock().await;
-                    let actor = st.actor.clone();
-                    let Some(ref mut ws) = st.workspace else {
-                        return Ok(Self::err_json(
-                            "no_project",
-                            "Call project_open or project_create first.",
-                        ));
-                    };
-                    match ws.write_binary_asset(
-                        save_path,
-                        &bytes,
-                        &actor,
-                        &format!("Generated {space_str} room layout at '{save_path}'"),
-                    ) {
+                    let summary = format!("Generated {space_str} room layout at '{save_path}'");
+                    match self
+                        .write_binary_asset_tx(
+                            save_path,
+                            &bytes,
+                            &summary,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(rev_id) => {
                             out["savedPath"] = Value::String(save_path.replace('\\', "/"));
                             out["revisionId"] = Value::String(rev_id);
                         }
-                        Err(e) => return Ok(Self::err_json("asset_write_failed", e.to_string())),
+                        Err(resp) => return Ok(*resp),
                     }
                 }
                 Ok(Self::ok_json(out))
@@ -2030,42 +2431,18 @@ impl ZulvoxMcpServer {
                 if let Some(d) = args.get("allowDetours").and_then(|v| v.as_bool()) {
                     cfg.allow_detours = d;
                 }
-                let (snap_path, project_root, manifest) = {
-                    let st = self.state.lock().await;
-                    let Some(ref ws) = st.workspace else {
-                        return Ok(Self::err_json(
-                            "no_project",
-                            "Call project_open or project_create first.",
-                        ));
-                    };
-                    match ws.snapshot_scene_path(scene_rel) {
-                        Ok(p) => (p, ws.root().to_path_buf(), ws.manifest().clone()),
-                        Err(e) => return Ok(Self::err_json("scene_missing", e.to_string())),
-                    }
+                let mut world = match self
+                    .load_world_from_revision(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        seed,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(w) => w,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
-                let raw = match fs::read_to_string(&snap_path) {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Self::err_json("scene_read_failed", e.to_string())),
-                };
-                let scene = match parse_scene_json(&raw) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(Self::err_json("scene_invalid", e.to_string())),
-                };
-                let has_scripts = scene
-                    .entities
-                    .iter()
-                    .any(|e| e.components.contains_key("script"));
-                let mut world = World::from_scene(scene, Some(&manifest), seed);
-                if has_scripts {
-                    match QuickJsScriptEngine::new(Some(project_root), ScriptConfig::default()) {
-                        Ok(eng) => {
-                            if let Err(e) = world.attach_script_engine(Box::new(eng)) {
-                                return Ok(Self::err_json("script_init_failed", e));
-                            }
-                        }
-                        Err(e) => return Ok(Self::err_json("script_init_failed", e)),
-                    }
-                }
                 let report = run_playtest(&mut world, &cfg);
                 Ok(Self::ok_json(
                     serde_json::to_value(report).expect("playtest report serializes"),
@@ -2119,7 +2496,15 @@ impl ZulvoxMcpServer {
             "critic_feel" => {
                 let scene_rel = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let mut world = match self.load_world_from_revision(scene_rel, seed, true).await {
+                let mut world = match self
+                    .load_world_from_revision(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        seed,
+                        true,
+                    )
+                    .await
+                {
                     Ok(w) => w,
                     Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
@@ -2140,7 +2525,15 @@ impl ZulvoxMcpServer {
                 let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
                 let scene_rel = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let mut world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                let mut world = match self
+                    .load_world_from_revision(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        seed,
+                        false,
+                    )
+                    .await
+                {
                     Ok(w) => w,
                     Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
@@ -2153,7 +2546,15 @@ impl ZulvoxMcpServer {
                 let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
                 let scene_rel = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let mut world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                let mut world = match self
+                    .load_world_from_revision(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        seed,
+                        false,
+                    )
+                    .await
+                {
                     Ok(w) => w,
                     Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
@@ -2208,7 +2609,15 @@ impl ZulvoxMcpServer {
                 };
                 let scene_rel = Self::arg_opt_str(&args, "scene");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
-                let world = match self.load_world_from_revision(scene_rel, seed, false).await {
+                let world = match self
+                    .load_world_from_revision(
+                        scene_rel,
+                        revision_id_override.as_deref(),
+                        seed,
+                        false,
+                    )
+                    .await
+                {
                     Ok(w) => w,
                     Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
@@ -2325,7 +2734,14 @@ impl ZulvoxMcpServer {
                     self.ensure_service_client().await
                 {
                     match client
-                        .patch_scene(scene_rel, &patch, &actor, &summary)
+                        .patch_scene_with_expected(
+                            scene_rel,
+                            &patch,
+                            &actor,
+                            &summary,
+                            expected_revision.as_deref(),
+                            Some(&entity_id),
+                        )
                         .await
                     {
                         Ok(out) => {
@@ -2351,15 +2767,22 @@ impl ZulvoxMcpServer {
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.apply_scene_patch(&actor, scene_rel, &patch, &summary, false) {
+                let write_opts = WriteOptions {
+                    expected_revision,
+                    expected_entity_id: Some(entity_id),
+                };
+                match ws.apply_scene_patch_with_options(
+                    &actor,
+                    scene_rel,
+                    &patch,
+                    &summary,
+                    false,
+                    &write_opts,
+                ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("patch outcome serializes"),
                     )),
-                    Err(WorkspaceError::ValidationRefused(rep)) => Ok(Self::err_json(
-                        "validation_refused",
-                        serde_json::to_string(&rep).unwrap_or_default(),
-                    )),
-                    Err(e) => Ok(Self::err_json("terrain_add_op_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("terrain_add_op_failed", e)),
                 }
             }
             "vfx_presets" => Ok(Self::ok_json(json!({ "presets": list_vfx_presets() }))),
@@ -2692,15 +3115,61 @@ impl ZulvoxMcpServer {
                 let summary_owned = Self::arg_opt_str(&args, "summary")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Created prefab '{id}' at {path}"));
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .create_prefab_from_entities(
+                            id,
+                            name,
+                            path,
+                            &entity_ids,
+                            scene,
+                            &actor,
+                            &summary_owned,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(
+                                &client,
+                                &client_id,
+                                &active_scene,
+                                &summary_owned,
+                            )
+                            .await;
+                            return Ok(Self::ok_json(
+                                serde_json::to_value(out).expect("prefab write outcome serializes"),
+                            ));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response("prefab_create_failed", err));
+                        }
+                    }
+                }
                 let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
                 let Some(ref mut ws) = st.workspace else {
                     return Ok(Self::err_json(
                         "no_project",
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.create_prefab_from_entities(
+                match ws.create_prefab_from_entities_with_expected(
                     id,
                     name,
                     path,
@@ -2708,11 +3177,12 @@ impl ZulvoxMcpServer {
                     scene,
                     &actor,
                     &summary_owned,
+                    expected_revision.as_deref(),
                 ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("prefab write outcome serializes"),
                     )),
-                    Err(e) => Ok(Self::err_json("prefab_create_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("prefab_create_failed", e)),
                 }
             }
             "prefab_instantiate" => {
@@ -2753,15 +3223,67 @@ impl ZulvoxMcpServer {
                 let summary_owned = Self::arg_opt_str(&args, "summary")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Instantiated prefab '{prefab}' as '{id}'"));
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .instantiate_prefab(
+                            prefab,
+                            id,
+                            position,
+                            rotation,
+                            scale,
+                            overrides.as_ref(),
+                            scene,
+                            &actor,
+                            &summary_owned,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(out) => {
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(
+                                &client,
+                                &client_id,
+                                &active_scene,
+                                &summary_owned,
+                            )
+                            .await;
+                            return Ok(Self::ok_json(
+                                serde_json::to_value(out)
+                                    .expect("prefab instantiate outcome serializes"),
+                            ));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response(
+                                "prefab_instantiate_failed",
+                                err,
+                            ));
+                        }
+                    }
+                }
                 let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
                 let Some(ref mut ws) = st.workspace else {
                     return Ok(Self::err_json(
                         "no_project",
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.instantiate_prefab_into_scene(
+                match ws.instantiate_prefab_into_scene_with_expected(
                     prefab,
                     id,
                     position,
@@ -2771,15 +3293,15 @@ impl ZulvoxMcpServer {
                     scene,
                     &actor,
                     &summary_owned,
+                    expected_revision.as_deref(),
                 ) {
                     Ok(out) => Ok(Self::ok_json(
                         serde_json::to_value(out).expect("prefab instantiate outcome serializes"),
                     )),
-                    Err(WorkspaceError::ValidationRefused(rep)) => Ok(Self::err_json(
-                        "validation_refused",
-                        serde_json::to_string(&rep).unwrap_or_default(),
+                    Err(e) => Ok(Self::workspace_error_response(
+                        "prefab_instantiate_failed",
+                        e,
                     )),
-                    Err(e) => Ok(Self::err_json("prefab_instantiate_failed", e.to_string())),
                 }
             }
             "save_list" => {
@@ -2971,15 +3493,70 @@ impl ZulvoxMcpServer {
                 let summary_owned = Self::arg_opt_str(&args, "summary")
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| format!("Set string '{key}' for locale '{locale}'"));
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .set_string(
+                            locale,
+                            key,
+                            value,
+                            &actor,
+                            &summary_owned,
+                            expected_revision.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(
+                                &client,
+                                &client_id,
+                                &active_scene,
+                                &summary_owned,
+                            )
+                            .await;
+                            return Ok(Self::ok_json(json!({
+                                "ok": true,
+                                "revisionId": res.revision_id,
+                                "locale": res.locale,
+                                "key": res.key,
+                                "value": res.value,
+                            })));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response("strings_set_failed", err));
+                        }
+                    }
+                }
                 let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
                 let Some(ref mut ws) = st.workspace else {
                     return Ok(Self::err_json(
                         "no_project",
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.set_string(locale, key, value, &actor, &summary_owned) {
+                match ws.set_string_with_expected(
+                    locale,
+                    key,
+                    value,
+                    &actor,
+                    &summary_owned,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(revision_id) => Ok(Self::ok_json(json!({
                         "ok": true,
                         "revisionId": revision_id,
@@ -2987,7 +3564,7 @@ impl ZulvoxMcpServer {
                         "key": key,
                         "value": value,
                     }))),
-                    Err(e) => Ok(Self::err_json("strings_set_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("strings_set_failed", e)),
                 }
             }
             "export_targets" => {
@@ -3186,7 +3763,20 @@ impl ZulvoxMcpServer {
                 let result =
                     tokio::task::spawn_blocking(move || verify_export_target(&target_path)).await;
                 match result {
-                    Ok(Ok(val)) => Ok(Self::ok_json(val)),
+                    Ok(Ok(mut val)) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            let ok = obj.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            obj.entry("packageOk".to_string())
+                                .or_insert(Value::Bool(ok));
+                            obj.entry("runtimeExecuted".to_string())
+                                .or_insert(Value::Bool(false));
+                            obj.entry("runtimeStatus".to_string())
+                                .or_insert_with(|| Value::String("skipped".to_string()));
+                            obj.entry("scaffoldOnly".to_string())
+                                .or_insert(Value::Bool(false));
+                        }
+                        Ok(Self::ok_json(val))
+                    }
                     Ok(Err(e)) => Ok(Self::err_json("export_verify_failed", e.to_string())),
                     Err(e) => Ok(Self::err_json("export_task_failed", e.to_string())),
                 }
@@ -3315,28 +3905,57 @@ impl ZulvoxMcpServer {
                     style,
                     params,
                 };
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .run_asset_gen_hook(&req, provider, &actor, expected_revision.as_deref())
+                        .await
+                    {
+                        Ok(res) => {
+                            let label = format!("Generated asset '{}'", res.out_path);
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(&client, &client_id, &active_scene, &label)
+                                .await;
+                            return Ok(Self::ok_json(
+                                serde_json::to_value(res).expect("asset gen result serializes"),
+                            ));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response("asset_gen_failed", err));
+                        }
+                    }
+                }
                 let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
                 let Some(ref mut ws) = st.workspace else {
                     return Ok(Self::err_json(
                         "no_project",
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.run_asset_gen_hook(&req, provider, &actor) {
+                match ws.run_asset_gen_hook_with_expected(
+                    &req,
+                    provider,
+                    &actor,
+                    expected_revision.as_deref(),
+                ) {
                     Ok(res) => Ok(Self::ok_json(
                         serde_json::to_value(res).expect("asset gen result serializes"),
                     )),
-                    Err(WorkspaceError::AssetGenDisabled(msg)) => {
-                        Ok(Self::err_json("asset-gen-disabled", msg))
-                    }
-                    Err(WorkspaceError::AssetGenProviderMissing(msg)) => {
-                        Ok(Self::err_json("asset_gen_provider_missing", msg))
-                    }
-                    Err(WorkspaceError::AssetGenFailed(msg)) => {
-                        Ok(Self::err_json("asset_gen_failed", msg))
-                    }
-                    Err(e) => Ok(Self::err_json("asset_gen_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("asset_gen_failed", e)),
                 }
             }
             "assets_import_probe" => Ok(Self::ok_json(
@@ -3379,39 +3998,70 @@ impl ZulvoxMcpServer {
                     scene_rel: Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned),
                     timeout_s: args.get("timeoutS").and_then(|v| v.as_u64()).unwrap_or(120),
                 };
+                let actor = {
+                    let st = self.state.lock().await;
+                    if st.workspace.is_none() {
+                        return Ok(Self::err_json(
+                            "no_project",
+                            "Call project_open or project_create first.",
+                        ));
+                    }
+                    st.actor.clone()
+                };
+                if let Some((client, client_id, active_scene, root)) =
+                    self.ensure_service_client().await
+                {
+                    match client
+                        .import_asset(&opts, &actor, expected_revision.as_deref())
+                        .await
+                    {
+                        Ok(res) => {
+                            let label = format!("Imported asset '{}'", res.out_path);
+                            self.refresh_local_workspace(&root, &active_scene).await;
+                            self.heartbeat_editing(&client, &client_id, &active_scene, &label)
+                                .await;
+                            return Ok(Self::ok_json(
+                                serde_json::to_value(res).expect("import result serializes"),
+                            ));
+                        }
+                        Err(WorkspaceError::Http(_)) => {
+                            self.clear_service_if_url(client.http_url()).await;
+                        }
+                        Err(err) => {
+                            return Ok(Self::service_error_response("import_failed", err));
+                        }
+                    }
+                }
                 let mut st = self.state.lock().await;
-                let actor = st.actor.clone();
                 let Some(ref mut ws) = st.workspace else {
                     return Ok(Self::err_json(
                         "no_project",
                         "Call project_open or project_create first.",
                     ));
                 };
-                match ws.import_asset(&opts, &actor) {
+                match ws.import_asset_with_expected(&opts, &actor, expected_revision.as_deref()) {
                     Ok(res) => Ok(Self::ok_json(
                         serde_json::to_value(res).expect("import result serializes"),
                     )),
-                    Err(WorkspaceError::ImportToolMissing(msg)) => {
-                        Ok(Self::err_json("import_tool_missing", msg))
-                    }
-                    Err(e) => Ok(Self::err_json("import_failed", e.to_string())),
+                    Err(e) => Ok(Self::workspace_error_response("import_failed", e)),
                 }
             }
             "net_simulate" => {
-                let st = self.state.lock().await;
-                let Some(ref ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
                 let scene_rel = Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned);
-                let scene = match ws.read_scene(scene_rel.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(Self::err_json("scene_error", e.to_string())),
+                let (root, snap_path, _, manifest) = match self
+                    .resolve_revision_root_and_scene(scene_rel.as_deref(), None)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
-                let manifest = ws.manifest().clone();
-                let root = ws.root().to_path_buf();
+                let scene = match fs::read_to_string(&snap_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| parse_scene_json(&raw).map_err(|e| e.to_string()))
+                {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_error", e)),
+                };
                 let cfg = zulvox_net::NetSimConfig {
                     players: args
                         .get("players")
@@ -3463,11 +4113,14 @@ impl ZulvoxMcpServer {
                     inject_desync_tick: args.get("injectDesyncTick").and_then(|v| v.as_u64()),
                 };
                 let res = zulvox_net::run_net_simulation(&scene, Some(&manifest), &cfg, &|w| {
-                    let eng = zulvox_script::QuickJsScriptEngine::new(
-                        Some(root.clone()),
-                        zulvox_script::ScriptConfig::default(),
-                    )?;
-                    w.attach_script_engine(Box::new(eng))?;
+                    w.set_project_save_root(None, false);
+                    w.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+                        ScriptConfig::default(),
+                    )));
+                    w.load_project_content(&root)?;
+                    if w.needs_scripts() {
+                        w.ensure_script_engine()?;
+                    }
                     Ok(())
                 });
                 match res {
@@ -3478,20 +4131,21 @@ impl ZulvoxMcpServer {
                 }
             }
             "net_loopback_verify" => {
-                let st = self.state.lock().await;
-                let Some(ref ws) = st.workspace else {
-                    return Ok(Self::err_json(
-                        "no_project",
-                        "Call project_open or project_create first.",
-                    ));
-                };
                 let scene_rel = Self::arg_opt_str(&args, "scene").map(ToOwned::to_owned);
-                let scene = match ws.read_scene(scene_rel.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => return Ok(Self::err_json("scene_error", e.to_string())),
+                let (root, snap_path, _, manifest) = match self
+                    .resolve_revision_root_and_scene(scene_rel.as_deref(), None)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err((code, msg)) => return Ok(Self::err_json(code, msg)),
                 };
-                let manifest = ws.manifest().clone();
-                let root = ws.root().to_path_buf();
+                let scene = match fs::read_to_string(&snap_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|raw| parse_scene_json(&raw).map_err(|e| e.to_string()))
+                {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Self::err_json("scene_error", e)),
+                };
                 let ticks = args
                     .get("ticks")
                     .and_then(|v| v.as_u64())
@@ -3504,11 +4158,14 @@ impl ZulvoxMcpServer {
                     ticks,
                     seed,
                     &|w| {
-                        let eng = zulvox_script::QuickJsScriptEngine::new(
-                            Some(root.clone()),
-                            zulvox_script::ScriptConfig::default(),
-                        )?;
-                        w.attach_script_engine(Box::new(eng))?;
+                        w.set_project_save_root(None, false);
+                        w.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+                            ScriptConfig::default(),
+                        )));
+                        w.load_project_content(&root)?;
+                        if w.needs_scripts() {
+                            w.ensure_script_engine()?;
+                        }
                         Ok(())
                     },
                 );

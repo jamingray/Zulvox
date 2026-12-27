@@ -335,9 +335,12 @@ impl EditorApp {
             ui.menu_button(
                 RichText::new("Edit").color(TEXT_PRIMARY).size(FONT_SM),
                 |ui| {
-                    if menu_item(ui, "Undo / Revert Last Revision", "Ctrl+Z", has_rev) {
+                    let can_undo = !self.undo_stack.is_empty() || has_rev;
+                    if menu_item(ui, "Undo / Revert Last Revision", "Ctrl+Z", can_undo) {
                         ui.close();
-                        if let Some(rev) = self.selected_revision.clone() {
+                        if !self.undo_stack.is_empty() {
+                            let _ = self.perform_undo();
+                        } else if let Some(rev) = self.selected_revision.clone() {
                             self.revert_revision(&rev);
                         }
                     }

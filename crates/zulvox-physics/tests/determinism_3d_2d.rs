@@ -108,7 +108,9 @@ fn disabled_collider_unblocks_raycast_and_character_in_3d_and_2d() {
     );
 
     // 2D: wall/door at x = 2.0 blocks player moving along +X until disabled.
+    // Remove `crate_01` from TwoDStarter (at x=2.5) so it doesn't rest on the floor directly behind the door.
     let mut s2 = generate_template(ProjectTemplate::TwoDStarter, "Door2D").scene;
+    s2.entities.retain(|e| e.id != "crate_01");
     s2.entities.push(
         EntityDoc::new("door", "Door")
             .with_position([2.0, 1.0, 0.0])
@@ -176,5 +178,44 @@ fn disabled_collider_unblocks_raycast_and_character_in_3d_and_2d() {
     assert!(
         passed_x > 3.0,
         "expected player to walk through disabled 2D door, got x={passed_x}"
+    );
+}
+
+#[test]
+fn dynamic_bodies_do_not_fall_through_floor_during_character_steps_2d_and_3d() {
+    let s2 = generate_template(ProjectTemplate::TwoDStarter, "CrateFloor2D").scene;
+    let mut p2 = PhysicsWorld::build_from_scene(&s2, [0.0, -18.0, 0.0]);
+    for _ in 0..60 {
+        p2.move_character("player", [0.05, 0.0, 0.0], 1.0 / 60.0, 0.25, 45.0);
+        p2.step(1.0 / 60.0);
+    }
+    let crate_2d = p2
+        .read_all_poses()
+        .into_iter()
+        .find(|(id, _)| id == "crate_01")
+        .expect("2D crate exists")
+        .1;
+    assert!(
+        crate_2d.position[1] > 0.3 && crate_2d.position[1] < 0.7,
+        "2D dynamic crate should rest on floor (~0.5), got {:?}",
+        crate_2d.position
+    );
+
+    let s3 = generate_template(ProjectTemplate::ThreeDStarter, "CrateFloor3D").scene;
+    let mut p3 = PhysicsWorld::build_from_scene(&s3, [0.0, -9.81, 0.0]);
+    for _ in 0..60 {
+        p3.move_character("player", [0.0, 0.0, -0.05], 1.0 / 60.0, 0.35, 45.0);
+        p3.step(1.0 / 60.0);
+    }
+    let crate_3d = p3
+        .read_all_poses()
+        .into_iter()
+        .find(|(id, _)| id == "crate_01")
+        .expect("3D crate exists")
+        .1;
+    assert!(
+        crate_3d.position[1] > 0.3 && crate_3d.position[1] < 0.7,
+        "3D dynamic crate should rest on floor (~0.5), got {:?}",
+        crate_3d.position
     );
 }

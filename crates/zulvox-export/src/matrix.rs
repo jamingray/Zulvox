@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::pak::verify_pak_file;
-use crate::{ExportConfig, ExportProfile, ExportTarget, export_project};
+use crate::{ExportConfig, ExportProfile, ExportTarget, TargetExecutionStatus, export_project};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,9 +42,12 @@ pub struct MatrixCaseResult {
     pub name: String,
     pub target: ExportTarget,
     pub ok: bool,
+    pub package_ok: bool,
     pub native_binary_embedded: bool,
     pub pak_valid: bool,
     pub test_ok: bool,
+    pub runtime_status: TargetExecutionStatus,
+    pub scaffold_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,9 +292,12 @@ pub fn run_export_matrix(
                         name: case.name.clone(),
                         target,
                         ok: false,
+                        package_ok: false,
                         native_binary_embedded: false,
                         pak_valid: false,
                         test_ok: false,
+                        runtime_status: TargetExecutionStatus::Failed,
+                        scaffold_only: matches!(target, ExportTarget::Android | ExportTarget::Ios),
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: case.expected_digest.as_ref().map(|_| false),
@@ -329,28 +335,52 @@ pub fn run_export_matrix(
                         Err(e) => (false, format!("failed to run --verify-pak: {e}")),
                     };
 
-                    let (test_ok, digest, digest_match, details) = if pak_valid {
-                        run_native_test(
-                            Command::new(&exe_path),
-                            &case.mode,
-                            case.expected_digest.as_deref(),
-                        )
-                    } else {
+                    let package_ok = pak_valid;
+                    let scaffold_only = !report.native_binary_embedded;
+                    let (test_ok, digest, digest_match, details, runtime_status) = if !pak_valid {
                         (
                             false,
                             None,
                             case.expected_digest.as_ref().map(|_| false),
                             format!("verify-pak failed: {verify_detail}"),
+                            TargetExecutionStatus::Failed,
                         )
+                    } else if !cfg!(windows) {
+                        (
+                            false,
+                            None,
+                            None,
+                            "Windows binary verified; runtime execution unsupported on non-Windows host".to_string(),
+                            TargetExecutionStatus::Unsupported,
+                        )
+                    } else {
+                        let (tok, dig, dmatch, det) = run_native_test(
+                            Command::new(&exe_path),
+                            &case.mode,
+                            case.expected_digest.as_deref(),
+                        );
+                        let status = if tok && dmatch.unwrap_or(true) {
+                            TargetExecutionStatus::Passed
+                        } else {
+                            TargetExecutionStatus::Failed
+                        };
+                        (tok, dig, dmatch, det, status)
                     };
-                    let ok = pak_valid && test_ok && digest_match.unwrap_or(true);
+                    let ok = package_ok
+                        && pak_valid
+                        && test_ok
+                        && !scaffold_only
+                        && digest_match.unwrap_or(true);
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
                         ok,
+                        package_ok,
                         native_binary_embedded: report.native_binary_embedded,
                         pak_valid,
                         test_ok,
+                        runtime_status,
+                        scaffold_only,
                         digest,
                         expected_digest: case.expected_digest.clone(),
                         digest_match,
@@ -364,55 +394,82 @@ pub fn run_export_matrix(
                     let primary = PathBuf::from(&report.primary_artifact);
                     let verify = verify_pak_file(&primary);
                     let pak_valid = verify.ok;
-                    let (test_ok, digest, digest_match, details) = if !pak_valid {
+                    let package_ok = pak_valid;
+                    let scaffold_only = !report.native_binary_embedded;
+                    let (test_ok, digest, digest_match, details, runtime_status) = if !pak_valid {
                         (
                             false,
                             None,
                             case.expected_digest.as_ref().map(|_| false),
                             format!("pak verify failed: {}", verify.errors.join("; ")),
+                            TargetExecutionStatus::Failed,
                         )
                     } else if report.native_binary_embedded && has_wsl {
                         if let Some(wsl_bin) = windows_to_wsl_path(&primary) {
                             let mut cmd = Command::new("wsl");
                             cmd.args(["-d", "Ubuntu", "--", &wsl_bin]);
-                            run_native_test(cmd, &case.mode, case.expected_digest.as_deref())
+                            let (tok, dig, dmatch, det) =
+                                run_native_test(cmd, &case.mode, case.expected_digest.as_deref());
+                            let status = if tok && dmatch.unwrap_or(true) {
+                                TargetExecutionStatus::Passed
+                            } else {
+                                TargetExecutionStatus::Failed
+                            };
+                            (tok, dig, dmatch, det, status)
                         } else {
                             (
-                                pak_valid,
+                                false,
                                 None,
                                 None,
                                 "ELF pak verified; unable to map path to WSL".to_string(),
+                                TargetExecutionStatus::Skipped,
                             )
                         }
                     } else if report.native_binary_embedded && cfg!(unix) {
-                        run_native_test(
+                        let (tok, dig, dmatch, det) = run_native_test(
                             Command::new(&primary),
                             &case.mode,
                             case.expected_digest.as_deref(),
-                        )
+                        );
+                        let status = if tok && dmatch.unwrap_or(true) {
+                            TargetExecutionStatus::Passed
+                        } else {
+                            TargetExecutionStatus::Failed
+                        };
+                        (tok, dig, dmatch, det, status)
                     } else if report.native_binary_embedded {
                         (
-                            pak_valid,
+                            false,
                             None,
                             None,
                             "ELF pak verified; WSL Ubuntu unavailable".to_string(),
+                            TargetExecutionStatus::Skipped,
                         )
                     } else {
                         (
-                            pak_valid,
+                            false,
                             None,
                             None,
-                            "portable Linux bundle verified".to_string(),
+                            "portable Linux scaffold verified; native ELF runtime not executed"
+                                .to_string(),
+                            TargetExecutionStatus::Unsupported,
                         )
                     };
-                    let ok = pak_valid && test_ok && digest_match.unwrap_or(true);
+                    let ok = package_ok
+                        && pak_valid
+                        && test_ok
+                        && !scaffold_only
+                        && digest_match.unwrap_or(true);
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
                         ok,
+                        package_ok,
                         native_binary_embedded: report.native_binary_embedded,
                         pak_valid,
                         test_ok,
+                        runtime_status,
+                        scaffold_only,
                         digest,
                         expected_digest: case.expected_digest.clone(),
                         digest_match,
@@ -424,25 +481,52 @@ pub fn run_export_matrix(
                 }
                 ExportTarget::Macos | ExportTarget::Android | ExportTarget::Ios => {
                     let v = crate::verify_export_target(&case_out).unwrap_or_else(
-                        |e| serde_json::json!({ "ok": false, "errors": [e.to_string()] }),
+                        |e| serde_json::json!({ "ok": false, "packageOk": false, "errors": [e.to_string()] }),
                     );
-                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let package_ok = v
+                        .get("packageOk")
+                        .or_else(|| v.get("ok"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
                     let pv = v.get("pakValid").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let scaffold_only = v.get("scaffoldOnly").and_then(|x| x.as_bool()).unwrap_or(
+                        matches!(target, ExportTarget::Android | ExportTarget::Ios)
+                            || !report.native_binary_embedded,
+                    );
+                    let runtime_status = if !package_ok {
+                        TargetExecutionStatus::Failed
+                    } else if target == ExportTarget::Macos
+                        && cfg!(target_os = "macos")
+                        && !scaffold_only
+                    {
+                        TargetExecutionStatus::Skipped
+                    } else {
+                        TargetExecutionStatus::Unsupported
+                    };
+                    let test_ok = false;
+                    let ok = package_ok && pv && test_ok && !scaffold_only;
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
                         ok,
+                        package_ok,
                         native_binary_embedded: report.native_binary_embedded,
                         pak_valid: pv,
-                        test_ok: ok,
+                        test_ok,
+                        runtime_status,
+                        scaffold_only,
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: None,
                         artifact: report.primary_artifact,
                         total_bytes: report.total_bytes,
                         duration_ms: started.elapsed().as_millis() as u64,
-                        details: if ok {
-                            format!("{} bundle verified", target.as_str())
+                        details: if package_ok {
+                            format!(
+                                "{} package verified (runtimeStatus={:?}, scaffoldOnly={scaffold_only})",
+                                target.as_str(),
+                                runtime_status
+                            )
                         } else {
                             v.to_string()
                         },
@@ -452,7 +536,7 @@ pub fn run_export_matrix(
                     let mut cmd = Command::new("node");
                     configure_cmd(&mut cmd);
                     cmd.arg("selftest-web.mjs").current_dir(&case_out);
-                    let (pak_valid, test_ok, details) = match cmd.output() {
+                    let (package_ok, pak_valid, test_ok, details) = match cmd.output() {
                         Ok(out) => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
                             match serde_json::from_str::<Value>(stdout.trim()) {
@@ -478,24 +562,34 @@ pub fn run_export_matrix(
                                     } else {
                                         format!("selftest-web.mjs failed: {v}")
                                     };
-                                    (pv, ok, msg)
+                                    (pv && bv, pv, ok, msg)
                                 }
                                 Err(e) => (
+                                    false,
                                     false,
                                     false,
                                     format!("invalid selftest-web.mjs JSON ({e}): {stdout}"),
                                 ),
                             }
                         }
-                        Err(e) => (false, false, format!("failed to spawn node: {e}")),
+                        Err(e) => (false, false, false, format!("failed to spawn node: {e}")),
                     };
+                    let runtime_status = if package_ok && pak_valid && test_ok {
+                        TargetExecutionStatus::Passed
+                    } else {
+                        TargetExecutionStatus::Failed
+                    };
+                    let ok = package_ok && pak_valid && test_ok;
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
-                        ok: pak_valid && test_ok,
+                        ok,
+                        package_ok,
                         native_binary_embedded: false,
                         pak_valid,
                         test_ok,
+                        runtime_status,
+                        scaffold_only: false,
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: None,

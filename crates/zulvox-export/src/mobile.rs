@@ -314,6 +314,10 @@ pub fn verify_android_bundle(path: &Path) -> Value {
     let ok = errors.is_empty() && gradle_ok && manifest_ok && sign_ok && pak_ok && checksums_ok;
     json!({
         "ok": ok,
+        "packageOk": ok,
+        "runtimeExecuted": false,
+        "runtimeStatus": "unsupported",
+        "scaffoldOnly": true,
         "type": "android",
         "path": path.to_string_lossy(),
         "gradleValid": gradle_ok,

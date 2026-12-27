@@ -567,3 +567,78 @@ fn manifest_render_res_seeds_f10_overlay_and_respects_settings_and_cli_precedenc
     assert_eq!(state_cli.settings.render_width, Some(2560));
     assert_eq!(state_cli.settings.render_height, Some(1440));
 }
+
+#[test]
+fn w3_settings_atomic_backup_recovery_and_storage_paths_resolution() {
+    let dir = TempDirGuard::new("w3_settings_bak");
+
+    let s1 = SettingsDocument {
+        audio_master: 0.35,
+        locale: "en".to_string(),
+        width: 1600,
+        height: 900,
+        ..SettingsDocument::default()
+    };
+    let path = save_project_settings(Some(&dir.0), &s1).expect("save v1 settings");
+    let bak = zulvox_contract::storage::StoragePaths::backup_path(&path);
+    assert!(!bak.exists());
+
+    let s2 = SettingsDocument {
+        audio_master: 0.90,
+        locale: "ja".to_string(),
+        width: 2560,
+        height: 1440,
+        ..SettingsDocument::default()
+    };
+    save_project_settings(Some(&dir.0), &s2).expect("save v2 settings");
+    assert!(bak.is_file());
+
+    // Truncate primary settings.json -> load_project_settings_with_presence recovers v1 from .bak.
+    fs::write(&path, b"{\"audioMaster\":").expect("truncate primary settings");
+    let (recovered, present) = load_project_settings_with_presence(Some(&dir.0));
+    assert!(present);
+    assert_eq!(recovered.locale, "en");
+    assert_eq!((recovered.width, recovered.height), (1600, 900));
+
+    let (recovered_checked, present_checked) =
+        zulvox_render::graphics_ui::try_load_project_settings_with_presence(Some(&dir.0))
+            .expect("try_load recovers from .bak");
+    assert!(present_checked);
+    assert_eq!(recovered_checked.locale, "en");
+
+    // Corrupt both primary and .bak -> try_load_project_settings_with_presence surfaces explicit error.
+    fs::write(&path, b"{bad").unwrap();
+    fs::write(&bak, b"{also_bad").unwrap();
+    assert!(
+        zulvox_render::graphics_ui::try_load_project_settings_with_presence(Some(&dir.0)).is_err()
+    );
+
+    // StoragePaths resolution for project root warns on default id and isolates custom id.
+    let proj_dir = dir.0.join("proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(
+        proj_dir.join("zulvox.project.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schemaVersion": 1,
+            "name": "GfxStorageTest",
+            "kind": "3d",
+            "startupScene": "scenes/main.scene.json"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let dev_paths =
+        zulvox_render::graphics_ui::resolve_settings_storage_paths(&proj_dir, None, false)
+            .expect("resolve dev paths");
+    assert!(dev_paths.is_default_app_id);
+    assert!(dev_paths.app_id_warning.is_some());
+    assert_eq!(dev_paths.user_data_dir, proj_dir.join(".zulvox"));
+
+    let saved_dev =
+        zulvox_render::graphics_ui::save_settings_to_storage(&dev_paths, &s2).expect("save dev");
+    assert_eq!(saved_dev, dev_paths.settings_path());
+    let (loaded_dev, loaded_present) =
+        zulvox_render::graphics_ui::load_settings_from_storage(&dev_paths).expect("load dev");
+    assert!(loaded_present);
+    assert_eq!(loaded_dev.locale, "ja");
+}

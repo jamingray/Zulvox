@@ -245,6 +245,11 @@ fn multiplayer_inputs_drive_players_independently_and_snapshot_roundtrips() {
             tick: 30,
             digest: full_digest,
         }],
+        scene_path: None,
+        content_hash: None,
+        final_digest: None,
+        commands: Vec::new(),
+        unrecorded_net_inputs: false,
     };
     let verify = verify_replay(scene, None, &replay);
     assert!(verify.ok, "multiplayer replay verify failed: {verify:?}");

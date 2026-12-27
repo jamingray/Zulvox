@@ -11,7 +11,9 @@ use zulvox_contract::{
 };
 use zulvox_critic::{ValidationReport, validate_scene};
 
-use crate::{META_DIR, Workspace, WorkspaceError, normalize_rel_path, write_atomic};
+use crate::{
+    META_DIR, StagedTransaction, StagedWrite, Workspace, WorkspaceError, normalize_rel_path,
+};
 
 const PREFABS_DIR: &str = "prefabs";
 const PREFAB_SUFFIX: &str = ".prefab.json";
@@ -263,33 +265,62 @@ impl Workspace {
         actor: &str,
         summary: &str,
     ) -> Result<PrefabWriteOutcome, WorkspaceError> {
+        self.write_prefab_with_expected(rel_path, prefab, actor, summary, None)
+    }
+
+    pub fn write_prefab_with_expected(
+        &mut self,
+        rel_path: &str,
+        prefab: &PrefabDocument,
+        actor: &str,
+        summary: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<PrefabWriteOutcome, WorkspaceError> {
         let clean = normalize_prefab_path(rel_path)?;
         let validated = validate_prefab_doc(prefab)?;
-        let canonical = serde_json::to_string_pretty(&validated)?;
-        let full = self.root.join(&clean);
+        let _lock = self.begin_locked_transaction(expected_revision)?;
+        self.write_prefab_locked(&clean, &validated, actor, summary)
+    }
+
+    fn write_prefab_locked(
+        &mut self,
+        clean: &str,
+        validated: &PrefabDocument,
+        actor: &str,
+        summary: &str,
+    ) -> Result<PrefabWriteOutcome, WorkspaceError> {
+        let canonical = serde_json::to_string_pretty(validated)?;
+        let full = self.root.join(clean);
         let prev = if full.is_file() {
             Some(fs::read_to_string(&full)?)
         } else {
             None
         };
-        write_atomic(&full, format!("{canonical}\n").as_bytes())?;
 
         let mut prev_files = BTreeMap::new();
-        prev_files.insert(clean.clone(), prev);
-        let revision_id = self.commit_revision(
-            actor,
-            "prefab.write",
-            summary.to_string(),
-            vec![clean.clone()],
-            BTreeMap::new(),
-            prev_files,
-            None,
-        )?;
+        prev_files.insert(clean.to_string(), prev);
+        let revision_id = self.commit_staged_transaction_locked(StagedTransaction {
+            actor: actor.to_string(),
+            action: "prefab.write".to_string(),
+            summary: summary.to_string(),
+            writes: vec![StagedWrite {
+                path: clean.to_string(),
+                new_bytes: format!("{canonical}\n").into_bytes(),
+                pre_write_disk_bytes: None,
+            }],
+            moves: Vec::new(),
+            deletes: Vec::new(),
+            inverse_patches: BTreeMap::new(),
+            previous_text_files: prev_files,
+            reverted_revision: None,
+            next_active_scene: None,
+            next_manifest: None,
+        })?;
 
         Ok(PrefabWriteOutcome {
             revision_id,
-            path: clean,
-            id: validated.id,
+            path: clean.to_string(),
+            id: validated.id.clone(),
         })
     }
 
@@ -307,11 +338,30 @@ impl Workspace {
         actor: &str,
         summary: &str,
     ) -> Result<PrefabWriteOutcome, WorkspaceError> {
+        self.create_prefab_from_entities_with_expected(
+            id, name, rel_path, entity_ids, scene_path, actor, summary, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_prefab_from_entities_with_expected(
+        &mut self,
+        id: &str,
+        name: &str,
+        rel_path: &str,
+        entity_ids: &[String],
+        scene_path: Option<&str>,
+        actor: &str,
+        summary: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<PrefabWriteOutcome, WorkspaceError> {
         if entity_ids.is_empty() {
             return Err(WorkspaceError::InvalidPrefab(
                 "entity_ids must not be empty".to_string(),
             ));
         }
+        let clean = normalize_prefab_path(rel_path)?;
+        let _lock = self.begin_locked_transaction(expected_revision)?;
 
         let scene = self.read_scene(scene_path)?;
         let mut selected_ids = BTreeSet::new();
@@ -367,7 +417,8 @@ impl Workspace {
             assets,
             entities,
         };
-        self.write_prefab(rel_path, &prefab, actor, summary)
+        let validated = validate_prefab_doc(&prefab)?;
+        self.write_prefab_locked(&clean, &validated, actor, summary)
     }
 
     /// Instantiates a prefab into a scene via an atomic critic-validated RFC 6902 patch revision,
@@ -385,11 +436,41 @@ impl Workspace {
         actor: &str,
         summary: &str,
     ) -> Result<PrefabInstantiateOutcome, WorkspaceError> {
+        self.instantiate_prefab_into_scene_with_expected(
+            prefab_rel_path,
+            instance_prefix,
+            position,
+            rotation,
+            scale,
+            overrides,
+            scene_path,
+            actor,
+            summary,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn instantiate_prefab_into_scene_with_expected(
+        &mut self,
+        prefab_rel_path: &str,
+        instance_prefix: &str,
+        position: [f32; 3],
+        rotation: Option<[f32; 4]>,
+        scale: Option<[f32; 3]>,
+        overrides: Option<&BTreeMap<String, serde_json::Value>>,
+        scene_path: Option<&str>,
+        actor: &str,
+        summary: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<PrefabInstantiateOutcome, WorkspaceError> {
         if instance_prefix.trim().is_empty() {
             return Err(WorkspaceError::InvalidPrefab(
                 "instance_prefix must not be empty".to_string(),
             ));
         }
+
+        let _lock = self.begin_locked_transaction(expected_revision)?;
 
         let prefab_clean = normalize_prefab_path(prefab_rel_path)?;
         let prefab = self.read_prefab(&prefab_clean)?;
@@ -447,23 +528,26 @@ impl Workspace {
         }
 
         let canonical = outcome.scene.to_canonical_json()?;
-        write_atomic(
-            &self.root.join(&scene_rel),
-            format!("{canonical}\n").as_bytes(),
-        )?;
-
         let mut inv = BTreeMap::new();
         inv.insert(scene_rel.clone(), outcome.inverse_patch.clone());
 
-        let revision_id = self.commit_revision(
-            actor,
-            "prefab.instantiate",
-            summary.to_string(),
-            vec![scene_rel.clone()],
-            inv,
-            BTreeMap::new(),
-            None,
-        )?;
+        let revision_id = self.commit_staged_transaction_locked(StagedTransaction {
+            actor: actor.to_string(),
+            action: "prefab.instantiate".to_string(),
+            summary: summary.to_string(),
+            writes: vec![StagedWrite {
+                path: scene_rel.clone(),
+                new_bytes: format!("{canonical}\n").into_bytes(),
+                pre_write_disk_bytes: None,
+            }],
+            moves: Vec::new(),
+            deletes: Vec::new(),
+            inverse_patches: inv,
+            previous_text_files: BTreeMap::new(),
+            reverted_revision: None,
+            next_active_scene: None,
+            next_manifest: None,
+        })?;
 
         Ok(PrefabInstantiateOutcome {
             revision_id,

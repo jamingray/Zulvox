@@ -21,6 +21,7 @@ use zulvox_audio::{
     CpalAudioBackend, Listener, PlayRequest, ReverbPreset, SidechainDuckConfig, load_audio_file,
     preset_spec, synthesize,
 };
+use zulvox_contract::storage::StoragePaths;
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, CameraComponent, CameraKind, Component, GraphicsCapabilities,
     GraphicsQualityPreset, GraphicsSettings, InputMapConfig, LowLatencyMode, PresentMode,
@@ -28,7 +29,8 @@ use zulvox_contract::{
     WindowMode,
 };
 use zulvox_net::{
-    BTN_INTERACT, BTN_JUMP, PlayerFrameInput, RollbackConfig, RollbackSession, UdpTransport,
+    BTN_INTERACT, BTN_JUMP, NetTransport, PlayerFrameInput, RollbackConfig, RollbackSession,
+    StepOutcome, UdpTransport,
 };
 use zulvox_sim::{AudioDspCommand, GraphicsCommand, InputCommand, ResolvedAudioZone, World};
 use zulvox_ui::{
@@ -43,7 +45,7 @@ use crate::graphics_ui::{
     GraphicsOverlayState, OverlayKey, OverlayOutcome, apply_graphics_overlay_action,
     apply_graphics_overlay_key, build_settings_overlay_doc, compute_effective_ui_scale,
     graphics_settings_from_scene_with_profile, load_project_settings_with_presence,
-    save_project_settings,
+    load_settings_from_storage, save_project_settings, save_settings_to_storage,
 };
 use crate::renderer::{RenderError, WgpuRenderer};
 use crate::streamline::{
@@ -51,6 +53,677 @@ use crate::streamline::{
     SL_REFLEX_MARKER_RENDERSUBMIT_END, SL_REFLEX_MARKER_RENDERSUBMIT_START,
     SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START, StreamlineSwapchain,
 };
+
+pub const MAX_TICKS_PER_FRAME: u32 = 8;
+
+/// Fixed-timestep frame accumulator that drops wall time during hard pause
+/// (`w.clock.paused || overlay_open || terminal_net_error`), prevents stall bursts,
+/// caps catch-up ticks at [`MAX_TICKS_PER_FRAME`], and avoids starving low-Hz (`1..=3` Hz) ticks.
+#[derive(Debug, Clone)]
+pub struct FrameClockAccumulator {
+    pub accum_s: f64,
+    pub last_frame: Instant,
+    pub was_hard_paused: bool,
+}
+
+impl FrameClockAccumulator {
+    pub fn new_at(now: Instant) -> Self {
+        Self {
+            accum_s: 0.0,
+            last_frame: now,
+            was_hard_paused: false,
+        }
+    }
+
+    pub fn reset(&mut self, now: Instant) {
+        self.accum_s = 0.0;
+        self.last_frame = now;
+    }
+
+    pub fn begin_frame(
+        &mut self,
+        now: Instant,
+        hard_paused: bool,
+        net_stalled: bool,
+        fixed_dt: f64,
+    ) -> f64 {
+        let raw_dt = now.saturating_duration_since(self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        if hard_paused {
+            self.accum_s = 0.0;
+            self.was_hard_paused = true;
+            return 0.0;
+        }
+        if self.was_hard_paused {
+            self.was_hard_paused = false;
+            self.accum_s = 0.0;
+            return 0.0;
+        }
+        if net_stalled {
+            self.accum_s = self.accum_s.min(fixed_dt);
+            return 0.0;
+        }
+        let dt = raw_dt.min(fixed_dt.max(0.1));
+        self.accum_s = (self.accum_s + dt).min(fixed_dt * MAX_TICKS_PER_FRAME as f64);
+        dt
+    }
+
+    pub fn clamp_on_net_stall(&mut self, fixed_dt: f64) {
+        self.accum_s = self.accum_s.min(fixed_dt * 2.0);
+    }
+
+    pub fn clamp_after_cap(&mut self, fixed_dt: f64, ticks_run: u32) {
+        if ticks_run >= MAX_TICKS_PER_FRAME {
+            self.accum_s = self.accum_s.min(fixed_dt * 2.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NetStepState {
+    pub net_stalled: bool,
+    pub net_status_message: Option<String>,
+    pub net_terminal_error: Option<String>,
+    pub session_started_at: Instant,
+}
+
+impl NetStepState {
+    pub fn new_at(now: Instant) -> Self {
+        Self {
+            net_stalled: false,
+            net_status_message: None,
+            net_terminal_error: None,
+            session_started_at: now,
+        }
+    }
+}
+
+/// Steps one networked rollback tick and handles every [`StepOutcome`] / [`zulvox_net::NetError`]
+/// explicitly. Returns `true` if a simulation tick advanced (and `fixed_dt` should be subtracted).
+pub fn step_net_session<T: NetTransport>(
+    sess: &mut RollbackSession<T>,
+    world: &mut World,
+    local_inp: PlayerFrameInput,
+    now_ms: u64,
+    state: &mut NetStepState,
+    clock: &mut FrameClockAccumulator,
+    fixed_dt: f64,
+) -> bool {
+    let prev_stalled = state.net_stalled;
+    let prev_msg = state.net_status_message.clone();
+    let res = sess.advance_tick_at(world, local_inp, now_ms);
+    world.sync_net_status(Some(sess.ui_status()));
+    match res {
+        Ok(StepOutcome::Advanced { .. }) => {
+            state.net_stalled = false;
+            state.net_status_message = None;
+            if prev_stalled {
+                world.emit_event(
+                    "net-status",
+                    Some("net".to_string()),
+                    None,
+                    json!({ "state": "connected" }),
+                );
+            }
+            true
+        }
+        Ok(StepOutcome::WaitingForRemote {
+            current_tick,
+            confirmed_tick,
+        }) => {
+            state.net_stalled = true;
+            let msg = format!(
+                "Waiting for remote peers (tick {current_tick}, confirmed {confirmed_tick})"
+            );
+            state.net_status_message = Some(msg.clone());
+            if !prev_stalled || prev_msg.as_deref() != Some(msg.as_str()) {
+                tracing::info!("{msg}");
+                world.emit_event(
+                    "net-status",
+                    Some("net".to_string()),
+                    None,
+                    json!({
+                        "state": "waiting",
+                        "currentTick": current_tick,
+                        "confirmedTick": confirmed_tick,
+                        "message": msg,
+                    }),
+                );
+            }
+            clock.clamp_on_net_stall(fixed_dt);
+            false
+        }
+        Ok(StepOutcome::ResyncRequired {
+            current_tick,
+            confirmed_tick,
+            missing_from_tick,
+            reason,
+        }) => {
+            state.net_stalled = true;
+            let msg = format!(
+                "Network resync required from tick {missing_from_tick} (cur={current_tick}, conf={confirmed_tick}): {reason}"
+            );
+            tracing::warn!("{msg}");
+            state.net_status_message = Some(msg.clone());
+            state.net_terminal_error = Some(msg.clone());
+            clock.accum_s = 0.0;
+            if prev_msg.as_deref() != Some(msg.as_str()) {
+                world.emit_event(
+                    "net-status",
+                    Some("net".to_string()),
+                    None,
+                    json!({
+                        "state": "resync_required",
+                        "currentTick": current_tick,
+                        "confirmedTick": confirmed_tick,
+                        "missingFromTick": missing_from_tick,
+                        "message": msg,
+                    }),
+                );
+            }
+            false
+        }
+        Ok(StepOutcome::PeerTimedOut {
+            current_tick,
+            confirmed_tick,
+            missing_peers,
+        }) => {
+            state.net_stalled = true;
+            let msg = format!(
+                "Network peer timed out (missing={missing_peers:?}, cur={current_tick}, conf={confirmed_tick})"
+            );
+            tracing::warn!("{msg}");
+            state.net_status_message = Some(msg.clone());
+            state.net_terminal_error = Some(msg.clone());
+            clock.accum_s = 0.0;
+            if prev_msg.as_deref() != Some(msg.as_str()) {
+                world.emit_event(
+                    "net-status",
+                    Some("net".to_string()),
+                    None,
+                    json!({
+                        "state": "peer_timed_out",
+                        "currentTick": current_tick,
+                        "confirmedTick": confirmed_tick,
+                        "missingPeers": missing_peers,
+                        "message": msg,
+                    }),
+                );
+            }
+            false
+        }
+        Err(err) => {
+            state.net_stalled = true;
+            let msg = format!("Network rollback error: {err}");
+            tracing::error!("{msg}");
+            state.net_status_message = Some(msg.clone());
+            state.net_terminal_error = Some(msg.clone());
+            clock.accum_s = 0.0;
+            if prev_msg.as_deref() != Some(msg.as_str()) {
+                world.emit_event(
+                    "net-status",
+                    Some("net".to_string()),
+                    None,
+                    json!({
+                        "state": "error",
+                        "message": msg,
+                    }),
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Reconcilable window input state with per-action keyboard + gamepad source refcounting.
+#[derive(Debug, Clone)]
+pub struct WindowInputState {
+    pub window_focused: bool,
+    pub pressed_keys: BTreeSet<String>,
+    pub active_key_actions: BTreeMap<String, (u8, String)>,
+    pub input_rebind_overrides: BTreeMap<String, Vec<String>>,
+    pub prev_gamepad_buttons: u16,
+    pub prev_gamepad_move: [f32; 2],
+    pub last_gamepad_move: [f32; 2],
+    pub active_gamepad_actions: BTreeMap<u16, String>,
+    kb_action_sources: BTreeMap<(u8, String), BTreeSet<String>>,
+    gp_action_sources: BTreeMap<(u8, String), BTreeSet<u16>>,
+    pub rmb_held: bool,
+    pub pending_look_delta: [f64; 2],
+    pub active_input_context: String,
+    pub local_split_players: u8,
+}
+
+impl Default for WindowInputState {
+    fn default() -> Self {
+        Self {
+            window_focused: true,
+            pressed_keys: BTreeSet::new(),
+            active_key_actions: BTreeMap::new(),
+            input_rebind_overrides: BTreeMap::new(),
+            prev_gamepad_buttons: 0,
+            prev_gamepad_move: [0.0, 0.0],
+            last_gamepad_move: [0.0, 0.0],
+            active_gamepad_actions: BTreeMap::new(),
+            kb_action_sources: BTreeMap::new(),
+            gp_action_sources: BTreeMap::new(),
+            rmb_held: false,
+            pending_look_delta: [0.0, 0.0],
+            active_input_context: String::new(),
+            local_split_players: 1,
+        }
+    }
+}
+
+impl WindowInputState {
+    pub fn new(
+        active_input_context: String,
+        input_rebind_overrides: BTreeMap<String, Vec<String>>,
+        local_split_players: u8,
+    ) -> Self {
+        Self {
+            active_input_context,
+            input_rebind_overrides,
+            local_split_players: local_split_players.clamp(1, 4),
+            ..Self::default()
+        }
+    }
+
+    fn source_count(&self, player: u8, action: &str) -> usize {
+        let key = (player, action.to_string());
+        let kb = self.kb_action_sources.get(&key).map_or(0, BTreeSet::len);
+        let gp = self.gp_action_sources.get(&key).map_or(0, BTreeSet::len);
+        kb + gp
+    }
+
+    fn add_kb_source(&mut self, player: u8, action: &str, key_name: &str) -> bool {
+        let before = self.source_count(player, action);
+        self.kb_action_sources
+            .entry((player, action.to_string()))
+            .or_default()
+            .insert(key_name.to_string());
+        before == 0 && self.source_count(player, action) > 0
+    }
+
+    fn remove_kb_source(&mut self, player: u8, action: &str, key_name: &str) -> bool {
+        let key = (player, action.to_string());
+        if let Some(set) = self.kb_action_sources.get_mut(&key) {
+            set.remove(key_name);
+            if set.is_empty() {
+                self.kb_action_sources.remove(&key);
+            }
+        }
+        self.source_count(player, action) == 0
+    }
+
+    fn add_gp_source(&mut self, player: u8, action: &str, mask: u16) -> bool {
+        let before = self.source_count(player, action);
+        self.gp_action_sources
+            .entry((player, action.to_string()))
+            .or_default()
+            .insert(mask);
+        before == 0 && self.source_count(player, action) > 0
+    }
+
+    fn remove_gp_source(&mut self, player: u8, action: &str, mask: u16) -> bool {
+        let key = (player, action.to_string());
+        if let Some(set) = self.gp_action_sources.get_mut(&key) {
+            set.remove(&mask);
+            if set.is_empty() {
+                self.gp_action_sources.remove(&key);
+            }
+        }
+        self.source_count(player, action) == 0
+    }
+
+    pub fn is_action_held(&self, player: u8, action: &str) -> bool {
+        self.source_count(player, action) > 0
+    }
+
+    pub fn map_button_action(&self, input_map: &InputMapConfig, key_name: &str) -> Option<String> {
+        resolve_button_action(
+            input_map,
+            &self.active_input_context,
+            &self.input_rebind_overrides,
+            key_name,
+        )
+    }
+
+    pub fn map_player_button_action(
+        &self,
+        input_map: &InputMapConfig,
+        net_active: bool,
+        key_name: &str,
+    ) -> Option<(u8, String)> {
+        if self.local_split_players <= 1 || net_active {
+            return self.map_button_action(input_map, key_name).map(|a| (0, a));
+        }
+        match key_name {
+            "Space" => Some((0, "jump".to_string())),
+            "KeyE" => Some((0, "interact".to_string())),
+            "Enter" | "ShiftRight" => Some((1, "jump".to_string())),
+            "Slash" | "ControlRight" => Some((1, "interact".to_string())),
+            "KeyU" => Some((2, "jump".to_string())),
+            "KeyO" => Some((2, "interact".to_string())),
+            "Numpad0" => Some((3, "jump".to_string())),
+            "NumpadEnter" => Some((3, "interact".to_string())),
+            _ => None,
+        }
+    }
+
+    pub fn local_move_axis(
+        &self,
+        input_map: &InputMapConfig,
+        net_active: bool,
+        player_index: u8,
+    ) -> [f32; 2] {
+        if self.local_split_players <= 1 || net_active {
+            let mut x = 0.0_f32;
+            let mut y = 0.0_f32;
+            let arrow_right_unbound = self.map_button_action(input_map, "ArrowRight").is_none();
+            let arrow_left_unbound = self.map_button_action(input_map, "ArrowLeft").is_none();
+            let arrow_up_unbound = self.map_button_action(input_map, "ArrowUp").is_none();
+            let arrow_down_unbound = self.map_button_action(input_map, "ArrowDown").is_none();
+            if self.pressed_keys.contains("KeyD")
+                || (arrow_right_unbound && self.pressed_keys.contains("ArrowRight"))
+            {
+                x += 1.0;
+            }
+            if self.pressed_keys.contains("KeyA")
+                || (arrow_left_unbound && self.pressed_keys.contains("ArrowLeft"))
+            {
+                x -= 1.0;
+            }
+            if self.pressed_keys.contains("KeyW")
+                || (arrow_up_unbound && self.pressed_keys.contains("ArrowUp"))
+            {
+                y += 1.0;
+            }
+            if self.pressed_keys.contains("KeyS")
+                || (arrow_down_unbound && self.pressed_keys.contains("ArrowDown"))
+            {
+                y -= 1.0;
+            }
+            return [x, y];
+        }
+
+        let (up, down, left, right) = match player_index {
+            0 => ("KeyW", "KeyS", "KeyA", "KeyD"),
+            1 => ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"),
+            2 => ("KeyI", "KeyK", "KeyJ", "KeyL"),
+            _ => ("Numpad8", "Numpad5", "Numpad4", "Numpad6"),
+        };
+        let mut x = 0.0_f32;
+        let mut y = 0.0_f32;
+        if self.pressed_keys.contains(right) {
+            x += 1.0;
+        }
+        if self.pressed_keys.contains(left) {
+            x -= 1.0;
+        }
+        if self.pressed_keys.contains(up) {
+            y += 1.0;
+        }
+        if self.pressed_keys.contains(down) {
+            y -= 1.0;
+        }
+        [x, y]
+    }
+
+    pub fn sample_local_net_input(&self, input_map: &InputMapConfig) -> PlayerFrameInput {
+        let mv = self.local_move_axis(input_map, true, 0);
+        let mut btns = 0u16;
+        if self.pressed_keys.contains("Space") {
+            btns |= BTN_JUMP;
+        }
+        if self.pressed_keys.contains("KeyE") {
+            btns |= BTN_INTERACT;
+        }
+        PlayerFrameInput::from_move_and_buttons(mv, btns)
+    }
+
+    pub fn sync_move_axis(&self, input_map: &InputMapConfig, world: &mut World, net_active: bool) {
+        if net_active {
+            return;
+        }
+        if self.local_split_players <= 1 {
+            let kb = self.local_move_axis(input_map, false, 0);
+            let gp = self.last_gamepad_move;
+            let axis = [
+                (kb[0] + gp[0]).clamp(-1.0, 1.0),
+                (kb[1] + gp[1]).clamp(-1.0, 1.0),
+            ];
+            world.apply_input(InputCommand {
+                action: "move".to_string(),
+                pressed: None,
+                axis: Some(axis),
+                frames: None,
+            });
+        } else {
+            for p in 0..self.local_split_players.min(4) {
+                let axis = self.local_move_axis(input_map, false, p);
+                world.apply_player_input(
+                    p,
+                    InputCommand {
+                        action: "move".to_string(),
+                        pressed: None,
+                        axis: Some(axis),
+                        frames: None,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn handle_key_event(
+        &mut self,
+        input_map: &InputMapConfig,
+        key_name: &str,
+        pressed: bool,
+        mut world: Option<&mut World>,
+        net_active: bool,
+    ) {
+        if pressed {
+            if self.pressed_keys.insert(key_name.to_string())
+                && let Some((pidx, action)) =
+                    self.map_player_button_action(input_map, net_active, key_name)
+                && !net_active
+            {
+                self.active_key_actions
+                    .insert(key_name.to_string(), (pidx, action.clone()));
+                if self.add_kb_source(pidx, &action, key_name)
+                    && let Some(ref mut w) = world
+                {
+                    w.apply_player_input(
+                        pidx,
+                        InputCommand {
+                            action,
+                            pressed: Some(true),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                }
+            }
+        } else if self.pressed_keys.remove(key_name)
+            && let Some((pidx, action)) = self
+                .active_key_actions
+                .remove(key_name)
+                .or_else(|| self.map_player_button_action(input_map, net_active, key_name))
+            && !net_active
+            && self.remove_kb_source(pidx, &action, key_name)
+            && let Some(ref mut w) = world
+        {
+            w.apply_player_input(
+                pidx,
+                InputCommand {
+                    action,
+                    pressed: Some(false),
+                    axis: None,
+                    frames: None,
+                },
+            );
+        }
+        if let Some(w) = world {
+            self.sync_move_axis(input_map, w, net_active);
+        }
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool, world: &mut World, net_active: bool) {
+        self.window_focused = focused;
+        if !focused {
+            self.reconcile_inputs(world, net_active);
+        } else {
+            self.prev_gamepad_buttons = 0;
+            self.last_gamepad_move = [0.0, 0.0];
+            self.prev_gamepad_move = [0.0, 0.0];
+        }
+    }
+
+    pub fn apply_gamepad_state(
+        &mut self,
+        input_map: &InputMapConfig,
+        curr_buttons: u16,
+        gp_move: [f32; 2],
+        world: &mut World,
+        allow_escape_event: bool,
+    ) {
+        if !self.window_focused {
+            self.prev_gamepad_buttons = 0;
+            self.last_gamepad_move = [0.0, 0.0];
+            self.prev_gamepad_move = [0.0, 0.0];
+            return;
+        }
+        self.last_gamepad_move = gp_move;
+        if gp_move != self.prev_gamepad_move {
+            self.prev_gamepad_move = gp_move;
+            let kb = self.local_move_axis(input_map, false, 0);
+            let combined = [
+                (kb[0] + gp_move[0]).clamp(-1.0, 1.0),
+                (kb[1] + gp_move[1]).clamp(-1.0, 1.0),
+            ];
+            world.apply_player_input(
+                0,
+                InputCommand {
+                    action: "move".to_string(),
+                    pressed: None,
+                    axis: Some(combined),
+                    frames: None,
+                },
+            );
+        }
+        let changed = self.prev_gamepad_buttons ^ curr_buttons;
+        self.prev_gamepad_buttons = curr_buttons;
+        if changed != 0 {
+            if (changed & XINPUT_BACK) != 0
+                && (curr_buttons & XINPUT_BACK) != 0
+                && allow_escape_event
+            {
+                world.emit_event("ui-escape", Some("ui".to_string()), None, json!({}));
+            }
+            for &(mask, binding_name) in GAMEPAD_BUTTON_BINDINGS {
+                if (changed & mask) == 0 {
+                    continue;
+                }
+                if (curr_buttons & mask) != 0 {
+                    if let Some(action) = resolve_gamepad_button_action(
+                        input_map,
+                        &self.active_input_context,
+                        binding_name,
+                    ) {
+                        self.active_gamepad_actions.insert(mask, action.clone());
+                        if self.add_gp_source(0, &action, mask) {
+                            world.apply_player_input(
+                                0,
+                                InputCommand {
+                                    action,
+                                    pressed: Some(true),
+                                    axis: None,
+                                    frames: None,
+                                },
+                            );
+                        }
+                    }
+                } else if let Some(action) =
+                    self.active_gamepad_actions.remove(&mask).or_else(|| {
+                        resolve_gamepad_button_action(
+                            input_map,
+                            &self.active_input_context,
+                            binding_name,
+                        )
+                    })
+                    && self.remove_gp_source(0, &action, mask)
+                {
+                    world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action,
+                            pressed: Some(false),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Clears all held keyboard, gamepad, and mouse-look states and emits `pressed: Some(false)`
+    /// plus zeroed `"move"`/`"look"` axes to `world` so no inputs stick across focus loss or overlays.
+    pub fn reconcile_inputs(&mut self, world: &mut World, net_active: bool) {
+        let mut to_release: BTreeSet<(u8, String)> = BTreeSet::new();
+        to_release.extend(self.kb_action_sources.keys().cloned());
+        to_release.extend(self.gp_action_sources.keys().cloned());
+        for (pidx, action) in self.active_key_actions.values() {
+            to_release.insert((*pidx, action.clone()));
+        }
+        for action in self.active_gamepad_actions.values() {
+            to_release.insert((0, action.clone()));
+        }
+
+        self.pressed_keys.clear();
+        self.active_key_actions.clear();
+        self.kb_action_sources.clear();
+        self.gp_action_sources.clear();
+        self.prev_gamepad_buttons = 0;
+        self.active_gamepad_actions.clear();
+        self.last_gamepad_move = [0.0, 0.0];
+        self.prev_gamepad_move = [0.0, 0.0];
+        self.rmb_held = false;
+        self.pending_look_delta = [0.0, 0.0];
+
+        if !net_active {
+            for (pidx, action) in to_release {
+                world.apply_player_input(
+                    pidx,
+                    InputCommand {
+                        action,
+                        pressed: Some(false),
+                        axis: None,
+                        frames: None,
+                    },
+                );
+            }
+            for p in 0..self.local_split_players.clamp(1, 4) {
+                world.apply_player_input(
+                    p,
+                    InputCommand {
+                        action: "move".to_string(),
+                        pressed: None,
+                        axis: Some([0.0, 0.0]),
+                        frames: None,
+                    },
+                );
+            }
+            world.apply_input(InputCommand {
+                action: "look".to_string(),
+                pressed: None,
+                axis: Some([0.0, 0.0]),
+                frames: None,
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum NetWindowMode {
@@ -93,6 +766,7 @@ pub struct WindowRunOptions {
     pub builtin_graphics_overlay: BuiltinGraphicsOverlayMode,
     pub split_screen: Option<SplitScreenConfig>,
     pub net: Option<NetWindowConfig>,
+    pub storage_paths: Option<StoragePaths>,
 }
 
 impl Default for WindowRunOptions {
@@ -114,8 +788,44 @@ impl Default for WindowRunOptions {
             builtin_graphics_overlay: BuiltinGraphicsOverlayMode::default(),
             split_screen: None,
             net: None,
+            storage_paths: None,
         }
     }
+}
+
+/// Loads `settings.json` from durable [`StoragePaths`] when provided, falling back to
+/// `<project_root>/settings.json` otherwise.
+pub fn load_window_settings_with_presence(
+    storage_paths: Option<&StoragePaths>,
+    project_root: Option<&Path>,
+) -> (SettingsDocument, bool) {
+    if let Some(paths) = storage_paths {
+        match load_settings_from_storage(paths) {
+            Ok(res) => return res,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %paths.settings_path().display(),
+                    "failed to load settings.json from StoragePaths"
+                );
+                return (SettingsDocument::default(), false);
+            }
+        }
+    }
+    load_project_settings_with_presence(project_root)
+}
+
+/// Saves `doc` durably via [`save_settings_to_storage`] when [`StoragePaths`] is provided,
+/// falling back to `<project_root>/settings.json` otherwise.
+pub fn save_window_settings(
+    storage_paths: Option<&StoragePaths>,
+    project_root: Option<&Path>,
+    doc: &SettingsDocument,
+) -> Result<PathBuf, String> {
+    if let Some(paths) = storage_paths {
+        return save_settings_to_storage(paths, doc);
+    }
+    save_project_settings(project_root, doc)
 }
 
 fn parse_strict_resolution_pair(raw: &str) -> Option<(u32, u32)> {
@@ -485,7 +1195,10 @@ mod xinput {
 
     fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
         *XINPUT_GET_STATE.get_or_init(|| unsafe {
-            for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
+            for dll in [
+                b"xinput1_4.dll\0".as_slice(),
+                b"xinput9_1_0.dll\0".as_slice(),
+            ] {
                 let h = LoadLibraryA(dll.as_ptr());
                 if !h.is_null() {
                     let proc = GetProcAddress(h, b"XInputGetState\0".as_ptr());
@@ -791,16 +1504,9 @@ struct PlayApp {
     world: Arc<Mutex<World>>,
     project_root: Option<PathBuf>,
     input_map: InputMapConfig,
-    active_input_context: String,
+    input_state: WindowInputState,
     opts: WindowRunOptions,
     gpu: Option<WindowGpu>,
-    pressed_keys: BTreeSet<String>,
-    active_key_actions: BTreeMap<String, (u8, String)>,
-    input_rebind_overrides: BTreeMap<String, Vec<String>>,
-    prev_gamepad_buttons: u16,
-    prev_gamepad_move: [f32; 2],
-    last_gamepad_move: [f32; 2],
-    active_gamepad_actions: BTreeMap<u16, String>,
     cursor_pos: (f32, f32),
     hovered_ui: Option<String>,
     active_ui: Option<String>,
@@ -823,18 +1529,16 @@ struct PlayApp {
     persistent_autoplay_assets: BTreeSet<String>,
     active_adaptive_stem_assets: Vec<String>,
     last_event_seq: u64,
-    accum_s: f64,
-    last_frame: Instant,
+    step_clock: FrameClockAccumulator,
     fps_timer: Instant,
     fps_frames: u32,
     total_rendered: u64,
     init_error: Option<RenderError>,
     net_session: Option<RollbackSession<UdpTransport>>,
-    local_split_players: u8,
+    net_step_state: NetStepState,
     mouse_policy: CameraMousePolicy,
     mouse_look_captured: bool,
-    rmb_held: bool,
-    pending_look_delta: [f64; 2],
+    window_focused: bool,
     window_scale_factor: f64,
     ui_config: ProjectUiConfig,
     effective_resizable: bool,
@@ -1039,11 +1743,11 @@ impl PlayApp {
             self.mouse_policy.capture_on_click || self.mouse_policy.auto_capture_on_start;
         let want = captured && can_capture && !self.overlay_state.open;
         if want == self.mouse_look_captured {
-            self.pending_look_delta = [0.0, 0.0];
+            self.input_state.pending_look_delta = [0.0, 0.0];
             return;
         }
         self.mouse_look_captured = want;
-        self.pending_look_delta = [0.0, 0.0];
+        self.input_state.pending_look_delta = [0.0, 0.0];
         if let Some(ref gpu) = self.gpu {
             if want {
                 let _ = gpu
@@ -1457,7 +2161,11 @@ impl PlayApp {
         self.settings_doc.window_mode = self.overlay_state.window_mode;
         self.settings_doc.width = self.overlay_state.window_width;
         self.settings_doc.height = self.overlay_state.window_height;
-        match save_project_settings(self.project_root.as_deref(), &self.settings_doc) {
+        match save_window_settings(
+            self.opts.storage_paths.as_ref(),
+            self.project_root.as_deref(),
+            &self.settings_doc,
+        ) {
             Ok(path) => {
                 self.overlay_state.dirty = false;
                 self.overlay_state.status_message = Some(format!("Saved {}", path.display()));
@@ -1535,7 +2243,7 @@ impl PlayApp {
                 GraphicsCommand::OpenOverlay => {
                     if self.opts.builtin_graphics_overlay != BuiltinGraphicsOverlayMode::Disabled {
                         self.set_mouse_look_captured(false);
-                        self.rmb_held = false;
+                        self.reconcile_inputs();
                         if !self.overlay_state.open {
                             let mut w = self.world.blocking_lock();
                             self.was_paused_before_overlay = w.clock.paused;
@@ -1545,6 +2253,7 @@ impl PlayApp {
                         }
                         self.overlay_state.open = true;
                         self.overlay_state.status_message = None;
+                        self.step_clock.reset(Instant::now());
                         self.refresh_overlay_doc();
                     }
                 }
@@ -1552,12 +2261,14 @@ impl PlayApp {
                     if self.overlay_state.open {
                         self.overlay_state.open = false;
                         self.overlay_state.status_message = None;
+                        self.reconcile_inputs();
                         let mut w = self.world.blocking_lock();
                         w.builtin_overlay_open = false;
                         if !self.was_paused_before_overlay {
                             w.clock.paused = false;
                         }
                         drop(w);
+                        self.step_clock.reset(Instant::now());
                         self.overlay_hovered = None;
                         self.overlay_active = None;
                         self.refresh_overlay_doc();
@@ -1567,10 +2278,18 @@ impl PlayApp {
         }
     }
 
+    fn reconcile_inputs(&mut self) {
+        let mut w = self.world.blocking_lock();
+        self.input_state
+            .reconcile_inputs(&mut w, self.net_session.is_some());
+    }
+
     fn handle_overlay_outcome(&mut self, outcome: OverlayOutcome, event_loop: &ActiveEventLoop) {
         match outcome {
             OverlayOutcome::None => {
                 if self.overlay_state.open {
+                    self.reconcile_inputs();
+                    self.step_clock.reset(Instant::now());
                     let mut w = self.world.blocking_lock();
                     w.builtin_overlay_open = true;
                     if !w.clock.paused {
@@ -1582,6 +2301,7 @@ impl PlayApp {
                 self.refresh_overlay_doc();
             }
             OverlayOutcome::Close => {
+                self.reconcile_inputs();
                 {
                     let mut w = self.world.blocking_lock();
                     w.builtin_overlay_open = false;
@@ -1589,6 +2309,7 @@ impl PlayApp {
                         w.clock.paused = false;
                     }
                 }
+                self.step_clock.reset(Instant::now());
                 self.overlay_hovered = None;
                 self.overlay_active = None;
                 self.refresh_overlay_doc();
@@ -1743,36 +2464,44 @@ impl PlayApp {
         action: Option<String>,
         event_loop: &ActiveEventLoop,
     ) {
-        let (outcome, gfx_cmds, audio_vols) = {
+        let (outcome, gfx_cmds, audio_vols, paused_changed) = {
             let mut w = self.world.blocking_lock();
+            let prev_paused = w.clock.paused;
             w.was_paused_before_overlay = self.was_paused_before_overlay;
             w.builtin_overlay_open = self.overlay_state.open;
             let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
             self.was_paused_before_overlay = w.was_paused_before_overlay;
             if outcome.reset_performed {
-                self.accum_s = 0.0;
+                self.step_clock.reset(Instant::now());
                 self.last_event_seq = w.latest_event_seq();
             }
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
-            self.active_input_context = if w.input.context.is_empty() {
+            self.input_state.active_input_context = if w.input.context.is_empty() {
                 self.input_map.default_context.clone()
             } else {
                 w.input.context.clone()
             };
-            (outcome, gfx_cmds, audio_vols)
+            (outcome, gfx_cmds, audio_vols, w.clock.paused != prev_paused)
         };
+        if paused_changed {
+            self.step_clock.reset(Instant::now());
+        }
         for (bus, vol) in audio_vols {
             self.audio.set_bus_volume(bus, vol);
         }
         if action.as_deref() == Some("ui-input-rebind-reset") {
-            self.input_rebind_overrides.clear();
+            self.input_state.input_rebind_overrides.clear();
             self.settings_doc.input_bindings.clear();
-            let _ = save_project_settings(self.project_root.as_deref(), &self.settings_doc);
+            let _ = save_window_settings(
+                self.opts.storage_paths.as_ref(),
+                self.project_root.as_deref(),
+                &self.settings_doc,
+            );
         }
         if action.as_deref() == Some("ui-open-graphics-settings") {
             self.set_mouse_look_captured(false);
-            self.rmb_held = false;
+            self.reconcile_inputs();
         }
         if !gfx_cmds.is_empty() {
             self.apply_queued_graphics_commands(gfx_cmds);
@@ -1803,150 +2532,34 @@ impl PlayApp {
         }
     }
 
-    fn local_move_axis(&self, player_index: u8) -> [f32; 2] {
-        if self.local_split_players <= 1 || self.net_session.is_some() {
-            let mut x = 0.0_f32;
-            let mut y = 0.0_f32;
-            let arrow_right_unbound = self.map_button_action("ArrowRight").is_none();
-            let arrow_left_unbound = self.map_button_action("ArrowLeft").is_none();
-            let arrow_up_unbound = self.map_button_action("ArrowUp").is_none();
-            let arrow_down_unbound = self.map_button_action("ArrowDown").is_none();
-            if self.pressed_keys.contains("KeyD")
-                || (arrow_right_unbound && self.pressed_keys.contains("ArrowRight"))
-            {
-                x += 1.0;
-            }
-            if self.pressed_keys.contains("KeyA")
-                || (arrow_left_unbound && self.pressed_keys.contains("ArrowLeft"))
-            {
-                x -= 1.0;
-            }
-            if self.pressed_keys.contains("KeyW")
-                || (arrow_up_unbound && self.pressed_keys.contains("ArrowUp"))
-            {
-                y += 1.0;
-            }
-            if self.pressed_keys.contains("KeyS")
-                || (arrow_down_unbound && self.pressed_keys.contains("ArrowDown"))
-            {
-                y -= 1.0;
-            }
-            return [x, y];
-        }
-
-        let (up, down, left, right) = match player_index {
-            0 => ("KeyW", "KeyS", "KeyA", "KeyD"),
-            1 => ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"),
-            2 => ("KeyI", "KeyK", "KeyJ", "KeyL"),
-            _ => ("Numpad8", "Numpad5", "Numpad4", "Numpad6"),
-        };
-        let mut x = 0.0_f32;
-        let mut y = 0.0_f32;
-        if self.pressed_keys.contains(right) {
-            x += 1.0;
-        }
-        if self.pressed_keys.contains(left) {
-            x -= 1.0;
-        }
-        if self.pressed_keys.contains(up) {
-            y += 1.0;
-        }
-        if self.pressed_keys.contains(down) {
-            y -= 1.0;
-        }
-        [x, y]
-    }
-
-    fn sample_local_net_input(&self) -> PlayerFrameInput {
-        let mv = self.local_move_axis(0);
-        let mut btns = 0u16;
-        if self.pressed_keys.contains("Space") {
-            btns |= BTN_JUMP;
-        }
-        if self.pressed_keys.contains("KeyE") {
-            btns |= BTN_INTERACT;
-        }
-        PlayerFrameInput::from_move_and_buttons(mv, btns)
-    }
-
-    fn sync_move_axis(&self) {
-        if self.net_session.is_some() {
-            return;
-        }
-        let mut w = self.world.blocking_lock();
-        if self.local_split_players <= 1 {
-            let kb = self.local_move_axis(0);
-            let gp = self.last_gamepad_move;
-            let axis = [
-                (kb[0] + gp[0]).clamp(-1.0, 1.0),
-                (kb[1] + gp[1]).clamp(-1.0, 1.0),
-            ];
-            w.apply_input(InputCommand {
-                action: "move".to_string(),
-                pressed: None,
-                axis: Some(axis),
-                frames: None,
-            });
-        } else {
-            for p in 0..self.local_split_players.min(4) {
-                let axis = self.local_move_axis(p);
-                w.apply_player_input(
-                    p,
-                    InputCommand {
-                        action: "move".to_string(),
-                        pressed: None,
-                        axis: Some(axis),
-                        frames: None,
-                    },
-                );
-            }
-        }
-    }
-
-    fn map_player_button_action(&self, key_name: &str) -> Option<(u8, String)> {
-        if self.local_split_players <= 1 || self.net_session.is_some() {
-            return self.map_button_action(key_name).map(|a| (0, a));
-        }
-        match key_name {
-            "Space" => Some((0, "jump".to_string())),
-            "KeyE" => Some((0, "interact".to_string())),
-            "Enter" | "ShiftRight" => Some((1, "jump".to_string())),
-            "Slash" | "ControlRight" => Some((1, "interact".to_string())),
-            "KeyU" => Some((2, "jump".to_string())),
-            "KeyO" => Some((2, "interact".to_string())),
-            "Numpad0" => Some((3, "jump".to_string())),
-            "NumpadEnter" => Some((3, "interact".to_string())),
-            _ => None,
-        }
-    }
-
-    fn map_button_action(&self, key_name: &str) -> Option<String> {
-        resolve_button_action(
-            &self.input_map,
-            &self.active_input_context,
-            &self.input_rebind_overrides,
-            key_name,
-        )
-    }
-
     fn render_tick(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if let Some(cap) = self.opts.fps_cap
             && cap > 0
         {
             let target = Duration::from_secs_f64(1.0 / cap as f64);
-            let elapsed = now.duration_since(self.last_frame);
+            let elapsed = now.duration_since(self.step_clock.last_frame);
             if elapsed < target {
                 std::thread::sleep(target - elapsed);
             }
         }
         let now = Instant::now();
-        let frame_dt = now.duration_since(self.last_frame).as_secs_f64().min(0.1);
-        self.last_frame = now;
-        self.accum_s += frame_dt;
+        let ui_dt_s = now
+            .saturating_duration_since(self.step_clock.last_frame)
+            .as_secs_f64()
+            .min(0.1);
+        let frame_dt = ui_dt_s;
 
         #[cfg(target_os = "windows")]
-        let polled_gamepad = xinput::poll_first_connected();
+        let polled_gamepad = if self.window_focused
+            && !self.overlay_state.open
+            && self.net_session.is_none()
+            && self.input_state.local_split_players <= 1
+        {
+            xinput::poll_first_connected()
+        } else {
+            None
+        };
         #[cfg(not(target_os = "windows"))]
         let polled_gamepad: Option<GamepadSnapshot> = None;
 
@@ -1965,105 +2578,69 @@ impl PlayApp {
             pending_ui_focus,
         ) = {
             let mut w = self.world.blocking_lock();
-            self.active_input_context = if w.input.context.is_empty() {
+            self.input_state.active_input_context = if w.input.context.is_empty() {
                 self.input_map.default_context.clone()
             } else {
                 w.input.context.clone()
             };
-            if !self.overlay_state.open && self.net_session.is_none() && self.local_split_players <= 1
+            if self.window_focused
+                && !self.overlay_state.open
+                && self.net_session.is_none()
+                && self.input_state.local_split_players <= 1
             {
                 let (curr_buttons, gp_move) = match polled_gamepad {
                     Some(snap) => (snap.buttons, xinput_move_axis(snap)),
                     None => (0u16, [0.0, 0.0]),
                 };
-                self.last_gamepad_move = gp_move;
-                if gp_move != self.prev_gamepad_move {
-                    self.prev_gamepad_move = gp_move;
-                    let kb = self.local_move_axis(0);
-                    let combined = [
-                        (kb[0] + gp_move[0]).clamp(-1.0, 1.0),
-                        (kb[1] + gp_move[1]).clamp(-1.0, 1.0),
-                    ];
-                    w.apply_player_input(
-                        0,
-                        InputCommand {
-                            action: "move".to_string(),
-                            pressed: None,
-                            axis: Some(combined),
-                            frames: None,
-                        },
-                    );
-                }
-                let changed = self.prev_gamepad_buttons ^ curr_buttons;
-                self.prev_gamepad_buttons = curr_buttons;
-                if changed != 0 {
-                    if (changed & XINPUT_BACK) != 0
-                        && (curr_buttons & XINPUT_BACK) != 0
-                        && self.opts.builtin_graphics_overlay
-                            == BuiltinGraphicsOverlayMode::Disabled
-                    {
-                        w.emit_event("ui-escape", Some("ui".to_string()), None, json!({}));
-                    }
-                    for &(mask, binding_name) in GAMEPAD_BUTTON_BINDINGS {
-                        if (changed & mask) == 0 {
-                            continue;
-                        }
-                        if (curr_buttons & mask) != 0 {
-                            if let Some(action) = resolve_gamepad_button_action(
-                                &self.input_map,
-                                &self.active_input_context,
-                                binding_name,
-                            ) {
-                                self.active_gamepad_actions.insert(mask, action.clone());
-                                w.apply_player_input(
-                                    0,
-                                    InputCommand {
-                                        action,
-                                        pressed: Some(true),
-                                        axis: None,
-                                        frames: None,
-                                    },
-                                );
-                            }
-                        } else if let Some(action) = self
-                            .active_gamepad_actions
-                            .remove(&mask)
-                            .or_else(|| {
-                                resolve_gamepad_button_action(
-                                    &self.input_map,
-                                    &self.active_input_context,
-                                    binding_name,
-                                )
-                            })
-                        {
-                            w.apply_player_input(
-                                0,
-                                InputCommand {
-                                    action,
-                                    pressed: Some(false),
-                                    axis: None,
-                                    frames: None,
-                                },
-                            );
-                        }
-                    }
-                }
+                self.input_state.apply_gamepad_state(
+                    &self.input_map,
+                    curr_buttons,
+                    gp_move,
+                    &mut w,
+                    self.opts.builtin_graphics_overlay == BuiltinGraphicsOverlayMode::Disabled,
+                );
             }
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
             let _rumble_cmds = w.drain_rumble_commands();
             let fixed_dt = w.clock.fixed_dt;
-            if !w.clock.paused {
+            let hard_paused = w.clock.paused
+                || self.overlay_state.open
+                || self.net_step_state.net_terminal_error.is_some();
+            let _ = self.step_clock.begin_frame(
+                now,
+                hard_paused,
+                self.net_step_state.net_stalled,
+                fixed_dt,
+            );
+            if !hard_paused {
                 let mut applied_look = false;
-                if self.mouse_policy.mouse_look_enabled && self.accum_s >= fixed_dt {
-                    applied_look = submit_look_delta_to_world(&mut w, &mut self.pending_look_delta);
+                if self.mouse_policy.mouse_look_enabled && self.step_clock.accum_s >= fixed_dt {
+                    applied_look = submit_look_delta_to_world(
+                        &mut w,
+                        &mut self.input_state.pending_look_delta,
+                    );
                 }
-                while self.accum_s >= fixed_dt {
+                let mut ticks_this_frame = 0u32;
+                while ticks_this_frame < MAX_TICKS_PER_FRAME && self.step_clock.accum_s >= fixed_dt
+                {
                     if self.net_session.is_some() {
-                        let local_inp = self.sample_local_net_input();
-                        if let Some(ref mut net_sess) = self.net_session {
-                            let _ = net_sess.advance_tick(&mut w, local_inp);
-                            w.sync_net_status(Some(net_sess.ui_status()));
+                        let local_inp = self.input_state.sample_local_net_input(&self.input_map);
+                        let now_ms = now
+                            .saturating_duration_since(self.net_step_state.session_started_at)
+                            .as_millis() as u64;
+                        if let Some(ref mut net_sess) = self.net_session
+                            && !step_net_session(
+                                net_sess,
+                                &mut w,
+                                local_inp,
+                                now_ms,
+                                &mut self.net_step_state,
+                                &mut self.step_clock,
+                                fixed_dt,
+                            )
+                        {
+                            break;
                         }
                     } else {
                         w.step_tick();
@@ -2077,10 +2654,12 @@ impl PlayApp {
                         });
                         applied_look = false;
                     }
-                    self.accum_s -= fixed_dt;
+                    self.step_clock.accum_s -= fixed_dt;
+                    ticks_this_frame += 1;
                 }
+                self.step_clock.clamp_after_cap(fixed_dt, ticks_this_frame);
             }
-            self.active_input_context = if w.input.context.is_empty() {
+            self.input_state.active_input_context = if w.input.context.is_empty() {
                 self.input_map.default_context.clone()
             } else {
                 w.input.context.clone()
@@ -2100,7 +2679,7 @@ impl PlayApp {
                 .collect();
             let scene_generation = w.scene_generation;
             let pending_ui_focus = w.take_pending_ui_focus();
-            let alpha = (self.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
+            let alpha = (self.step_clock.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
             let (vw, vh) = match self.gpu {
                 Some(ref gpu) => gpu.dims(),
                 None => (
@@ -2685,14 +3264,22 @@ impl PlayApp {
             };
             let net_tag = if let Some(ref sess) = self.net_session {
                 let st = sess.stats();
+                let state_suffix = if self.net_step_state.net_terminal_error.is_some() {
+                    " [ERR]"
+                } else if self.net_step_state.net_stalled {
+                    " [WAIT]"
+                } else {
+                    ""
+                };
                 format!(
-                    " | NET P{}/{} rb:{}",
+                    " | NET P{}/{} rb:{}{}",
                     sess.config.local_player + 1,
                     sess.config.player_count,
-                    st.rollbacks
+                    st.rollbacks,
+                    state_suffix
                 )
-            } else if self.local_split_players >= 2 {
-                format!(" | Split {}P", self.local_split_players)
+            } else if self.input_state.local_split_players >= 2 {
+                format!(" | Split {}P", self.input_state.local_split_players)
             } else {
                 String::new()
             };
@@ -2955,7 +3542,7 @@ impl ApplicationHandler for PlayApp {
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.last_frame = Instant::now();
+        self.step_clock.reset(Instant::now());
         self.fps_timer = Instant::now();
         self.window_scale_factor = window.scale_factor();
         self.gpu = Some(WindowGpu {
@@ -2994,21 +3581,30 @@ impl ApplicationHandler for PlayApp {
         event: DeviceEvent,
     ) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.window_focused
             && self.mouse_policy.mouse_look_enabled
             && !self.overlay_state.open
-            && (self.mouse_look_captured || self.rmb_held)
+            && (self.mouse_look_captured || self.input_state.rmb_held)
         {
-            self.pending_look_delta[0] += dx;
-            self.pending_look_delta[1] += dy;
+            self.input_state.pending_look_delta[0] += dx;
+            self.input_state.pending_look_delta[1] += dy;
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Focused(false) => {
-                self.set_mouse_look_captured(false);
-                self.rmb_held = false;
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.set_mouse_look_captured(false);
+                } else {
+                    self.step_clock.last_frame = Instant::now();
+                }
+                let net_active = self.net_session.is_some();
+                let mut w = self.world.blocking_lock();
+                self.input_state
+                    .set_window_focused(focused, &mut w, net_active);
             }
             WindowEvent::Resized(new_size) => {
                 if self.applied_window_mode == WindowMode::Windowed
@@ -3157,7 +3753,7 @@ impl ApplicationHandler for PlayApp {
                 ..
             } => {
                 if self.mouse_policy.mouse_look_enabled && !self.overlay_state.open {
-                    self.rmb_held = state == ElementState::Pressed;
+                    self.input_state.rmb_held = state == ElementState::Pressed;
                 }
             }
             WindowEvent::MouseInput {
@@ -3337,9 +3933,10 @@ impl ApplicationHandler for PlayApp {
                                     w.pending_rebind_action = None;
                                     w.get_input_bindings()
                                 };
-                                self.input_rebind_overrides = map.clone();
+                                self.input_state.input_rebind_overrides = map.clone();
                                 self.settings_doc.input_bindings = map;
-                                let _ = save_project_settings(
+                                let _ = save_window_settings(
+                                    self.opts.storage_paths.as_ref(),
                                     self.project_root.as_deref(),
                                     &self.settings_doc,
                                 );
@@ -3360,7 +3957,7 @@ impl ApplicationHandler for PlayApp {
                             && !self.overlay_state.open
                         {
                             self.set_mouse_look_captured(false);
-                            self.rmb_held = false;
+                            self.input_state.rmb_held = false;
                             return;
                         }
                         if !self.overlay_state.open && !self.mouse_look_captured {
@@ -3423,8 +4020,8 @@ impl ApplicationHandler for PlayApp {
                                 return;
                             }
                             if code == KeyCode::Tab {
-                                let shift = self.pressed_keys.contains("ShiftLeft")
-                                    || self.pressed_keys.contains("ShiftRight");
+                                let shift = self.input_state.pressed_keys.contains("ShiftLeft")
+                                    || self.input_state.pressed_keys.contains("ShiftRight");
                                 let dir = if shift {
                                     UiFocusNavDir::Prev
                                 } else {
@@ -3469,169 +4066,172 @@ impl ApplicationHandler for PlayApp {
                                         return;
                                     }
                                 } else {
-                                let (vw, vh) = self
-                                    .logical_viewport_and_cursor()
-                                    .map(|(w, h, _, _)| (w, h))
-                                    .unwrap_or((1280.0, 720.0));
-                                let nav_res = match code {
-                                    KeyCode::ArrowUp => Some(UiFocusNavDir::Up),
-                                    KeyCode::ArrowDown => Some(UiFocusNavDir::Down),
-                                    KeyCode::ArrowLeft => Some(UiFocusNavDir::Left),
-                                    KeyCode::ArrowRight => Some(UiFocusNavDir::Right),
-                                    _ => None,
-                                };
-                                if let Some(dir) = nav_res {
-                                    let handled = {
-                                        let mut w = self.world.blocking_lock();
-                                        let mut out_cmds = Vec::new();
-                                        let mut out_focus: Option<String> = None;
-                                        let mut consumed = false;
-                                        if let Some(layout) =
-                                            layout_world_ui(&w, vw, vh, &self.ui_font_lib)
-                                            && let Some(cur) =
-                                                layout.nodes.iter().find(|n| n.id == focused_id)
-                                        {
-                                            if cur.kind == UiNodeKind::Slider
-                                                && matches!(
-                                                    dir,
-                                                    UiFocusNavDir::Left | UiFocusNavDir::Right
-                                                )
-                                            {
-                                                let min = cur.min.unwrap_or(0.0);
-                                                let max = cur.max.unwrap_or(1.0);
-                                                let step = cur
-                                                    .step
-                                                    .filter(|s| s.is_finite() && *s > 0.0)
-                                                    .unwrap_or((max - min) * 0.05);
-                                                let cur_val = cur.value.unwrap_or(min);
-                                                let delta = if dir == UiFocusNavDir::Right {
-                                                    step
-                                                } else {
-                                                    -step
-                                                };
-                                                let next_val = (cur_val + delta).clamp(min, max);
-                                                w.dispatch_ui_widget_change(
-                                                    &cur.id,
-                                                    cur.action.as_deref(),
-                                                    Some(next_val),
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                );
-                                                out_cmds = w.drain_graphics_commands();
-                                                consumed = true;
-                                            } else if cur.kind == UiNodeKind::Dropdown
-                                                && matches!(
-                                                    dir,
-                                                    UiFocusNavDir::Up | UiFocusNavDir::Down
-                                                )
-                                                && self.ui_focus.open_dropdown_id.as_deref()
-                                                    == Some(cur.id.as_str())
-                                                && !cur.options.is_empty()
-                                            {
-                                                let nopt = cur.options.len();
-                                                let idx = cur.selected_index.unwrap_or(0);
-                                                let next_idx = if dir == UiFocusNavDir::Down {
-                                                    (idx + 1) % nopt
-                                                } else {
-                                                    (idx + nopt - 1) % nopt
-                                                };
-                                                let opt = cur.options[next_idx].clone();
-                                                w.dispatch_ui_widget_change(
-                                                    &cur.id,
-                                                    cur.action.as_deref(),
-                                                    None,
-                                                    None,
-                                                    Some(next_idx),
-                                                    Some(&opt),
-                                                    None,
-                                                );
-                                                out_cmds = w.drain_graphics_commands();
-                                                consumed = true;
-                                            } else if let Some(next_id) =
-                                                move_focus(&layout, Some(&focused_id), dir)
-                                            {
-                                                out_focus = Some(next_id);
-                                                consumed = true;
-                                            }
-                                        }
-                                        (consumed, out_focus, out_cmds)
+                                    let (vw, vh) = self
+                                        .logical_viewport_and_cursor()
+                                        .map(|(w, h, _, _)| (w, h))
+                                        .unwrap_or((1280.0, 720.0));
+                                    let nav_res = match code {
+                                        KeyCode::ArrowUp => Some(UiFocusNavDir::Up),
+                                        KeyCode::ArrowDown => Some(UiFocusNavDir::Down),
+                                        KeyCode::ArrowLeft => Some(UiFocusNavDir::Left),
+                                        KeyCode::ArrowRight => Some(UiFocusNavDir::Right),
+                                        _ => None,
                                     };
-                                    if !handled.2.is_empty() {
-                                        self.apply_queued_graphics_commands(handled.2);
-                                    }
-                                    self.drain_world_audio_bus_volumes();
-                                    if let Some(nf) = handled.1 {
-                                        self.ui_focus.focused_id = Some(nf);
-                                    }
-                                    if handled.0 {
-                                        return;
-                                    }
-                                } else if matches!(code, KeyCode::Enter | KeyCode::Space) {
-                                    let activated = {
-                                        let w = self.world.blocking_lock();
-                                        layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
-                                            |layout| {
-                                                layout
-                                                    .nodes
-                                                    .iter()
-                                                    .find(|n| n.id == focused_id)
-                                                    .map(|n| {
-                                                        (
-                                                            n.id.clone(),
-                                                            n.kind,
-                                                            n.action.clone(),
-                                                            n.checked.unwrap_or(false),
-                                                        )
-                                                    })
-                                            },
-                                        )
-                                    };
-                                    if let Some((aid, kind, act, cur_chk)) = activated {
-                                        match kind {
-                                            UiNodeKind::Button => {
-                                                self.handle_ui_click(aid, act, event_loop);
-                                                return;
-                                            }
-                                            UiNodeKind::Toggle => {
-                                                let gfx_cmds = {
-                                                    let mut w = self.world.blocking_lock();
+                                    if let Some(dir) = nav_res {
+                                        let handled = {
+                                            let mut w = self.world.blocking_lock();
+                                            let mut out_cmds = Vec::new();
+                                            let mut out_focus: Option<String> = None;
+                                            let mut consumed = false;
+                                            if let Some(layout) =
+                                                layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+                                                && let Some(cur) =
+                                                    layout.nodes.iter().find(|n| n.id == focused_id)
+                                            {
+                                                if cur.kind == UiNodeKind::Slider
+                                                    && matches!(
+                                                        dir,
+                                                        UiFocusNavDir::Left | UiFocusNavDir::Right
+                                                    )
+                                                {
+                                                    let min = cur.min.unwrap_or(0.0);
+                                                    let max = cur.max.unwrap_or(1.0);
+                                                    let step = cur
+                                                        .step
+                                                        .filter(|s| s.is_finite() && *s > 0.0)
+                                                        .unwrap_or((max - min) * 0.05);
+                                                    let cur_val = cur.value.unwrap_or(min);
+                                                    let delta = if dir == UiFocusNavDir::Right {
+                                                        step
+                                                    } else {
+                                                        -step
+                                                    };
+                                                    let next_val =
+                                                        (cur_val + delta).clamp(min, max);
                                                     w.dispatch_ui_widget_change(
-                                                        &aid,
-                                                        act.as_deref(),
+                                                        &cur.id,
+                                                        cur.action.as_deref(),
+                                                        Some(next_val),
                                                         None,
-                                                        Some(!cur_chk),
                                                         None,
                                                         None,
                                                         None,
                                                     );
-                                                    w.drain_graphics_commands()
-                                                };
-                                                if !gfx_cmds.is_empty() {
-                                                    self.apply_queued_graphics_commands(gfx_cmds);
-                                                }
-                                                self.drain_world_audio_bus_volumes();
-                                                return;
-                                            }
-                                            UiNodeKind::Dropdown => {
-                                                if self.ui_focus.open_dropdown_id.as_deref()
-                                                    == Some(aid.as_str())
+                                                    out_cmds = w.drain_graphics_commands();
+                                                    consumed = true;
+                                                } else if cur.kind == UiNodeKind::Dropdown
+                                                    && matches!(
+                                                        dir,
+                                                        UiFocusNavDir::Up | UiFocusNavDir::Down
+                                                    )
+                                                    && self.ui_focus.open_dropdown_id.as_deref()
+                                                        == Some(cur.id.as_str())
+                                                    && !cur.options.is_empty()
                                                 {
-                                                    self.ui_focus.open_dropdown_id = None;
-                                                } else {
-                                                    self.ui_focus.open_dropdown_id = Some(aid);
+                                                    let nopt = cur.options.len();
+                                                    let idx = cur.selected_index.unwrap_or(0);
+                                                    let next_idx = if dir == UiFocusNavDir::Down {
+                                                        (idx + 1) % nopt
+                                                    } else {
+                                                        (idx + nopt - 1) % nopt
+                                                    };
+                                                    let opt = cur.options[next_idx].clone();
+                                                    w.dispatch_ui_widget_change(
+                                                        &cur.id,
+                                                        cur.action.as_deref(),
+                                                        None,
+                                                        None,
+                                                        Some(next_idx),
+                                                        Some(&opt),
+                                                        None,
+                                                    );
+                                                    out_cmds = w.drain_graphics_commands();
+                                                    consumed = true;
+                                                } else if let Some(next_id) =
+                                                    move_focus(&layout, Some(&focused_id), dir)
+                                                {
+                                                    out_focus = Some(next_id);
+                                                    consumed = true;
                                                 }
-                                                return;
                                             }
-                                            UiNodeKind::TextInput => {
-                                                self.ui_focus.active_text_input_id = Some(aid);
-                                                return;
+                                            (consumed, out_focus, out_cmds)
+                                        };
+                                        if !handled.2.is_empty() {
+                                            self.apply_queued_graphics_commands(handled.2);
+                                        }
+                                        self.drain_world_audio_bus_volumes();
+                                        if let Some(nf) = handled.1 {
+                                            self.ui_focus.focused_id = Some(nf);
+                                        }
+                                        if handled.0 {
+                                            return;
+                                        }
+                                    } else if matches!(code, KeyCode::Enter | KeyCode::Space) {
+                                        let activated = {
+                                            let w = self.world.blocking_lock();
+                                            layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
+                                                |layout| {
+                                                    layout
+                                                        .nodes
+                                                        .iter()
+                                                        .find(|n| n.id == focused_id)
+                                                        .map(|n| {
+                                                            (
+                                                                n.id.clone(),
+                                                                n.kind,
+                                                                n.action.clone(),
+                                                                n.checked.unwrap_or(false),
+                                                            )
+                                                        })
+                                                },
+                                            )
+                                        };
+                                        if let Some((aid, kind, act, cur_chk)) = activated {
+                                            match kind {
+                                                UiNodeKind::Button => {
+                                                    self.handle_ui_click(aid, act, event_loop);
+                                                    return;
+                                                }
+                                                UiNodeKind::Toggle => {
+                                                    let gfx_cmds = {
+                                                        let mut w = self.world.blocking_lock();
+                                                        w.dispatch_ui_widget_change(
+                                                            &aid,
+                                                            act.as_deref(),
+                                                            None,
+                                                            Some(!cur_chk),
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        );
+                                                        w.drain_graphics_commands()
+                                                    };
+                                                    if !gfx_cmds.is_empty() {
+                                                        self.apply_queued_graphics_commands(
+                                                            gfx_cmds,
+                                                        );
+                                                    }
+                                                    self.drain_world_audio_bus_volumes();
+                                                    return;
+                                                }
+                                                UiNodeKind::Dropdown => {
+                                                    if self.ui_focus.open_dropdown_id.as_deref()
+                                                        == Some(aid.as_str())
+                                                    {
+                                                        self.ui_focus.open_dropdown_id = None;
+                                                    } else {
+                                                        self.ui_focus.open_dropdown_id = Some(aid);
+                                                    }
+                                                    return;
+                                                }
+                                                UiNodeKind::TextInput => {
+                                                    self.ui_focus.active_text_input_id = Some(aid);
+                                                    return;
+                                                }
+                                                _ => {}
                                             }
-                                            _ => {}
                                         }
                                     }
-                                }
                                 }
                             }
                         }
@@ -3640,7 +4240,7 @@ impl ApplicationHandler for PlayApp {
                                 == BuiltinGraphicsOverlayMode::Disabled;
                         if overlay_disabled && code == KeyCode::Escape {
                             self.set_mouse_look_captured(false);
-                            self.rmb_held = false;
+                            self.reconcile_inputs();
                             let mut w = self.world.blocking_lock();
                             w.emit_event("ui-escape", Some("ui".to_string()), None, json!({}));
                             return;
@@ -3663,12 +4263,16 @@ impl ApplicationHandler for PlayApp {
                             let was_open = self.overlay_state.open;
                             if !was_open && matches!(ok, OverlayKey::F10 | OverlayKey::Escape) {
                                 self.set_mouse_look_captured(false);
-                                self.rmb_held = false;
+                                self.reconcile_inputs();
                                 let w = self.world.blocking_lock();
                                 self.was_paused_before_overlay = w.clock.paused;
                             }
                             let outcome =
                                 apply_graphics_overlay_key(&mut self.overlay_state, &caps, ok);
+                            if was_open != self.overlay_state.open {
+                                self.reconcile_inputs();
+                                self.step_clock.reset(Instant::now());
+                            }
                             self.handle_overlay_outcome(outcome, event_loop);
                             self.update_hover_ui();
                             return;
@@ -3678,49 +4282,18 @@ impl ApplicationHandler for PlayApp {
                         return;
                     }
                     if let Some(name) = key_code_name(code) {
-                        match event.state {
-                            ElementState::Pressed => {
-                                if self.pressed_keys.insert(name.to_string())
-                                    && let Some((pidx, action)) =
-                                        self.map_player_button_action(name)
-                                    && self.net_session.is_none()
-                                {
-                                    self.active_key_actions
-                                        .insert(name.to_string(), (pidx, action.clone()));
-                                    let mut w = self.world.blocking_lock();
-                                    w.apply_player_input(
-                                        pidx,
-                                        InputCommand {
-                                            action,
-                                            pressed: Some(true),
-                                            axis: None,
-                                            frames: None,
-                                        },
-                                    );
-                                }
-                            }
-                            ElementState::Released => {
-                                if self.pressed_keys.remove(name)
-                                    && let Some((pidx, action)) = self
-                                        .active_key_actions
-                                        .remove(name)
-                                        .or_else(|| self.map_player_button_action(name))
-                                    && self.net_session.is_none()
-                                {
-                                    let mut w = self.world.blocking_lock();
-                                    w.apply_player_input(
-                                        pidx,
-                                        InputCommand {
-                                            action,
-                                            pressed: Some(false),
-                                            axis: None,
-                                            frames: None,
-                                        },
-                                    );
-                                }
-                            }
+                        let net_active = self.net_session.is_some();
+                        let pressed = event.state == ElementState::Pressed;
+                        {
+                            let mut w = self.world.blocking_lock();
+                            self.input_state.handle_key_event(
+                                &self.input_map,
+                                name,
+                                pressed,
+                                Some(&mut w),
+                                net_active,
+                            );
                         }
-                        self.sync_move_axis();
                     }
                 }
             }
@@ -3939,7 +4512,7 @@ pub fn run_play_window(
         .is_some_and(|ctx| ctx.contains_key("look"));
     let mouse_policy = resolve_camera_mouse_policy(primary_cam.as_ref(), has_look_action);
     let (settings_doc, settings_present) =
-        load_project_settings_with_presence(project_root.as_deref());
+        load_window_settings_with_presence(opts.storage_paths.as_ref(), project_root.as_deref());
     let manifest_resizable = project_root
         .as_deref()
         .and_then(|root| std::fs::read_to_string(root.join("zulvox.project.json")).ok())
@@ -3976,16 +4549,13 @@ pub fn run_play_window(
         world,
         project_root,
         input_map,
-        active_input_context,
+        input_state: WindowInputState::new(
+            active_input_context,
+            initial_rebinds,
+            local_split_players,
+        ),
         opts,
         gpu: None,
-        pressed_keys: BTreeSet::new(),
-        active_key_actions: BTreeMap::new(),
-        input_rebind_overrides: initial_rebinds,
-        prev_gamepad_buttons: 0,
-        prev_gamepad_move: [0.0, 0.0],
-        last_gamepad_move: [0.0, 0.0],
-        active_gamepad_actions: BTreeMap::new(),
         cursor_pos: (-1.0, -1.0),
         hovered_ui: None,
         active_ui: None,
@@ -4008,18 +4578,16 @@ pub fn run_play_window(
         persistent_autoplay_assets: BTreeSet::new(),
         active_adaptive_stem_assets: Vec::new(),
         last_event_seq,
-        accum_s: 0.0,
-        last_frame: Instant::now(),
+        step_clock: FrameClockAccumulator::new_at(Instant::now()),
         fps_timer: Instant::now(),
         fps_frames: 0,
         total_rendered: 0,
         init_error: None,
         net_session,
-        local_split_players,
+        net_step_state: NetStepState::new_at(Instant::now()),
         mouse_policy,
         mouse_look_captured: false,
-        rmb_held: false,
-        pending_look_delta: [0.0, 0.0],
+        window_focused: true,
         window_scale_factor: 1.0,
         ui_config,
         effective_resizable,
@@ -4373,5 +4941,116 @@ mod tests {
             resolve_gamepad_button_action(&input_map, "pause_menu", "start").as_deref(),
             Some("pauseMenu")
         );
+    }
+
+    #[test]
+    fn window_settings_prefer_storage_paths_over_read_only_project_root() {
+        assert!(WindowRunOptions::default().storage_paths.is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "zulvox_window_storage_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pak_cache_dir = base.join("pak-cache");
+        let user_base_dir = base.join("user-data");
+        std::fs::create_dir_all(&pak_cache_dir).unwrap();
+
+        let paths = StoragePaths::resolve_with_user_data_base(
+            "com.example.windowtest",
+            Some("p1"),
+            &pak_cache_dir,
+            None,
+            &user_base_dir,
+        )
+        .expect("resolve storage paths");
+
+        let mut doc = SettingsDocument::default();
+        doc.width = 1600;
+        doc.height = 900;
+        doc.ui_scale = Some(1.25);
+
+        let saved_path = save_window_settings(Some(&paths), Some(&pak_cache_dir), &doc)
+            .expect("save to storage");
+        assert_eq!(saved_path, paths.settings_path());
+        assert!(
+            !pak_cache_dir.join("settings.json").exists(),
+            "read-only project_root/pak cache must remain untouched when storage_paths is Some"
+        );
+
+        let (loaded, present) =
+            load_window_settings_with_presence(Some(&paths), Some(&pak_cache_dir));
+        assert!(present);
+        assert_eq!(loaded.width, 1600);
+        assert_eq!(loaded.height, 900);
+        assert_eq!(loaded.ui_scale, Some(1.25));
+
+        // Fallback when storage_paths is None writes to project_root/settings.json.
+        let mut fallback_doc = SettingsDocument::default();
+        fallback_doc.width = 1280;
+        fallback_doc.height = 720;
+        let fb_path =
+            save_window_settings(None, Some(&pak_cache_dir), &fallback_doc).expect("save fallback");
+        assert_eq!(fb_path, pak_cache_dir.join("settings.json"));
+        let (fb_loaded, fb_present) =
+            load_window_settings_with_presence(None, Some(&pak_cache_dir));
+        assert!(fb_present);
+        assert_eq!(fb_loaded.width, 1280);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unfocused_window_ignores_gamepad_polling_and_resets_on_focus_transitions() {
+        let input_map = make_platformer_input_map();
+        let json = serde_json::json!({
+            "schemaVersion": 1,
+            "meta": { "name": "FocusGamepadTest", "space": "3d" },
+            "entities": []
+        });
+        let mut world =
+            World::from_scene(parse_scene_json(&json.to_string()).expect("parse"), None, 1);
+        let mut state = WindowInputState::new("gameplay".to_string(), BTreeMap::new(), 1);
+        assert!(state.window_focused);
+
+        // Held gamepad button + stick while focused apply to World.
+        state.apply_gamepad_state(&input_map, XINPUT_A, [0.75, 0.25], &mut world, false);
+        assert!(world.player_input(0).held("jump"));
+        assert_eq!(state.prev_gamepad_buttons, XINPUT_A);
+        assert_eq!(state.last_gamepad_move, [0.75, 0.25]);
+
+        // Focus loss reconciles held inputs and clears gamepad state.
+        state.set_window_focused(false, &mut world, false);
+        assert!(!state.window_focused);
+        assert!(!world.player_input(0).held("jump"));
+        assert_eq!(world.player_input(0).axis("move"), [0.0, 0.0]);
+        assert_eq!(state.prev_gamepad_buttons, 0);
+        assert_eq!(state.last_gamepad_move, [0.0, 0.0]);
+
+        // Subsequent gamepad polls while unfocused must not re-apply inputs or stick state.
+        state.apply_gamepad_state(
+            &input_map,
+            XINPUT_A | XINPUT_X,
+            [1.0, 1.0],
+            &mut world,
+            false,
+        );
+        assert!(!world.player_input(0).held("jump"));
+        assert!(!world.player_input(0).held("shoot"));
+        assert_eq!(world.player_input(0).axis("move"), [0.0, 0.0]);
+        assert_eq!(state.prev_gamepad_buttons, 0);
+        assert_eq!(state.last_gamepad_move, [0.0, 0.0]);
+
+        // Regaining focus resets prior gamepad state and accepts new inputs cleanly.
+        state.set_window_focused(true, &mut world, false);
+        assert!(state.window_focused);
+        assert_eq!(state.prev_gamepad_buttons, 0);
+        assert_eq!(state.last_gamepad_move, [0.0, 0.0]);
+        state.apply_gamepad_state(&input_map, XINPUT_X, [0.0, 0.5], &mut world, false);
+        assert!(world.player_input(0).held("shoot"));
+        assert_eq!(world.player_input(0).axis("move"), [0.0, 0.5]);
     }
 }

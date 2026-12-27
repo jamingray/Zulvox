@@ -474,7 +474,16 @@ fn find_app_dir(path: &Path) -> Option<PathBuf> {
 pub fn verify_macos_bundle(path: &Path) -> Value {
     let mut errors = Vec::new();
     let Some(app_dir) = find_app_dir(path) else {
-        return json!({ "ok": false, "type": "macos", "path": path.to_string_lossy(), "errors": ["missing .app bundle"] });
+        return json!({
+            "ok": false,
+            "packageOk": false,
+            "runtimeExecuted": false,
+            "runtimeStatus": "unsupported",
+            "scaffoldOnly": true,
+            "type": "macos",
+            "path": path.to_string_lossy(),
+            "errors": ["missing .app bundle"]
+        });
     };
     let info_plist = app_dir.join("Contents/Info.plist");
     let plist_ok = fs::read_to_string(&info_plist)
@@ -537,8 +546,18 @@ pub fn verify_macos_bundle(path: &Path) -> Value {
     };
 
     let ok = errors.is_empty() && pak_ok && plist_ok && checksums_ok;
+    let runtime_status = if cfg!(target_os = "macos") && native_macho {
+        "skipped"
+    } else {
+        "unsupported"
+    };
+    let scaffold_only = !native_macho;
     json!({
         "ok": ok,
+        "packageOk": ok,
+        "runtimeExecuted": false,
+        "runtimeStatus": runtime_status,
+        "scaffoldOnly": scaffold_only,
         "type": "macos",
         "path": app_dir.to_string_lossy(),
         "plistValid": plist_ok,
@@ -598,6 +617,10 @@ pub fn verify_ios_bundle(path: &Path) -> Value {
     let ok = errors.is_empty() && plist_ok && yml_ok && export_opts_ok && pak_ok && checksums_ok;
     json!({
         "ok": ok,
+        "packageOk": ok,
+        "runtimeExecuted": false,
+        "runtimeStatus": "unsupported",
+        "scaffoldOnly": true,
         "type": "ios",
         "path": path.to_string_lossy(),
         "plistValid": plist_ok,

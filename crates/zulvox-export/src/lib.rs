@@ -18,8 +18,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use zulvox_contract::{StringsCatalog, parse_manifest_json, parse_scene_json};
-use zulvox_critic::{validate_scene, validate_scene_ui_with_project};
+use zulvox_contract::{
+    AssetDecl, AssetKind, RuleSeverity, StringsCatalog, is_builtin_asset, parse_anim_graph_json,
+    parse_behavior_tree_json, parse_dialogue_json, parse_font_json, parse_items_json,
+    parse_manifest_json, parse_material_json, parse_prefab_json, parse_scene_json,
+    parse_sequence_json, parse_spritesheet_json,
+};
+use zulvox_critic::{
+    Finding, validate_prefab, validate_scene, validate_scene_ui_with_project, validate_wgsl_source,
+};
 use zulvox_script::typecheck_project;
 
 pub use apple::{
@@ -123,6 +130,16 @@ pub struct ExportConfig {
     pub skip_validation: bool,
 }
 
+/// Execution status for a target runtime verification step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetExecutionStatus {
+    Passed,
+    Failed,
+    Skipped,
+    Unsupported,
+}
+
 /// Validation gate summary executed before packaging an export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +153,27 @@ pub struct ExportPreflightReport {
     pub messages: Vec<String>,
 }
 
+/// Project-wide static validation summary covering manifest, all scenes, prefabs,
+/// declared asset documents, localization catalogs, and self-test scenarios.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectValidationReport {
+    pub ok: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    pub infos: usize,
+    pub ui_errors: usize,
+    pub strings_ok: bool,
+    #[serde(default)]
+    pub scenes_checked: Vec<String>,
+    #[serde(default)]
+    pub prefabs_checked: Vec<String>,
+    #[serde(default)]
+    pub selftests_checked: Vec<String>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+}
+
 /// Per-export-target runtime feature parity matrix stored in `export-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +185,8 @@ pub struct ExportTargetParity {
     pub ui_click_actions: bool,
     pub builtin_graphics_overlay: bool,
     pub audio: String,
+    #[serde(default)]
+    pub scaffold_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -162,6 +202,7 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
             ui_click_actions: true,
             builtin_graphics_overlay: true,
             audio: "cpal + symphonia".to_string(),
+            scaffold_only: false,
             notes: vec![
                 "Full runtime parity with editor/player: QuickJS gameplay scripts, Rapier physics, SceneDocument.ui overlays, ui-click actions, and built-in Graphics Settings modal.".to_string(),
             ],
@@ -174,6 +215,7 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
             ui_click_actions: true,
             builtin_graphics_overlay: true,
             audio: "cpal + symphonia".to_string(),
+            scaffold_only: true,
             notes: vec![
                 "Emits Gradle (Android) or XcodeGen (iOS) packaging scaffold targeting the native Zulvox runtime.".to_string(),
             ],
@@ -186,6 +228,7 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
             ui_click_actions: true,
             builtin_graphics_overlay: false,
             audio: "Web Audio API".to_string(),
+            scaffold_only: false,
             notes: vec![
                 "v2.5.0 WebGPU/WebGL2 bundle includes transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, SceneDocument.ui overlay with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering.".to_string(),
             ],
@@ -219,7 +262,469 @@ pub fn slugify_name(name: &str) -> String {
     zulvox_contract::manifest::slugify(name)
 }
 
-fn check_strings_consistency(project_root: &Path, messages: &mut Vec<String>) -> bool {
+fn is_safe_project_rel_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    path.split(['/', '\\'])
+        .all(|seg| !seg.is_empty() && seg != "..")
+}
+
+fn collect_matching_files_rel(
+    project_root: &Path,
+    subdir: &str,
+    suffix: &str,
+    out: &mut Vec<String>,
+) {
+    fn walk(root: &Path, dir: &Path, suffix: &str, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                walk(root, &path, suffix, out);
+            } else if meta.file_type().is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(suffix))
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                out.push(rel_posix);
+            }
+        }
+    }
+
+    let dir = project_root.join(subdir);
+    if dir.is_dir() {
+        walk(project_root, &dir, suffix, out);
+    }
+}
+
+fn push_project_error(
+    findings: &mut Vec<Finding>,
+    code: &str,
+    message: String,
+    path: Option<String>,
+) {
+    findings.push(Finding {
+        code: code.to_string(),
+        severity: RuleSeverity::Error,
+        message,
+        entity_id: None,
+        path,
+        remediation: zulvox_contract::find_rule(code)
+            .map(|r| r.remediation.to_string())
+            .unwrap_or_default(),
+    });
+}
+
+fn validate_declared_asset_doc(
+    project_root: &Path,
+    owner_rel: &str,
+    key: &str,
+    decl: &AssetDecl,
+    check_existence: bool,
+    findings: &mut Vec<Finding>,
+) {
+    if decl.path.starts_with("builtin:") {
+        if check_existence && !is_builtin_asset(&decl.path) {
+            push_project_error(
+                findings,
+                "asset-builtin-unknown",
+                format!(
+                    "[{owner_rel}] asset '{key}' uses unknown built-in path '{}'",
+                    decl.path
+                ),
+                Some(format!("{owner_rel}#/assets/{key}/path")),
+            );
+        }
+        return;
+    }
+    if !is_safe_project_rel_path(&decl.path) {
+        if check_existence {
+            push_project_error(
+                findings,
+                "asset-path-not-relative",
+                format!(
+                    "[{owner_rel}] asset '{key}' path '{}' must be project-relative",
+                    decl.path
+                ),
+                Some(format!("{owner_rel}#/assets/{key}/path")),
+            );
+        }
+        return;
+    }
+
+    let full = project_root.join(&decl.path);
+    if !full.is_file() {
+        if check_existence {
+            push_project_error(
+                findings,
+                "asset-file-missing",
+                format!("[{owner_rel}] missing asset '{key}' file '{}'", decl.path),
+                Some(decl.path.clone()),
+            );
+        }
+        return;
+    }
+
+    let rel_asset = decl.path.replace('\\', "/");
+    match decl.kind {
+        AssetKind::AnimGraph => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_anim_graph_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "animator-invalid",
+                        format!("[{owner_rel}] invalid animgraph '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "animator-invalid",
+                format!("[{owner_rel}] failed to read animgraph '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Sequence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_sequence_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "sequence-invalid",
+                        format!("[{owner_rel}] invalid sequence '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "sequence-invalid",
+                format!("[{owner_rel}] failed to read sequence '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Material if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_material_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "material-invalid",
+                        format!("[{owner_rel}] invalid material '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "material-invalid",
+                format!("[{owner_rel}] failed to read material '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Behavior if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_behavior_tree_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "behavior-invalid",
+                        format!("[{owner_rel}] invalid behavior tree '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "behavior-invalid",
+                format!("[{owner_rel}] failed to read behavior tree '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Dialogue if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_dialogue_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "dialogue-invalid",
+                        format!("[{owner_rel}] invalid dialogue '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "dialogue-invalid",
+                format!("[{owner_rel}] failed to read dialogue '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::SpriteSheet if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_spritesheet_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "spritesheet-invalid",
+                        format!("[{owner_rel}] invalid spritesheet '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "spritesheet-invalid",
+                format!("[{owner_rel}] failed to read spritesheet '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Items if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_items_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "items-inventory-invalid",
+                        format!("[{owner_rel}] invalid items database '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "items-inventory-invalid",
+                format!("[{owner_rel}] failed to read items database '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Font if check_existence => match fs::read_to_string(&full) {
+            Ok(raw) => {
+                if let Err(err) = parse_font_json(&raw) {
+                    push_project_error(
+                        findings,
+                        "font-invalid",
+                        format!("[{owner_rel}] invalid font '{rel_asset}': {err}"),
+                        Some(rel_asset),
+                    );
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "font-invalid",
+                format!("[{owner_rel}] failed to read font '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        AssetKind::Shader if check_existence => match fs::read_to_string(&full) {
+            Ok(source) => {
+                let rep = validate_wgsl_source(&source, Some(&rel_asset));
+                for mut f in rep.findings {
+                    f.message = format!("[{owner_rel}] {}", f.message);
+                    if f.path.is_none() {
+                        f.path = Some(rel_asset.clone());
+                    }
+                    findings.push(f);
+                }
+            }
+            Err(err) => push_project_error(
+                findings,
+                "shader-invalid",
+                format!("[{owner_rel}] failed to read shader '{rel_asset}': {err}"),
+                Some(rel_asset),
+            ),
+        },
+        _ => {}
+    }
+}
+
+fn selftest_default_action_frames() -> u64 {
+    6
+}
+
+fn selftest_default_ui_click_frames() -> u64 {
+    1
+}
+
+fn selftest_default_wait_frames() -> u64 {
+    600
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestAxisStepCheck {
+    #[allow(dead_code)]
+    axis: String,
+    #[allow(dead_code)]
+    value: [f32; 2],
+    #[serde(default = "selftest_default_action_frames")]
+    #[allow(dead_code)]
+    frames: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestActionStepCheck {
+    #[allow(dead_code)]
+    action: String,
+    #[serde(default = "selftest_default_action_frames")]
+    #[allow(dead_code)]
+    frames: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestWaitEventStepCheck {
+    wait: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    name: Option<String>,
+    #[serde(default = "selftest_default_wait_frames")]
+    timeout_frames: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestTeleportStepCheck {
+    #[allow(dead_code)]
+    teleport: String,
+    #[allow(dead_code)]
+    position: [f32; 3],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestUiClickStepCheck {
+    #[allow(dead_code)]
+    ui_click: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    width: Option<f32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    height: Option<f32>,
+    #[serde(default = "selftest_default_ui_click_frames")]
+    #[allow(dead_code)]
+    frames: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestResetStepCheck {
+    #[allow(dead_code)]
+    reset: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestFramesStepCheck {
+    frames: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SelftestStepCheck {
+    Axis(#[allow(dead_code)] SelftestAxisStepCheck),
+    Action(#[allow(dead_code)] SelftestActionStepCheck),
+    WaitEvent(SelftestWaitEventStepCheck),
+    Teleport(#[allow(dead_code)] SelftestTeleportStepCheck),
+    UiClick(#[allow(dead_code)] SelftestUiClickStepCheck),
+    Reset(#[allow(dead_code)] SelftestResetStepCheck),
+    Frames(SelftestFramesStepCheck),
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestExpectCheck {
+    #[serde(default)]
+    #[allow(dead_code)]
+    goals: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_goals: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_nonfinite: Option<u64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_script_errors: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    entity_moved: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    script_state: Option<BTreeMap<String, BTreeMap<String, Value>>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    overlay_open: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    paused: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    ui_text_contains: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    sprite_anim_clip: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    entity_visible: Option<BTreeMap<String, bool>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    ui_visible: Option<BTreeMap<String, bool>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    ui_image_asset: Option<BTreeMap<String, Option<String>>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SelftestSchemaCheck {
+    self_test: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: String,
+    #[serde(default)]
+    scene: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    seed_state: Option<BTreeMap<String, BTreeMap<String, Value>>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    save_data: Option<BTreeMap<String, BTreeMap<String, Value>>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_frames: Option<u64>,
+    #[serde(default)]
+    steps: Vec<SelftestStepCheck>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    expect: SelftestExpectCheck,
+}
+
+fn check_strings_consistency(
+    project_root: &Path,
+    findings: &mut Vec<Finding>,
+    messages: &mut Vec<String>,
+) -> bool {
     let strings_dir = project_root.join("strings");
     if !strings_dir.is_dir() {
         return true;
@@ -228,7 +733,14 @@ fn check_strings_consistency(project_root: &Path, messages: &mut Vec<String>) ->
     let entries = match fs::read_dir(&strings_dir) {
         Ok(e) => e,
         Err(err) => {
-            messages.push(format!("failed to read strings directory: {err}"));
+            let msg = format!("failed to read strings directory: {err}");
+            push_project_error(
+                findings,
+                "schema-shape",
+                msg.clone(),
+                Some("strings".to_string()),
+            );
+            messages.push(msg);
             return false;
         }
     };
@@ -242,26 +754,31 @@ fn check_strings_consistency(project_root: &Path, messages: &mut Vec<String>) ->
     }
     paths.sort();
 
-    let mut catalogs: BTreeMap<String, StringsCatalog> = BTreeMap::new();
+    let mut catalogs: BTreeMap<String, (String, StringsCatalog)> = BTreeMap::new();
     let mut ok = true;
     for path in paths {
+        let rel = path
+            .strip_prefix(project_root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.display().to_string());
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
-                messages.push(format!(
-                    "failed to read strings catalog {}: {err}",
-                    path.display()
-                ));
+                let msg = format!("failed to read strings catalog {rel}: {err}");
+                push_project_error(findings, "schema-shape", msg.clone(), Some(rel));
+                messages.push(msg);
                 ok = false;
                 continue;
             }
         };
         match serde_json::from_str::<StringsCatalog>(&raw) {
             Ok(cat) => {
-                catalogs.insert(cat.locale.clone(), cat);
+                catalogs.insert(cat.locale.clone(), (rel, cat));
             }
             Err(err) => {
-                messages.push(format!("invalid strings catalog {}: {err}", path.display()));
+                let msg = format!("invalid strings catalog {rel}: {err}");
+                push_project_error(findings, "schema-shape", msg.clone(), Some(rel));
+                messages.push(msg);
                 ok = false;
             }
         }
@@ -278,22 +795,24 @@ fn check_strings_consistency(project_root: &Path, messages: &mut Vec<String>) ->
     };
     let Some(base_keys) = catalogs
         .get(&base_locale)
-        .map(|c| c.entries.keys().cloned().collect::<BTreeSet<_>>())
+        .map(|(_, c)| c.entries.keys().cloned().collect::<BTreeSet<_>>())
     else {
         return ok;
     };
 
-    for (locale, cat) in &catalogs {
+    for (locale, (rel, cat)) in &catalogs {
         if locale == &base_locale {
             continue;
         }
         let keys: BTreeSet<String> = cat.entries.keys().cloned().collect();
         let missing: Vec<_> = base_keys.difference(&keys).cloned().collect();
         if !missing.is_empty() {
-            messages.push(format!(
-                "locale '{locale}' missing keys relative to '{base_locale}': {}",
+            let msg = format!(
+                "{rel}: locale '{locale}' missing keys relative to '{base_locale}': {}",
                 missing.join(", ")
-            ));
+            );
+            push_project_error(findings, "schema-shape", msg.clone(), Some(rel.clone()));
+            messages.push(msg);
             ok = false;
         }
     }
@@ -301,73 +820,326 @@ fn check_strings_consistency(project_root: &Path, messages: &mut Vec<String>) ->
     ok
 }
 
-/// Runs scene static validation, UI critic validation, TypeScript typecheck, and strings audit.
-pub fn run_preflight(project_root: &Path, require_tsc: bool) -> ExportPreflightReport {
-    let mut messages = Vec::new();
-    let mut validation_errors = 0usize;
+/// Validates all scenes, prefabs, declared assets, localization catalogs, and self-test
+/// scenarios inside `project_root`.
+pub fn validate_project_tree(project_root: &Path) -> ProjectValidationReport {
+    let mut findings = Vec::new();
     let mut ui_errors = 0usize;
+    let mut scenes_checked = Vec::new();
+    let mut prefabs_checked = Vec::new();
+    let mut selftests_checked = Vec::new();
 
     let manifest_path = project_root.join("zulvox.project.json");
     let manifest_opt = match fs::read_to_string(&manifest_path) {
         Ok(raw) => match parse_manifest_json(&raw) {
             Ok(m) => Some(m),
             Err(err) => {
-                validation_errors += 1;
-                messages.push(format!("invalid zulvox.project.json: {err}"));
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("invalid zulvox.project.json: {err}"),
+                    Some("zulvox.project.json".to_string()),
+                );
                 None
             }
         },
         Err(err) => {
-            validation_errors += 1;
-            messages.push(format!("missing zulvox.project.json: {err}"));
+            push_project_error(
+                &mut findings,
+                "schema-shape",
+                format!("missing zulvox.project.json: {err}"),
+                Some("zulvox.project.json".to_string()),
+            );
             None
         }
     };
 
+    let mut scene_rels = BTreeSet::new();
     if let Some(ref manifest) = manifest_opt {
-        let scene_path = project_root.join(&manifest.startup_scene);
-        match fs::read_to_string(&scene_path) {
-            Ok(raw) => match parse_scene_json(&raw) {
-                Ok(scene) => {
-                    let scene_report = validate_scene(&scene, Some(project_root), Some(manifest));
-                    validation_errors += scene_report.errors;
-                    for f in scene_report.findings {
-                        if f.severity == zulvox_contract::RuleSeverity::Error {
-                            messages.push(f.message);
-                        }
-                    }
+        scene_rels.insert(manifest.startup_scene.replace('\\', "/"));
+    }
+    let mut walked_scenes = Vec::new();
+    collect_matching_files_rel(project_root, "scenes", ".scene.json", &mut walked_scenes);
+    for s in walked_scenes {
+        scene_rels.insert(s);
+    }
 
-                    let ui_report = validate_scene_ui_with_project(
-                        &scene,
-                        Some(manifest),
-                        Some(project_root),
-                        &BTreeMap::new(),
-                        None,
-                    );
-                    ui_errors += ui_report.errors;
-                    for f in ui_report.findings {
-                        if f.severity == zulvox_contract::RuleSeverity::Error {
-                            messages.push(f.message);
-                        }
-                    }
-                }
-                Err(err) => {
-                    validation_errors += 1;
-                    messages.push(format!(
-                        "invalid startup scene '{}': {err}",
-                        manifest.startup_scene
-                    ));
-                }
-            },
+    let mut valid_scenes = BTreeSet::new();
+    for rel in scene_rels {
+        scenes_checked.push(rel.clone());
+        if !is_safe_project_rel_path(&rel) {
+            push_project_error(
+                &mut findings,
+                "asset-path-not-relative",
+                format!("scene path '{rel}' must be project-relative"),
+                Some(rel),
+            );
+            continue;
+        }
+        let scene_path = project_root.join(&rel);
+        let is_startup = manifest_opt
+            .as_ref()
+            .is_some_and(|m| m.startup_scene.replace('\\', "/") == rel);
+        let raw = match fs::read_to_string(&scene_path) {
+            Ok(r) => r,
             Err(err) => {
-                validation_errors += 1;
-                messages.push(format!(
-                    "missing startup scene '{}': {err}",
-                    manifest.startup_scene
-                ));
+                let label = if is_startup {
+                    "missing startup scene"
+                } else {
+                    "missing scene"
+                };
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("{label} '{rel}': {err}"),
+                    Some(rel),
+                );
+                continue;
+            }
+        };
+        let scene = match parse_scene_json(&raw) {
+            Ok(s) => s,
+            Err(err) => {
+                let label = if is_startup {
+                    "invalid startup scene"
+                } else {
+                    "invalid scene"
+                };
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("{label} '{rel}': {err}"),
+                    Some(rel),
+                );
+                continue;
+            }
+        };
+
+        valid_scenes.insert(rel.clone());
+
+        let scene_report = validate_scene(&scene, Some(project_root), manifest_opt.as_ref());
+        for mut f in scene_report.findings {
+            f.message = format!("[{rel}] {}", f.message);
+            f.path = Some(match f.path {
+                Some(p) => format!("{rel}#{p}"),
+                None => rel.clone(),
+            });
+            findings.push(f);
+        }
+
+        let ui_report = validate_scene_ui_with_project(
+            &scene,
+            manifest_opt.as_ref(),
+            Some(project_root),
+            &BTreeMap::new(),
+            None,
+        );
+        ui_errors += ui_report.errors;
+        for mut f in ui_report.findings {
+            f.message = format!("[{rel}] {}", f.message);
+            f.path = Some(match f.path {
+                Some(p) => format!("{rel}#{p}"),
+                None => rel.clone(),
+            });
+            findings.push(f);
+        }
+
+        // Parse declared AnimGraph & Sequence documents even if unattached to an entity component.
+        for (key, decl) in &scene.assets {
+            validate_declared_asset_doc(project_root, &rel, key, decl, false, &mut findings);
+        }
+    }
+
+    let mut prefab_rels = Vec::new();
+    collect_matching_files_rel(project_root, "prefabs", ".prefab.json", &mut prefab_rels);
+    for rel in prefab_rels {
+        prefabs_checked.push(rel.clone());
+        let full = project_root.join(&rel);
+        let raw = match fs::read_to_string(&full) {
+            Ok(r) => r,
+            Err(err) => {
+                push_project_error(
+                    &mut findings,
+                    "prefab-missing",
+                    format!("failed to read prefab '{rel}': {err}"),
+                    Some(rel),
+                );
+                continue;
+            }
+        };
+        let prefab = match parse_prefab_json(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("invalid prefab '{rel}': {err}"),
+                    Some(rel),
+                );
+                continue;
+            }
+        };
+        let rep = validate_prefab(&prefab);
+        for mut f in rep.findings {
+            f.message = format!("[{rel}] {}", f.message);
+            f.path = Some(match f.path {
+                Some(p) => format!("{rel}#{p}"),
+                None => rel.clone(),
+            });
+            findings.push(f);
+        }
+        for (key, decl) in &prefab.assets {
+            validate_declared_asset_doc(project_root, &rel, key, decl, true, &mut findings);
+        }
+        for (idx, ent) in prefab.entities.iter().enumerate() {
+            if let Some(ref nested) = ent.prefab {
+                if !is_safe_project_rel_path(nested) {
+                    push_project_error(
+                        &mut findings,
+                        "asset-path-not-relative",
+                        format!("[{rel}] entity '{}' unsafe prefab path '{nested}'", ent.id),
+                        Some(format!("{rel}#/entities/{idx}/prefab")),
+                    );
+                } else if !project_root.join(nested).is_file() {
+                    push_project_error(
+                        &mut findings,
+                        "prefab-missing",
+                        format!("[{rel}] missing nested prefab '{nested}'"),
+                        Some(nested.clone()),
+                    );
+                }
             }
         }
     }
+
+    let mut selftest_rels = Vec::new();
+    collect_matching_files_rel(project_root, "selftest", ".json", &mut selftest_rels);
+    for rel in selftest_rels {
+        selftests_checked.push(rel.clone());
+        let full = project_root.join(&rel);
+        let raw = match fs::read_to_string(&full) {
+            Ok(r) => r,
+            Err(err) => {
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("failed to read selftest scenario '{rel}': {err}"),
+                    Some(rel),
+                );
+                continue;
+            }
+        };
+        match serde_json::from_str::<SelftestSchemaCheck>(&raw) {
+            Ok(sc) => {
+                if sc.self_test != 1 {
+                    push_project_error(
+                        &mut findings,
+                        "schema-shape",
+                        format!(
+                            "invalid selftest scenario '{rel}': unsupported selfTest version {} (expected 1)",
+                            sc.self_test
+                        ),
+                        Some(rel.clone()),
+                    );
+                }
+                for (idx, step) in sc.steps.iter().enumerate() {
+                    match step {
+                        SelftestStepCheck::Frames(s) if s.frames == 0 => {
+                            push_project_error(
+                                &mut findings,
+                                "schema-shape",
+                                format!(
+                                    "invalid selftest scenario '{rel}': step[{idx}] frames must be >= 1"
+                                ),
+                                Some(rel.clone()),
+                            );
+                        }
+                        SelftestStepCheck::WaitEvent(s) if s.timeout_frames == 0 => {
+                            push_project_error(
+                                &mut findings,
+                                "schema-shape",
+                                format!(
+                                    "invalid selftest scenario '{rel}': step[{idx}] wait '{}' timeoutFrames must be >= 1",
+                                    s.wait
+                                ),
+                                Some(rel.clone()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ref sc_scene) = sc.scene {
+                    let norm = sc_scene.replace('\\', "/");
+                    if !is_safe_project_rel_path(&norm) {
+                        push_project_error(
+                            &mut findings,
+                            "asset-path-not-relative",
+                            format!("[{rel}] selftest scene '{sc_scene}' must be project-relative"),
+                            Some(rel.clone()),
+                        );
+                    } else if !valid_scenes.contains(&norm) && !project_root.join(&norm).is_file() {
+                        push_project_error(
+                            &mut findings,
+                            "schema-shape",
+                            format!("[{rel}] selftest references missing scene '{norm}'"),
+                            Some(norm),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                push_project_error(
+                    &mut findings,
+                    "schema-shape",
+                    format!("invalid selftest scenario '{rel}': {err}"),
+                    Some(rel),
+                );
+            }
+        }
+    }
+
+    let mut string_msgs = Vec::new();
+    let strings_ok = check_strings_consistency(project_root, &mut findings, &mut string_msgs);
+
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut infos = 0usize;
+    for f in &findings {
+        match f.severity {
+            RuleSeverity::Error => errors += 1,
+            RuleSeverity::Warning => warnings += 1,
+            RuleSeverity::Info => infos += 1,
+        }
+    }
+    let ok = errors == 0 && strings_ok;
+
+    ProjectValidationReport {
+        ok,
+        errors,
+        warnings,
+        infos,
+        ui_errors,
+        strings_ok,
+        scenes_checked,
+        prefabs_checked,
+        selftests_checked,
+        findings,
+    }
+}
+
+/// Runs project-wide static validation, UI critic validation, TypeScript typecheck,
+/// self-test scenario validation, and strings audit.
+pub fn run_preflight(project_root: &Path, require_tsc: bool) -> ExportPreflightReport {
+    let tree = validate_project_tree(project_root);
+    let mut messages: Vec<String> = tree
+        .findings
+        .iter()
+        .filter(|f| f.severity == RuleSeverity::Error)
+        .map(|f| f.message.clone())
+        .collect();
+
+    let ui_errors = tree.ui_errors;
+    let validation_errors = tree.errors.saturating_sub(ui_errors);
 
     let tc = typecheck_project(project_root, require_tsc);
     let typecheck_ok = tc.ok;
@@ -382,15 +1154,14 @@ pub fn run_preflight(project_root: &Path, require_tsc: bool) -> ExportPreflightR
         }
     }
 
-    let strings_ok = check_strings_consistency(project_root, &mut messages);
-    let ok = validation_errors == 0 && ui_errors == 0 && typecheck_ok && strings_ok;
+    let ok = tree.errors == 0 && typecheck_ok && tree.strings_ok;
 
     ExportPreflightReport {
         ok,
         validation_errors,
         ui_errors,
         typecheck_ok,
-        strings_ok,
+        strings_ok: tree.strings_ok,
         messages,
     }
 }
@@ -750,6 +1521,29 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
                 }
             }
         }
+        let ok_now = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pak_valid = parsed
+            .get("pakValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let bundle_valid = parsed
+            .get("bundleValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let checksums_valid = parsed
+            .get("checksumsValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let sri_valid = parsed
+            .get("sriValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let package_ok = pak_valid && bundle_valid && checksums_valid && sri_valid;
+        parsed["packageOk"] = Value::Bool(package_ok);
+        parsed["runtimeExecuted"] = Value::Bool(true);
+        parsed["runtimeStatus"] =
+            Value::String(if ok_now { "passed" } else { "failed" }.to_string());
+        parsed["scaffoldOnly"] = Value::Bool(false);
         return Ok(parsed);
     }
 
@@ -778,6 +1572,10 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
         let ok = report.ok && checksums_valid && errors.is_empty();
         let mut val = serde_json::to_value(&report)?;
         val["ok"] = Value::Bool(ok);
+        val["packageOk"] = Value::Bool(ok);
+        val["runtimeExecuted"] = Value::Bool(false);
+        val["runtimeStatus"] = Value::String("skipped".to_string());
+        val["scaffoldOnly"] = Value::Bool(false);
         val["type"] = Value::String("web".to_string());
         val["bundleDir"] = Value::String(path.to_string_lossy().into_owned());
         val["artifactPath"] = Value::String(pak_path.to_string_lossy().into_owned());
@@ -816,7 +1614,26 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
     }
 
     let report = verify_pak_file(path);
-    Ok(serde_json::to_value(report)?)
+    let scaffold_only = !report.embedded;
+    let is_native_host_exe = report.embedded
+        && ((cfg!(windows)
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            || (cfg!(unix) && has_elf_magic(path)));
+    let runtime_status = if is_native_host_exe {
+        "skipped"
+    } else {
+        "unsupported"
+    };
+    let mut val = serde_json::to_value(report)?;
+    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    val["packageOk"] = Value::Bool(ok);
+    val["runtimeExecuted"] = Value::Bool(false);
+    val["runtimeStatus"] = Value::String(runtime_status.to_string());
+    val["scaffoldOnly"] = Value::Bool(scaffold_only);
+    Ok(val)
 }
 
 fn has_zpak_footer(path: &Path) -> bool {
@@ -1050,8 +1867,21 @@ fn verify_native_or_pak_dir(dir: &Path) -> Result<Value, ExportError> {
         }
     };
 
+    let scaffold_only = !report.embedded;
+    let runtime_status = if !scaffold_only
+        && ((bundle_type == "windows" && cfg!(windows)) || (bundle_type == "linux" && cfg!(unix)))
+    {
+        "skipped"
+    } else {
+        "unsupported"
+    };
+
     let mut val = serde_json::to_value(&report)?;
     val["ok"] = Value::Bool(ok);
+    val["packageOk"] = Value::Bool(ok);
+    val["runtimeExecuted"] = Value::Bool(false);
+    val["runtimeStatus"] = Value::String(runtime_status.to_string());
+    val["scaffoldOnly"] = Value::Bool(scaffold_only);
     val["type"] = Value::String(bundle_type.to_string());
     val["bundleDir"] = Value::String(dir.to_string_lossy().into_owned());
     val["artifactPath"] = Value::String(bin_path.to_string_lossy().into_owned());

@@ -12,6 +12,7 @@ use zulvox_anim::{RiggedCharacterSpec, write_rigged_character_glb};
 use zulvox_audio::{
     SynthSpec, inspect_audio_file, list_presets, preset_spec, synthesize_to_wav_file,
 };
+use zulvox_contract::storage::{DEFAULT_APPLICATION_ID, StoragePaths};
 use zulvox_contract::{
     AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
     LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
@@ -21,13 +22,13 @@ use zulvox_contract::{
     parse_manifest_json, parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{
-    resolve_ui_validation_config, validate_scene_json, validate_scene_ui_with_project,
+    Finding, resolve_ui_validation_config, validate_scene_json, validate_scene_ui_with_project,
     validate_wgsl_source,
 };
 use zulvox_export::{
     ExportConfig, ExportProfile, ExportTarget, SigningConfig, default_benchmark_cases,
     execute_signing_plan, export_project, probe_signing_tools, run_export_matrix,
-    verify_export_target, verify_release_checksums,
+    validate_project_tree, verify_export_target, verify_release_checksums,
 };
 use zulvox_net::{NetSimConfig, run_net_simulation, run_udp_loopback_verification};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario, seed_world_from_scenario};
@@ -43,10 +44,13 @@ use zulvox_query::{
 use zulvox_render::{
     NetWindowConfig, NetWindowMode, SharedWgpuRenderer, WgpuRenderer, WindowRunOptions,
     build_settings_overlay_doc, graphics_settings_from_scene_with_profile,
-    load_project_settings_with_presence, resolve_initial_overlay_state, run_play_window,
+    resolve_initial_overlay_state, run_play_window, window::load_window_settings_with_presence,
 };
-use zulvox_script::{QuickJsScriptEngine, ScriptConfig, typecheck_project};
-use zulvox_sim::{ReplayFile, World, verify_replay_world};
+use zulvox_script::{QuickJsScriptEngineFactory, ScriptConfig, typecheck_project};
+use zulvox_sim::{
+    ContentLoadReport, ReplayFile, ReplayVerifyResult, ReplayVerifyStatus, SessionBuildConfig,
+    World, build_session_world, verify_replay_world,
+};
 use zulvox_ui::{DEFAULT_VIEWPORTS, audit_ui_layout, compile_tsx_ui, parse_hex_rgba};
 use zulvox_workspace::{Workspace, start_workspace_service};
 
@@ -873,7 +877,16 @@ enum ProjectCommands {
 #[derive(Subcommand)]
 enum ReplayCommands {
     /// Replay recorded inputs and verify every per-second StateDigest checkpoint.
-    Verify { target: PathBuf, replay: PathBuf },
+    Verify {
+        target: PathBuf,
+        replay: PathBuf,
+        /// Emit ReplayVerifyResult JSON to stdout (default when --text is not set).
+        #[arg(long)]
+        json: bool,
+        /// Emit human-readable text verification summary to stdout.
+        #[arg(long)]
+        text: bool,
+    },
 }
 
 struct WindowLaunch {
@@ -1240,8 +1253,14 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             .await
         }
         Commands::Replay {
-            action: ReplayCommands::Verify { target, replay },
-        } => cmd_replay_verify(&target, &replay).map(DispatchOutcome::Exit),
+            action:
+                ReplayCommands::Verify {
+                    target,
+                    replay,
+                    json,
+                    text,
+                },
+        } => cmd_replay_verify(&target, &replay, json, text).map(DispatchOutcome::Exit),
         Commands::UiCheck {
             path,
             json,
@@ -1429,8 +1448,13 @@ fn cmd_net_sim(args: NetSimArgs) -> Result<ExitCode, String> {
     let root_for_scripts = resolved_root.clone();
     let report = run_net_simulation(&scene, manifest.as_ref(), &cfg, &|w| {
         if let Some(ref root) = root_for_scripts {
-            let eng = QuickJsScriptEngine::new(Some(root.clone()), ScriptConfig::default())?;
-            w.attach_script_engine(Box::new(eng))?;
+            w.load_project_content(root)?;
+        }
+        w.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+            ScriptConfig::default(),
+        )));
+        if w.needs_scripts() {
+            w.ensure_script_engine()?;
         }
         Ok(())
     })
@@ -1469,8 +1493,13 @@ fn cmd_net_loopback(args: NetLoopbackArgs) -> Result<ExitCode, String> {
     let report =
         run_udp_loopback_verification(&scene, manifest.as_ref(), args.ticks, args.seed, &|w| {
             if let Some(ref root) = root_for_scripts {
-                let eng = QuickJsScriptEngine::new(Some(root.clone()), ScriptConfig::default())?;
-                w.attach_script_engine(Box::new(eng))?;
+                w.load_project_content(root)?;
+            }
+            w.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+                ScriptConfig::default(),
+            )));
+            if w.needs_scripts() {
+                w.ensure_script_engine()?;
             }
             Ok(())
         })
@@ -1578,11 +1607,96 @@ fn resolve_target(
     Ok((None, None, path.to_path_buf()))
 }
 
+fn build_project_validation_report(
+    root: &Path,
+    require_tsc: bool,
+) -> (
+    zulvox_critic::ValidationReport,
+    zulvox_export::ProjectValidationReport,
+    zulvox_script::TypecheckReport,
+) {
+    let tree = validate_project_tree(root);
+    let typecheck = typecheck_project(root, require_tsc);
+    let mut findings = tree.findings.clone();
+    for d in &typecheck.diagnostics {
+        let severity = if d.severity == "error" {
+            zulvox_contract::RuleSeverity::Error
+        } else {
+            zulvox_contract::RuleSeverity::Warning
+        };
+        findings.push(Finding {
+            code: "script-typecheck".to_string(),
+            severity,
+            message: format!("{}:{}:{}: {} {}", d.file, d.line, d.col, d.code, d.message),
+            entity_id: None,
+            path: Some(d.file.clone()),
+            remediation: "Fix TypeScript/JavaScript diagnostic in the referenced script."
+                .to_string(),
+        });
+    }
+    let report = zulvox_critic::ValidationReport::from_findings(findings);
+    (report, tree, typecheck)
+}
+
 fn cmd_validate(path: &Path, json: bool) -> Result<ExitCode, String> {
-    let (project_root, manifest, scene_path) = resolve_target(path)?;
+    let (project_root, _manifest, scene_path) = resolve_target(path)?;
+
+    if let Some(root) = project_root {
+        let (report, tree, typecheck) = build_project_validation_report(&root, false);
+        let ok = report.ok && tree.strings_ok && typecheck.ok;
+        if json {
+            let out = serde_json::json!({
+                "ok": ok,
+                "errors": report.errors,
+                "warnings": report.warnings,
+                "infos": report.infos,
+                "findings": report.findings,
+                "scenesChecked": tree.scenes_checked,
+                "prefabsChecked": tree.prefabs_checked,
+                "selftestsChecked": tree.selftests_checked,
+                "scriptsChecked": typecheck.files_checked,
+                "stringsOk": tree.strings_ok,
+            });
+            let text = serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("failed to serialize report: {e}"))?;
+            println!("{text}");
+        } else if ok {
+            println!(
+                "OK: {} (scenes: {}, prefabs: {}, selftests: {}, scripts: {}, 0 errors, {} warnings)",
+                root.display(),
+                tree.scenes_checked.len(),
+                tree.prefabs_checked.len(),
+                tree.selftests_checked.len(),
+                typecheck.files_checked.len(),
+                report.warnings
+            );
+            for f in &report.findings {
+                println!("  [{:?}] {}", f.severity, f.message);
+            }
+        } else {
+            println!(
+                "FAIL: {} ({} errors, {} warnings)",
+                root.display(),
+                report.errors,
+                report.warnings
+            );
+            for f in &report.findings {
+                println!(
+                    "  [{:?}] {} — Fix: {}",
+                    f.severity, f.message, f.remediation
+                );
+            }
+        }
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
-    let report = validate_scene_json(&raw, project_root.as_deref(), manifest.as_ref());
+    let report = validate_scene_json(&raw, None, None);
 
     if json {
         let out = serde_json::to_string_pretty(&report)
@@ -1620,22 +1734,45 @@ fn cmd_validate(path: &Path, json: bool) -> Result<ExitCode, String> {
 }
 
 fn cmd_build(path: &Path, json: bool, require_tsc: bool) -> Result<ExitCode, String> {
-    let (project_root, manifest, scene_path) = resolve_target(path)?;
-    let raw = fs::read_to_string(&scene_path)
-        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
-    let validation = validate_scene_json(&raw, project_root.as_deref(), manifest.as_ref());
-    let root = project_root
-        .or_else(|| scene_path.parent().map(ToOwned::to_owned))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let typecheck = typecheck_project(&root, require_tsc);
-    let ok = validation.ok && typecheck.ok;
+    let (project_root, _manifest, scene_path) = resolve_target(path)?;
+
+    let (validation, typecheck, root, ok, tree_opt) = if let Some(root) = project_root {
+        let tree = validate_project_tree(&root);
+        let validation = zulvox_critic::ValidationReport::from_findings(tree.findings.clone());
+        let typecheck = typecheck_project(&root, require_tsc);
+        let ok = validation.ok && tree.strings_ok && typecheck.ok;
+        (validation, typecheck, root, ok, Some(tree))
+    } else {
+        let raw = fs::read_to_string(&scene_path)
+            .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+        let validation = validate_scene_json(&raw, None, None);
+        let root = scene_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let typecheck = typecheck_project(&root, require_tsc);
+        let ok = validation.ok && typecheck.ok;
+        (validation, typecheck, root, ok, None)
+    };
 
     if json {
-        let out = serde_json::json!({
-            "ok": ok,
-            "validation": validation,
-            "typecheck": typecheck,
-        });
+        let out = if let Some(ref tree) = tree_opt {
+            serde_json::json!({
+                "ok": ok,
+                "validation": validation,
+                "typecheck": typecheck,
+                "scenesChecked": tree.scenes_checked,
+                "prefabsChecked": tree.prefabs_checked,
+                "selftestsChecked": tree.selftests_checked,
+            })
+        } else {
+            serde_json::json!({
+                "ok": ok,
+                "validation": validation,
+                "typecheck": typecheck,
+            })
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
@@ -1703,6 +1840,95 @@ fn detect_project_root(
         }
     }
     None
+}
+
+fn resolve_manifest_for_root(
+    manifest: Option<ProjectManifest>,
+    project_root: Option<&Path>,
+) -> Result<Option<ProjectManifest>, String> {
+    if manifest.is_some() {
+        return Ok(manifest);
+    }
+    let Some(root) = project_root else {
+        return Ok(None);
+    };
+    let manifest_path = root.join("zulvox.project.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let parsed = parse_manifest_json(&raw)
+        .map_err(|e| format!("invalid manifest {}: {e}", manifest_path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn resolve_dev_storage_paths(
+    project_root: Option<&Path>,
+    manifest: Option<&ProjectManifest>,
+) -> Result<Option<StoragePaths>, String> {
+    let Some(root) = project_root else {
+        return Ok(None);
+    };
+    let app_id = manifest
+        .map(|m| m.application.id.as_str())
+        .unwrap_or(DEFAULT_APPLICATION_ID);
+    let paths = StoragePaths::for_dev_project(root, app_id, None).map_err(|e| e.to_string())?;
+    Ok(Some(paths))
+}
+
+fn compute_active_scene_rel(project_root: Option<&Path>, scene_path: &Path) -> String {
+    project_root
+        .and_then(|r| scene_path.strip_prefix(r).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| scene_path.to_string_lossy().replace('\\', "/"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_host_world(
+    scene: zulvox_contract::SceneDocument,
+    manifest: Option<&ProjectManifest>,
+    project_root: Option<PathBuf>,
+    scene_path: &Path,
+    seed: u64,
+    save_disk_enabled: bool,
+    force_script_engine: bool,
+    scenario: Option<&zulvox_playtest::selftest::SelfTestScenario>,
+) -> Result<(World, ContentLoadReport, Option<StoragePaths>), String> {
+    let storage_paths = if save_disk_enabled {
+        let paths = resolve_dev_storage_paths(project_root.as_deref(), manifest)?;
+        if let Some(ref p) = paths
+            && let Some(warning) = p.app_id_warning.as_deref()
+        {
+            eprintln!("warning: {warning}");
+        }
+        paths
+    } else {
+        None
+    };
+    let active_rel = compute_active_scene_rel(project_root.as_deref(), scene_path);
+    let (mut world, content_report) = build_session_world(
+        scene,
+        manifest,
+        SessionBuildConfig {
+            project_root,
+            storage_paths: storage_paths.clone(),
+            save_disk_enabled,
+            script_engine_factory: None,
+            active_scene_path: Some(active_rel),
+            seed: Some(seed),
+        },
+    )?;
+    if let Some(sc) = scenario {
+        seed_world_from_scenario(&mut world, sc)?;
+    }
+    world.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+        ScriptConfig::default(),
+    )));
+    if world.needs_scripts() || force_script_engine {
+        world.ensure_script_engine()?;
+    }
+    Ok((world, content_report, storage_paths))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1873,9 +2099,10 @@ async fn cmd_run(
         .map(parse_upscaler_quality)
         .transpose()?;
 
-    let (resolved_root, manifest, default_scene_path) = resolve_target(path)?;
+    let (resolved_root, resolved_manifest, default_scene_path) = resolve_target(path)?;
     let project_root =
         detect_project_root(explicit_project_root, resolved_root, &default_scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
     let loaded_scenario = self_test
         .map(|scenario_arg| load_scenario(scenario_arg, project_root.as_deref()))
         .transpose()?;
@@ -1899,8 +2126,31 @@ async fn cmd_run(
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
     let render_profile = manifest.as_ref().map(|m| m.render.profile.as_str());
+    let scene_name = scene.meta.name.clone();
+    let scene_space = scene.meta.space;
+
+    let save_disk_enabled = self_test.is_none() && save_replay.is_none();
+    let (mut world, _content_report, dev_storage_paths) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root.clone(),
+        &scene_path,
+        seed,
+        save_disk_enabled,
+        serve,
+        loaded_scenario.as_ref().map(|(_, s)| s),
+    )?;
+    if loaded_scenario.is_some() && !world.has_initial_snapshot() {
+        world
+            .capture_initial_snapshot()
+            .map_err(|e| e.to_string())?;
+    }
+    if save_replay.is_some() {
+        world.enable_recording(true);
+    }
+
     let (saved_settings, settings_present) =
-        load_project_settings_with_presence(project_root.as_deref());
+        load_window_settings_with_presence(dev_storage_paths.as_ref(), project_root.as_deref());
     let saved_graphics = saved_settings.graphics.clone();
     let screenshot_width = width
         .unwrap_or(if settings_present && saved_settings.width >= 64 {
@@ -1918,7 +2168,7 @@ async fn cmd_run(
         .max(64);
     let base_graphics = saved_graphics
         .clone()
-        .unwrap_or_else(|| graphics_settings_from_scene_with_profile(&scene, render_profile));
+        .unwrap_or_else(|| graphics_settings_from_scene_with_profile(&world.scene, render_profile));
     let mut graphics_override = resolve_graphics_override(
         Some(base_graphics),
         graphics_preset,
@@ -1929,37 +2179,6 @@ async fn cmd_run(
     );
     if let Some(ref mut gfx) = graphics_override {
         clamp_graphics_for_render_profile(gfx, render_profile);
-    }
-    let scene_name = scene.meta.name.clone();
-    let scene_space = scene.meta.space;
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
-
-    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
-    let active_rel = project_root
-        .as_deref()
-        .and_then(|r| scene_path.strip_prefix(r).ok())
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| scene_path.to_string_lossy().replace('\\', "/"));
-    world.set_active_scene_path(active_rel);
-    let autoload_saves = self_test.is_none() && save_replay.is_none();
-    world.set_project_save_root(project_root.clone(), autoload_saves);
-    if let Some((_, ref scenario)) = loaded_scenario {
-        seed_world_from_scenario(&mut world, scenario)?;
-    }
-    if has_scripts || serve {
-        let engine = QuickJsScriptEngine::new(project_root.clone(), ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
-    if loaded_scenario.is_some() && !world.has_initial_snapshot() {
-        world
-            .capture_initial_snapshot()
-            .map_err(|e| e.to_string())?;
-    }
-    if save_replay.is_some() {
-        world.enable_recording(true);
     }
 
     let need_offscreen = (offscreen || screenshot.is_some()) && !window;
@@ -1996,6 +2215,7 @@ async fn cmd_run(
                 graphics_preset,
                 initial_graphics: graphics_override.clone(),
                 open_settings_overlay: settings_overlay,
+                storage_paths: dev_storage_paths.clone(),
                 ..WindowRunOptions::default()
             };
             let (mut overlay_state, _resizable) = resolve_initial_overlay_state(
@@ -2163,6 +2383,7 @@ async fn cmd_run(
                     .unwrap_or_default(),
                 split_screen: split_screen_override.clone(),
                 net: net_window_cfg,
+                storage_paths: dev_storage_paths,
             },
             save_replay: save_replay.map(ToOwned::to_owned),
             scene_name,
@@ -2268,9 +2489,51 @@ fn save_replay_file(world: &World, scene_name: &str, path: &Path) -> Result<(), 
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, String> {
-    let (resolved_root, manifest, scene_path) = resolve_target(target)?;
+fn replay_verify_status_str(status: ReplayVerifyStatus) -> &'static str {
+    match status {
+        ReplayVerifyStatus::Valid => "valid",
+        ReplayVerifyStatus::Diverged => "diverged",
+        ReplayVerifyStatus::Invalid => "invalid",
+        ReplayVerifyStatus::PartiallyVerifiedLegacy => "partiallyVerifiedLegacy",
+    }
+}
+
+fn format_replay_verify_text(result: &ReplayVerifyResult) -> String {
+    let status = replay_verify_status_str(result.status);
+    let mut out = format!(
+        "REPLAY VERIFY {}: status={}, ticksVerified={}, checkpointsChecked={}",
+        if result.ok { "OK" } else { "FAIL" },
+        status,
+        result.ticks_verified,
+        result.checkpoints_checked
+    );
+    if let Some(tick) = result.diverged_tick {
+        out.push_str(&format!(", divergedTick={tick}"));
+    }
+    if let Some(ref sub) = result.diverged_subsystem {
+        out.push_str(&format!(", divergedSubsystem={sub}"));
+    }
+    if let Some(ref ent) = result.diverged_entity {
+        out.push_str(&format!(", divergedEntity={ent}"));
+    }
+    if let Some(ref field) = result.diverged_field {
+        out.push_str(&format!(", divergedField={field}"));
+    }
+    if let Some(ref diag) = result.diagnostic {
+        out.push_str(&format!("\n  diagnostic: {diag}"));
+    }
+    out
+}
+
+fn cmd_replay_verify(
+    target: &Path,
+    replay_path: &Path,
+    json: bool,
+    text: bool,
+) -> Result<ExitCode, String> {
+    let (resolved_root, resolved_manifest, scene_path) = resolve_target(target)?;
     let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
     let raw_scene = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let mut scene = parse_scene_json(&raw_scene)
@@ -2282,27 +2545,25 @@ fn cmd_replay_verify(target: &Path, replay_path: &Path) -> Result<ExitCode, Stri
         .map_err(|e| format!("invalid replay {}: {e}", replay_path.display()))?;
 
     scene.meta.tick_rate = Some(replay.tick_rate);
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
-    let mut world = World::from_scene(scene, manifest.as_ref(), replay.seed);
-    let replay_scene_rel = project_root
-        .as_deref()
-        .and_then(|r| scene_path.strip_prefix(r).ok())
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| scene_path.to_string_lossy().replace('\\', "/"));
-    world.set_active_scene_path(replay_scene_rel);
-    world.set_project_save_root(project_root.clone(), false);
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
+    let (mut world, _content_report, _storage) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root,
+        &scene_path,
+        replay.seed,
+        false,
+        false,
+        None,
+    )?;
     let result = verify_replay_world(&mut world, &replay);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result).expect("replay result serializes")
-    );
+    if text && !json {
+        println!("{}", format_replay_verify_text(&result));
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).expect("replay result serializes")
+        );
+    }
     if result.ok {
         Ok(ExitCode::SUCCESS)
     } else {
@@ -2401,22 +2662,24 @@ fn cmd_ui_check(path: &Path, json: bool, width: u32, height: u32) -> Result<Exit
 }
 
 fn cmd_playtest(path: &Path, seed: u64, max_ticks: u64, json: bool) -> Result<ExitCode, String> {
-    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
+    let (resolved_root, resolved_manifest, scene_path) = resolve_target(path)?;
     let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
 
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
-    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
+    let (mut world, _content_report, _storage) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root,
+        &scene_path,
+        seed,
+        false,
+        false,
+        None,
+    )?;
 
     let cfg = PlaytestConfig {
         max_ticks,
@@ -2463,22 +2726,24 @@ fn cmd_playtest(path: &Path, seed: u64, max_ticks: u64, json: bool) -> Result<Ex
 }
 
 fn cmd_feel(path: &Path, seed: u64, json: bool) -> Result<ExitCode, String> {
-    let (resolved_root, manifest, scene_path) = resolve_target(path)?;
+    let (resolved_root, resolved_manifest, scene_path) = resolve_target(path)?;
     let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
 
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
-    let mut world = World::from_scene(scene, manifest.as_ref(), seed);
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
+    let (mut world, _content_report, _storage) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root,
+        &scene_path,
+        seed,
+        false,
+        false,
+        None,
+    )?;
 
     let report = measure_character_feel(&mut world);
     if json {
@@ -2526,13 +2791,24 @@ fn cmd_feel(path: &Path, seed: u64, json: bool) -> Result<ExitCode, String> {
 fn cmd_nav_path(args: NavPathArgs) -> Result<ExitCode, String> {
     let from = parse_vec3_arg("--from", &args.from)?;
     let to = parse_vec3_arg("--to", &args.to)?;
-    let (_resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let (resolved_root, resolved_manifest, scene_path) = resolve_target(&args.path)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
     let raw = fs::read_to_string(&scene_path)
         .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
     let scene = parse_scene_json(&raw)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
 
-    let mut world = World::from_scene(scene, manifest.as_ref(), 0);
+    let (mut world, _content_report, _storage) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root,
+        &scene_path,
+        0,
+        false,
+        false,
+        None,
+    )?;
     let result = world.find_nav_path(from, to, args.radius);
     let _ = args.json;
     println!(
@@ -2890,6 +3166,35 @@ fn write_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_profile_world(
+    path: &Path,
+    seed: u64,
+    budget_ms: Option<f64>,
+) -> Result<(World, ContentLoadReport, PathBuf), String> {
+    let (resolved_root, resolved_manifest, scene_path) = resolve_target(path)?;
+    let project_root = detect_project_root(None, resolved_root, &scene_path);
+    let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+
+    let (mut world, content_report, _storage) = build_host_world(
+        scene,
+        manifest.as_ref(),
+        project_root,
+        &scene_path,
+        seed,
+        false,
+        false,
+        None,
+    )?;
+    if let Some(budget) = budget_ms {
+        world.profiler.set_budget_ms(budget);
+    }
+    Ok((world, content_report, scene_path))
+}
+
 fn cmd_profile(args: ProfileArgs) -> Result<ExitCode, String> {
     if let Some(budget_ms) = args.budget_ms
         && (!budget_ms.is_finite() || budget_ms <= 0.0)
@@ -2899,25 +3204,8 @@ fn cmd_profile(args: ProfileArgs) -> Result<ExitCode, String> {
         ));
     }
 
-    let (resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
-    let project_root = detect_project_root(None, resolved_root, &scene_path);
-    let raw = fs::read_to_string(&scene_path)
-        .map_err(|e| format!("failed to read scene {}: {e}", scene_path.display()))?;
-    let scene = parse_scene_json(&raw)
-        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
-
-    let mut world = World::from_scene(scene, manifest.as_ref(), args.seed);
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(project_root, ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
-    if let Some(budget_ms) = args.budget_ms {
-        world.profiler.set_budget_ms(budget_ms);
-    }
+    let (mut world, _content_report, scene_path) =
+        prepare_profile_world(&args.path, args.seed, args.budget_ms)?;
 
     world.step_n(args.frames);
 
@@ -3640,12 +3928,15 @@ fn cmd_export_matrix(args: ExportMatrixArgs) -> Result<ExitCode, String> {
                 None => "-",
             };
             println!(
-                "  {row_status}  {:<7}  {:<20}  embedded={:<5}  pak={:<5}  test={:<5}  digest={:<8}  bytes={:<10}  ms={:<6}  {}",
+                "  {row_status}  {:<7}  {:<20}  pkg={:<5}  embedded={:<5}  pak={:<5}  test={:<5}  runtime={:<11}  scaffold={:<5}  digest={:<8}  bytes={:<10}  ms={:<6}  {}",
                 res.target.as_str(),
                 res.name,
+                res.package_ok,
                 res.native_binary_embedded,
                 res.pak_valid,
                 res.test_ok,
+                format!("{:?}", res.runtime_status),
+                res.scaffold_only,
                 digest_state,
                 res.total_bytes,
                 res.duration_ms,
@@ -4481,8 +4772,8 @@ export function update(ctx: any) {
             DispatchOutcome::RunWindow(_) => panic!("unexpected window launch"),
         }
 
-        let verify_code =
-            cmd_replay_verify(&dir, &replay_path).expect("cmd_replay_verify should run cleanly");
+        let verify_code = cmd_replay_verify(&dir, &replay_path, false, false)
+            .expect("cmd_replay_verify should run cleanly");
         assert_eq!(verify_code, ExitCode::SUCCESS);
 
         // Verify disk save file was neither loaded nor overwritten during deterministic run/verify.
@@ -4889,6 +5180,240 @@ export function update(ctx: any) {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_validate_and_build_check_project_wide_and_preserve_single_scene() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-runtime-validate-wide-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+
+        let generated = generate_template(ProjectTemplate::ThreeDStarter, "Validate Wide");
+        std::fs::write(
+            dir.join("zulvox.project.json"),
+            serde_json::to_string_pretty(&generated.manifest).unwrap(),
+        )
+        .unwrap();
+        let main_scene_path = dir.join(&generated.manifest.startup_scene);
+        std::fs::write(
+            &main_scene_path,
+            generated.scene.to_canonical_json().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/main.ts"),
+            "export function update(_dt: number): void {}\n",
+        )
+        .unwrap();
+
+        // Initially project-wide validate & build pass.
+        assert_eq!(cmd_validate(&dir, false).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(cmd_build(&dir, false, false).unwrap(), ExitCode::SUCCESS);
+
+        // Seed an invalid secondary scene -> project-wide validate & build fail,
+        // while validating the single startup scene directly still succeeds.
+        std::fs::write(
+            dir.join("scenes/secondary.scene.json"),
+            r#"{ "schemaVersion": 99, "meta": { "name": "BadSec", "space": "3d" }, "entities": [] }"#,
+        )
+        .unwrap();
+        assert_ne!(cmd_validate(&dir, false).unwrap(), ExitCode::SUCCESS);
+        assert_ne!(cmd_build(&dir, false, false).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            cmd_validate(&main_scene_path, false).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_profile_and_cmd_run_verdant_content_and_digests_match() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let verdant_dir = workspace_root.join("games").join("verdant-spire-2d");
+        let (resolved_root, resolved_manifest, scene_path) =
+            resolve_target(&verdant_dir).expect("resolve verdant-spire-2d");
+        let project_root = detect_project_root(None, resolved_root, &scene_path);
+        let manifest = resolve_manifest_for_root(resolved_manifest, project_root.as_deref())
+            .expect("resolve manifest");
+        let raw_scene = std::fs::read_to_string(&scene_path).expect("read spire scene");
+        let scene = parse_scene_json(&raw_scene).expect("parse spire scene");
+
+        let (mut run_world, run_content, _storage) = build_host_world(
+            scene,
+            manifest.as_ref(),
+            project_root,
+            &scene_path,
+            0,
+            true,
+            false,
+            None,
+        )
+        .expect("build cmd_run world");
+
+        let (mut prof_world, prof_content, _prof_scene) =
+            prepare_profile_world(&verdant_dir, 0, None).expect("build cmd_profile world");
+
+        assert_eq!(run_content, prof_content);
+        assert!(prof_content.sequences_loaded >= 1);
+        assert!(prof_content.behavior_trees_loaded >= 1);
+        assert!(prof_content.dialogues_loaded >= 1);
+        assert!(prof_content.spritesheets_loaded >= 2);
+        assert!(prof_content.scenes_loaded >= 3);
+
+        let upper_canopy = verdant_dir.join("scenes").join("upper_canopy.scene.json");
+        let (_uc_world, uc_content, _) =
+            prepare_profile_world(&upper_canopy, 0, None).expect("build upper_canopy profile");
+        assert!(uc_content.item_databases_loaded >= 1);
+
+        assert_eq!(run_world.anim_graphs.len(), prof_world.anim_graphs.len());
+        assert_eq!(run_world.sequences.len(), prof_world.sequences.len());
+        assert_eq!(
+            run_world.behavior_trees.len(),
+            prof_world.behavior_trees.len()
+        );
+        assert_eq!(run_world.dialogues.len(), prof_world.dialogues.len());
+        assert_eq!(run_world.spritesheets.len(), prof_world.spritesheets.len());
+        assert_eq!(
+            run_world.item_databases.len(),
+            prof_world.item_databases.len()
+        );
+        assert_eq!(
+            run_world.scene_catalog.len(),
+            prof_world.scene_catalog.len()
+        );
+
+        assert_eq!(run_world.digest(), prof_world.digest());
+        for target_tick in [1u64, 60, 600] {
+            let delta = target_tick - run_world.clock.tick;
+            run_world.step_n(delta);
+            prof_world.step_n(delta);
+            assert_eq!(
+                run_world.digest(),
+                prof_world.digest(),
+                "Verdant Spire 2D digest mismatch between cmd_run and cmd_profile at tick {target_tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_verify_formatting_surfaces_status_diagnostic_entity_and_field() {
+        let valid = ReplayVerifyResult {
+            ok: true,
+            status: ReplayVerifyStatus::Valid,
+            ticks_verified: 60,
+            checkpoints_checked: 2,
+            diverged_tick: None,
+            diverged_subsystem: None,
+            diverged_entity: None,
+            diverged_field: None,
+            diagnostic: None,
+            expected_digest: None,
+            actual_digest: None,
+        };
+        let valid_text = format_replay_verify_text(&valid);
+        assert!(valid_text.contains("status=valid"), "{valid_text}");
+        let valid_json = serde_json::to_value(&valid).unwrap();
+        assert_eq!(valid_json["status"], "valid");
+
+        let diverged = ReplayVerifyResult {
+            ok: false,
+            status: ReplayVerifyStatus::Diverged,
+            ticks_verified: 12,
+            checkpoints_checked: 1,
+            diverged_tick: Some(12),
+            diverged_subsystem: Some("transforms".to_string()),
+            diverged_entity: Some("hero".to_string()),
+            diverged_field: Some("transform".to_string()),
+            diagnostic: Some("digest mismatch at tick 12".to_string()),
+            expected_digest: None,
+            actual_digest: None,
+        };
+        let div_text = format_replay_verify_text(&diverged);
+        assert!(div_text.contains("status=diverged"), "{div_text}");
+        assert!(div_text.contains("divergedEntity=hero"), "{div_text}");
+        assert!(div_text.contains("divergedField=transform"), "{div_text}");
+        assert!(
+            div_text.contains("digest mismatch at tick 12"),
+            "{div_text}"
+        );
+        let div_json = serde_json::to_value(&diverged).unwrap();
+        assert_eq!(div_json["status"], "diverged");
+        assert_eq!(div_json["divergedEntity"], "hero");
+        assert_eq!(div_json["divergedField"], "transform");
+        assert_eq!(div_json["diagnostic"], "digest mismatch at tick 12");
+
+        let invalid = ReplayVerifyResult {
+            ok: false,
+            status: ReplayVerifyStatus::Invalid,
+            ticks_verified: 0,
+            checkpoints_checked: 0,
+            diverged_tick: None,
+            diverged_subsystem: None,
+            diverged_entity: None,
+            diverged_field: None,
+            diagnostic: Some("missing closing checkpoint".to_string()),
+            expected_digest: None,
+            actual_digest: None,
+        };
+        assert!(format_replay_verify_text(&invalid).contains("status=invalid"));
+        assert_eq!(serde_json::to_value(&invalid).unwrap()["status"], "invalid");
+
+        let legacy = ReplayVerifyResult {
+            ok: false,
+            status: ReplayVerifyStatus::PartiallyVerifiedLegacy,
+            ticks_verified: 60,
+            checkpoints_checked: 1,
+            diverged_tick: None,
+            diverged_subsystem: None,
+            diverged_entity: None,
+            diverged_field: None,
+            diagnostic: Some("legacy v1 replay lacks closing coverage".to_string()),
+            expected_digest: None,
+            actual_digest: None,
+        };
+        let leg_text = format_replay_verify_text(&legacy);
+        assert!(
+            leg_text.contains("status=partiallyVerifiedLegacy"),
+            "{leg_text}"
+        );
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap()["status"],
+            "partiallyVerifiedLegacy"
+        );
+    }
+
+    #[test]
+    fn storage_policy_warns_on_default_app_id_and_isolates_in_memory_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "zulvox-runtime-storage-policy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+        let mut manifest = ProjectManifest::new(
+            "Default App ID",
+            zulvox_contract::ProjectKind::ThreeD,
+            "scenes/main.scene.json",
+        );
+        manifest.application.id = DEFAULT_APPLICATION_ID.to_string();
+        assert_eq!(manifest.application.id, DEFAULT_APPLICATION_ID);
+        let paths = resolve_dev_storage_paths(Some(&dir), Some(&manifest))
+            .expect("resolve dev storage")
+            .expect("paths present");
+        assert!(paths.is_default_app_id);
+        assert!(
+            paths
+                .app_id_warning
+                .as_deref()
+                .is_some_and(|w| w.contains(DEFAULT_APPLICATION_ID))
+        );
+        assert_eq!(paths.user_data_dir, dir.join(".zulvox"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

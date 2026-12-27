@@ -23,9 +23,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use zulvox_contract::{EntityDoc, TransformDoc};
+use zulvox_contract::{AssetGenRequest, EntityDoc, TransformDoc};
 
-use crate::{NoteEntry, Workspace, WorkspaceError, unix_now, write_atomic};
+use crate::{
+    ImportAssetOptions, ImportBackend, NoteEntry, ScriptWriteOutcome, Workspace, WorkspaceError,
+    WriteOptions, unix_now, write_atomic,
+};
 
 pub const SERVICE_DISCOVERY_FILE: &str = ".zulvox/service.json";
 pub const PRESENCE_TTL_S: u64 = 30;
@@ -93,6 +96,10 @@ pub struct ScenePatchRequest {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_entity_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +112,8 @@ pub struct SetEntityTransformRequest {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +125,8 @@ pub struct EntityAddRequest {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +138,8 @@ pub struct EntityDeleteRequest {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +153,8 @@ pub struct EntitySetComponentRequest {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +162,148 @@ pub struct EntitySetComponentRequest {
 pub struct RevertRequest {
     pub revision_id: String,
     pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteScriptRequest {
+    pub path: String,
+    pub content: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteJsonAssetRequest {
+    pub path: String,
+    pub json_text: String,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameAssetRequest {
+    pub old_path: String,
+    pub new_path: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteBinaryAssetRequest {
+    pub path: String,
+    pub data_hex: String,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePrefabRequest {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub entity_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantiatePrefabRequest {
+    pub prefab_path: String,
+    pub instance_prefix: String,
+    pub position: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetStringRequest {
+    pub locale: String,
+    pub key: String,
+    pub value: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAssetGenRequest {
+    pub request: AssetGenRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAssetRequest {
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub backend: ImportBackend,
+    #[serde(default = "default_import_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub ground_y: bool,
+    #[serde(default)]
+    pub center_xz: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_asset_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    #[serde(default = "default_import_timeout")]
+    pub timeout_s: u64,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+}
+
+fn default_import_scale() -> f32 {
+    1.0
+}
+
+fn default_import_timeout() -> u64 {
+    120
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +469,22 @@ fn workspace_error_response(err: WorkspaceError) -> Response {
         WorkspaceError::SaveMissing(msg) => json_error(StatusCode::NOT_FOUND, "save_missing", msg),
         WorkspaceError::EntityExists(msg) => json_error(StatusCode::CONFLICT, "entity_exists", msg),
         WorkspaceError::CannotRevert(msg) => json_error(StatusCode::CONFLICT, "cannot_revert", msg),
+        WorkspaceError::Conflict {
+            expected,
+            actual,
+            detail,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {
+                    "code": "conflict",
+                    "message": detail,
+                    "expectedRevision": expected,
+                    "actualRevision": actual,
+                }
+            })),
+        )
+            .into_response(),
         WorkspaceError::ChecksumMismatch(msg) => {
             json_error(StatusCode::CONFLICT, "checksum_mismatch", msg)
         }
@@ -496,6 +669,15 @@ fn build_router(state: ServiceState) -> Router {
         .route("/v1/entity/add", post(post_entity_add))
         .route("/v1/entity/delete", post(post_entity_delete))
         .route("/v1/entity/set_component", post(post_entity_set_component))
+        .route("/v1/script/write", post(post_script_write))
+        .route("/v1/asset/json/write", post(post_json_asset_write))
+        .route("/v1/asset/rename", post(post_asset_rename))
+        .route("/v1/asset/binary/write", post(post_binary_asset_write))
+        .route("/v1/asset/generate", post(post_asset_generate))
+        .route("/v1/asset/import", post(post_asset_import))
+        .route("/v1/prefab/create", post(post_prefab_create))
+        .route("/v1/prefab/instantiate", post(post_prefab_instantiate))
+        .route("/v1/strings/set", post(post_strings_set))
         .route("/v1/activity", get(get_activity))
         .route("/v1/revision/{id}", get(get_revision))
         .route("/v1/revert", post(post_revert))
@@ -521,7 +703,8 @@ async fn get_health(State(state): State<ServiceState>) -> Json<Value> {
         }
         count
     };
-    let ws = state.workspace.lock().await;
+    let mut ws = state.workspace.lock().await;
+    let _ = ws.refresh_from_disk();
     Json(json!({
         "ok": true,
         "pid": std::process::id(),
@@ -538,7 +721,8 @@ struct SceneQuery {
 }
 
 async fn get_scene(State(state): State<ServiceState>, Query(q): Query<SceneQuery>) -> Response {
-    let ws = state.workspace.lock().await;
+    let mut ws = state.workspace.lock().await;
+    let _ = ws.refresh_from_disk();
     let scene_path = q
         .scene
         .clone()
@@ -560,12 +744,17 @@ async fn post_scene_patch(
     Json(req): Json<ScenePatchRequest>,
 ) -> Response {
     let mut ws = state.workspace.lock().await;
-    match ws.apply_scene_patch(
+    let opts = WriteOptions {
+        expected_revision: req.expected_revision,
+        expected_entity_id: req.expected_entity_id,
+    };
+    match ws.apply_scene_patch_with_options(
         &req.actor,
         req.scene.as_deref(),
         &req.ops,
         &req.summary,
         false,
+        &opts,
     ) {
         Ok(outcome) => {
             state.emit_revision(&ws, &outcome.revision_id);
@@ -583,12 +772,13 @@ async fn post_entity_set_transform(
         .summary
         .unwrap_or_else(|| format!("Updated transform for '{}'", req.id));
     let mut ws = state.workspace.lock().await;
-    match ws.set_entity_transform(
+    match ws.set_entity_transform_with_expected(
         req.scene.as_deref(),
         &req.id,
         req.transform,
         &req.actor,
         &summary,
+        req.expected_revision.as_deref(),
     ) {
         Ok(outcome) => {
             state.emit_revision(&ws, &outcome.revision_id);
@@ -603,11 +793,12 @@ async fn post_entity_add(
     Json(req): Json<EntityAddRequest>,
 ) -> Response {
     let mut ws = state.workspace.lock().await;
-    match ws.entity_add(
+    match ws.entity_add_with_expected(
         &req.actor,
         req.scene.as_deref(),
         req.entity,
         req.summary.as_deref(),
+        req.expected_revision.as_deref(),
     ) {
         Ok(outcome) => {
             state.emit_revision(&ws, &outcome.revision_id);
@@ -622,11 +813,12 @@ async fn post_entity_delete(
     Json(req): Json<EntityDeleteRequest>,
 ) -> Response {
     let mut ws = state.workspace.lock().await;
-    match ws.entity_delete(
+    match ws.entity_delete_with_expected(
         &req.actor,
         req.scene.as_deref(),
         &req.id,
         req.summary.as_deref(),
+        req.expected_revision.as_deref(),
     ) {
         Ok(outcome) => {
             state.emit_revision(&ws, &outcome.revision_id);
@@ -641,17 +833,251 @@ async fn post_entity_set_component(
     Json(req): Json<EntitySetComponentRequest>,
 ) -> Response {
     let mut ws = state.workspace.lock().await;
-    match ws.entity_set_component(
+    match ws.entity_set_component_with_expected(
         &req.actor,
         req.scene.as_deref(),
         &req.id,
         &req.component,
         req.value,
         req.summary.as_deref(),
+        req.expected_revision.as_deref(),
     ) {
         Ok(outcome) => {
             state.emit_revision(&ws, &outcome.revision_id);
             Json(outcome).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_script_write(
+    State(state): State<ServiceState>,
+    Json(req): Json<WriteScriptRequest>,
+) -> Response {
+    let mut ws = state.workspace.lock().await;
+    match ws.write_script_with_expected(
+        &req.actor,
+        &req.path,
+        &req.content,
+        req.summary.as_deref(),
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(outcome) => {
+            state.emit_revision(&ws, &outcome.revision_id);
+            Json(outcome).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_json_asset_write(
+    State(state): State<ServiceState>,
+    Json(req): Json<WriteJsonAssetRequest>,
+) -> Response {
+    let mut ws = state.workspace.lock().await;
+    match ws.write_json_asset_with_expected(
+        &req.path,
+        &req.json_text,
+        &req.actor,
+        &req.summary,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(outcome) => {
+            state.emit_revision(&ws, &outcome.revision_id);
+            Json(outcome).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_asset_rename(
+    State(state): State<ServiceState>,
+    Json(req): Json<RenameAssetRequest>,
+) -> Response {
+    let mut ws = state.workspace.lock().await;
+    match ws.rename_asset_with_expected(
+        &req.actor,
+        &req.old_path,
+        &req.new_path,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(report) => {
+            state.emit_revision(&ws, &report.revision_id);
+            Json(report).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_binary_asset_write(
+    State(state): State<ServiceState>,
+    Json(req): Json<WriteBinaryAssetRequest>,
+) -> Response {
+    let bytes = match hex::decode(req.data_hex.trim()) {
+        Ok(b) => b,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_hex",
+                format!("invalid binary asset hex payload: {err}"),
+            );
+        }
+    };
+    let mut ws = state.workspace.lock().await;
+    match ws.write_binary_asset_with_expected(
+        &req.path,
+        &bytes,
+        &req.actor,
+        &req.summary,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(revision_id) => {
+            state.emit_revision(&ws, &revision_id);
+            Json(ScriptWriteOutcome {
+                revision_id,
+                path: req.path,
+            })
+            .into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_prefab_create(
+    State(state): State<ServiceState>,
+    Json(req): Json<CreatePrefabRequest>,
+) -> Response {
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Created prefab '{}'", req.path));
+    let mut ws = state.workspace.lock().await;
+    match ws.create_prefab_from_entities_with_expected(
+        &req.id,
+        &req.name,
+        &req.path,
+        &req.entity_ids,
+        req.scene.as_deref(),
+        &req.actor,
+        &summary,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(outcome) => {
+            state.emit_revision(&ws, &outcome.revision_id);
+            Json(outcome).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_prefab_instantiate(
+    State(state): State<ServiceState>,
+    Json(req): Json<InstantiatePrefabRequest>,
+) -> Response {
+    let summary = req.summary.unwrap_or_else(|| {
+        format!(
+            "Instantiated prefab '{}' as '{}'",
+            req.prefab_path, req.instance_prefix
+        )
+    });
+    let mut ws = state.workspace.lock().await;
+    match ws.instantiate_prefab_into_scene_with_expected(
+        &req.prefab_path,
+        &req.instance_prefix,
+        req.position,
+        req.rotation,
+        req.scale,
+        req.overrides.as_ref(),
+        req.scene.as_deref(),
+        &req.actor,
+        &summary,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(outcome) => {
+            state.emit_revision(&ws, &outcome.revision_id);
+            Json(outcome).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_strings_set(
+    State(state): State<ServiceState>,
+    Json(req): Json<SetStringRequest>,
+) -> Response {
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Set string '{}' for locale '{}'", req.key, req.locale));
+    let mut ws = state.workspace.lock().await;
+    match ws.set_string_with_expected(
+        &req.locale,
+        &req.key,
+        &req.value,
+        &req.actor,
+        &summary,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(revision_id) => {
+            state.emit_revision(&ws, &revision_id);
+            Json(json!({
+                "ok": true,
+                "revisionId": revision_id,
+                "locale": req.locale,
+                "key": req.key,
+                "value": req.value,
+                "path": format!("strings/{}.strings.json", req.locale),
+            }))
+            .into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_asset_generate(
+    State(state): State<ServiceState>,
+    Json(req): Json<RunAssetGenRequest>,
+) -> Response {
+    let mut ws = state.workspace.lock().await;
+    match ws.run_asset_gen_hook_with_expected(
+        &req.request,
+        req.provider_id.as_deref(),
+        &req.actor,
+        req.expected_revision.as_deref(),
+    ) {
+        Ok(res) => {
+            if let Some(rev) = ws.head_revision().map(ToOwned::to_owned) {
+                state.emit_revision(&ws, &rev);
+            }
+            Json(res).into_response()
+        }
+        Err(err) => workspace_error_response(err),
+    }
+}
+
+async fn post_asset_import(
+    State(state): State<ServiceState>,
+    Json(req): Json<ImportAssetRequest>,
+) -> Response {
+    let opts = ImportAssetOptions {
+        source_path: PathBuf::from(&req.source_path),
+        out_path: req.out_path,
+        backend: req.backend,
+        scale: req.scale,
+        ground_y: req.ground_y,
+        center_xz: req.center_xz,
+        register_asset_key: req.register_asset_key,
+        scene_rel: req.scene,
+        timeout_s: req.timeout_s,
+    };
+    let mut ws = state.workspace.lock().await;
+    match ws.import_asset_with_expected(&opts, &req.actor, req.expected_revision.as_deref()) {
+        Ok(res) => {
+            state.emit_revision(&ws, &res.revision);
+            if let Some(head_rev) = ws.head_revision().map(ToOwned::to_owned)
+                && head_rev != res.revision
+            {
+                state.emit_revision(&ws, &head_rev);
+            }
+            Json(res).into_response()
         }
         Err(err) => workspace_error_response(err),
     }
@@ -664,7 +1090,8 @@ struct LimitQuery {
 
 async fn get_activity(State(state): State<ServiceState>, Query(q): Query<LimitQuery>) -> Response {
     let limit = q.limit.unwrap_or(DEFAULT_LIST_LIMIT);
-    let ws = state.workspace.lock().await;
+    let mut ws = state.workspace.lock().await;
+    let _ = ws.refresh_from_disk();
     match ws.activity(limit, None) {
         Ok(entries) => Json(json!({
             "entries": entries,
@@ -679,7 +1106,8 @@ async fn get_revision(
     State(state): State<ServiceState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let ws = state.workspace.lock().await;
+    let mut ws = state.workspace.lock().await;
+    let _ = ws.refresh_from_disk();
     match ws.read_revision(&id) {
         Ok(rec) => Json(rec).into_response(),
         Err(err) => workspace_error_response(err),
@@ -691,7 +1119,12 @@ async fn post_revert(
     Json(req): Json<RevertRequest>,
 ) -> Response {
     let mut ws = state.workspace.lock().await;
-    match ws.revert(&req.actor, &req.revision_id) {
+    match ws.revert_with_options(
+        &req.actor,
+        &req.revision_id,
+        req.expected_revision.as_deref(),
+        req.force,
+    ) {
         Ok(new_rev_id) => {
             let rec = ws.read_revision(&new_rev_id);
             state.emit_revision(&ws, &new_rev_id);

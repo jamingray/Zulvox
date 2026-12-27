@@ -10,12 +10,14 @@ use egui::{
     Ui, Vec2,
 };
 use serde::{Deserialize, Serialize};
+use zulvox_contract::storage::atomic_replace_file;
 use zulvox_contract::{
     BuiltinGraphicsOverlayMode, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
     InputActionDecl, InputActionKind, LowLatencyMode, PresentMode, ProjectKind, ProjectManifest,
     RayTracingMode, ShadowQuality, UpscalerMode, UpscalerQuality, WindowMode,
 };
 use zulvox_render::{load_project_settings, save_project_settings};
+use zulvox_workspace::WorkspaceError;
 
 use crate::app::EditorApp;
 use crate::theme::{
@@ -119,13 +121,8 @@ impl EditorPreferences {
         }
         let json = serde_json::to_string_pretty(&clean)
             .map_err(|e| format!("failed to serialize prefs: {e}"))?;
-        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-        fs::write(&tmp, format!("{json}\n").as_bytes())
-            .map_err(|e| format!("failed to write temp prefs: {e}"))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| format!("failed to commit prefs file: {e}"))?;
+        atomic_replace_file(path, format!("{json}\n").as_bytes())
+            .map_err(|e| format!("failed to commit prefs file: {e}"))?;
         Ok(())
     }
 
@@ -244,13 +241,47 @@ impl EditorApp {
         &mut self,
         manifest: ProjectManifest,
     ) -> Result<String, String> {
-        let Some(ws) = self.workspace.as_mut() else {
-            return Err("no active project workspace".to_string());
+        let expected = self.known_head_revision.clone();
+        let res = {
+            let Some(ws) = self.workspace.as_mut() else {
+                return Err("no active project workspace".to_string());
+            };
+            ws.update_manifest_with_expected(
+                "human",
+                manifest,
+                Some("Updated project settings"),
+                expected.as_deref(),
+            )
         };
-        let rev = ws
-            .update_manifest("human", manifest, Some("Updated project settings"))
-            .map_err(|e| format!("failed to update project manifest: {e}"))?;
-        let tick_rate = ws.manifest().physics.tick_rate;
+        let rev = match res {
+            Ok(rev) => rev,
+            Err(WorkspaceError::Conflict {
+                expected,
+                actual,
+                detail,
+            }) => {
+                let msg = format!(
+                    "Conflict updating project settings: {detail} (expected {}, actual {}). Refreshed workspace.",
+                    expected.as_deref().unwrap_or("none"),
+                    actual.as_deref().unwrap_or("none"),
+                );
+                self.reload_scene_from_disk();
+                self.set_status(msg.clone(), true);
+                return Err(msg);
+            }
+            Err(e) => {
+                let msg = format!("failed to update project manifest: {e}");
+                self.set_status(msg.clone(), true);
+                return Err(msg);
+            }
+        };
+        self.known_head_revision = Some(rev.clone());
+        self.record_undo_rev(rev.clone());
+        let tick_rate = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.manifest().physics.tick_rate)
+            .unwrap_or(60);
         self.world.clock.fixed_dt = 1.0 / (tick_rate.max(1) as f64);
         self.world.clock.tick_rate = tick_rate;
         self.selected_revision = Some(rev.clone());

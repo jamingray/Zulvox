@@ -29,12 +29,13 @@ pub use digest::{
 };
 pub use inventory::{InventoryRuntimeState, roll_loot_table};
 pub use replay::{
-    DigestCheckpoint, ReplayFile, ReplayInputEvent, ReplayVerifyResult, verify_replay,
-    verify_replay_world,
+    DigestCheckpoint, ReplayCommandEvent, ReplayFile, ReplayInputEvent, ReplayVerifyResult,
+    ReplayVerifyStatus, verify_replay, verify_replay_world,
 };
 pub use rng::DeterministicRng;
 pub use script_api::{
-    ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
+    ScriptEngine, ScriptEngineFactory, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
+    ScriptStats,
 };
 pub use sequence::{
     FiredSequenceEvent, SequenceRuntimeState, SequenceSample, evaluate_sequence_track,
@@ -49,10 +50,11 @@ pub use vehicle_destructible::{
     quat_yaw, yaw_to_quat,
 };
 pub use world::{
-    AudioCue, AudioDspCommand, CameraRigState, EntityState, GraphicsCommand, InputCommand,
-    InputState, NetLobbyPeer, NetLobbyState, NetUiStatus, PendingSceneTransition,
-    ResolvedAudioZone, RumbleCommand, SceneTransitionOverlay, SimClock, SimError, SimEvent,
-    SpriteRenderOverride, UiClickOutcome, UiRuntimeOverrides, World, WorldSnapshot, WorldSummary,
+    AudioCue, AudioDspCommand, CameraRigState, ContentLoadReport, EntityState, GraphicsCommand,
+    InputCommand, InputState, NetLobbyPeer, NetLobbyState, NetUiStatus, PendingSceneTransition,
+    ResolvedAudioZone, RumbleCommand, SceneTransitionOverlay, SessionBuildConfig, SimClock,
+    SimError, SimEvent, SpriteRenderOverride, UiClickOutcome, UiRuntimeOverrides, World,
+    WorldSnapshot, WorldSummary, build_session_world,
 };
 pub use zulvox_anim::{
     AnimGraphState, AnimParamValue, FiredAnimEvent, HitReactionState, IkTargetOverride,

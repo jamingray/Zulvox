@@ -322,17 +322,48 @@ impl SnapshotAssembler {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(data_b64)
             .map_err(|e| NetError::Codec(format!("invalid snapshot chunk base64: {e}")))?;
-        let entry = self
+        if let Some(entry) = self.transfers.get_mut(&transfer_id) {
+            if entry.tick != tick
+                || entry.total_chunks != total_chunks
+                || entry.digest_overall != digest_overall
+            {
+                return Err(NetError::Codec(format!(
+                    "snapshot chunk metadata mismatch for transfer {transfer_id}: expected tick={} total={} digest={}, got tick={} total={} digest={}",
+                    entry.tick,
+                    entry.total_chunks,
+                    entry.digest_overall,
+                    tick,
+                    total_chunks,
+                    digest_overall
+                )));
+            }
+            if let Some(existing) = entry.parts.get(&chunk_index) {
+                if existing != &decoded {
+                    return Err(NetError::Codec(format!(
+                        "snapshot chunk {chunk_index} payload mismatch for transfer {transfer_id}"
+                    )));
+                }
+                return Ok(None);
+            }
+            entry.parts.insert(chunk_index, decoded);
+        } else {
+            let mut parts = BTreeMap::new();
+            parts.insert(chunk_index, decoded);
+            self.transfers.insert(
+                transfer_id,
+                PendingTransfer {
+                    tick,
+                    digest_overall,
+                    total_chunks,
+                    parts,
+                },
+            );
+        }
+        let complete = self
             .transfers
-            .entry(transfer_id)
-            .or_insert_with(|| PendingTransfer {
-                tick,
-                digest_overall: digest_overall.clone(),
-                total_chunks,
-                parts: BTreeMap::new(),
-            });
-        entry.parts.insert(chunk_index, decoded);
-        if entry.parts.len() == entry.total_chunks as usize {
+            .get(&transfer_id)
+            .is_some_and(|e| e.parts.len() == e.total_chunks as usize);
+        if complete {
             let done = self.transfers.remove(&transfer_id).unwrap();
             let mut joined = Vec::new();
             for i in 0..done.total_chunks {

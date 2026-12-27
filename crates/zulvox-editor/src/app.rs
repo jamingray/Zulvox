@@ -13,6 +13,7 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureId, Ui, Vec2,
 };
 use glam::{EulerRot, Quat, Vec3};
+use zulvox_contract::storage::StoragePaths;
 use zulvox_contract::{
     AssetKind, CameraComponent, CameraKind, CameraProjection, Component, EntityDoc,
     EnvironmentConfig, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
@@ -23,11 +24,15 @@ use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 use zulvox_playtest::{PlaytestConfig, PlaytestReport, run_playtest};
 use zulvox_query::{CameraOverride, InspectRequest, project_world_point, resolve_camera_basis};
 use zulvox_render::WgpuRenderer;
-use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
-use zulvox_sim::{InputCommand, World, WorldSnapshot};
+use zulvox_script::{QuickJsScriptEngine, QuickJsScriptEngineFactory, ScriptConfig};
+use zulvox_sim::{
+    ContentLoadReport, InputCommand, ScriptEngineFactory, SessionBuildConfig, World, WorldSnapshot,
+    build_session_world,
+};
 use zulvox_workspace::{
-    JournalEntry, NoteEntry, PresenceEntry, PresenceHeartbeatRequest, PresenceKind, RevisionRecord,
-    Workspace, WorkspaceServiceClient, WorkspaceServiceHandle, start_workspace_service,
+    AssetRenameReport, JournalEntry, NoteEntry, PresenceEntry, PresenceHeartbeatRequest,
+    PresenceKind, RevisionRecord, Workspace, WorkspaceError, WorkspaceServiceClient,
+    WorkspaceServiceHandle, start_workspace_service,
 };
 
 use crate::browser::{
@@ -258,6 +263,8 @@ pub struct EditorApp {
     pub show_inspector_panel: bool,
     pub show_supervisor_panel: bool,
     pub play_cursor_captured: bool,
+    pub(crate) play_held_jump: bool,
+    pub(crate) play_held_interact: bool,
     pub(crate) panel_rects: EditorPanelRects,
 
     // Rich inspector, browser & code editor state.
@@ -321,6 +328,7 @@ pub struct EditorApp {
     pub(crate) scale_draft: [f32; 3],
 
     // Supervisor state & optional live Workspace Service connection.
+    pub(crate) known_head_revision: Option<String>,
     pub(crate) activity_cache: Vec<JournalEntry>,
     pub(crate) selected_revision: Option<String>,
     pub(crate) revision_cache: Option<RevisionRecord>,
@@ -368,15 +376,27 @@ fn empty_scene_doc() -> SceneDocument {
     }
 }
 
-fn build_world(workspace: &Workspace, scene_doc: &SceneDocument) -> World {
-    let mut world = World::from_scene(scene_doc.clone(), Some(workspace.manifest()), 42);
-    if let Ok(engine) = QuickJsScriptEngine::new(
-        Some(workspace.root().to_path_buf()),
-        ScriptConfig::default(),
-    ) {
-        let _ = world.attach_script_engine(Box::new(engine));
-    }
-    world
+pub fn build_world(
+    workspace: &Workspace,
+    scene_doc: &SceneDocument,
+) -> Result<(World, ContentLoadReport), String> {
+    let storage_paths =
+        StoragePaths::for_dev_project(workspace.root(), &workspace.manifest().application.id, None)
+            .ok();
+    let factory: Arc<dyn ScriptEngineFactory> =
+        Arc::new(QuickJsScriptEngineFactory::new(ScriptConfig::default()));
+    build_session_world(
+        scene_doc.clone(),
+        Some(workspace.manifest()),
+        SessionBuildConfig {
+            project_root: Some(workspace.root().to_path_buf()),
+            storage_paths,
+            save_disk_enabled: false,
+            script_engine_factory: Some(factory),
+            active_scene_path: Some(workspace.active_scene_path().to_string()),
+            seed: Some(0),
+        },
+    )
 }
 
 fn compute_validation(
@@ -498,7 +518,7 @@ impl EditorApp {
         ) || initial_code_file.is_some();
 
         let empty_scene = empty_scene_doc();
-        let empty_world = World::from_scene(empty_scene.clone(), None, 42);
+        let empty_world = World::from_scene(empty_scene.clone(), None, 0);
 
         let mut app = Self {
             workspace: WorkspaceSlot::empty(),
@@ -541,6 +561,8 @@ impl EditorApp {
             show_inspector_panel: true,
             show_supervisor_panel: true,
             play_cursor_captured: false,
+            play_held_jump: false,
+            play_held_interact: false,
             panel_rects: EditorPanelRects::default(),
             env_draft: EnvironmentConfig::default(),
             env_dirty: false,
@@ -598,6 +620,7 @@ impl EditorApp {
             pos_draft: [0.0; 3],
             rot_deg_draft: [0.0; 3],
             scale_draft: [1.0; 3],
+            known_head_revision: None,
             activity_cache: Vec::new(),
             selected_revision: None,
             revision_cache: None,
@@ -850,12 +873,13 @@ impl EditorApp {
             .read_scene(None)
             .map_err(|e| format!("failed to read active scene: {e}"))?;
         let is_2d = scene_doc.meta.space == SceneSpace::TwoD;
-        let world = build_world(&workspace, &scene_doc);
+        let (world, _) = build_world(&workspace, &scene_doc)?;
         let validation_report = compute_validation(&scene_doc, &workspace, &world);
         let selected_entity = pick_default_selection(&scene_doc, requested_selection);
         let (orbit_target, orbit_yaw, orbit_pitch, orbit_distance, ortho_size) =
             init_orbit_from_world(&world, is_2d);
 
+        self.known_head_revision = workspace.head_revision().map(ToOwned::to_owned);
         self.workspace.replace(workspace);
         self.scene_doc = scene_doc;
         self.world = world;
@@ -1085,39 +1109,257 @@ impl EditorApp {
     }
 
     pub(crate) fn reload_scene_from_disk(&mut self) {
-        if let Some(ws) = self.workspace.as_ref()
-            && let Ok(doc) = ws.read_scene(None)
-        {
-            self.scene_doc = doc;
-            self.is_2d = self.scene_doc.meta.space == SceneSpace::TwoD;
-            self.env_draft = self.scene_doc.meta.environment.clone().unwrap_or_default();
-            self.env_dirty = false;
-            self.world = build_world(ws, &self.scene_doc);
-            self.edit_snapshot = None;
-            self.mode = EditorMode::Edit;
-            self.play_cursor_captured = false;
-            self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
-            if let Some(ref sel) = self.selected_entity
-                && !self.scene_doc.entities.iter().any(|e| &e.id == sel)
-            {
-                self.selected_entity = pick_default_selection(&self.scene_doc, None);
+        let mut load_err: Option<String> = None;
+        if let Some(ws) = self.workspace.as_mut() {
+            let _ = ws.refresh_from_disk();
+            self.known_head_revision = ws.head_revision().map(ToOwned::to_owned);
+            if let Ok(doc) = ws.read_scene(None) {
+                match build_world(ws, &doc) {
+                    Ok((world, _)) => {
+                        self.scene_doc = doc;
+                        self.is_2d = self.scene_doc.meta.space == SceneSpace::TwoD;
+                        self.env_draft =
+                            self.scene_doc.meta.environment.clone().unwrap_or_default();
+                        self.env_dirty = false;
+                        self.world = world;
+                        self.edit_snapshot = None;
+                        self.mode = EditorMode::Edit;
+                        self.play_cursor_captured = false;
+                        self.sim_accum_s = 0.0;
+                        self.validation_report =
+                            compute_validation(&self.scene_doc, ws, &self.world);
+                        if let Some(ref sel) = self.selected_entity
+                            && !self.scene_doc.entities.iter().any(|e| &e.id == sel)
+                        {
+                            self.selected_entity = pick_default_selection(&self.scene_doc, None);
+                        }
+                        self.draft_entity_id = None;
+                        self.sync_inspector_draft();
+                        self.dirty_temporal_reset = true;
+                    }
+                    Err(e) => {
+                        load_err = Some(format!("Scene load failed: {e}"));
+                    }
+                }
             }
-            self.draft_entity_id = None;
-            self.sync_inspector_draft();
-            self.dirty_temporal_reset = true;
         }
         self.refresh_supervisor_caches();
         self.refresh_asset_browser();
+        if let Some(err) = load_err {
+            self.set_status(err, true);
+        }
     }
 
     pub(crate) fn reload_script_engine(&mut self) {
-        let Some(ws) = self.workspace.as_ref() else {
-            return;
+        let built = {
+            let Some(ws) = self.workspace.as_ref() else {
+                return;
+            };
+            build_world(ws, &self.scene_doc)
         };
-        let mut new_world = build_world(ws, &self.scene_doc);
-        new_world.entities = self.world.entities.clone();
-        self.world = new_world;
-        self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
+        match built {
+            Ok((mut new_world, _)) => {
+                new_world.entities = self.world.entities.clone();
+                self.world = new_world;
+                if let Some(ws) = self.workspace.as_ref() {
+                    self.validation_report = compute_validation(&self.scene_doc, ws, &self.world);
+                }
+            }
+            Err(e) => {
+                self.set_status(format!("Script reload failed: {e}"), true);
+            }
+        }
+    }
+
+    pub(crate) fn format_and_handle_workspace_error(
+        &mut self,
+        action: &str,
+        err: WorkspaceError,
+    ) -> String {
+        match err {
+            WorkspaceError::Conflict {
+                expected,
+                actual,
+                detail,
+            } => {
+                let msg = format!(
+                    "Conflict during {action}: {detail} (expected {}, actual {}). Refreshed workspace.",
+                    expected.as_deref().unwrap_or("none"),
+                    actual.as_deref().unwrap_or("none"),
+                );
+                self.reload_scene_from_disk();
+                self.set_status(msg.clone(), true);
+                msg
+            }
+            other => {
+                let msg = format!("{action} failed: {other}");
+                self.set_status(msg.clone(), true);
+                msg
+            }
+        }
+    }
+
+    pub(crate) fn commit_entity_add(
+        &mut self,
+        entity: EntityDoc,
+        summary: &str,
+    ) -> Result<String, String> {
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let entity_id = entity.id.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.entity_add_with_expected(
+                None,
+                &entity,
+                "human",
+                Some(summary),
+                expected.as_deref(),
+            ))
+        } else {
+            self.workspace.as_mut().unwrap().entity_add_with_expected(
+                "human",
+                None,
+                entity,
+                Some(summary),
+                expected.as_deref(),
+            )
+        };
+        match res {
+            Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
+                self.record_undo_rev(outcome.revision_id.clone());
+                self.selected_entity = Some(entity_id);
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.reload_scene_from_disk();
+                Ok(outcome.revision_id)
+            }
+            Err(e) => Err(self.format_and_handle_workspace_error("Add entity", e)),
+        }
+    }
+
+    pub fn write_script_asset(
+        &mut self,
+        rel_path: &str,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.write_script(
+                "human",
+                rel_path,
+                content,
+                summary,
+                expected.as_deref(),
+            ))
+        } else {
+            self.workspace.as_mut().unwrap().write_script_with_expected(
+                "human",
+                rel_path,
+                content,
+                summary,
+                expected.as_deref(),
+            )
+        };
+        match res {
+            Ok(out) => {
+                self.known_head_revision = Some(out.revision_id.clone());
+                self.record_undo_rev(out.revision_id.clone());
+                self.selected_revision = Some(out.revision_id.clone());
+                self.reload_script_engine();
+                self.refresh_asset_browser();
+                self.refresh_supervisor_caches();
+                Ok(out.revision_id)
+            }
+            Err(e) => {
+                Err(self.format_and_handle_workspace_error(&format!("Write script {rel_path}"), e))
+            }
+        }
+    }
+
+    pub fn write_shader_asset(
+        &mut self,
+        rel_path: &str,
+        content: &str,
+        summary: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let res = self.workspace.as_mut().unwrap().write_shader_with_expected(
+            "human",
+            rel_path,
+            content,
+            summary,
+            expected.as_deref(),
+        );
+        match res {
+            Ok(out) => {
+                self.known_head_revision = Some(out.revision_id.clone());
+                self.record_undo_rev(out.revision_id.clone());
+                self.selected_revision = Some(out.revision_id.clone());
+                self.dirty_shader_reload = true;
+                self.refresh_asset_browser();
+                self.refresh_supervisor_caches();
+                Ok(out.revision_id)
+            }
+            Err(e) => {
+                Err(self.format_and_handle_workspace_error(&format!("Write shader {rel_path}"), e))
+            }
+        }
+    }
+
+    pub fn rename_asset(
+        &mut self,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<AssetRenameReport, String> {
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.rename_asset("human", old_rel, new_rel, expected.as_deref()))
+        } else {
+            self.workspace.as_mut().unwrap().rename_asset_with_expected(
+                "human",
+                old_rel,
+                new_rel,
+                expected.as_deref(),
+            )
+        };
+        match res {
+            Ok(rep) => {
+                self.thumbnail_cache.remove(old_rel);
+                self.known_head_revision = Some(rep.revision_id.clone());
+                self.record_undo_rev(rep.revision_id.clone());
+                self.selected_revision = Some(rep.revision_id.clone());
+                self.reload_scene_from_disk();
+                self.set_status(
+                    format!(
+                        "Renamed -> {} ({} scenes, {} prefabs)",
+                        rep.new_path,
+                        rep.updated_scenes.len(),
+                        rep.updated_prefabs.len()
+                    ),
+                    false,
+                );
+                Ok(rep)
+            }
+            Err(e) => Err(self.format_and_handle_workspace_error("Rename asset", e)),
+        }
     }
 
     pub fn commit_entity_component(
@@ -1126,38 +1368,48 @@ impl EditorApp {
         key: &str,
         comp: Component,
     ) -> Result<String, String> {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return Err("no active project workspace".to_string());
-        };
+        }
         let val = comp.inner_value();
         let summary = format!("Updated component '{key}' on '{entity_id}'");
+        let expected = self.known_head_revision.clone();
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
-            rt.block_on(client.entity_set_component(
+            rt.block_on(client.entity_set_component_with_expected(
                 None,
                 entity_id,
                 key,
                 val,
                 "human",
                 Some(&summary),
+                expected.as_deref(),
             ))
         } else {
-            ws.entity_set_component("human", None, entity_id, key, val, Some(&summary))
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .entity_set_component_with_expected(
+                    "human",
+                    None,
+                    entity_id,
+                    key,
+                    val,
+                    Some(&summary),
+                    expected.as_deref(),
+                )
         };
         match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
                 self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Committed {key} ({})", outcome.revision_id), false);
                 Ok(outcome.revision_id)
             }
-            Err(e) => {
-                let msg = format!("Commit {key} failed: {e}");
-                self.set_status(msg.clone(), true);
-                Err(msg)
-            }
+            Err(e) => Err(self.format_and_handle_workspace_error(&format!("Commit {key}"), e)),
         }
     }
 
@@ -1166,34 +1418,98 @@ impl EditorApp {
         entity_id: &str,
         key: &str,
     ) -> Result<String, String> {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return Err("no active project workspace".to_string());
-        };
+        }
         let summary = format!("Removed component '{key}' from '{entity_id}'");
-        let res = ws.entity_remove_component("human", None, entity_id, key, Some(&summary));
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            let Some(idx) = self
+                .scene_doc
+                .entities
+                .iter()
+                .position(|e| e.id == entity_id)
+            else {
+                return Err(format!("entity '{entity_id}' not found"));
+            };
+            let ops = serde_json::json!([
+                { "op": "remove", "path": format!("/entities/{idx}/components/{key}") }
+            ]);
+            rt.block_on(client.patch_scene_with_expected(
+                None,
+                &ops,
+                "human",
+                &summary,
+                expected.as_deref(),
+                Some(entity_id),
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .entity_remove_component_with_expected(
+                    "human",
+                    None,
+                    entity_id,
+                    key,
+                    Some(&summary),
+                    expected.as_deref(),
+                )
+        };
         match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
                 self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Removed {key} ({})", outcome.revision_id), false);
                 Ok(outcome.revision_id)
             }
-            Err(e) => {
-                let msg = format!("Remove {key} failed: {e}");
-                self.set_status(msg.clone(), true);
-                Err(msg)
-            }
+            Err(e) => Err(self.format_and_handle_workspace_error(&format!("Remove {key}"), e)),
         }
     }
 
     pub fn commit_environment(&mut self, env: EnvironmentConfig) -> Result<String, String> {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return Err("no active project workspace".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            let op = if self.scene_doc.meta.environment.is_some() {
+                "replace"
+            } else {
+                "add"
+            };
+            let ops = serde_json::json!([
+                { "op": op, "path": "/meta/environment", "value": env }
+            ]);
+            rt.block_on(client.patch_scene_with_expected(
+                None,
+                &ops,
+                "human",
+                "Updated scene environment",
+                expected.as_deref(),
+                None,
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .set_scene_environment_with_expected(
+                    "human",
+                    None,
+                    env,
+                    Some("Updated scene environment"),
+                    expected.as_deref(),
+                )
         };
-        let res = ws.set_scene_environment("human", None, env, Some("Updated scene environment"));
         match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
                 self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.env_dirty = false;
@@ -1202,11 +1518,7 @@ impl EditorApp {
                 self.set_status(format!("Committed env ({})", outcome.revision_id), false);
                 Ok(outcome.revision_id)
             }
-            Err(e) => {
-                let msg = format!("Environment commit failed: {e}");
-                self.set_status(msg.clone(), true);
-                Err(msg)
-            }
+            Err(e) => Err(self.format_and_handle_workspace_error("Commit environment", e)),
         }
     }
 
@@ -1215,39 +1527,63 @@ impl EditorApp {
         if trimmed.is_empty() {
             return Err("entity name must not be empty".to_string());
         }
-        let Some(idx) = self
-            .scene_doc
-            .entities
-            .iter()
-            .position(|e| e.id == entity_id)
-        else {
-            return Err(format!("entity '{entity_id}' not found"));
-        };
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return Err("no active project workspace".to_string());
-        };
-        let ops = serde_json::json!([
-            { "op": "replace", "path": format!("/entities/{idx}/name"), "value": trimmed }
-        ]);
-        let outcome = ws
-            .apply_scene_patch(
-                "human",
+        }
+        let expected = self.known_head_revision.clone();
+        let summary = format!("Renamed '{entity_id}' to '{trimmed}'");
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            let Some(idx) = self
+                .scene_doc
+                .entities
+                .iter()
+                .position(|e| e.id == entity_id)
+            else {
+                return Err(format!("entity '{entity_id}' not found"));
+            };
+            let ops = serde_json::json!([
+                { "op": "replace", "path": format!("/entities/{idx}/name"), "value": trimmed }
+            ]);
+            rt.block_on(client.patch_scene_with_expected(
                 None,
                 &ops,
-                &format!("Renamed '{entity_id}' to '{trimmed}'"),
-                false,
-            )
-            .map_err(|e| format!("rename failed: {e}"))?;
-        self.selected_revision = Some(outcome.revision_id.clone());
-        self.reload_scene_from_disk();
-        self.set_status(format!("Renamed '{entity_id}'"), false);
-        Ok(outcome.revision_id)
+                "human",
+                &summary,
+                expected.as_deref(),
+                Some(entity_id),
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .entity_rename_with_expected(
+                    "human",
+                    None,
+                    entity_id,
+                    trimmed,
+                    Some(&summary),
+                    expected.as_deref(),
+                )
+        };
+        match res {
+            Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
+                self.record_undo_rev(outcome.revision_id.clone());
+                self.selected_revision = Some(outcome.revision_id.clone());
+                self.reload_scene_from_disk();
+                self.set_status(format!("Renamed '{entity_id}'"), false);
+                Ok(outcome.revision_id)
+            }
+            Err(e) => Err(self.format_and_handle_workspace_error("Rename entity", e)),
+        }
     }
 
     pub fn reparent_entity(&mut self, entity_id: &str, parent: Option<&str>) {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return;
-        };
+        }
         if parent == Some(entity_id) {
             self.set_status("Cannot parent an entity to itself", true);
             return;
@@ -1256,13 +1592,58 @@ impl EditorApp {
             Some(p) => format!("Reparented '{entity_id}' under '{p}'"),
             None => format!("Reparented '{entity_id}' to root"),
         };
-        match ws.entity_reparent("human", None, entity_id, parent, Some(&summary)) {
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            let Some(idx) = self
+                .scene_doc
+                .entities
+                .iter()
+                .position(|e| e.id == entity_id)
+            else {
+                self.set_status(format!("entity '{entity_id}' not found"), true);
+                return;
+            };
+            let parent_val = match parent {
+                Some(p) => serde_json::Value::String(p.to_string()),
+                None => serde_json::Value::Null,
+            };
+            let ops = serde_json::json!([
+                { "op": "add", "path": format!("/entities/{idx}/parent"), "value": parent_val }
+            ]);
+            rt.block_on(client.patch_scene_with_expected(
+                None,
+                &ops,
+                "human",
+                &summary,
+                expected.as_deref(),
+                Some(entity_id),
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .entity_reparent_with_expected(
+                    "human",
+                    None,
+                    entity_id,
+                    parent,
+                    Some(&summary),
+                    expected.as_deref(),
+                )
+        };
+        match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id);
                 self.reload_scene_from_disk();
                 self.set_status(summary, false);
             }
-            Err(e) => self.set_status(format!("Reparent failed: {e}"), true),
+            Err(e) => {
+                let _ = self.format_and_handle_workspace_error("Reparent entity", e);
+            }
         }
     }
 
@@ -1277,9 +1658,9 @@ impl EditorApp {
         let Some(orig) = self.scene_doc.entity(entity_id).cloned() else {
             return;
         };
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return;
-        };
+        }
         let mut idx = 1u32;
         let new_id = loop {
             let cand = format!("{entity_id}_copy_{idx}");
@@ -1293,14 +1674,8 @@ impl EditorApp {
         clone.name = format!("{} Copy", clone.name);
         clone.transform.position[0] += 1.0;
         let summary = format!("Duplicated '{entity_id}' as '{new_id}'");
-        match ws.entity_add("human", None, clone, Some(&summary)) {
-            Ok(outcome) => {
-                self.selected_entity = Some(new_id.clone());
-                self.selected_revision = Some(outcome.revision_id);
-                self.reload_scene_from_disk();
-                self.set_status(format!("Duplicated -> '{new_id}'"), false);
-            }
-            Err(e) => self.set_status(format!("Duplicate failed: {e}"), true),
+        if self.commit_entity_add(clone, &summary).is_ok() {
+            self.set_status(format!("Duplicated -> '{new_id}'"), false);
         }
     }
 
@@ -1450,19 +1825,8 @@ impl EditorApp {
         }
 
         let summary = format!("Added entity '{id}'");
-        let res = self
-            .workspace
-            .as_mut()
-            .unwrap()
-            .entity_add("human", None, ent, Some(&summary));
-        match res {
-            Ok(outcome) => {
-                self.selected_entity = Some(id.clone());
-                self.selected_revision = Some(outcome.revision_id.clone());
-                self.reload_scene_from_disk();
-                self.set_status(format!("Added '{id}' ({})", outcome.revision_id), false);
-            }
-            Err(e) => self.set_status(format!("Add entity failed: {e}"), true),
+        if let Ok(rev) = self.commit_entity_add(ent, &summary) {
+            self.set_status(format!("Added '{id}' ({rev})"), false);
         }
     }
 
@@ -1578,15 +1942,32 @@ impl EditorApp {
         self.status_toast = Some((msg.into(), is_error));
     }
 
+    pub fn known_head_revision(&self) -> Option<&str> {
+        self.known_head_revision.as_deref()
+    }
+
+    pub fn sim_accum_s(&self) -> f64 {
+        self.sim_accum_s
+    }
+
     pub fn tick_playback(&mut self, dt_s: f64) {
-        if self.mode != EditorMode::Play {
+        if self.mode != EditorMode::Play || self.world.clock.paused {
+            self.sim_accum_s = 0.0;
             return;
         }
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        const MAX_TICKS_PER_FRAME: u32 = 8;
         let fixed_dt = self.world.clock.fixed_dt.max(1.0 / 240.0);
-        self.sim_accum_s = (self.sim_accum_s + dt_s.min(0.1)).min(0.25);
-        while self.sim_accum_s >= fixed_dt {
+        let max_accum = (fixed_dt * 2.0).max(0.25);
+        let dt = dt_s.min(fixed_dt.max(0.1));
+        self.sim_accum_s = (self.sim_accum_s + dt).min(max_accum);
+        let mut ticks = 0u32;
+        while ticks < MAX_TICKS_PER_FRAME && self.sim_accum_s >= fixed_dt {
             self.world.step_tick();
             self.sim_accum_s -= fixed_dt;
+            ticks += 1;
         }
     }
 
@@ -1596,14 +1977,14 @@ impl EditorApp {
         }
     }
 
-    fn enter_play(&mut self) {
+    pub fn enter_play(&mut self) {
         if !self.workspace.is_open() {
             return;
         }
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
-            self.sim_accum_s = 0.0;
         }
+        self.sim_accum_s = 0.0;
         self.mode = EditorMode::Play;
         self.dragging_axis = None;
         // Auto-capture cursor for FirstPerson cameras if lock_cursor != Some(false).
@@ -1616,30 +1997,88 @@ impl EditorApp {
         self.play_cursor_captured = is_fp;
     }
 
-    fn pause_play(&mut self) {
+    pub fn clear_play_inputs(&mut self) {
+        self.play_cursor_captured = false;
+        self.play_held_jump = false;
+        self.play_held_interact = false;
         if self.mode == EditorMode::Play {
-            self.mode = EditorMode::Paused;
-            self.play_cursor_captured = false;
+            let held: Vec<String> = self.world.input.buttons_held.iter().cloned().collect();
+            self.world.apply_player_input(
+                0,
+                InputCommand {
+                    action: "move".to_string(),
+                    pressed: None,
+                    axis: Some([0.0, 0.0]),
+                    frames: None,
+                },
+            );
+            self.world.apply_player_input(
+                0,
+                InputCommand {
+                    action: "look".to_string(),
+                    pressed: None,
+                    axis: Some([0.0, 0.0]),
+                    frames: None,
+                },
+            );
+            let look_d = self.world.player_look_delta(0);
+            if look_d[0] != 0.0 || look_d[1] != 0.0 {
+                self.world
+                    .apply_player_look_delta(0, -look_d[0], -look_d[1]);
+            }
+            for action in ["jump", "interact"] {
+                self.world.apply_player_input(
+                    0,
+                    InputCommand {
+                        action: action.to_string(),
+                        pressed: Some(false),
+                        axis: None,
+                        frames: None,
+                    },
+                );
+            }
+            for action in held {
+                if action != "jump" && action != "interact" {
+                    self.world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action,
+                            pressed: Some(false),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                }
+            }
         }
     }
 
-    fn return_to_edit(&mut self) {
+    pub fn pause_play(&mut self) {
+        if self.mode == EditorMode::Play {
+            self.clear_play_inputs();
+            self.mode = EditorMode::Paused;
+            self.sim_accum_s = 0.0;
+        }
+    }
+
+    pub fn return_to_edit(&mut self) {
+        self.clear_play_inputs();
         if let Some(snap) = self.edit_snapshot.take() {
             let _ = self.world.restore(&snap);
         }
         self.mode = EditorMode::Edit;
-        self.play_cursor_captured = false;
         self.sim_accum_s = 0.0;
         self.force_sync_draft_from_world();
     }
 
-    fn step_once(&mut self) {
+    pub fn step_once(&mut self) {
         if !self.workspace.is_open() {
             return;
         }
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
         }
+        self.sim_accum_s = 0.0;
         self.world.step_tick();
         self.mode = EditorMode::Paused;
         self.play_cursor_captured = false;
@@ -1652,9 +2091,9 @@ impl EditorApp {
         transform: TransformDoc,
         summary: &str,
     ) {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return;
-        };
+        }
         let Some(idx) = self
             .scene_doc
             .entities
@@ -1663,15 +2102,34 @@ impl EditorApp {
         else {
             return;
         };
+        let expected = self.known_head_revision.clone();
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
-            rt.block_on(client.set_entity_transform(None, entity_id, transform, "human", summary))
+            rt.block_on(client.set_entity_transform_with_expected(
+                None,
+                entity_id,
+                transform,
+                "human",
+                summary,
+                expected.as_deref(),
+            ))
         } else {
-            ws.set_entity_transform(None, entity_id, transform, "human", summary)
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .set_entity_transform_with_expected(
+                    None,
+                    entity_id,
+                    transform,
+                    "human",
+                    summary,
+                    expected.as_deref(),
+                )
         };
         match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
                 self.scene_doc.entities[idx].transform = transform;
                 if let Some(ent) = self.world.entities.get_mut(entity_id) {
                     ent.prev_transform = transform;
@@ -1688,7 +2146,7 @@ impl EditorApp {
                 self.set_status(format!("Committed {}", outcome.revision_id), false);
             }
             Err(e) => {
-                self.set_status(format!("Patch failed: {e}"), true);
+                let _ = self.format_and_handle_workspace_error("Set transform", e);
             }
         }
     }
@@ -1705,19 +2163,30 @@ impl EditorApp {
     }
 
     fn delete_entity_by_id(&mut self, id: &str) {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return;
-        };
+        }
         let summary = format!("Deleted entity '{id}'");
+        let expected = self.known_head_revision.clone();
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
-            rt.block_on(client.entity_delete(None, id, "human", Some(&summary)))
+            rt.block_on(client.entity_delete_with_expected(
+                None,
+                id,
+                "human",
+                Some(&summary),
+                expected.as_deref(),
+            ))
         } else {
-            ws.entity_delete("human", None, id, Some(&summary))
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .entity_delete_with_expected("human", None, id, Some(&summary), expected.as_deref())
         };
         match res {
             Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
                 self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_revision = Some(outcome.revision_id.clone());
                 if self.selected_entity.as_deref() == Some(id) {
@@ -1726,15 +2195,26 @@ impl EditorApp {
                 self.reload_scene_from_disk();
                 self.set_status(format!("Deleted '{id}' ({})", outcome.revision_id), false);
             }
-            Err(e) => self.set_status(format!("Delete failed: {e}"), true),
+            Err(e) => {
+                let _ = self.format_and_handle_workspace_error("Delete entity", e);
+            }
         }
     }
 
     pub(crate) fn run_scene_playtest(&mut self) {
-        let Some(ws) = self.workspace.as_ref() else {
-            return;
+        let built = {
+            let Some(ws) = self.workspace.as_ref() else {
+                return;
+            };
+            build_world(ws, &self.scene_doc)
         };
-        let mut test_world = build_world(ws, &self.scene_doc);
+        let mut test_world = match built {
+            Ok((w, _)) => w,
+            Err(e) => {
+                self.set_status(format!("Playtest init failed: {e}"), true);
+                return;
+            }
+        };
         let report = run_playtest(&mut test_world, &PlaytestConfig::default());
         let summary = format!(
             "Playtest {}: {}/{} goals in {}t",
@@ -1756,38 +2236,49 @@ impl EditorApp {
     }
 
     pub fn perform_undo(&mut self) -> Option<String> {
-        let rev_id = self.undo_stack.pop()?;
+        let rev_id = self.undo_stack.last().cloned()?;
         let new_rev = self.revert_revision_returning_id(&rev_id)?;
+        self.undo_stack.pop();
         self.redo_stack.push(new_rev.clone());
         Some(new_rev)
     }
 
     pub fn perform_redo(&mut self) -> Option<String> {
-        let rev_id = self.redo_stack.pop()?;
+        let rev_id = self.redo_stack.last().cloned()?;
         let new_rev = self.revert_revision_returning_id(&rev_id)?;
+        self.redo_stack.pop();
         self.undo_stack.push(new_rev.clone());
         Some(new_rev)
     }
 
     fn revert_revision_returning_id(&mut self, rev_id: &str) -> Option<String> {
-        let ws = self.workspace.as_mut()?;
+        if !self.workspace.is_open() {
+            return None;
+        }
+        let expected = self.known_head_revision.clone();
         let res = if let (Some(rt), Some(client)) =
             (self.service_rt.as_ref(), self.service_client.as_ref())
         {
-            rt.block_on(client.revert(rev_id, "human"))
+            rt.block_on(client.revert_with_expected(rev_id, "human", expected.as_deref(), false))
                 .map(|r| r.revision_id)
         } else {
-            ws.revert("human", rev_id)
+            self.workspace.as_mut().unwrap().revert_with_options(
+                "human",
+                rev_id,
+                expected.as_deref(),
+                false,
+            )
         };
         match res {
             Ok(new_rev) => {
+                self.known_head_revision = Some(new_rev.clone());
                 self.selected_revision = Some(new_rev.clone());
                 self.reload_scene_from_disk();
                 self.set_status(format!("Reverted {rev_id} -> {new_rev}"), false);
                 Some(new_rev)
             }
             Err(e) => {
-                self.set_status(format!("Revert failed: {e}"), true);
+                let _ = self.format_and_handle_workspace_error(&format!("Revert {rev_id}"), e);
                 None
             }
         }
@@ -1812,21 +2303,33 @@ impl EditorApp {
     }
 
     pub fn open_prefab_in_stage(&mut self, rel_path: &str) {
-        let Some(ws) = self.workspace.as_ref() else {
-            return;
+        let prefab_res = {
+            let Some(ws) = self.workspace.as_ref() else {
+                return;
+            };
+            ws.read_prefab(rel_path)
         };
-        match ws.read_prefab(rel_path) {
+        match prefab_res {
             Ok(prefab_doc) => {
                 let preview_scene =
                     EditorTabsState::build_prefab_preview_scene(&prefab_doc, self.is_2d);
-                self.tabs.open_prefab_stage(rel_path, prefab_doc);
-                self.scene_doc = preview_scene;
-                self.world = build_world(ws, &self.scene_doc);
-                self.selected_entity = pick_default_selection(&self.scene_doc, None);
-                self.draft_entity_id = None;
-                self.sync_inspector_draft();
-                self.dirty_temporal_reset = true;
-                self.set_status(format!("Opened Prefab Stage: {rel_path}"), false);
+                let built = {
+                    let ws = self.workspace.as_ref().unwrap();
+                    build_world(ws, &preview_scene)
+                };
+                match built {
+                    Ok((world, _)) => {
+                        self.tabs.open_prefab_stage(rel_path, prefab_doc);
+                        self.scene_doc = preview_scene;
+                        self.world = world;
+                        self.selected_entity = pick_default_selection(&self.scene_doc, None);
+                        self.draft_entity_id = None;
+                        self.sync_inspector_draft();
+                        self.dirty_temporal_reset = true;
+                        self.set_status(format!("Opened Prefab Stage: {rel_path}"), false);
+                    }
+                    Err(e) => self.set_status(format!("Open prefab failed: {e}"), true),
+                }
             }
             Err(e) => self.set_status(format!("Open prefab failed: {e}"), true),
         }
@@ -1846,17 +2349,29 @@ impl EditorApp {
                             self.reload_scene_from_disk();
                         }
                         EditorDocumentTab::PrefabStage { prefab_doc, .. } => {
-                            if let Some(ws) = self.workspace.as_ref() {
-                                self.scene_doc = EditorTabsState::build_prefab_preview_scene(
-                                    &prefab_doc,
-                                    self.is_2d,
-                                );
-                                self.world = build_world(ws, &self.scene_doc);
-                                self.selected_entity =
-                                    pick_default_selection(&self.scene_doc, None);
-                                self.draft_entity_id = None;
-                                self.sync_inspector_draft();
-                                self.dirty_temporal_reset = true;
+                            let preview_scene = EditorTabsState::build_prefab_preview_scene(
+                                &prefab_doc,
+                                self.is_2d,
+                            );
+                            let built = {
+                                let Some(ws) = self.workspace.as_ref() else {
+                                    return;
+                                };
+                                build_world(ws, &preview_scene)
+                            };
+                            match built {
+                                Ok((world, _)) => {
+                                    self.scene_doc = preview_scene;
+                                    self.world = world;
+                                    self.selected_entity =
+                                        pick_default_selection(&self.scene_doc, None);
+                                    self.draft_entity_id = None;
+                                    self.sync_inspector_draft();
+                                    self.dirty_temporal_reset = true;
+                                }
+                                Err(e) => {
+                                    self.set_status(format!("Prefab stage load failed: {e}"), true);
+                                }
                             }
                         }
                     }
@@ -1868,15 +2383,25 @@ impl EditorApp {
                 }
             }
             TabBarAction::SaveActivePrefab => {
-                if let Some(ws) = self.workspace.as_mut() {
-                    match self.tabs.save_active_prefab(ws, &self.scene_doc) {
-                        Ok((rel, rev)) => {
-                            self.record_undo_rev(rev.clone());
-                            self.refresh_supervisor_caches();
-                            self.refresh_asset_browser();
-                            self.set_status(format!("Saved prefab '{rel}' ({rev})"), false);
-                        }
-                        Err(e) => self.set_status(format!("Save prefab failed: {e}"), true),
+                if !self.workspace.is_open() {
+                    return;
+                }
+                let expected = self.known_head_revision.clone();
+                let res = self.tabs.save_active_prefab_with_expected(
+                    self.workspace.as_mut().unwrap(),
+                    &self.scene_doc,
+                    expected.as_deref(),
+                );
+                match res {
+                    Ok((rel, rev)) => {
+                        self.known_head_revision = Some(rev.clone());
+                        self.record_undo_rev(rev.clone());
+                        self.refresh_supervisor_caches();
+                        self.refresh_asset_browser();
+                        self.set_status(format!("Saved prefab '{rel}' ({rev})"), false);
+                    }
+                    Err(e) => {
+                        let _ = self.format_and_handle_workspace_error("Save prefab", e);
                     }
                 }
             }
@@ -2225,9 +2750,9 @@ impl EditorApp {
             return;
         }
         if ctrl && z {
-            if self.perform_undo().is_none()
-                && let Some(rev) = self.selected_revision.clone()
-            {
+            if !self.undo_stack.is_empty() {
+                let _ = self.perform_undo();
+            } else if let Some(rev) = self.selected_revision.clone() {
                 self.revert_revision(&rev);
             }
             return;
@@ -3040,8 +3565,26 @@ impl EditorApp {
                     self.world.apply_player_look_delta(0, d.x, d.y);
                 }
             }
-            if !ui.ctx().egui_wants_keyboard_input() {
-                let (mx, my, jump, interact) = ui.input(|i| {
+            if ui.ctx().egui_wants_keyboard_input() {
+                if self.play_held_jump
+                    || self.play_held_interact
+                    || self.world.input.axis("move") != [0.0, 0.0]
+                {
+                    let was_captured = self.play_cursor_captured;
+                    self.clear_play_inputs();
+                    self.play_cursor_captured = was_captured;
+                }
+            } else {
+                let (
+                    mx,
+                    my,
+                    space_down,
+                    space_pressed,
+                    space_released,
+                    e_down,
+                    e_pressed,
+                    e_released,
+                ) = ui.input(|i| {
                     let mut x = 0.0f32;
                     let mut y = 0.0f32;
                     if i.key_down(Key::D) || i.key_down(Key::ArrowRight) {
@@ -3061,7 +3604,16 @@ impl EditorApp {
                         x /= len;
                         y /= len;
                     }
-                    (x, y, i.key_pressed(Key::Space), i.key_pressed(Key::E))
+                    (
+                        x,
+                        y,
+                        i.key_down(Key::Space),
+                        i.key_pressed(Key::Space),
+                        i.key_released(Key::Space),
+                        i.key_down(Key::E),
+                        i.key_pressed(Key::E),
+                        i.key_released(Key::E),
+                    )
                 });
                 self.world.apply_player_input(
                     0,
@@ -3072,7 +3624,7 @@ impl EditorApp {
                         frames: None,
                     },
                 );
-                if jump {
+                if space_pressed || (space_down && !self.play_held_jump) {
                     self.world.apply_player_input(
                         0,
                         InputCommand {
@@ -3082,8 +3634,21 @@ impl EditorApp {
                             frames: None,
                         },
                     );
+                    self.play_held_jump = true;
                 }
-                if interact {
+                if space_released || (!space_down && self.play_held_jump) {
+                    self.world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action: "jump".to_string(),
+                            pressed: Some(false),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                    self.play_held_jump = false;
+                }
+                if e_pressed || (e_down && !self.play_held_interact) {
                     self.world.apply_player_input(
                         0,
                         InputCommand {
@@ -3093,6 +3658,19 @@ impl EditorApp {
                             frames: None,
                         },
                     );
+                    self.play_held_interact = true;
+                }
+                if e_released || (!e_down && self.play_held_interact) {
+                    self.world.apply_player_input(
+                        0,
+                        InputCommand {
+                            action: "interact".to_string(),
+                            pressed: Some(false),
+                            axis: None,
+                            frames: None,
+                        },
+                    );
+                    self.play_held_interact = false;
                 }
             }
         }
@@ -3587,17 +4165,43 @@ impl EditorApp {
         json_text: &str,
         summary: &str,
     ) -> Result<String, String> {
-        let ws = self
-            .workspace
-            .as_mut()
-            .ok_or_else(|| "no workspace open".to_string())?;
-        let out = ws
-            .write_json_asset(rel_path, json_text, "human", summary)
-            .map_err(|e| e.to_string())?;
-        self.record_undo_rev(out.revision_id.clone());
-        self.selected_revision = Some(out.revision_id.clone());
-        self.set_status(format!("Saved {rel_path} ({})", out.revision_id), false);
-        Ok(out.revision_id)
+        if !self.workspace.is_open() {
+            return Err("no workspace open".to_string());
+        }
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.write_json_asset(
+                rel_path,
+                json_text,
+                "human",
+                summary,
+                expected.as_deref(),
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .write_json_asset_with_expected(
+                    rel_path,
+                    json_text,
+                    "human",
+                    summary,
+                    expected.as_deref(),
+                )
+        };
+        match res {
+            Ok(out) => {
+                self.known_head_revision = Some(out.revision_id.clone());
+                self.record_undo_rev(out.revision_id.clone());
+                self.selected_revision = Some(out.revision_id.clone());
+                self.refresh_supervisor_caches();
+                self.set_status(format!("Saved {rel_path} ({})", out.revision_id), false);
+                Ok(out.revision_id)
+            }
+            Err(e) => Err(self.format_and_handle_workspace_error(&format!("Save {rel_path}"), e)),
+        }
     }
 
     pub fn eval_repl(&mut self, expr: &str) -> Result<String, String> {
@@ -3884,7 +4488,8 @@ impl EditorApp {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let can_revert = !rec.inverse_patches.is_empty()
-                                    || !rec.previous_text_files.is_empty();
+                                    || !rec.previous_text_files.is_empty()
+                                    || !rec.file_ops.is_empty();
                                 if ui
                                     .add_enabled(
                                         can_revert,

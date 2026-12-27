@@ -21,7 +21,9 @@ use zulvox_procgen::{
     write_texture_png,
 };
 
-use crate::{Workspace, WorkspaceError, normalize_rel_path, write_atomic};
+use crate::{
+    StagedTransaction, StagedWrite, Workspace, WorkspaceError, normalize_rel_path, write_atomic,
+};
 
 pub const ASSET_GEN_CONFIG_FILE: &str = "asset-gen.json";
 const MIN_HOOK_TIMEOUT_S: u64 = 1;
@@ -325,6 +327,7 @@ impl Workspace {
             }
         }
 
+        let _lock = self.acquire_writer_lock()?;
         let path = self.asset_gen_config_path();
         let json = serde_json::to_string_pretty(&normalized)?;
         write_atomic(&path, format!("{json}\n").as_bytes())?;
@@ -339,43 +342,112 @@ impl Workspace {
         provider_id: Option<&str>,
         actor: &str,
     ) -> Result<AssetGenResult, WorkspaceError> {
+        self.run_asset_gen_hook_with_expected(req, provider_id, actor, None)
+    }
+
+    pub fn run_asset_gen_hook_with_expected(
+        &mut self,
+        req: &AssetGenRequest,
+        provider_id: Option<&str>,
+        actor: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<AssetGenResult, WorkspaceError> {
         let clean = validate_asset_out_path(&req.out_path)?;
         let full = self.root.join(&clean);
         ensure_within_project_root(&self.root, &full)?;
 
-        let selected = provider_id.unwrap_or(DEFAULT_PROCGEN_PROVIDER_ID);
-        let notes = if selected == DEFAULT_PROCGEN_PROVIDER_ID {
-            self.run_builtin_procgen(req, &full)?
+        let _lock = self.begin_locked_transaction(expected_revision)?;
+        let prev_disk_bytes = if full.is_file() {
+            Some(fs::read(&full)?)
         } else {
-            self.run_external_provider(req, &clean, &full, selected)?
+            None
         };
 
-        ensure_within_project_root(&self.root, &full)?;
-        if !full.is_file() {
-            return Err(WorkspaceError::AssetGenFailed(format!(
-                "provider '{selected}' did not produce expected output file '{clean}'"
-            )));
-        }
-        if req.kind == AssetGenKind::Shader {
-            validate_wgsl_output(&full, &clean, selected)?;
-        }
+        let selected = provider_id.unwrap_or(DEFAULT_PROCGEN_PROVIDER_ID);
+        let (notes, raw_bytes, pre_write_disk_bytes) = if selected == DEFAULT_PROCGEN_PROVIDER_ID {
+            let staging_tmp = std::env::temp_dir().join(format!(
+                "zulvox_procgen_{}_{}.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let gen_res = self.run_builtin_procgen(req, &staging_tmp);
+            let bytes_res = match gen_res {
+                Ok(notes) => {
+                    if !staging_tmp.is_file() {
+                        Err(WorkspaceError::AssetGenFailed(format!(
+                            "provider '{selected}' did not produce expected output file '{clean}'"
+                        )))
+                    } else if req.kind == AssetGenKind::Shader
+                        && let Err(e) = validate_wgsl_output(&staging_tmp, &clean, selected)
+                    {
+                        Err(e)
+                    } else {
+                        fs::read(&staging_tmp)
+                            .map(|b| (notes, b))
+                            .map_err(Into::into)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = fs::remove_file(&staging_tmp);
+            let (notes, bytes) = bytes_res?;
+            (notes, bytes, None)
+        } else {
+            let ext_res = (|| -> Result<(String, Vec<u8>), WorkspaceError> {
+                let notes = self.run_external_provider(req, &clean, &full, selected)?;
+                ensure_within_project_root(&self.root, &full)?;
+                if !full.is_file() {
+                    return Err(WorkspaceError::AssetGenFailed(format!(
+                        "provider '{selected}' did not produce expected output file '{clean}'"
+                    )));
+                }
+                if req.kind == AssetGenKind::Shader {
+                    validate_wgsl_output(&full, &clean, selected)?;
+                }
+                let bytes = fs::read(&full)?;
+                Ok((notes, bytes))
+            })();
+            match ext_res {
+                Ok((notes, bytes)) => (notes, bytes, Some(prev_disk_bytes)),
+                Err(err) => {
+                    match &prev_disk_bytes {
+                        Some(old) => {
+                            let _ = write_atomic(&full, old);
+                        }
+                        None => {
+                            if full.is_file() {
+                                let _ = fs::remove_file(&full);
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        };
 
-        let raw_bytes = fs::read(&full)?;
         let bytes = raw_bytes.len() as u64;
         let sha256 = hex::encode(Sha256::digest(&raw_bytes));
 
-        self.commit_revision(
-            actor,
-            "asset.generate",
-            format!(
+        self.commit_staged_transaction_locked(StagedTransaction {
+            actor: actor.to_string(),
+            action: "asset.generate".to_string(),
+            summary: format!(
                 "Generated {} '{clean}' via '{selected}' ({bytes} bytes)",
                 kind_label(req.kind)
             ),
-            vec![clean.clone()],
-            BTreeMap::new(),
-            BTreeMap::new(),
-            None,
-        )?;
+            writes: vec![StagedWrite {
+                path: clean.clone(),
+                new_bytes: raw_bytes,
+                pre_write_disk_bytes,
+            }],
+            moves: Vec::new(),
+            deletes: Vec::new(),
+            inverse_patches: BTreeMap::new(),
+            previous_text_files: BTreeMap::new(),
+            reverted_revision: None,
+            next_active_scene: None,
+            next_manifest: None,
+        })?;
 
         Ok(AssetGenResult {
             ok: true,

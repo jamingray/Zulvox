@@ -722,20 +722,9 @@ impl EditorApp {
             cast_shadow: false,
         }));
         let summary = format!("Added light '{id}'");
-        let res = self
-            .workspace
-            .as_mut()
-            .unwrap()
-            .entity_add("human", None, ent, Some(&summary));
-        match res {
-            Ok(outcome) => {
-                self.selected_entity = Some(id.clone());
-                self.selected_revision = Some(outcome.revision_id.clone());
-                self.reload_scene_from_disk();
-                self.dirty_temporal_reset = true;
-                self.set_status(format!("Added '{id}' ({})", outcome.revision_id), false);
-            }
-            Err(e) => self.set_status(format!("Add light failed: {e}"), true),
+        if let Ok(rev) = self.commit_entity_add(ent, &summary) {
+            self.dirty_temporal_reset = true;
+            self.set_status(format!("Added '{id}' ({rev})"), false);
         }
     }
 
@@ -751,25 +740,51 @@ impl EditorApp {
             .entity(&sel_id)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| sel_id.clone());
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return;
+        }
+        let summary = format!("Saved prefab '{rel_path}' from '{sel_id}'");
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.create_prefab_from_entities(
+                &stem,
+                &name,
+                &rel_path,
+                std::slice::from_ref(&sel_id),
+                None,
+                "human",
+                &summary,
+                expected.as_deref(),
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .create_prefab_from_entities_with_expected(
+                    &stem,
+                    &name,
+                    &rel_path,
+                    std::slice::from_ref(&sel_id),
+                    None,
+                    "human",
+                    &summary,
+                    expected.as_deref(),
+                )
         };
-        match ws.create_prefab_from_entities(
-            &stem,
-            &name,
-            &rel_path,
-            std::slice::from_ref(&sel_id),
-            None,
-            "human",
-            &format!("Saved prefab '{rel_path}' from '{sel_id}'"),
-        ) {
+        match res {
             Ok(out) => {
+                self.known_head_revision = Some(out.revision_id.clone());
+                self.record_undo_rev(out.revision_id.clone());
                 self.selected_revision = Some(out.revision_id.clone());
                 self.refresh_asset_browser();
                 self.refresh_supervisor_caches();
                 self.set_status(format!("Saved prefab {rel_path}"), false);
             }
-            Err(e) => self.set_status(format!("Save prefab failed: {e}"), true),
+            Err(e) => {
+                let _ = self.format_and_handle_workspace_error("Save prefab", e);
+            }
         }
     }
 
@@ -781,6 +796,9 @@ impl EditorApp {
             .find(|(_, d)| d.kind == kind && d.path == rel_path)
         {
             return Ok(existing_key.clone());
+        }
+        if !self.workspace.is_open() {
+            return Err("no active project workspace".to_string());
         }
         let base = sanitize_key(&file_stem_label(rel_path));
         let key = if !self.scene_doc.assets.contains_key(&base) {
@@ -803,20 +821,49 @@ impl EditorApp {
         let ops = serde_json::json!([
             { "op": "add", "path": format!("/assets/{pointer_key}"), "value": decl }
         ]);
-        let Some(ws) = self.workspace.as_mut() else {
-            return Err("no active project workspace".to_string());
+        let summary = format!("Registered asset '{key}' ({rel_path})");
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.patch_scene_with_expected(
+                None,
+                &ops,
+                "human",
+                &summary,
+                expected.as_deref(),
+                None,
+            ))
+        } else {
+            self.workspace
+                .as_mut()
+                .unwrap()
+                .apply_scene_patch_with_options(
+                    "human",
+                    None,
+                    &ops,
+                    &summary,
+                    false,
+                    &zulvox_workspace::WriteOptions {
+                        expected_revision: expected,
+                        expected_entity_id: None,
+                    },
+                )
         };
-        ws.apply_scene_patch(
-            "human",
-            None,
-            &ops,
-            &format!("Registered asset '{key}' ({rel_path})"),
-            false,
-        )
-        .map_err(|e| format!("failed to register asset '{key}': {e}"))?;
-        self.scene_doc.assets.insert(key.clone(), decl.clone());
-        self.world.scene.assets.insert(key.clone(), decl);
-        Ok(key)
+        match res {
+            Ok(outcome) => {
+                self.known_head_revision = Some(outcome.revision_id.clone());
+                self.record_undo_rev(outcome.revision_id.clone());
+                self.selected_revision = Some(outcome.revision_id);
+                self.scene_doc.assets.insert(key.clone(), decl.clone());
+                self.world.scene.assets.insert(key.clone(), decl);
+                self.refresh_supervisor_caches();
+                Ok(key)
+            }
+            Err(e) => {
+                Err(self.format_and_handle_workspace_error(&format!("Register asset '{key}'"), e))
+            }
+        }
     }
 
     /// Triggers the native OS file picker and imports the chosen asset into the workspace.
@@ -841,9 +888,9 @@ impl EditorApp {
         source_path: &Path,
         ground_y: bool,
     ) -> Result<String, String> {
-        let Some(ws) = self.workspace.as_mut() else {
+        if !self.workspace.is_open() {
             return Err("no active project workspace".to_string());
-        };
+        }
         let ext = source_path
             .extension()
             .and_then(|e| e.to_str())
@@ -859,13 +906,7 @@ impl EditorApp {
             let content = std::fs::read_to_string(source_path)
                 .map_err(|e| format!("failed to read script '{}': {e}", source_path.display()))?;
             let rel = format!("scripts/{file_name}");
-            let out = ws
-                .write_script("human", &rel, &content, Some(&format!("Imported {rel}")))
-                .map_err(|e| format!("Import script failed: {e}"))?;
-            self.selected_revision = Some(out.revision_id);
-            self.reload_script_engine();
-            self.refresh_asset_browser();
-            self.refresh_supervisor_caches();
+            self.write_script_asset(&rel, &content, Some(&format!("Imported {rel}")))?;
             self.set_status(format!("Imported script '{rel}'"), false);
             return Ok(rel);
         }
@@ -873,10 +914,7 @@ impl EditorApp {
             let content = std::fs::read_to_string(source_path)
                 .map_err(|e| format!("failed to read shader '{}': {e}", source_path.display()))?;
             let rel = format!("assets/shaders/{file_name}");
-            let out = ws
-                .write_shader("human", &rel, &content, Some(&format!("Imported {rel}")))
-                .map_err(|e| format!("Import shader failed: {e}"))?;
-            self.selected_revision = Some(out.revision_id);
+            self.write_shader_asset(&rel, &content, Some(&format!("Imported {rel}")))?;
             self.ensure_asset_decl(AssetKind::Shader, &rel)?;
             self.dirty_shader_reload = true;
             self.refresh_asset_browser();
@@ -896,10 +934,23 @@ impl EditorApp {
             register_asset_key: stem_key,
             ..zulvox_workspace::ImportAssetOptions::default()
         };
-        let res = ws
-            .import_asset(&opts, "human")
-            .map_err(|e| format!("Import failed: {e}"))?;
+        let expected = self.known_head_revision.clone();
+        let res = if let (Some(rt), Some(client)) =
+            (self.service_rt.as_ref(), self.service_client.as_ref())
+        {
+            rt.block_on(client.import_asset(&opts, "human", expected.as_deref()))
+        } else {
+            self.workspace.as_mut().unwrap().import_asset_with_expected(
+                &opts,
+                "human",
+                expected.as_deref(),
+            )
+        }
+        .map_err(|e| self.format_and_handle_workspace_error("Import asset", e))?;
         let out_path = res.out_path.clone();
+        self.known_head_revision = Some(res.revision.clone());
+        self.record_undo_rev(res.revision.clone());
+        self.selected_revision = Some(res.revision.clone());
         self.reload_scene_from_disk();
         self.refresh_asset_browser();
         self.refresh_supervisor_caches();
@@ -939,11 +990,12 @@ impl EditorApp {
                         break cand;
                     }
                 };
-                let outcome = self
-                    .workspace
-                    .as_mut()
-                    .unwrap()
-                    .instantiate_prefab_into_scene(
+                let expected = self.known_head_revision.clone();
+                let summary = format!("Instantiated prefab '{label}'");
+                let outcome = if let (Some(rt), Some(client)) =
+                    (self.service_rt.as_ref(), self.service_client.as_ref())
+                {
+                    rt.block_on(client.instantiate_prefab(
                         &rel_path,
                         &prefix,
                         pos,
@@ -952,10 +1004,30 @@ impl EditorApp {
                         None,
                         None,
                         "human",
-                        &format!("Instantiated prefab '{label}'"),
-                    )
-                    .map_err(|e| format!("prefab drop failed: {e}"))?;
+                        &summary,
+                        expected.as_deref(),
+                    ))
+                } else {
+                    self.workspace
+                        .as_mut()
+                        .unwrap()
+                        .instantiate_prefab_into_scene_with_expected(
+                            &rel_path,
+                            &prefix,
+                            pos,
+                            None,
+                            None,
+                            None,
+                            None,
+                            "human",
+                            &summary,
+                            expected.as_deref(),
+                        )
+                }
+                .map_err(|e| self.format_and_handle_workspace_error("Instantiate prefab", e))?;
                 let first_id = outcome.entity_ids.first().cloned();
+                self.known_head_revision = Some(outcome.revision_id.clone());
+                self.record_undo_rev(outcome.revision_id.clone());
                 self.selected_entity = first_id.clone();
                 self.selected_revision = Some(outcome.revision_id.clone());
                 self.reload_scene_from_disk();
@@ -1014,22 +1086,10 @@ impl EditorApp {
                     double_sided: None,
                     outline: None,
                 }));
-                let outcome = self
-                    .workspace
-                    .as_mut()
-                    .unwrap()
-                    .entity_add(
-                        "human",
-                        None,
-                        ent,
-                        Some(&format!("Placed mesh '{label}' as '{id}'")),
-                    )
-                    .map_err(|e| format!("mesh drop failed: {e}"))?;
-                self.selected_entity = Some(id.clone());
-                self.selected_revision = Some(outcome.revision_id.clone());
-                self.reload_scene_from_disk();
+                let rev =
+                    self.commit_entity_add(ent, &format!("Placed mesh '{label}' as '{id}'"))?;
                 self.dirty_temporal_reset = true;
-                self.set_status(format!("Placed '{id}' ({})", outcome.revision_id), false);
+                self.set_status(format!("Placed '{id}' ({rev})"), false);
                 Ok(id)
             }
             BrowserDragPayload::Shader { rel_path, label } => {
@@ -1627,28 +1687,7 @@ impl EditorApp {
                 }
                 if let Some((old_rel, new_rel)) = trigger_rename_commit {
                     self.renaming_asset = None;
-                    if let Some(ws) = self.workspace.as_mut() {
-                        match ws.rename_asset("human", &old_rel, &new_rel) {
-                            Ok(rep) => {
-                                self.thumbnail_cache.remove(&old_rel);
-                                self.record_undo_rev(rep.revision_id.clone());
-                                self.selected_revision = Some(rep.revision_id.clone());
-                                self.reload_scene_from_disk();
-                                self.set_status(
-                                    format!(
-                                        "Renamed -> {} ({} scenes, {} prefabs)",
-                                        rep.new_path,
-                                        rep.updated_scenes.len(),
-                                        rep.updated_prefabs.len()
-                                    ),
-                                    false,
-                                );
-                            }
-                            Err(e) => {
-                                self.set_status(format!("Rename failed: {e}"), true);
-                            }
-                        }
-                    }
+                    let _ = self.rename_asset(&old_rel, &new_rel);
                 }
                 if let Some(scene_rel) = trigger_open_scene_tab {
                     self.open_scene_in_tab(&scene_rel);

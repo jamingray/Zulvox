@@ -8,7 +8,7 @@ use zulvox_contract::{
     CameraComponent, CameraKind, CameraProjection, Component, EntityDoc, EnvironmentConfig,
     LightComponent, LightKind, PrefabDocument, SceneDocument, SceneKind, SceneMeta, SceneSpace,
 };
-use zulvox_workspace::Workspace;
+use zulvox_workspace::{Workspace, WorkspaceError};
 
 use crate::theme::{
     ACCENT, ACCENT_DIM, AMBER, BG_CARD, BG_PANEL, BORDER, BORDER_SUBTLE, FONT_SM, FONT_XS, GREEN,
@@ -245,6 +245,17 @@ impl EditorTabsState {
         ws: &mut Workspace,
         edited_scene: &SceneDocument,
     ) -> Result<(String, String), String> {
+        self.save_active_prefab_with_expected(ws, edited_scene, None)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Saves the currently active `PrefabStage` tab back to disk with optimistic revision check.
+    pub fn save_active_prefab_with_expected(
+        &mut self,
+        ws: &mut Workspace,
+        edited_scene: &SceneDocument,
+        expected_revision: Option<&str>,
+    ) -> Result<(String, String), WorkspaceError> {
         let Some(EditorDocumentTab::PrefabStage {
             rel_path,
             prefab_doc,
@@ -252,7 +263,9 @@ impl EditorTabsState {
             ..
         }) = self.tabs.get_mut(self.active_index)
         else {
-            return Err("active tab is not a Prefab Stage".to_string());
+            return Err(WorkspaceError::InvalidPrefab(
+                "active tab is not a Prefab Stage".to_string(),
+            ));
         };
         let stage_entities: Vec<EntityDoc> = edited_scene
             .entities
@@ -262,14 +275,13 @@ impl EditorTabsState {
             .collect();
         prefab_doc.entities = stage_entities;
         prefab_doc.assets = edited_scene.assets.clone();
-        let outcome = ws
-            .write_prefab(
-                rel_path,
-                prefab_doc,
-                "human",
-                &format!("Saved prefab '{rel_path}'"),
-            )
-            .map_err(|e| e.to_string())?;
+        let outcome = ws.write_prefab_with_expected(
+            rel_path,
+            prefab_doc,
+            "human",
+            &format!("Saved prefab '{rel_path}'"),
+            expected_revision,
+        )?;
         *dirty = false;
         Ok((rel_path.clone(), outcome.revision_id))
     }

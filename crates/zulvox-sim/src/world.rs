@@ -1,9 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zulvox_contract::storage::{
+    DEFAULT_APPLICATION_ID, StoragePaths, atomic_replace_file, migrate_save_slot_doc,
+    validate_slot_name,
+};
 use zulvox_contract::{
     AudioAttenuation, AudioBus, AudioZoneShape, Bounds3, CameraComponent, CameraKind,
     ColliderShape, Component, ControllerKind, EntityDoc, GraphicsCapabilities,
@@ -26,10 +32,11 @@ use zulvox_terrain::HeightfieldGrid;
 use zulvox_vfx::{VfxSummary, VfxSystem};
 
 use crate::digest::{StateDigest, compute_digest_with_dialogue};
-use crate::replay::{DigestCheckpoint, ReplayFile, ReplayInputEvent};
+use crate::replay::{DigestCheckpoint, ReplayCommandEvent, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
 use crate::script_api::{
-    ScriptEngine, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError, ScriptStats,
+    ScriptEngine, ScriptEngineFactory, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
+    ScriptStats,
 };
 
 const MAX_EVENT_HISTORY: usize = 512;
@@ -101,6 +108,8 @@ pub enum SimError {
     Patch(#[from] zulvox_contract::PatchError),
     #[error("entity not found: {0}")]
     EntityNotFound(String),
+    #[error("entity already exists: {0}")]
+    EntityAlreadyExists(String),
     #[error("scene validation failed with {0} error(s)")]
     ValidationFailed(usize),
     #[error("script error: {0}")]
@@ -450,6 +459,61 @@ pub struct UiClickOutcome {
     pub paused: bool,
 }
 
+/// Summary returned by [`World::load_project_content`] (`S2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentLoadReport {
+    pub anim_graphs_loaded: usize,
+    pub anim_clip_durations_loaded: usize,
+    pub sequences_loaded: usize,
+    pub behavior_trees_loaded: usize,
+    pub dialogues_loaded: usize,
+    pub spritesheets_loaded: usize,
+    pub item_databases_loaded: usize,
+    pub scenes_loaded: usize,
+}
+
+/// Unified host configuration for building a deterministic [`World`] session (`S1` + `S2`).
+#[derive(Clone, Default)]
+pub struct SessionBuildConfig {
+    pub project_root: Option<PathBuf>,
+    pub storage_paths: Option<StoragePaths>,
+    pub save_disk_enabled: bool,
+    pub script_engine_factory: Option<Arc<dyn ScriptEngineFactory>>,
+    pub active_scene_path: Option<String>,
+    pub seed: Option<u64>,
+}
+
+/// Builds a [`World`] with shared content loading, storage layout, and script factory capability.
+pub fn build_session_world(
+    scene: SceneDocument,
+    manifest: Option<&ProjectManifest>,
+    config: SessionBuildConfig,
+) -> Result<(World, ContentLoadReport), String> {
+    let seed = config.seed.unwrap_or(1);
+    let mut world = World::from_scene(scene, manifest, seed);
+    if let Some(ref active) = config.active_scene_path {
+        world.set_active_scene_path(active);
+    }
+    if let Some(paths) = config.storage_paths {
+        world.set_storage_paths(paths, config.save_disk_enabled);
+    } else {
+        world.save_disk_enabled = config.save_disk_enabled;
+    }
+    let report = if let Some(ref root) = config.project_root {
+        world.load_project_content(root)?
+    } else {
+        ContentLoadReport::default()
+    };
+    if let Some(factory) = config.script_engine_factory {
+        world.set_script_engine_factory(factory);
+        if world.needs_scripts() {
+            world.ensure_script_engine()?;
+        }
+    }
+    Ok((world, report))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputCommand {
@@ -683,9 +747,9 @@ pub struct WorldSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_scene_transition: Option<PendingSceneTransition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_hold_ticks: BTreeMap<(u8, String), u32>,
+    pub input_hold_ticks: BTreeMap<u8, BTreeMap<String, u32>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub input_last_press_tick: BTreeMap<(u8, String), u64>,
+    pub input_last_press_tick: BTreeMap<u8, BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub input_triggered: BTreeSet<(u8, String)>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -847,23 +911,36 @@ pub struct World {
     pub input_rebind_overrides: BTreeMap<String, Vec<String>>,
     /// Non-digested action currently awaiting key press capture in the window runtime.
     pub pending_rebind_action: Option<String>,
-    /// Snapshotted enhanced-input hold tick counters (`(player_index, action) -> ticks`).
-    input_hold_ticks: BTreeMap<(u8, String), u32>,
+    /// Snapshotted enhanced-input hold tick counters (`player_index -> action -> ticks`).
+    input_hold_ticks: BTreeMap<u8, BTreeMap<String, u32>>,
     /// Snapshotted tick index of last press edge for double-tap evaluation.
-    input_last_press_tick: BTreeMap<(u8, String), u64>,
+    input_last_press_tick: BTreeMap<u8, BTreeMap<String, u64>>,
     /// Snapshotted actions whose enhanced trigger condition is active this tick.
     input_triggered: BTreeSet<(u8, String)>,
+    /// Manifest-level physics gravity fallback for scene transitions and live patches (`S2`).
+    manifest_gravity: Option<[f32; 3]>,
+    /// Optional three-tier durable storage layout for saves (`W3`).
+    storage_paths: Option<StoragePaths>,
     /// Snapshotted actions whose enhanced trigger fired on the rising edge this tick.
     input_just_triggered: BTreeSet<(u8, String)>,
     script_engine: Option<Box<dyn ScriptEngine>>,
+    script_engine_factory: Option<Arc<dyn ScriptEngineFactory>>,
     recording: bool,
+    replay_tick: u64,
     recorded_inputs: Vec<ReplayInputEvent>,
+    recorded_commands: Vec<ReplayCommandEvent>,
     recorded_checkpoints: Vec<DigestCheckpoint>,
+    unrecorded_net_inputs: bool,
+    initial_replay_scene_path: Option<String>,
+    initial_replay_content_hash: Option<String>,
+    in_ui_click_command: bool,
+    last_transition_error: Option<String>,
 }
 
 impl World {
     pub fn from_scene(scene: SceneDocument, manifest: Option<&ProjectManifest>, seed: u64) -> Self {
         let tick_rate = scene.effective_tick_rate(manifest).clamp(1, 240);
+        let manifest_gravity = manifest.map(|m| m.physics.gravity);
         let gravity = scene.effective_gravity(manifest);
         let fixed_dt = 1.0 / (tick_rate as f64);
 
@@ -1138,10 +1215,20 @@ impl World {
             input_last_press_tick: BTreeMap::new(),
             input_triggered: BTreeSet::new(),
             input_just_triggered: BTreeSet::new(),
+            manifest_gravity,
+            storage_paths: None,
             script_engine: None,
+            script_engine_factory: None,
             recording: false,
+            replay_tick: 0,
             recorded_inputs: Vec::new(),
+            recorded_commands: Vec::new(),
             recorded_checkpoints: Vec::new(),
+            unrecorded_net_inputs: false,
+            initial_replay_scene_path: None,
+            initial_replay_content_hash: None,
+            in_ui_click_command: false,
+            last_transition_error: None,
         };
         world.refresh_world_transforms_inner(true);
         if has_nav_agent {
@@ -1172,6 +1259,48 @@ impl World {
         self.script_engine = Some(engine);
         self.refresh_world_transforms();
         Ok(())
+    }
+
+    /// Registers a `ScriptEngineFactory` capability so transitions from script-free scenes
+    /// into scripted scenes can instantiate a script engine lazily (`S1`).
+    pub fn set_script_engine_factory(&mut self, factory: Arc<dyn ScriptEngineFactory>) {
+        self.script_engine_factory = Some(factory);
+    }
+
+    /// Returns `true` if any alive entity in this world currently carries a `script` component.
+    pub fn needs_scripts(&self) -> bool {
+        self.entities
+            .values()
+            .any(|e| e.alive && e.components.contains_key("script"))
+    }
+
+    /// Ensures a `ScriptEngine` is attached using the configured `ScriptEngineFactory` (`S1`).
+    pub fn ensure_script_engine(&mut self) -> Result<(), String> {
+        if self.script_engine.is_some() {
+            return Ok(());
+        }
+        let Some(ref factory) = self.script_engine_factory else {
+            return Err("no ScriptEngineFactory configured on World".to_string());
+        };
+        let engine = factory.create_engine(self.project_root.as_deref())?;
+        self.attach_script_engine(engine)
+    }
+
+    /// Returns the diagnostic message from the most recent failed scene transition, if any.
+    pub fn last_transition_error(&self) -> Option<&str> {
+        self.last_transition_error.as_deref()
+    }
+
+    /// Returns the effective gravity vector (`scene.meta.gravity` -> `manifest_gravity` -> space default).
+    pub fn effective_gravity(&self) -> [f32; 3] {
+        self.scene
+            .meta
+            .gravity
+            .or(self.manifest_gravity)
+            .unwrap_or(match self.scene.meta.space {
+                SceneSpace::ThreeD => [0.0, -9.81, 0.0],
+                SceneSpace::TwoD => [0.0, -18.0, 0.0],
+            })
     }
 
     /// Hot-reloads a script module while preserving `script_state` on every entity.
@@ -1284,6 +1413,232 @@ impl World {
         }
     }
 
+    /// Configures durable per-user save storage paths independently of `project_root` (`W3`).
+    pub fn set_storage_paths(&mut self, paths: StoragePaths, disk_enabled: bool) {
+        self.storage_paths = Some(paths);
+        self.save_disk_enabled = disk_enabled;
+    }
+
+    /// Loads all declared scene assets (`animgraph`, `sequence`, `behavior`, `dialogue`,
+    /// `spritesheet`, `items`, skinned mesh clip durations) and project `scenes/**/*.scene.json`
+    /// from `root`, completely independent of save-root configuration (`S2`).
+    ///
+    /// Returns structured errors if any declared asset or scene file fails to read or parse.
+    pub fn load_project_content(&mut self, root: &Path) -> Result<ContentLoadReport, String> {
+        let mut report = ContentLoadReport::default();
+        self.project_root = Some(root.to_path_buf());
+
+        let mut new_anim_graphs = Vec::new();
+        let mut new_clip_durations = Vec::new();
+        let mut new_sequences = Vec::new();
+        let mut new_behavior_trees = Vec::new();
+        let mut new_dialogues = Vec::new();
+        let mut new_spritesheets = Vec::new();
+        let mut new_item_databases = Vec::new();
+
+        for (key, decl) in &self.scene.assets {
+            let rel = decl.path.replace('\\', "/");
+            if rel.contains("..") || Path::new(&rel).is_absolute() {
+                return Err(format!(
+                    "invalid asset path '{}' for {:?} asset '{}'",
+                    decl.path, decl.kind, key
+                ));
+            }
+            let full = root.join(&rel);
+            match decl.kind {
+                zulvox_contract::AssetKind::AnimGraph => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!(
+                            "failed to read animgraph asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    let doc = zulvox_contract::parse_anim_graph_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse animgraph asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_anim_graphs.push((key.clone(), doc));
+                }
+                zulvox_contract::AssetKind::Mesh => {
+                    if full.is_file() && zulvox_anim::is_skinned_gltf(&full) {
+                        let asset = zulvox_anim::load_skinned_gltf(&full).map_err(|e| {
+                            format!(
+                                "failed to load skinned mesh '{key}' at '{}': {e}",
+                                decl.path
+                            )
+                        })?;
+                        let durs: BTreeMap<String, f32> = asset
+                            .clips
+                            .iter()
+                            .map(|(k, c)| (k.clone(), c.duration_s))
+                            .collect();
+                        new_clip_durations.push((key.clone(), durs));
+                    }
+                }
+                zulvox_contract::AssetKind::Sequence => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!(
+                            "failed to read sequence asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    let doc = zulvox_contract::parse_sequence_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse sequence asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_sequences.push((key.clone(), doc));
+                }
+                zulvox_contract::AssetKind::Behavior => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!(
+                            "failed to read behavior asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    let doc = zulvox_contract::parse_behavior_tree_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse behavior asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_behavior_trees.push((key.clone(), doc));
+                }
+                zulvox_contract::AssetKind::Dialogue => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!(
+                            "failed to read dialogue asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    let doc = zulvox_contract::parse_dialogue_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse dialogue asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_dialogues.push((key.clone(), doc));
+                }
+                zulvox_contract::AssetKind::SpriteSheet => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!(
+                            "failed to read spritesheet asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    let doc = zulvox_contract::parse_spritesheet_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse spritesheet asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_spritesheets.push((key.clone(), doc));
+                }
+                zulvox_contract::AssetKind::Items => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        format!("failed to read items asset '{key}' at '{}': {e}", decl.path)
+                    })?;
+                    let doc = zulvox_contract::parse_items_json(&text).map_err(|e| {
+                        format!(
+                            "failed to parse items asset '{key}' at '{}': {e}",
+                            decl.path
+                        )
+                    })?;
+                    new_item_databases.push((key.clone(), doc));
+                }
+                _ => {}
+            }
+        }
+
+        let mut seen_extra_graphs = BTreeSet::new();
+        for (eid, ent) in &self.entities {
+            if let Some(Component::Animator(a)) = ent.components.get("animator")
+                && let Some(ref gpath) = a.graph
+                && !self.anim_graphs.contains_key(gpath)
+                && !new_anim_graphs.iter().any(|(k, _)| k == gpath)
+                && seen_extra_graphs.insert(gpath.clone())
+            {
+                let rel = gpath.replace('\\', "/");
+                if rel.contains("..") || Path::new(&rel).is_absolute() {
+                    return Err(format!(
+                        "invalid animator.graph path '{gpath}' on entity '{eid}'"
+                    ));
+                }
+                let full = root.join(&rel);
+                let text = fs::read_to_string(&full).map_err(|e| {
+                    format!("failed to read animator.graph '{gpath}' on entity '{eid}': {e}")
+                })?;
+                let doc = zulvox_contract::parse_anim_graph_json(&text).map_err(|e| {
+                    format!("failed to parse animator.graph '{gpath}' on entity '{eid}': {e}")
+                })?;
+                new_anim_graphs.push((gpath.clone(), doc));
+            }
+        }
+
+        let mut scene_files = Vec::new();
+        collect_scene_files(root, &root.join("scenes"), &mut scene_files);
+        let mut new_scenes = Vec::with_capacity(scene_files.len());
+        for (rel, full_path) in scene_files {
+            let text = fs::read_to_string(&full_path)
+                .map_err(|e| format!("failed to read scene '{rel}': {e}"))?;
+            let doc = zulvox_contract::parse_scene_json(&text)
+                .map_err(|e| format!("failed to parse scene '{rel}': {e}"))?;
+            new_scenes.push((rel, doc));
+        }
+
+        for (k, d) in new_anim_graphs {
+            self.anim_graphs.insert(k, d);
+            report.anim_graphs_loaded += 1;
+        }
+        for (k, d) in new_clip_durations {
+            self.anim_clip_durations.insert(k, d);
+            report.anim_clip_durations_loaded += 1;
+        }
+        for (k, d) in new_sequences {
+            self.sequences.insert(k, d);
+            report.sequences_loaded += 1;
+        }
+        for (k, d) in new_behavior_trees {
+            self.behavior_trees.insert(k, d);
+            report.behavior_trees_loaded += 1;
+        }
+        for (k, d) in new_dialogues {
+            self.dialogues.insert(k, d);
+            report.dialogues_loaded += 1;
+        }
+        if self.dialogue_state.active_dialogue.is_none() {
+            let auto_id = self
+                .entities
+                .values()
+                .find_map(|e| match e.components.get("dialogue") {
+                    Some(Component::Dialogue(d)) if e.alive && d.enabled && d.auto_start => {
+                        Some(d.graph.clone())
+                    }
+                    _ => None,
+                });
+            if let Some(gid) = auto_id {
+                self.dialogue_start(&gid);
+            }
+        }
+        for (k, d) in new_spritesheets {
+            self.register_spritesheet(k, d);
+            report.spritesheets_loaded += 1;
+        }
+        for (k, d) in new_item_databases {
+            self.register_item_database(k, d);
+            report.item_databases_loaded += 1;
+        }
+        for (rel, doc) in new_scenes {
+            self.scene_catalog.insert(rel, doc);
+            report.scenes_loaded += 1;
+        }
+
+        Ok(report)
+    }
+
     pub fn set_project_save_root(&mut self, root: Option<PathBuf>, disk_enabled: bool) {
         if let Some(ref r) = root {
             self.load_anim_graphs_from_root(r);
@@ -1293,6 +1648,18 @@ impl World {
             self.load_spritesheets_from_root(r);
             self.load_item_databases_from_root(r);
             self.load_scene_catalog_from_root(r);
+            let app_id = r
+                .join("zulvox.project.json")
+                .is_file()
+                .then(|| fs::read_to_string(r.join("zulvox.project.json")).ok())
+                .flatten()
+                .and_then(|raw| zulvox_contract::parse_manifest_json(&raw).ok())
+                .map(|m| m.application.id)
+                .filter(|id| zulvox_contract::storage::validate_application_id(id).is_ok())
+                .unwrap_or_else(|| DEFAULT_APPLICATION_ID.to_string());
+            self.storage_paths = StoragePaths::for_dev_project(r, &app_id, None).ok();
+        } else {
+            self.storage_paths = None;
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
@@ -2443,10 +2810,55 @@ impl World {
                 elapsed_s: 0.0,
                 duration_s: dur,
                 alpha: 1.0,
-                target_scene: Some(norm),
+                target_scene: Some(norm.clone()),
             };
         }
+        if self.recording && !self.in_script_step && !self.in_ui_click_command {
+            self.recorded_commands
+                .push(ReplayCommandEvent::SceneTransition {
+                    tick: self.replay_tick,
+                    scene_path: norm,
+                });
+        }
         true
+    }
+
+    fn parse_transition_failure_tags(err: &str) -> (Option<String>, Option<String>) {
+        fn extract_quoted(haystack: &str, key: &str) -> Option<String> {
+            let marker = format!("{key} '");
+            let start = haystack.find(&marker)? + marker.len();
+            let rest = &haystack[start..];
+            let end = rest.find('\'')?;
+            Some(rest[..end].to_string())
+        }
+        (extract_quoted(err, "module"), extract_quoted(err, "entity"))
+    }
+
+    fn fail_scene_transition(
+        &mut self,
+        scene: &str,
+        module: Option<String>,
+        entity: Option<String>,
+        error: String,
+    ) {
+        let (parsed_mod, parsed_ent) = Self::parse_transition_failure_tags(&error);
+        let mod_val = module.or(parsed_mod);
+        let ent_val = entity.or(parsed_ent);
+        let rev = self.state_revision;
+        self.transition_overlay = SceneTransitionOverlay::default();
+        self.last_transition_error = Some(error.clone());
+        self.emit_event(
+            "scene-transition-failed",
+            Some("world".to_string()),
+            None,
+            serde_json::json!({
+                "scene": scene,
+                "module": mod_val,
+                "entity": ent_val,
+                "revision": rev,
+                "error": error,
+            }),
+        );
     }
 
     /// Immediately executes a queued scene transition if one is pending.
@@ -2458,8 +2870,12 @@ impl World {
         let Some(req) = self.pending_scene_transition.take() else {
             return false;
         };
-        let Ok((norm_path, target_doc)) = self.resolve_scene_doc(&req.scene_path) else {
-            return false;
+        let (norm_path, target_doc) = match self.resolve_scene_doc(&req.scene_path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.fail_scene_transition(&req.scene_path, None, None, err);
+                return false;
+            }
         };
         let carried: BTreeMap<String, EntityState> = self
             .entities
@@ -2469,7 +2885,11 @@ impl World {
             .collect();
         let carried_ids: BTreeSet<String> = carried.keys().cloned().collect();
 
-        let gravity = target_doc.effective_gravity(None);
+        let gravity = target_doc
+            .meta
+            .gravity
+            .or(self.manifest_gravity)
+            .unwrap_or_else(|| target_doc.effective_gravity(None));
         let mut next_physics = PhysicsWorld::build_from_scene(&target_doc, gravity);
         let mut next_entities = BTreeMap::new();
         let mut next_terrain_grids = BTreeMap::new();
@@ -2642,56 +3062,145 @@ impl World {
             }
         }
 
-        self.scene = target_doc;
-        self.physics = next_physics;
-        self.entities = next_entities;
-        self.terrain_grids = next_terrain_grids;
-        self.vfx = next_vfx;
-        self.camera_orbit = next_camera_orbit;
-        self.loaded_sub_scenes.clear();
-        self.fired_triggers.clear();
-        self.active_sensor_pairs.clear();
-        self.player_vertical_vel.clear();
-        self.player_fell_out.clear();
-        self.prev_nav_obstacle_pos.clear();
-        self.prev_kinematic_pos.clear();
-        self.script_rotated_entities.clear();
-        self.nav_agent_states.clear();
-        self.clock.simulation_paused = false;
-        self.input_context_stack.clear();
-        self.input_map = self
-            .scene
+        let next_input_map = target_doc
             .meta
             .input
             .clone()
             .or_else(|| self.manifest_input_map.clone());
-        let default_ctx = self
-            .input_map
+        let default_ctx = next_input_map
             .as_ref()
             .map(|i| i.default_context.clone())
             .unwrap_or_else(|| "gameplay".to_string());
-        self.input.context = default_ctx.clone();
-        for pin in self.player_inputs.values_mut() {
+        let mut next_input = self.input.clone();
+        next_input.context = default_ctx.clone();
+        let mut next_player_inputs = self.player_inputs.clone();
+        for pin in next_player_inputs.values_mut() {
             pin.context = default_ctx.clone();
         }
-        self.ui_overrides = UiRuntimeOverrides::default();
-        self.sprite_overrides.clear();
-        self.scene_generation = self.scene_generation.saturating_add(1);
-        self.active_scene_path = Some(norm_path.clone());
-        if let Some(root) = self.project_root.clone() {
-            self.load_anim_graphs_from_root(&root);
-            self.load_sequences_from_root(&root);
-            self.load_behavior_trees_from_root(&root);
-            self.load_dialogues_from_root(&root);
-            self.load_spritesheets_from_root(&root);
-            self.load_item_databases_from_root(&root);
+        let mut next_clock = self.clock.clone();
+        next_clock.simulation_paused = false;
+
+        let mut candidate = World {
+            scene: target_doc,
+            render_profile: self.render_profile.clone(),
+            clock: next_clock,
+            seed: self.seed,
+            rng: self.rng.clone(),
+            entities: next_entities,
+            physics: next_physics,
+            vfx: next_vfx,
+            terrain_grids: next_terrain_grids,
+            nav_grid: None,
+            nav_agent_states: BTreeMap::new(),
+            camera_orbit: next_camera_orbit,
+            script_rotated_entities: BTreeSet::new(),
+            in_script_step: false,
+            input: next_input,
+            player_inputs: next_player_inputs,
+            goals_reached: self.goals_reached.clone(),
+            fired_triggers: BTreeSet::new(),
+            player_vertical_vel: BTreeMap::new(),
+            player_fell_out: BTreeSet::new(),
+            next_event_seq: self.next_event_seq,
+            last_script_event_seq: self.last_script_event_seq,
+            events: self.events.clone(),
+            state_revision: self.state_revision,
+            nonfinite_scrubbed: self.nonfinite_scrubbed,
+            active_sensor_pairs: BTreeSet::new(),
+            script_initialized: self
+                .script_initialized
+                .iter()
+                .filter(|id| carried_ids.contains(*id))
+                .cloned()
+                .collect(),
+            script_disabled_modules: self.script_disabled_modules.clone(),
+            script_rng_draws: self.script_rng_draws.clone(),
+            next_spawn_seq: self.next_spawn_seq,
+            script_logs: self.script_logs.clone(),
+            script_errors: self.script_errors.clone(),
+            pending_audio_cues: self.pending_audio_cues.clone(),
+            next_audio_seq: self.next_audio_seq,
+            graphics_state: self.graphics_state.clone(),
+            graphics_capabilities: self.graphics_capabilities.clone(),
+            ui_config: self.ui_config.clone(),
+            builtin_overlay_open: self.builtin_overlay_open,
+            was_paused_before_overlay: self.was_paused_before_overlay,
+            ui_scale_override: self.ui_scale_override,
+            window_mode: self.window_mode,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            manifest_render_width: self.manifest_render_width,
+            manifest_render_height: self.manifest_render_height,
+            initial_snapshot: self.initial_snapshot.clone(),
+            pending_graphics_commands: self.pending_graphics_commands.clone(),
+            profiler: FlightRecorder::new(DEFAULT_RING_CAPACITY),
+            net_status: self.net_status.clone(),
+            net_lobby: self.net_lobby.clone(),
+            in_memory_saves: self.in_memory_saves.clone(),
+            project_root: self.project_root.clone(),
+            save_disk_enabled: self.save_disk_enabled,
+            anim_graphs: self.anim_graphs.clone(),
+            anim_clip_durations: self.anim_clip_durations.clone(),
+            sequences: self.sequences.clone(),
+            behavior_trees: self.behavior_trees.clone(),
+            dialogues: self.dialogues.clone(),
+            dialogue_state: self.dialogue_state.clone(),
+            camera_rig: self.camera_rig.clone(),
+            prev_nav_obstacle_pos: BTreeMap::new(),
+            prev_kinematic_pos: BTreeMap::new(),
+            ui_overrides: UiRuntimeOverrides::default(),
+            sprite_overrides: BTreeMap::new(),
+            input_context_stack: Vec::new(),
+            input_map: next_input_map,
+            manifest_input_map: self.manifest_input_map.clone(),
+            paused_ticks: self.paused_ticks,
+            pending_audio_bus_volumes: self.pending_audio_bus_volumes.clone(),
+            pending_audio_dsp_commands: self.pending_audio_dsp_commands.clone(),
+            active_scene_path: Some(norm_path.clone()),
+            scene_generation: self.scene_generation.saturating_add(1),
+            loaded_sub_scenes: BTreeMap::new(),
+            scene_catalog: self.scene_catalog.clone(),
+            spritesheets: self.spritesheets.clone(),
+            item_databases: self.item_databases.clone(),
+            pending_scene_transition: None,
+            transition_overlay: self.transition_overlay.clone(),
+            rumble_queue: self.rumble_queue.clone(),
+            input_rebind_overrides: self.input_rebind_overrides.clone(),
+            pending_rebind_action: self.pending_rebind_action.clone(),
+            input_hold_ticks: self.input_hold_ticks.clone(),
+            input_last_press_tick: self.input_last_press_tick.clone(),
+            input_triggered: self.input_triggered.clone(),
+            input_just_triggered: self.input_just_triggered.clone(),
+            manifest_gravity: self.manifest_gravity,
+            storage_paths: self.storage_paths.clone(),
+            script_engine: None,
+            script_engine_factory: None,
+            recording: false,
+            replay_tick: 0,
+            recorded_inputs: Vec::new(),
+            recorded_commands: Vec::new(),
+            recorded_checkpoints: Vec::new(),
+            unrecorded_net_inputs: false,
+            initial_replay_scene_path: None,
+            initial_replay_content_hash: None,
+            in_ui_click_command: false,
+            last_transition_error: None,
+        };
+
+        if let Some(root) = candidate.project_root.clone() {
+            candidate.load_anim_graphs_from_root(&root);
+            candidate.load_sequences_from_root(&root);
+            candidate.load_behavior_trees_from_root(&root);
+            candidate.load_dialogues_from_root(&root);
+            candidate.load_spritesheets_from_root(&root);
+            candidate.load_item_databases_from_root(&root);
         }
-        self.refresh_world_transforms_inner(true);
-        self.nav_grid = if has_nav_agent {
+        candidate.refresh_world_transforms_inner(true);
+        candidate.nav_grid = if has_nav_agent {
             Some(build_nav_grid(
-                &self.scene,
-                &self.entities,
-                &self.terrain_grids,
+                &candidate.scene,
+                &candidate.entities,
+                &candidate.terrain_grids,
                 if max_nav_radius > 0.0 {
                     max_nav_radius
                 } else {
@@ -2701,15 +3210,114 @@ impl World {
         } else {
             None
         };
-        self.script_initialized
-            .retain(|id| carried_ids.contains(id));
-        if let Some(mut engine) = self.script_engine.take() {
-            self.in_script_step = true;
-            let _ = engine.on_world_restored(self);
-            let _ = engine.init_world(self);
-            self.in_script_step = false;
-            self.script_engine = Some(engine);
+
+        let needs_scripts = candidate.needs_scripts();
+        let mut engine_opt = self.script_engine.take();
+        let mut created_fresh = false;
+        if engine_opt.is_none() && needs_scripts {
+            match self.script_engine_factory.as_ref() {
+                Some(factory) => match factory.create_engine(self.project_root.as_deref()) {
+                    Ok(eng) => {
+                        engine_opt = Some(eng);
+                        created_fresh = true;
+                    }
+                    Err(err) => {
+                        self.fail_scene_transition(&norm_path, None, None, err);
+                        return false;
+                    }
+                },
+                None => {
+                    self.fail_scene_transition(
+                        &norm_path,
+                        None,
+                        None,
+                        format!(
+                            "scene '{norm_path}' requires scripting, but no ScriptEngine or ScriptEngineFactory is configured"
+                        ),
+                    );
+                    return false;
+                }
+            }
         }
+
+        if let Some(mut engine) = engine_opt {
+            if let Err(err) = engine.prepare_scene_modules(&candidate, &candidate.scene) {
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                self.fail_scene_transition(&norm_path, None, None, err);
+                return false;
+            }
+            candidate.in_script_step = true;
+            let script_res = engine.init_transition_world(&mut candidate);
+            candidate.in_script_step = false;
+            if let Err(err) = script_res {
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                self.fail_scene_transition(&norm_path, None, None, err);
+                return false;
+            }
+            candidate.refresh_world_transforms_inner(true);
+            candidate.script_engine = Some(engine);
+        }
+
+        // Commit staged candidate atomically into `self`, preserving host profiler/recording/factory state.
+        self.scene = candidate.scene;
+        self.clock = candidate.clock;
+        self.rng = candidate.rng;
+        self.entities = candidate.entities;
+        self.physics = candidate.physics;
+        self.vfx = candidate.vfx;
+        self.terrain_grids = candidate.terrain_grids;
+        self.nav_grid = candidate.nav_grid;
+        self.nav_agent_states = candidate.nav_agent_states;
+        self.camera_orbit = candidate.camera_orbit;
+        self.script_rotated_entities = candidate.script_rotated_entities;
+        self.input = candidate.input;
+        self.player_inputs = candidate.player_inputs;
+        self.goals_reached = candidate.goals_reached;
+        self.fired_triggers = candidate.fired_triggers;
+        self.player_vertical_vel = candidate.player_vertical_vel;
+        self.player_fell_out = candidate.player_fell_out;
+        self.next_event_seq = candidate.next_event_seq;
+        self.last_script_event_seq = candidate.last_script_event_seq;
+        self.events = candidate.events;
+        self.nonfinite_scrubbed = candidate.nonfinite_scrubbed;
+        self.active_sensor_pairs = candidate.active_sensor_pairs;
+        self.script_initialized = candidate.script_initialized;
+        self.script_disabled_modules = candidate.script_disabled_modules;
+        self.script_rng_draws = candidate.script_rng_draws;
+        self.next_spawn_seq = candidate.next_spawn_seq;
+        self.script_logs = candidate.script_logs;
+        self.script_errors = candidate.script_errors;
+        self.pending_audio_cues = candidate.pending_audio_cues;
+        self.next_audio_seq = candidate.next_audio_seq;
+        self.pending_graphics_commands = candidate.pending_graphics_commands;
+        self.in_memory_saves = candidate.in_memory_saves;
+        self.anim_graphs = candidate.anim_graphs;
+        self.anim_clip_durations = candidate.anim_clip_durations;
+        self.sequences = candidate.sequences;
+        self.behavior_trees = candidate.behavior_trees;
+        self.dialogues = candidate.dialogues;
+        self.dialogue_state = candidate.dialogue_state;
+        self.prev_nav_obstacle_pos = candidate.prev_nav_obstacle_pos;
+        self.prev_kinematic_pos = candidate.prev_kinematic_pos;
+        self.ui_overrides = candidate.ui_overrides;
+        self.sprite_overrides = candidate.sprite_overrides;
+        self.input_context_stack = candidate.input_context_stack;
+        self.input_map = candidate.input_map;
+        self.pending_audio_bus_volumes = candidate.pending_audio_bus_volumes;
+        self.pending_audio_dsp_commands = candidate.pending_audio_dsp_commands;
+        self.active_scene_path = candidate.active_scene_path;
+        self.scene_generation = candidate.scene_generation;
+        self.loaded_sub_scenes = candidate.loaded_sub_scenes;
+        self.scene_catalog = candidate.scene_catalog;
+        self.spritesheets = candidate.spritesheets;
+        self.item_databases = candidate.item_databases;
+        self.script_engine = candidate.script_engine;
+        self.last_transition_error = None;
+
         let scene_gen = self.scene_generation;
         self.emit_event(
             "scene-loaded",
@@ -3043,7 +3651,7 @@ impl World {
 
     fn evaluate_action_triggers(&mut self, dt: f32) {
         self.input_just_triggered.clear();
-        let Some(ref input_cfg) = self.scene.meta.input else {
+        let Some(ref input_cfg) = self.input_map else {
             self.input_triggered.clear();
             return;
         };
@@ -3071,11 +3679,21 @@ impl World {
                     zulvox_contract::InputTriggerKind::Press => pressed,
                     zulvox_contract::InputTriggerKind::Hold => {
                         let ticks = if held || pressed {
-                            let e = self.input_hold_ticks.entry(key.clone()).or_insert(0);
+                            let e = self
+                                .input_hold_ticks
+                                .entry(pidx)
+                                .or_default()
+                                .entry(action.clone())
+                                .or_insert(0);
                             *e = e.saturating_add(1);
                             *e
                         } else {
-                            self.input_hold_ticks.remove(&key);
+                            if let Some(map) = self.input_hold_ticks.get_mut(&pidx) {
+                                map.remove(action);
+                                if map.is_empty() {
+                                    self.input_hold_ticks.remove(&pidx);
+                                }
+                            }
                             0
                         };
                         let need_s = trig.hold_s.unwrap_or(0.35).max(0.0);
@@ -3085,11 +3703,14 @@ impl World {
                         let win_s = trig.window_s.unwrap_or(0.3).max(0.0);
                         let win_ticks = (win_s / dt.max(1e-4)).ceil() as u64;
                         if pressed {
-                            if let Some(prev) =
-                                self.input_last_press_tick.insert(key.clone(), cur_tick)
+                            let player_map = self.input_last_press_tick.entry(pidx).or_default();
+                            if let Some(prev) = player_map.insert(action.clone(), cur_tick)
                                 && cur_tick.saturating_sub(prev) <= win_ticks.max(1)
                             {
-                                self.input_last_press_tick.remove(&key);
+                                player_map.remove(action);
+                                if player_map.is_empty() {
+                                    self.input_last_press_tick.remove(&pidx);
+                                }
                                 true
                             } else {
                                 false
@@ -4096,23 +4717,101 @@ impl World {
         true
     }
 
+    fn resolve_saves_dir(&self) -> Option<PathBuf> {
+        if let Some(ref paths) = self.storage_paths {
+            return Some(paths.saves_dir());
+        }
+        self.project_root
+            .as_ref()
+            .map(|root| root.join(".zulvox").join("saves"))
+    }
+
+    fn resolve_save_slot_path(&self, slot: &str) -> Result<Option<PathBuf>, String> {
+        validate_slot_name(slot).map_err(|e| e.to_string())?;
+        if let Some(ref paths) = self.storage_paths {
+            return paths
+                .save_slot_path(slot)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
+        Ok(self.project_root.as_ref().map(|root| {
+            root.join(".zulvox")
+                .join("saves")
+                .join(format!("{slot}.save.json"))
+        }))
+    }
+
+    fn parse_save_slot_bytes(bytes: &[u8]) -> Result<SaveSlotDocument, String> {
+        let mut doc: SaveSlotDocument =
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid save slot schema: {e}"))?;
+        migrate_save_slot_doc(&mut doc);
+        Ok(doc)
+    }
+
+    fn read_save_slot_with_backup(path: &Path) -> Result<Option<SaveSlotDocument>, String> {
+        let bak = StoragePaths::backup_path(path);
+        let primary_err = match fs::read(path) {
+            Ok(bytes) => match Self::parse_save_slot_bytes(&bytes) {
+                Ok(doc) => return Ok(Some(doc)),
+                Err(err) => err,
+            },
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound && !bak.is_file() {
+                    return Ok(None);
+                }
+                err.to_string()
+            }
+        };
+
+        if !bak.is_file() {
+            return Err(format!(
+                "save file '{}' is corrupt or unreadable ({primary_err}); backup unavailable",
+                path.display()
+            ));
+        }
+
+        match fs::read(&bak) {
+            Ok(bak_bytes) => match Self::parse_save_slot_bytes(&bak_bytes) {
+                Ok(doc) => Ok(Some(doc)),
+                Err(bak_err) => Err(format!(
+                    "save file '{}' failed ({primary_err}) and backup '{}' also failed ({bak_err})",
+                    path.display(),
+                    bak.display()
+                )),
+            },
+            Err(err) => Err(format!(
+                "save file '{}' failed ({primary_err}) and backup '{}' could not be read ({err})",
+                path.display(),
+                bak.display()
+            )),
+        }
+    }
+
+    fn write_save_slot_durable_with_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let bak = StoragePaths::backup_path(path);
+        if path.is_file()
+            && let Ok(existing) = fs::read(path)
+            && Self::parse_save_slot_bytes(&existing).is_ok()
+        {
+            atomic_replace_file(&bak, &existing).map_err(|e| e.to_string())?;
+        }
+        atomic_replace_file(path, bytes).map_err(|e| e.to_string())
+    }
+
     pub fn save_list(&self) -> Vec<SaveSlotDocument> {
         let mut merged: BTreeMap<String, SaveSlotDocument> = BTreeMap::new();
         if self.save_disk_enabled
-            && let Some(ref root) = self.project_root
+            && let Some(dir) = self.resolve_saves_dir()
+            && let Ok(rd) = fs::read_dir(dir)
         {
-            let dir = root.join(".zulvox").join("saves");
-            if let Ok(rd) = fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.is_file()
-                        && let Some(fname) = path.file_name().and_then(|n| n.to_str())
-                        && fname.ends_with(".save.json")
-                        && let Ok(raw) = fs::read_to_string(&path)
-                        && let Ok(doc) = serde_json::from_str::<SaveSlotDocument>(&raw)
-                    {
-                        merged.insert(doc.slot.clone(), doc);
-                    }
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                    && fname.ends_with(".save.json")
+                    && let Ok(Some(doc)) = Self::read_save_slot_with_backup(&path)
+                {
+                    merged.insert(doc.slot.clone(), doc);
                 }
             }
         }
@@ -4122,27 +4821,43 @@ impl World {
         merged.into_values().collect()
     }
 
-    pub fn save_read(&self, slot: &str) -> Result<Option<(SaveSlotDocument, bool)>, String> {
-        if !is_valid_save_slot(slot) {
-            return Err(format!("invalid save slot name '{slot}'"));
+    /// Strict variant of [`World::save_list`] that propagates disk IO/corruption errors (`W3`).
+    pub fn save_list_checked(&self) -> Result<Vec<SaveSlotDocument>, String> {
+        let mut merged: BTreeMap<String, SaveSlotDocument> = BTreeMap::new();
+        if self.save_disk_enabled
+            && let Some(dir) = self.resolve_saves_dir()
+            && dir.is_dir()
+        {
+            let rd = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+            for entry_res in rd {
+                let entry = entry_res.map_err(|e| e.to_string())?;
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                    && fname.ends_with(".save.json")
+                    && let Some(doc) = Self::read_save_slot_with_backup(&path)?
+                {
+                    merged.insert(doc.slot.clone(), doc);
+                }
+            }
         }
+        for (slot, doc) in &self.in_memory_saves {
+            merged.insert(slot.clone(), doc.clone());
+        }
+        Ok(merged.into_values().collect())
+    }
+
+    pub fn save_read(&self, slot: &str) -> Result<Option<(SaveSlotDocument, bool)>, String> {
+        validate_slot_name(slot).map_err(|e| e.to_string())?;
         if let Some(doc) = self.in_memory_saves.get(slot) {
             return Ok(Some((doc.clone(), doc.verify_checksum())));
         }
         if self.save_disk_enabled
-            && let Some(ref root) = self.project_root
+            && let Some(path) = self.resolve_save_slot_path(slot)?
+            && let Some(doc) = Self::read_save_slot_with_backup(&path)?
         {
-            let path = root
-                .join(".zulvox")
-                .join("saves")
-                .join(format!("{slot}.save.json"));
-            if path.is_file() {
-                let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                let doc: SaveSlotDocument =
-                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                let valid = doc.verify_checksum();
-                return Ok(Some((doc, valid)));
-            }
+            let valid = doc.verify_checksum();
+            return Ok(Some((doc, valid)));
         }
         Ok(None)
     }
@@ -4152,9 +4867,7 @@ impl World {
         slot: &str,
         data: BTreeMap<String, serde_json::Value>,
     ) -> Result<SaveSlotDocument, String> {
-        if !is_valid_save_slot(slot) {
-            return Err(format!("invalid save slot name '{slot}'"));
-        }
+        validate_slot_name(slot).map_err(|e| e.to_string())?;
         let player_position = self
             .entities
             .values()
@@ -4187,37 +4900,28 @@ impl World {
         };
         doc.checksum = doc.compute_checksum();
         if self.save_disk_enabled
-            && let Some(ref root) = self.project_root
+            && let Some(path) = self.resolve_save_slot_path(slot)?
         {
-            let dir = root.join(".zulvox").join("saves");
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let path = dir.join(format!("{slot}.save.json"));
-            let tmp = dir.join(format!("{slot}.save.json.tmp"));
             let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-            fs::write(&tmp, format!("{json}\n")).map_err(|e| e.to_string())?;
-            if let Err(_e) = fs::rename(&tmp, &path) {
-                let _ = fs::remove_file(&path);
-                fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-            }
+            Self::write_save_slot_durable_with_backup(&path, format!("{json}\n").as_bytes())?;
         }
         self.in_memory_saves.insert(slot.to_string(), doc.clone());
         Ok(doc)
     }
 
     pub fn save_delete(&mut self, slot: &str) -> Result<bool, String> {
-        if !is_valid_save_slot(slot) {
-            return Err(format!("invalid save slot name '{slot}'"));
-        }
+        validate_slot_name(slot).map_err(|e| e.to_string())?;
         let mut removed = self.in_memory_saves.remove(slot).is_some();
         if self.save_disk_enabled
-            && let Some(ref root) = self.project_root
+            && let Some(path) = self.resolve_save_slot_path(slot)?
         {
-            let path = root
-                .join(".zulvox")
-                .join("saves")
-                .join(format!("{slot}.save.json"));
             if path.is_file() {
                 fs::remove_file(&path).map_err(|e| e.to_string())?;
+                removed = true;
+            }
+            let bak = StoragePaths::backup_path(&path);
+            if bak.is_file() {
+                fs::remove_file(&bak).map_err(|e| e.to_string())?;
                 removed = true;
             }
         }
@@ -4711,10 +5415,18 @@ impl World {
     }
 
     pub fn spawn_entity(&mut self, mut doc: EntityDoc) -> Result<String, SimError> {
-        if doc.id.trim().is_empty() || self.entities.contains_key(&doc.id) {
-            let seq = self.next_spawn_seq;
-            self.next_spawn_seq += 1;
-            doc.id = format!("spawn_{seq}");
+        if doc.id.trim().is_empty() {
+            loop {
+                let seq = self.next_spawn_seq;
+                self.next_spawn_seq += 1;
+                let cand = format!("spawn_{seq}");
+                if !self.entities.contains_key(&cand) {
+                    doc.id = cand;
+                    break;
+                }
+            }
+        } else if self.entities.contains_key(&doc.id) {
+            return Err(SimError::EntityAlreadyExists(doc.id));
         }
         let (clean_pos, c1) = scrub_vec3(doc.transform.position);
         let (clean_rot, c2) = scrub_quat(doc.transform.rotation);
@@ -4874,24 +5586,110 @@ impl World {
 
     pub fn enable_recording(&mut self, on: bool) {
         self.recording = on;
-        if on && self.recorded_checkpoints.is_empty() {
-            self.recorded_checkpoints.push(DigestCheckpoint {
-                tick: self.clock.tick,
-                digest: self.digest(),
-            });
+        if on {
+            if self.recorded_checkpoints.is_empty() {
+                self.replay_tick = self.clock.tick;
+                self.initial_replay_scene_path = self.active_scene_path.clone();
+                self.initial_replay_content_hash = Some(self.replay_content_hash());
+                self.recorded_checkpoints.push(DigestCheckpoint {
+                    tick: self.replay_tick,
+                    digest: self.digest(),
+                });
+            } else if self.initial_replay_content_hash.is_none() {
+                self.initial_replay_scene_path = self.active_scene_path.clone();
+                self.initial_replay_content_hash = Some(self.replay_content_hash());
+            }
+        }
+    }
+
+    /// Returns `true` when deterministic replay recording is enabled on this world (`D4`).
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    /// Marks that this world stepped with unrecorded networked rollback inputs (`D4`).
+    pub fn mark_unrecorded_net_inputs(&mut self) {
+        self.unrecorded_net_inputs = true;
+    }
+
+    /// Computes a deterministic SHA-256 content fingerprint of the active scene & input config (`D4`).
+    pub fn replay_content_hash(&self) -> String {
+        let mut h = Sha256::new();
+        h.update((self.scene.meta.name.len() as u64).to_le_bytes());
+        h.update(self.scene.meta.name.as_bytes());
+        let space = self.scene.meta.space.as_str();
+        h.update((space.len() as u64).to_le_bytes());
+        h.update(space.as_bytes());
+        h.update(self.clock.tick_rate.to_le_bytes());
+        for g in self.effective_gravity() {
+            let c = canonical_zero_f32(if g.is_finite() { g } else { 0.0 });
+            h.update(c.to_le_bytes());
+        }
+        let assets_json = serde_json::to_string(&self.scene.assets).unwrap_or_default();
+        h.update((assets_json.len() as u64).to_le_bytes());
+        h.update(assets_json.as_bytes());
+        let entities_json = serde_json::to_string(&self.scene.entities).unwrap_or_default();
+        h.update((entities_json.len() as u64).to_le_bytes());
+        h.update(entities_json.as_bytes());
+        let input_json = serde_json::to_string(&self.input_map).unwrap_or_default();
+        h.update((input_json.len() as u64).to_le_bytes());
+        h.update(input_json.as_bytes());
+        hex::encode(h.finalize())
+    }
+
+    fn update_checkpoint_at_current_replay_tick(&mut self) {
+        if self.recording
+            && self
+                .recorded_checkpoints
+                .last()
+                .is_some_and(|c| c.tick == self.replay_tick)
+        {
+            let digest = self.digest();
+            if let Some(last) = self.recorded_checkpoints.last_mut() {
+                last.digest = digest;
+            }
         }
     }
 
     pub fn export_replay(&self, scene_name: impl Into<String>) -> ReplayFile {
+        let total_ticks = if self.recording || self.replay_tick > 0 {
+            self.replay_tick
+        } else {
+            self.clock.tick
+        };
+        let final_digest = self.digest();
+        let mut checkpoints = self.recorded_checkpoints.clone();
+        if let Some(last) = checkpoints.last_mut()
+            && last.tick == total_ticks
+        {
+            last.digest = final_digest.clone();
+        } else {
+            checkpoints.push(DigestCheckpoint {
+                tick: total_ticks,
+                digest: final_digest.clone(),
+            });
+        }
         ReplayFile {
             format: "zulvox-replay".to_string(),
-            version: 1,
+            version: 2,
             scene_name: scene_name.into(),
             seed: self.seed,
             tick_rate: self.clock.tick_rate,
-            total_ticks: self.clock.tick,
+            total_ticks,
             inputs: self.recorded_inputs.clone(),
-            checkpoints: self.recorded_checkpoints.clone(),
+            checkpoints,
+            scene_path: self
+                .initial_replay_scene_path
+                .clone()
+                .or_else(|| self.active_scene_path.clone()),
+            content_hash: Some(
+                self.initial_replay_content_hash
+                    .clone()
+                    .unwrap_or_else(|| self.replay_content_hash()),
+            ),
+            final_digest: Some(final_digest),
+            commands: self.recorded_commands.clone(),
+            unrecorded_net_inputs: self.unrecorded_net_inputs,
         }
     }
 
@@ -4956,7 +5754,7 @@ impl World {
     pub fn apply_player_input(&mut self, player_index: u8, cmd: InputCommand) {
         if self.recording {
             self.recorded_inputs.push(ReplayInputEvent {
-                tick: self.clock.tick + 1,
+                tick: self.replay_tick + 1,
                 command: cmd.clone(),
                 player_index: if player_index == 0 {
                     None
@@ -5313,12 +6111,27 @@ impl World {
             return Ok(false);
         };
         self.reset_to_snapshot(&snap)?;
+        if self.recording && !self.in_ui_click_command {
+            self.recorded_commands.push(ReplayCommandEvent::Reset {
+                tick: self.replay_tick,
+            });
+            self.update_checkpoint_at_current_replay_tick();
+        }
         Ok(true)
     }
 
     /// Dispatches a UI node click through the single canonical path shared by `window.rs`,
     /// Query API `POST /ui/click`, and `selftest` `{ "uiClick": "<nodeId>" }` steps.
     pub fn dispatch_ui_click(&mut self, node_id: &str, action: Option<&str>) -> UiClickOutcome {
+        if self.recording {
+            self.recorded_commands.push(ReplayCommandEvent::UiClick {
+                tick: self.replay_tick,
+                node_id: node_id.to_string(),
+                action: action.map(ToOwned::to_owned),
+            });
+        }
+        let prev_in_ui = self.in_ui_click_command;
+        self.in_ui_click_command = true;
         self.emit_event(
             "ui-click",
             Some("ui".to_string()),
@@ -5511,6 +6324,8 @@ impl World {
                 }
             }
         }
+        self.in_ui_click_command = prev_in_ui;
+        self.update_checkpoint_at_current_replay_tick();
         UiClickOutcome {
             node_id: node_id.to_string(),
             action: action.map(ToOwned::to_owned),
@@ -6472,6 +7287,9 @@ impl World {
 
         // 2. Advance fixed tick clock.
         self.clock.tick += 1;
+        if self.recording {
+            self.replay_tick += 1;
+        }
         let dt = self.clock.fixed_dt as f32;
 
         if self.clock.simulation_paused {
@@ -6505,9 +7323,9 @@ impl World {
             self.state_revision += 1;
 
             // 9. Record per-second checkpoint digest when recording a replay.
-            if self.recording && self.clock.tick.is_multiple_of(self.clock.tick_rate as u64) {
+            if self.recording && self.replay_tick.is_multiple_of(self.clock.tick_rate as u64) {
                 self.recorded_checkpoints.push(DigestCheckpoint {
-                    tick: self.clock.tick,
+                    tick: self.replay_tick,
                     digest: self.digest(),
                 });
             }
@@ -6658,7 +7476,20 @@ impl World {
             })
             .collect();
 
-        let default_gravity = self.scene.effective_gravity(None)[1].abs();
+        let default_gravity = self.effective_gravity()[1].abs();
+
+        struct PlannedControllerStep {
+            cid: String,
+            desired_delta: [f32; 3],
+            step_h: f32,
+            slope_deg: f32,
+            facing_rot_to_apply: Option<[f32; 4]>,
+            vy: f32,
+            coyote_t: f32,
+            buffer_t: f32,
+        }
+        let mut planned_controllers: Vec<PlannedControllerStep> =
+            Vec::with_capacity(controller_ids.len());
 
         for (cid, ctrl) in controller_ids {
             let pidx = ctrl.player_index.unwrap_or(0);
@@ -6859,31 +7690,52 @@ impl World {
                 desired_delta[2] += plat_delta[2];
             }
 
-            if let Some(res) =
-                self.physics
-                    .move_character(&cid, desired_delta, dt, step_h, slope_deg)
-            {
-                let (clean_pos, c1) = scrub_vec3(res.position);
-                let (clean_vel, c2) = scrub_vec3(res.velocity);
-                self.nonfinite_scrubbed += c1 + c2;
-                if let Some(rot) = facing_rot_to_apply {
-                    self.physics.set_body_rotation(&cid, rot);
-                }
-                if let Some(ent) = self.entities.get_mut(&cid) {
-                    ent.transform.position = clean_pos;
-                    if let Some(rot) = facing_rot_to_apply {
-                        ent.transform.rotation = rot;
+            planned_controllers.push(PlannedControllerStep {
+                cid,
+                desired_delta,
+                step_h,
+                slope_deg,
+                facing_rot_to_apply,
+                vy,
+                coyote_t,
+                buffer_t,
+            });
+        }
+
+        if !planned_controllers.is_empty() {
+            let requests: Vec<zulvox_physics::CharacterMoveRequest<'_>> = planned_controllers
+                .iter()
+                .map(|p| zulvox_physics::CharacterMoveRequest {
+                    id: &p.cid,
+                    desired_delta: p.desired_delta,
+                    dt,
+                    step_height: p.step_h,
+                    slope_limit_deg: p.slope_deg,
+                    rotation: p.facing_rot_to_apply,
+                })
+                .collect();
+            let step_results = self.physics.move_characters_batch(&requests);
+            for mut p in planned_controllers {
+                if let Some(res) = step_results.get(&p.cid) {
+                    let (clean_pos, c1) = scrub_vec3(res.position);
+                    let (clean_vel, c2) = scrub_vec3(res.velocity);
+                    self.nonfinite_scrubbed += c1 + c2;
+                    if let Some(ent) = self.entities.get_mut(&p.cid) {
+                        ent.transform.position = clean_pos;
+                        if let Some(rot) = p.facing_rot_to_apply {
+                            ent.transform.rotation = rot;
+                        }
+                        ent.linear_velocity = clean_vel;
+                        ent.grounded = res.grounded;
+                        ent.ground_entity = res.ground_entity.clone();
+                        ent.coyote_timer_s = canonical_zero_f32(p.coyote_t);
+                        ent.jump_buffer_timer_s = canonical_zero_f32(p.buffer_t);
                     }
-                    ent.linear_velocity = clean_vel;
-                    ent.grounded = res.grounded;
-                    ent.ground_entity = res.ground_entity;
-                    ent.coyote_timer_s = canonical_zero_f32(coyote_t);
-                    ent.jump_buffer_timer_s = canonical_zero_f32(buffer_t);
+                    if res.grounded && p.vy < 0.0 {
+                        p.vy = 0.0;
+                    }
+                    self.player_vertical_vel.insert(p.cid, p.vy);
                 }
-                if res.grounded && vy < 0.0 {
-                    vy = 0.0;
-                }
-                self.player_vertical_vel.insert(cid, vy);
             }
         }
 
@@ -7539,6 +8391,7 @@ impl World {
         let t_events = std::time::Instant::now();
         let mut entered_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
         let mut exited_sensors_this_tick: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut solid_contact_starts_this_tick: Vec<(String, String)> = Vec::new();
         for pe in physics_events {
             let pair = if pe.entity_a <= pe.entity_b {
                 (pe.entity_a.clone(), pe.entity_b.clone())
@@ -7547,11 +8400,15 @@ impl World {
             };
             let ev_name = match pe.kind {
                 ContactEventKind::Start if pe.is_sensor => {
-                    entered_sensors_this_tick.insert(pair);
+                    if !entered_sensors_this_tick.insert(pair) {
+                        continue;
+                    }
                     "trigger-enter"
                 }
                 ContactEventKind::End if pe.is_sensor => {
-                    exited_sensors_this_tick.insert(pair);
+                    if !exited_sensors_this_tick.insert(pair) {
+                        continue;
+                    }
                     "trigger-exit"
                 }
                 ContactEventKind::Start => "contact-start",
@@ -7564,9 +8421,8 @@ impl World {
                 serde_json::json!({ "isSensor": pe.is_sensor }),
             );
 
-            if pe.kind == ContactEventKind::Start {
-                self.check_trigger_and_goal(&pe.entity_a, &pe.entity_b);
-                self.check_trigger_and_goal(&pe.entity_b, &pe.entity_a);
+            if pe.kind == ContactEventKind::Start && !pe.is_sensor {
+                solid_contact_starts_this_tick.push((pe.entity_a, pe.entity_b));
             }
         }
 
@@ -7582,10 +8438,9 @@ impl World {
                     (ac.entity_b.clone(), ac.entity_a.clone())
                 };
                 current_sensors.insert(pair);
-                self.check_trigger_and_goal(&ac.entity_a, &ac.entity_b);
-                self.check_trigger_and_goal(&ac.entity_b, &ac.entity_a);
             }
         }
+        let mut trigger_enter_pairs: BTreeSet<(String, String)> = entered_sensors_this_tick.clone();
         let newly_entered: Vec<(String, String)> = current_sensors
             .difference(&self.active_sensor_pairs)
             .cloned()
@@ -7599,6 +8454,15 @@ impl World {
                     serde_json::json!({ "isSensor": true }),
                 );
             }
+            trigger_enter_pairs.insert(pair);
+        }
+        for (a, b) in solid_contact_starts_this_tick {
+            self.check_trigger_and_goal(&a, &b);
+            self.check_trigger_and_goal(&b, &a);
+        }
+        for (a, b) in trigger_enter_pairs {
+            self.check_trigger_and_goal(&a, &b);
+            self.check_trigger_and_goal(&b, &a);
         }
         let newly_exited: Vec<(String, String)> = self
             .active_sensor_pairs
@@ -7675,9 +8539,9 @@ impl World {
         self.state_revision += 1;
 
         // 9. Record per-second checkpoint digest when recording a replay.
-        if self.recording && self.clock.tick.is_multiple_of(self.clock.tick_rate as u64) {
+        if self.recording && self.replay_tick.is_multiple_of(self.clock.tick_rate as u64) {
             self.recorded_checkpoints.push(DigestCheckpoint {
-                tick: self.clock.tick,
+                tick: self.replay_tick,
                 digest: self.digest(),
             });
         }
@@ -7728,7 +8592,12 @@ impl World {
             e.components.contains_key("controller") || e.tags.iter().any(|t| t == "player")
         });
 
-        if let Some(t) = trig {
+        let handled_by_goal =
+            goal.is_some() && trig.as_ref().is_some_and(|t| t.event == "goal-reached");
+
+        if let Some(t) = trig
+            && !handled_by_goal
+        {
             let key = format!("{trigger_entity_id}:{}", t.event);
             let should_fire = !t.once || !self.fired_triggers.contains(&key);
             if should_fire && (other_is_player || goal.is_none()) {
@@ -7847,7 +8716,7 @@ impl World {
         self.script_initialized = snap.script_initialized.clone();
         self.script_disabled_modules = snap.script_disabled_modules.clone();
         self.script_rng_draws = snap.script_rng_draws.clone();
-        self.next_spawn_seq = snap.next_spawn_seq;
+        self.next_spawn_seq = snap.next_spawn_seq.max(1);
         self.vfx = snap.vfx.clone().unwrap_or_default();
         self.nav_agent_states = snap.nav_agent_states.clone();
         self.camera_orbit = snap.camera_orbit.clone();
@@ -8028,7 +8897,12 @@ impl World {
             );
         }
 
-        let gravity = outcome.scene.effective_gravity(None);
+        let gravity = outcome
+            .scene
+            .meta
+            .gravity
+            .or(self.manifest_gravity)
+            .unwrap_or_else(|| outcome.scene.effective_gravity(None));
         self.physics = PhysicsWorld::build_from_scene(&outcome.scene, gravity);
         self.terrain_grids = next_terrain_grids;
         self.vfx = next_vfx;
@@ -8458,14 +9332,6 @@ fn rotated_half_extents(m: [[f32; 3]; 3], h: [f32; 3]) -> [f32; 3] {
         m[1][0].abs() * h[0] + m[1][1].abs() * h[1] + m[1][2].abs() * h[2],
         m[2][0].abs() * h[0] + m[2][1].abs() * h[1] + m[2][2].abs() * h[2],
     ]
-}
-
-fn is_valid_save_slot(slot: &str) -> bool {
-    !slot.is_empty()
-        && slot.len() <= 64
-        && slot
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn hier_quat_norm(q: [f32; 4]) -> [f32; 4] {

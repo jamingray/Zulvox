@@ -24,6 +24,7 @@ pub mod sequence;
 pub mod shader;
 pub mod spline;
 pub mod spritesheet;
+pub mod storage;
 pub mod templates;
 pub mod ui;
 

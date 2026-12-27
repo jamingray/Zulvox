@@ -19,7 +19,9 @@ use zulvox_procgen::{
     FbxImportOptions, ObjImportOptions, convert_fbx_file_to_glb, convert_obj_file_to_glb,
 };
 
-use crate::{Workspace, WorkspaceError, normalize_rel_path, write_atomic};
+use crate::{
+    StagedTransaction, StagedWrite, Workspace, WorkspaceError, WriteOptions, normalize_rel_path,
+};
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION_2: u32 = 2;
@@ -716,12 +718,12 @@ fn validate_texture_bytes(ext: &str, bytes: &[u8]) -> Result<serde_json::Value, 
     }
 }
 
-fn copy_gltf_sidecars(
+fn collect_gltf_sidecars(
     gltf_src_dir: &Path,
     gltf_json: &serde_json::Value,
-    out_parent_dir: &Path,
-) -> Result<usize, WorkspaceError> {
-    let mut copied = 0usize;
+    out_parent_rel: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, WorkspaceError> {
+    let mut staged = Vec::new();
     let mut uris = Vec::new();
     for arr_key in ["buffers", "images"] {
         if let Some(items) = gltf_json[arr_key].as_array() {
@@ -745,13 +747,13 @@ fn copy_gltf_sidecars(
         }
         let src_file = gltf_src_dir.join(p);
         if src_file.is_file() {
-            let dst_file = out_parent_dir.join(p);
+            let dst_rel = out_parent_rel.join(p).to_string_lossy().replace('\\', "/");
+            let clean_dst = normalize_rel_path(&dst_rel)?;
             let bytes = fs::read(&src_file)?;
-            write_atomic(&dst_file, &bytes)?;
-            copied += 1;
+            staged.push((clean_dst, bytes));
         }
     }
-    Ok(copied)
+    Ok(staged)
 }
 
 impl Workspace {
@@ -761,6 +763,15 @@ impl Workspace {
         &mut self,
         opts: &ImportAssetOptions,
         actor: &str,
+    ) -> Result<ImportAssetResult, WorkspaceError> {
+        self.import_asset_with_expected(opts, actor, None)
+    }
+
+    pub fn import_asset_with_expected(
+        &mut self,
+        opts: &ImportAssetOptions,
+        actor: &str,
+        expected_revision: Option<&str>,
     ) -> Result<ImportAssetResult, WorkspaceError> {
         if !opts.source_path.is_file() {
             return Err(WorkspaceError::ImportFailed(format!(
@@ -1099,31 +1110,55 @@ impl Workspace {
         };
 
         let clean_out = validate_safe_out_path(opts.out_path.as_deref().unwrap_or(&default_out))?;
-        let full_out = self.root.join(&clean_out);
         let mut final_details = details;
+        let mut staged_writes = Vec::new();
         if ext == "gltf"
-            && let (Some(src_dir), Some(dst_dir)) = (opts.source_path.parent(), full_out.parent())
+            && let Some(src_dir) = opts.source_path.parent()
             && let Ok(gltf_doc) = serde_json::from_slice::<serde_json::Value>(&out_bytes)
         {
-            let sidecars = copy_gltf_sidecars(src_dir, &gltf_doc, dst_dir)?;
+            let out_parent_rel = Path::new(&clean_out)
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            let sidecars = collect_gltf_sidecars(src_dir, &gltf_doc, out_parent_rel)?;
+            let count = sidecars.len();
+            for (path, bytes) in sidecars {
+                staged_writes.push(StagedWrite {
+                    path,
+                    new_bytes: bytes,
+                    pre_write_disk_bytes: None,
+                });
+            }
             if let Some(obj) = final_details.as_object_mut() {
-                obj.insert("sidecarsCopied".into(), serde_json::json!(sidecars));
+                obj.insert("sidecarsCopied".into(), serde_json::json!(count));
             }
         }
 
-        write_atomic(&full_out, &out_bytes)?;
         let sha256 = hex::encode(Sha256::digest(&out_bytes));
         let bytes_len = out_bytes.len() as u64;
+        staged_writes.push(StagedWrite {
+            path: clean_out.clone(),
+            new_bytes: out_bytes,
+            pre_write_disk_bytes: None,
+        });
 
-        let revision = self.commit_revision(
-            actor,
-            "asset.import",
-            format!("Imported .{ext} -> '{clean_out}' via '{backend_used}' ({bytes_len} bytes)"),
-            vec![clean_out.clone()],
-            BTreeMap::new(),
-            BTreeMap::new(),
-            None,
-        )?;
+        let revision = {
+            let _lock = self.begin_locked_transaction(expected_revision)?;
+            self.commit_staged_transaction_locked(StagedTransaction {
+                actor: actor.to_string(),
+                action: "asset.import".to_string(),
+                summary: format!(
+                    "Imported .{ext} -> '{clean_out}' via '{backend_used}' ({bytes_len} bytes)"
+                ),
+                writes: staged_writes,
+                moves: Vec::new(),
+                deletes: Vec::new(),
+                inverse_patches: BTreeMap::new(),
+                previous_text_files: BTreeMap::new(),
+                reverted_revision: None,
+                next_active_scene: None,
+                next_manifest: None,
+            })?
+        };
 
         let registered_key = if let Some(ref key) = opts.register_asset_key {
             let trimmed = key.trim();
@@ -1145,12 +1180,16 @@ impl Workspace {
                 let ops = serde_json::json!([
                     { "op": op, "path": ptr, "value": decl }
                 ]);
-                self.apply_scene_patch(
+                self.apply_scene_patch_with_options(
                     actor,
                     Some(&rel_scene),
                     &ops,
                     &format!("Registered imported asset '{trimmed}' -> '{clean_out}'"),
                     false,
+                    &WriteOptions {
+                        expected_revision: Some(revision.clone()),
+                        expected_entity_id: None,
+                    },
                 )?;
                 Some(trimmed.to_string())
             } else {

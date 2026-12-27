@@ -67,7 +67,8 @@ fn create_valid_project(root: &Path, name: &str) {
     .unwrap();
     fs::write(
         root.join("prefabs/crate.prefab.json"),
-        serde_json::to_string_pretty(&json!({"schemaVersion": 1, "name": "crate"})).unwrap(),
+        serde_json::to_string_pretty(&json!({"schemaVersion": 1, "id": "crate", "name": "crate"}))
+            .unwrap(),
     )
     .unwrap();
     fs::write(
@@ -841,4 +842,256 @@ fn export_manifest_includes_feature_parity_for_web_and_native() {
             .unwrap();
     assert_eq!(linux_manifest["featureParity"]["quickjsScripts"], true);
     assert_eq!(linux_manifest["featureParity"]["sceneUiOverlay"], true);
+}
+
+#[test]
+fn preflight_rejects_invalid_secondary_scene_missing_material_and_bad_selftest() {
+    let tmp = TempDir::new("zulvox-preflight-secondary");
+
+    // 1. Invalid secondary scene
+    let proj_sec = tmp.path().join("sec-bad");
+    create_valid_project(&proj_sec, "Secondary Bad");
+    fs::write(
+        proj_sec.join("scenes/level2.scene.json"),
+        r#"{ "schemaVersion": 99, "meta": { "name": "Bad2", "space": "3d" }, "entities": [] }"#,
+    )
+    .unwrap();
+    let pf_sec = run_preflight(&proj_sec, false);
+    assert!(!pf_sec.ok);
+    assert!(
+        pf_sec
+            .messages
+            .iter()
+            .any(|m| m.contains("scenes/level2.scene.json")),
+        "expected secondary scene path in messages: {:?}",
+        pf_sec.messages
+    );
+
+    // 2. Missing material referenced in secondary scene
+    let proj_mat = tmp.path().join("mat-missing");
+    create_valid_project(&proj_mat, "Missing Mat");
+    fs::write(
+        proj_mat.join("scenes/level2.scene.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "meta": { "name": "Level2", "space": "3d", "sceneKind": "cutscene" },
+            "assets": {
+                "missing_mat": { "kind": "material", "path": "assets/missing.mat.json" }
+            },
+            "entities": [
+                {
+                    "id": "cam",
+                    "name": "Cam",
+                    "components": {
+                        "camera": { "kind": "fixed", "projection": "perspective", "fov": 60.0, "primary": true }
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pf_mat = run_preflight(&proj_mat, false);
+    assert!(!pf_mat.ok);
+    assert!(
+        pf_mat.messages.iter().any(
+            |m| m.contains("assets/missing.mat.json") && m.contains("scenes/level2.scene.json")
+        ),
+        "expected missing material & scene path in messages: {:?}",
+        pf_mat.messages
+    );
+
+    // 3. Invalid prefab & missing selftest scene reference
+    let proj_pf = tmp.path().join("prefab-selftest-bad");
+    create_valid_project(&proj_pf, "Prefab Selftest Bad");
+    fs::write(
+        proj_pf.join("prefabs/broken.prefab.json"),
+        r#"{ "schemaVersion": 1, "name": "missing id" }"#,
+    )
+    .unwrap();
+    fs::write(
+        proj_pf.join("selftest/missing_scene.json"),
+        serde_json::to_string_pretty(&json!({
+            "selfTest": 1,
+            "scene": "scenes/nonexistent.scene.json",
+            "maxFrames": 60,
+            "steps": [{ "frames": 5 }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pf_pf = run_preflight(&proj_pf, false);
+    assert!(!pf_pf.ok);
+    assert!(
+        pf_pf
+            .messages
+            .iter()
+            .any(|m| m.contains("prefabs/broken.prefab.json")),
+        "expected broken prefab path in messages: {:?}",
+        pf_pf.messages
+    );
+    assert!(
+        pf_pf
+            .messages
+            .iter()
+            .any(|m| m.contains("scenes/nonexistent.scene.json")
+                || m.contains("selftest/missing_scene.json")),
+        "expected selftest missing scene path in messages: {:?}",
+        pf_pf.messages
+    );
+
+    // 4. Malformed selftest step key, frames: 0, wait timeoutFrames: 0, and unknown expect field
+    for (filename, body) in [
+        (
+            "selftest/typo_step.json",
+            json!({
+                "selfTest": 1,
+                "steps": [{ "typoFrames": 10 }]
+            }),
+        ),
+        (
+            "selftest/zero_frames.json",
+            json!({
+                "selfTest": 1,
+                "steps": [{ "frames": 0 }]
+            }),
+        ),
+        (
+            "selftest/zero_wait.json",
+            json!({
+                "selfTest": 1,
+                "steps": [{ "wait": "goal", "timeoutFrames": 0 }]
+            }),
+        ),
+        (
+            "selftest/bad_expect.json",
+            json!({
+                "selfTest": 1,
+                "steps": [{ "frames": 5 }],
+                "expect": { "badExpect": true }
+            }),
+        ),
+    ] {
+        let proj_st = tmp.path().join(filename.replace(['/', '.'], "_"));
+        create_valid_project(&proj_st, "Selftest Strict Check");
+        fs::write(
+            proj_st.join(filename),
+            serde_json::to_string_pretty(&body).unwrap(),
+        )
+        .unwrap();
+        let pf_st = run_preflight(&proj_st, false);
+        assert!(!pf_st.ok, "expected preflight failure for {filename}");
+        assert!(
+            pf_st.messages.iter().any(|m| m.contains(filename)),
+            "expected scenario path '{filename}' in messages: {:?}",
+            pf_st.messages
+        );
+        let tree_st = zulvox_export::validate_project_tree(&proj_st);
+        assert!(
+            !tree_st.ok,
+            "expected validate_project_tree failure for {filename}"
+        );
+        assert!(
+            tree_st
+                .findings
+                .iter()
+                .any(|f| f.message.contains(filename) || f.path.as_deref() == Some(filename)),
+            "expected scenario path '{filename}' in findings: {:?}",
+            tree_st.findings
+        );
+    }
+}
+
+#[test]
+fn export_verify_and_matrix_split_package_ok_from_runtime_status_for_linux_android_ios() {
+    use zulvox_export::{MatrixCase, MatrixTestMode, TargetExecutionStatus, run_export_matrix};
+
+    let tmp = TempDir::new("zulvox-status-split");
+    let proj = tmp.path().join("proj");
+    create_valid_project(&proj, "Status Split");
+
+    // 1. Portable Linux (no ELF), Android, iOS via verify_export_target
+    for target in [
+        ExportTarget::Linux,
+        ExportTarget::Android,
+        ExportTarget::Ios,
+    ] {
+        let out_dir = tmp.path().join(format!("verify-{}", target.as_str()));
+        let non_elf = tmp.path().join("not-elf.bin");
+        fs::write(&non_elf, b"NOT_ELF").unwrap();
+        let rep = export_project(&ExportConfig {
+            project_root: proj.clone(),
+            target,
+            out_dir: out_dir.clone(),
+            profile: ExportProfile::Release,
+            player_bin: if target == ExportTarget::Linux {
+                Some(non_elf)
+            } else {
+                None
+            },
+            require_tsc: false,
+            skip_validation: false,
+        })
+        .unwrap();
+        assert!(rep.ok);
+        let ver = verify_export_target(&out_dir).unwrap();
+        assert_eq!(ver["ok"], true, "target={target:?} ver={ver}");
+        assert_eq!(ver["packageOk"], true, "target={target:?} ver={ver}");
+        assert_eq!(ver["runtimeExecuted"], false, "target={target:?} ver={ver}");
+        assert_eq!(
+            ver["runtimeStatus"], "unsupported",
+            "target={target:?} ver={ver}"
+        );
+        assert_eq!(ver["scaffoldOnly"], true, "target={target:?} ver={ver}");
+    }
+
+    // 2. run_export_matrix marks scaffold / unexecuted Linux, Android, iOS as ok=false
+    let cases = vec![MatrixCase {
+        name: "status-split".to_string(),
+        project_dir: proj,
+        mode: MatrixTestMode::SelfTest("smoke".to_string()),
+        expected_digest: None,
+    }];
+    let non_elf = tmp.path().join("matrix-not-elf.bin");
+    fs::write(&non_elf, b"NOT_ELF").unwrap();
+    let matrix = run_export_matrix(
+        &cases,
+        &[
+            ExportTarget::Linux,
+            ExportTarget::Android,
+            ExportTarget::Ios,
+        ],
+        ExportProfile::Release,
+        &tmp.path().join("matrix-out"),
+        false,
+        None,
+        Some(&non_elf),
+    );
+    assert!(!matrix.ok);
+    assert_eq!(matrix.passed_cases, 0);
+    assert_eq!(matrix.failed_cases, 3);
+    for res in &matrix.results {
+        assert!(
+            res.package_ok,
+            "package_ok should be true for {:?}",
+            res.target
+        );
+        assert!(
+            res.pak_valid,
+            "pak_valid should be true for {:?}",
+            res.target
+        );
+        assert!(
+            res.scaffold_only,
+            "scaffold_only should be true for {:?}",
+            res.target
+        );
+        assert!(!res.test_ok, "test_ok must be false for {:?}", res.target);
+        assert!(
+            !res.ok,
+            "ok must be false when runtime did not execute for {:?}",
+            res.target
+        );
+        assert_eq!(res.runtime_status, TargetExecutionStatus::Unsupported);
+    }
 }

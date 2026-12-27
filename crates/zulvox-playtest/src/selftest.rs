@@ -159,6 +159,8 @@ pub struct SelfTestReport {
     pub script_errors: usize,
     pub overlay_open: bool,
     pub paused: bool,
+    #[serde(default)]
+    pub unexecuted_steps: usize,
     pub digest: StateDigest,
     pub failures: Vec<String>,
 }
@@ -302,15 +304,35 @@ pub fn execute_self_test(
         .collect();
     let mut failures = Vec::new();
     let start_tick = world.clock.tick;
+    let mut executed_ticks: u64 = 0;
+    let total_steps = scenario.steps.len();
+    let mut completed_steps = 0usize;
 
     for step in &scenario.steps {
-        if world.clock.tick - start_tick >= scenario.max_frames {
+        if executed_ticks >= scenario.max_frames {
             failures.push(format!("exceeded maxFrames ({})", scenario.max_frames));
             break;
         }
+        let mut step_aborted = false;
         match step {
             SelfTestStep::Frames(s) => {
-                world.step_n(s.frames);
+                if s.frames == 0 {
+                    failures.push("invalid frames step: frames must be >= 1".to_string());
+                    step_aborted = true;
+                } else {
+                    for _ in 0..s.frames {
+                        if executed_ticks >= scenario.max_frames {
+                            failures.push(format!(
+                                "exceeded maxFrames ({}) during frames step",
+                                scenario.max_frames
+                            ));
+                            step_aborted = true;
+                            break;
+                        }
+                        world.step_tick();
+                        executed_ticks += 1;
+                    }
+                }
             }
             SelfTestStep::Action(s) => {
                 world.apply_input(InputCommand {
@@ -319,7 +341,18 @@ pub fn execute_self_test(
                     axis: None,
                     frames: Some(s.frames),
                 });
-                world.step_n(s.frames);
+                for _ in 0..s.frames {
+                    if executed_ticks >= scenario.max_frames {
+                        failures.push(format!(
+                            "exceeded maxFrames ({}) during action step '{}'",
+                            scenario.max_frames, s.action
+                        ));
+                        step_aborted = true;
+                        break;
+                    }
+                    world.step_tick();
+                    executed_ticks += 1;
+                }
             }
             SelfTestStep::Axis(s) => {
                 world.apply_input(InputCommand {
@@ -328,34 +361,62 @@ pub fn execute_self_test(
                     axis: Some(s.value),
                     frames: Some(s.frames),
                 });
-                world.step_n(s.frames);
+                for _ in 0..s.frames {
+                    if executed_ticks >= scenario.max_frames {
+                        failures.push(format!(
+                            "exceeded maxFrames ({}) during axis step '{}'",
+                            scenario.max_frames, s.axis
+                        ));
+                        step_aborted = true;
+                        break;
+                    }
+                    world.step_tick();
+                    executed_ticks += 1;
+                }
             }
             SelfTestStep::WaitEvent(s) => {
-                let target_name = s.name.as_deref().unwrap_or(s.wait.as_str());
-                let mut found = false;
-                for _ in 0..s.timeout_frames {
-                    world.step_tick();
-                    if s.wait == "goal" && !world.goals_reached.is_empty() {
-                        found = true;
-                        break;
-                    }
-                    if !world.events_since(0, Some(target_name), 1).is_empty() {
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
+                if s.timeout_frames == 0 {
                     failures.push(format!(
-                        "timed out waiting for '{}' ({target_name}) after {} frames",
-                        s.wait, s.timeout_frames
+                        "invalid wait step '{}': timeoutFrames must be >= 1",
+                        s.wait
                     ));
-                    break;
+                    step_aborted = true;
+                } else {
+                    let target_name = s.name.as_deref().unwrap_or(s.wait.as_str());
+                    let mut found = false;
+                    for _ in 0..s.timeout_frames {
+                        if executed_ticks >= scenario.max_frames {
+                            failures.push(format!(
+                                "exceeded maxFrames ({}) while waiting for '{}' ({target_name})",
+                                scenario.max_frames, s.wait
+                            ));
+                            step_aborted = true;
+                            break;
+                        }
+                        world.step_tick();
+                        executed_ticks += 1;
+                        if s.wait == "goal" && !world.goals_reached.is_empty() {
+                            found = true;
+                            break;
+                        }
+                        if !world.events_since(0, Some(target_name), 1).is_empty() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && !step_aborted {
+                        failures.push(format!(
+                            "timed out waiting for '{}' ({target_name}) after {} frames",
+                            s.wait, s.timeout_frames
+                        ));
+                        step_aborted = true;
+                    }
                 }
             }
             SelfTestStep::Teleport(s) => {
                 if let Err(e) = world.teleport(&s.teleport, s.position, None) {
                     failures.push(format!("teleport failed: {e}"));
-                    break;
+                    step_aborted = true;
                 }
             }
             SelfTestStep::UiClick(s) => {
@@ -389,7 +450,18 @@ pub fn execute_self_test(
                 };
                 let _ = world.dispatch_ui_click(&node_id, action.as_deref());
                 if s.frames > 0 && !world.clock.paused {
-                    world.step_n(s.frames);
+                    for _ in 0..s.frames {
+                        if executed_ticks >= scenario.max_frames {
+                            failures.push(format!(
+                                "exceeded maxFrames ({}) during uiClick '{}' step",
+                                scenario.max_frames, s.ui_click
+                            ));
+                            step_aborted = true;
+                            break;
+                        }
+                        world.step_tick();
+                        executed_ticks += 1;
+                    }
                 }
             }
             SelfTestStep::Reset(s) => {
@@ -397,10 +469,21 @@ pub fn execute_self_test(
                     && let Err(e) = world.reset_to_initial()
                 {
                     failures.push(format!("reset failed: {e}"));
-                    break;
+                    step_aborted = true;
                 }
             }
         }
+        if step_aborted {
+            break;
+        }
+        completed_steps += 1;
+    }
+
+    let unexecuted_steps = total_steps.saturating_sub(completed_steps);
+    if unexecuted_steps > 0 {
+        failures.push(format!(
+            "aborted with {unexecuted_steps} unexecutedSteps remaining (completed {completed_steps}/{total_steps})"
+        ));
     }
 
     if let Some(min_goals) = scenario.expect.goals
@@ -616,6 +699,7 @@ pub fn execute_self_test(
         script_errors: world.script_errors.len(),
         overlay_open: world.builtin_overlay_open,
         paused: world.clock.paused,
+        unexecuted_steps,
         digest: world.digest(),
         failures,
     }

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::control::{
+    CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
+};
 use rapier3d::dynamics::{
     CCDSolver, FixedJointBuilder, GenericJoint, ImpulseJointHandle, ImpulseJointSet,
     IntegrationParameters, IslandManager, JointAxis, LockedAxes, MultibodyJointSet,
@@ -11,10 +13,10 @@ use rapier3d::dynamics::{
 use rapier3d::geometry::{
     ActiveCollisionTypes, Array2, BroadPhaseBvh, ColliderBuilder, ColliderHandle, ColliderSet,
     CollisionEvent, Group, HeightFieldFlags, InteractionGroups, InteractionTestMode, NarrowPhase,
-    Ray,
+    Ray, SharedShape,
 };
 use rapier3d::glamx::Quat;
-use rapier3d::math::{Pose3, Vec3};
+use rapier3d::math::{AngVector, Pose3, Vec3};
 use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilter};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
@@ -154,6 +156,17 @@ fn build_collider(col: &ColliderComponent, scale: [f32; 3]) -> ColliderBuilder {
         builder = builder.restitution(r);
     }
     builder
+}
+
+struct PlannedCharacterMove3D {
+    res: CharacterStepResult,
+    next_pose: Pose3,
+    controller: KinematicCharacterController,
+    shape: SharedShape,
+    char_groups: InteractionGroups,
+    bh: RigidBodyHandle,
+    dt: f32,
+    collisions: Vec<CharacterCollision>,
 }
 
 impl Physics3D {
@@ -336,14 +349,7 @@ impl Physics3D {
         self.collider_to_entity
             .insert(handle_key(ch), id.to_string());
 
-        self.broad_phase.update(
-            &self.integration_parameters,
-            &self.colliders,
-            &self.bodies,
-            &[ch],
-            &[],
-            &mut Vec::new(),
-        );
+        self.sync_query_pipeline();
     }
 
     pub fn remove_entity(&mut self, id: &str) {
@@ -717,28 +723,124 @@ impl Physics3D {
         step_height: f32,
         slope_limit_deg: f32,
     ) -> Option<CharacterStepResult> {
+        let planned =
+            self.evaluate_character_move(id, desired_delta, dt, step_height, slope_limit_deg)?;
+        let res = planned.res.clone();
+        self.apply_character_collision_impulse(&planned);
+        self.apply_character_pose(id, &planned, None);
+        Some(res)
+    }
+
+    pub fn move_characters_batch(
+        &mut self,
+        requests: &[crate::CharacterMoveRequest<'_>],
+    ) -> BTreeMap<String, CharacterStepResult> {
+        let mut planned = BTreeMap::new();
+        for req in requests {
+            if let Some(pm) = self.evaluate_character_move(
+                req.id,
+                req.desired_delta,
+                req.dt,
+                req.step_height,
+                req.slope_limit_deg,
+            ) {
+                planned.insert(req.id.to_string(), (pm, req.rotation));
+            }
+        }
+
+        // Accumulate dynamic-body collision impulses against identical pre-batch body velocities
+        // and poses so controller entity ID ordering cannot bias push outcomes.
+        let any_impulses = planned
+            .values()
+            .any(|(pm, _)| pm.dt > 0.0 && !pm.collisions.is_empty());
+        if any_impulses {
+            let base_dyn: Vec<(RigidBodyHandle, Vec3, AngVector)> = self
+                .bodies
+                .iter()
+                .filter(|(_, b)| b.is_dynamic())
+                .map(|(h, b)| (h, b.linvel(), b.angvel()))
+                .collect();
+
+            let mut accum: Vec<([f64; 3], [f64; 3], bool)> =
+                vec![([0.0; 3], [0.0; 3], false); base_dyn.len()];
+            for (pm, _) in planned.values() {
+                if pm.dt <= 0.0 || pm.collisions.is_empty() {
+                    continue;
+                }
+                for &(h, lv, av) in &base_dyn {
+                    if let Some(b) = self.bodies.get_mut(h) {
+                        b.set_linvel(lv, false);
+                        b.set_angvel(av, false);
+                    }
+                }
+                self.apply_character_collision_impulse(pm);
+                for (idx, &(h, lv, av)) in base_dyn.iter().enumerate() {
+                    if let Some(b) = self.bodies.get(h) {
+                        let dlv = b.linvel() - lv;
+                        let dav = b.angvel() - av;
+                        if dlv != Vec3::ZERO || dav != AngVector::ZERO {
+                            accum[idx].0[0] += dlv.x as f64;
+                            accum[idx].0[1] += dlv.y as f64;
+                            accum[idx].0[2] += dlv.z as f64;
+                            accum[idx].1[0] += dav.x as f64;
+                            accum[idx].1[1] += dav.y as f64;
+                            accum[idx].1[2] += dav.z as f64;
+                            accum[idx].2 = true;
+                        }
+                    }
+                }
+            }
+            for (idx, &(h, lv, av)) in base_dyn.iter().enumerate() {
+                if let Some(b) = self.bodies.get_mut(h) {
+                    let (dlv, dav, touched) = accum[idx];
+                    if touched {
+                        b.set_linvel(
+                            Vec3::new(
+                                lv.x + dlv[0] as f32,
+                                lv.y + dlv[1] as f32,
+                                lv.z + dlv[2] as f32,
+                            ),
+                            true,
+                        );
+                        b.set_angvel(
+                            AngVector::new(
+                                av.x + dav[0] as f32,
+                                av.y + dav[1] as f32,
+                                av.z + dav[2] as f32,
+                            ),
+                            true,
+                        );
+                    } else {
+                        b.set_linvel(lv, false);
+                        b.set_angvel(av, false);
+                    }
+                }
+            }
+        }
+
+        let mut results = BTreeMap::new();
+        for (id, (pm, rot_override)) in planned {
+            self.apply_character_pose(&id, &pm, rot_override);
+            results.insert(id, pm.res);
+        }
+        results
+    }
+
+    fn evaluate_character_move(
+        &self,
+        id: &str,
+        desired_delta: [f32; 3],
+        dt: f32,
+        step_height: f32,
+        slope_limit_deg: f32,
+    ) -> Option<PlannedCharacterMove3D> {
         let bh = *self.entity_bodies.get(id)?;
         let ch = *self.entity_colliders.get(id)?;
 
-        // Sync broadphase before querying so newly placed colliders participate immediately.
-        let modified: Vec<ColliderHandle> = self.entity_colliders.values().copied().collect();
-        self.broad_phase.update(
-            &self.integration_parameters,
-            &self.colliders,
-            &self.bodies,
-            &modified,
-            &[],
-            &mut Vec::new(),
-        );
-
-        let (shape_clone, char_pos, char_groups) = {
-            let col = self.colliders.get(ch)?;
-            (
-                col.shared_shape().clone(),
-                *col.position(),
-                col.collision_groups(),
-            )
-        };
+        let col = self.colliders.get(ch)?;
+        let shape_clone = col.shared_shape().clone();
+        let char_pos = *col.position();
+        let char_groups = col.collision_groups();
         let body_pos = *self.bodies.get(bh)?.position();
 
         let controller = KinematicCharacterController {
@@ -772,6 +874,7 @@ impl Physics3D {
         let desired = Vec3::new(desired_delta[0], desired_delta[1], desired_delta[2]);
         let mut ground_normal = None;
         let mut ground_entity = None;
+        let mut collisions = Vec::new();
         let movement =
             controller.move_shape(dt, &qp, shape_clone.as_ref(), &char_pos, desired, |c| {
                 if c.hit.normal1.y > 0.5 {
@@ -779,40 +882,95 @@ impl Physics3D {
                     ground_normal = Some([n.x, n.y, n.z]);
                     ground_entity = self.collider_to_entity.get(&handle_key(c.handle)).cloned();
                 }
+                collisions.push(c);
             });
 
         let new_body_pos = body_pos.translation + movement.translation;
         let mut next_pose = body_pos;
         next_pose.translation = new_body_pos;
+
+        let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+        let v = movement.translation * inv_dt;
+
+        Some(PlannedCharacterMove3D {
+            res: CharacterStepResult {
+                position: [new_body_pos.x, new_body_pos.y, new_body_pos.z],
+                velocity: [v.x, v.y, v.z],
+                grounded: movement.grounded,
+                ground_normal,
+                ground_entity: if movement.grounded {
+                    ground_entity
+                } else {
+                    None
+                },
+            },
+            next_pose,
+            controller,
+            shape: shape_clone,
+            char_groups,
+            bh,
+            dt,
+            collisions,
+        })
+    }
+
+    fn apply_character_collision_impulse(&mut self, planned: &PlannedCharacterMove3D) {
+        if planned.dt > 0.0 && !planned.collisions.is_empty() {
+            let enabled_pred =
+                |_h: ColliderHandle, col: &rapier3d::geometry::Collider| col.is_enabled();
+            let filter = QueryFilter::default()
+                .exclude_rigid_body(planned.bh)
+                .exclude_sensors()
+                .groups(planned.char_groups)
+                .predicate(&enabled_pred);
+            let mut qp_mut = self.broad_phase.as_query_pipeline_mut(
+                self.narrow_phase.query_dispatcher(),
+                &mut self.bodies,
+                &mut self.colliders,
+                filter,
+            );
+            planned.controller.solve_character_collision_impulses(
+                planned.dt,
+                &mut qp_mut,
+                planned.shape.as_ref(),
+                60.0,
+                &planned.collisions,
+            );
+        }
+    }
+
+    fn apply_character_pose(
+        &mut self,
+        id: &str,
+        planned: &PlannedCharacterMove3D,
+        rotation_override: Option<[f32; 4]>,
+    ) {
+        let mut next_pose = planned.next_pose;
+        if let Some(rot) = rotation_override {
+            let q = Quat::from_xyzw(rot[0], rot[1], rot[2], rot[3]);
+            next_pose.rotation = if q.length_squared() > 1e-12 && q.is_finite() {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+        }
+        if let Some(&bh) = self.entity_bodies.get(id)
+            && let Some(body) = self.bodies.get_mut(bh)
         {
-            let body = self.bodies.get_mut(bh)?;
             body.set_next_kinematic_position(next_pose);
             body.set_position(next_pose, true);
         }
-        if let Some(col) = self.colliders.get_mut(ch) {
+        if let Some(&ch) = self.entity_colliders.get(id)
+            && let Some(col) = self.colliders.get_mut(ch)
+        {
             let world_pose = col
                 .position_wrt_parent()
                 .map(|rel| next_pose * *rel)
                 .unwrap_or(next_pose);
             col.set_position(world_pose);
         }
-
-        self.last_grounded.insert(id.to_string(), movement.grounded);
-
-        let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
-        let v = movement.translation * inv_dt;
-
-        Some(CharacterStepResult {
-            position: [new_body_pos.x, new_body_pos.y, new_body_pos.z],
-            velocity: [v.x, v.y, v.z],
-            grounded: movement.grounded,
-            ground_normal,
-            ground_entity: if movement.grounded {
-                ground_entity
-            } else {
-                None
-            },
-        })
+        self.last_grounded
+            .insert(id.to_string(), planned.res.grounded);
     }
 
     pub fn step(&mut self, dt: f32) -> Vec<PhysicsContactEvent> {
@@ -944,17 +1102,25 @@ impl Physics3D {
     }
 
     pub fn sync_query_pipeline(&mut self) {
-        let modified: Vec<ColliderHandle> = self.entity_colliders.values().copied().collect();
-        if !modified.is_empty() {
-            self.broad_phase.update(
-                &self.integration_parameters,
-                &self.colliders,
-                &self.bodies,
-                &modified,
-                &[],
-                &mut Vec::new(),
-            );
-        }
+        let prev_dt = self.integration_parameters.dt;
+        self.integration_parameters.dt = 0.0;
+        let gravity = Vec3::new(self.gravity[0], self.gravity[1], self.gravity[2]);
+        self.pipeline.step(
+            gravity,
+            &self.integration_parameters,
+            &mut self.islands,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulse_joints,
+            &mut self.multibody_joints,
+            &mut self.soft_bodies,
+            &mut self.ccd_solver,
+            &(),
+            &(),
+        );
+        self.integration_parameters.dt = prev_dt;
     }
 
     #[allow(dead_code)]

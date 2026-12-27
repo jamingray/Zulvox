@@ -1,23 +1,23 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component as PathComponent, PathBuf};
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
-    Context, Ctx, Error as JsError, Function, Module, Object, Runtime, TypedArray, Value,
+    Context, Ctx, Error as JsError, Exception, Function, Module, Object, Runtime, TypedArray, Value,
 };
 use serde_json::{Value as JsonValue, json};
 use zulvox_contract::{
     AudioBus, Component, EntityDoc, GraphicsQualityPreset, GraphicsSettings, ReverbPreset,
-    TransformDoc, WindowMode,
+    SceneDocument, TransformDoc, WindowMode,
 };
 use zulvox_sim::{
-    AudioDspCommand, GraphicsCommand, ScriptEngine, ScriptLogEntry, ScriptReloadResult,
-    ScriptRuntimeError, ScriptStats, SimEvent, World,
+    AudioDspCommand, GraphicsCommand, ScriptEngine, ScriptEngineFactory, ScriptLogEntry,
+    ScriptReloadResult, ScriptRuntimeError, ScriptStats, SimEvent, World,
 };
 
 use crate::transpile::transpile_ts;
@@ -813,8 +813,8 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         "worldSpawn",
         Function::new(
             ctx.clone(),
-            |opts_json: String| -> rquickjs::Result<String> {
-                with_host(|_, w| {
+            |c: Ctx<'_>, opts_json: String| -> rquickjs::Result<String> {
+                let res = with_host(|_, w| {
                     let v = parse_json_arg(&opts_json);
                     let id = v
                         .get("id")
@@ -860,8 +860,9 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                             }
                         }
                     }
-                    w.spawn_entity(doc).unwrap_or_default()
-                })
+                    w.spawn_entity(doc).map_err(|e| e.to_string())
+                })?;
+                res.map_err(|msg| Exception::throw_message(&c, &msg))
             },
         )?,
     )?;
@@ -3174,6 +3175,26 @@ impl ModuleHooks {
     }
 }
 
+/// Factory constructing [`QuickJsScriptEngine`] instances for lazy script initialization (`S1`).
+#[derive(Debug, Clone, Default)]
+pub struct QuickJsScriptEngineFactory {
+    pub config: ScriptConfig,
+}
+
+impl QuickJsScriptEngineFactory {
+    pub fn new(config: ScriptConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl ScriptEngineFactory for QuickJsScriptEngineFactory {
+    fn create_engine(&self, project_root: Option<&Path>) -> Result<Box<dyn ScriptEngine>, String> {
+        let engine =
+            QuickJsScriptEngine::new(project_root.map(Path::to_path_buf), self.config.clone())?;
+        Ok(Box::new(engine))
+    }
+}
+
 /// Embedded sandboxed QuickJS script engine implementing `zulvox_sim::ScriptEngine`.
 pub struct QuickJsScriptEngine {
     project_root: Option<PathBuf>,
@@ -3185,6 +3206,7 @@ pub struct QuickJsScriptEngine {
     module_versions: BTreeMap<String, u64>,
     loaded_modules: BTreeSet<String>,
     module_hooks: BTreeMap<String, ModuleHooks>,
+    staged_modules: Vec<String>,
     warnings: Vec<String>,
     last_tick_calls: u64,
     ticks_since_gc: u64,
@@ -3242,6 +3264,7 @@ impl QuickJsScriptEngine {
             module_versions: BTreeMap::new(),
             loaded_modules: BTreeSet::new(),
             module_hooks: BTreeMap::new(),
+            staged_modules: Vec::new(),
             warnings: Vec::new(),
             last_tick_calls: 0,
             ticks_since_gc: 0,
@@ -3646,13 +3669,250 @@ impl QuickJsScriptEngine {
             Some(Component::Script(sc)) if sc.run_while_paused
         )
     }
+
+    fn rollback_staged_modules(&mut self) {
+        let staged = std::mem::take(&mut self.staged_modules);
+        if staged.is_empty() {
+            return;
+        }
+        let _ = self.context.with(|ctx| -> rquickjs::Result<()> {
+            if let Ok(mods) = ctx.globals().get::<_, Object>("__zulvox_modules") {
+                for rel in &staged {
+                    let _ = mods.remove(rel.as_str());
+                }
+            }
+            Ok(())
+        });
+        for rel in staged {
+            self.module_versions.remove(&rel);
+            self.loaded_modules.remove(&rel);
+            self.module_hooks.remove(&rel);
+        }
+    }
+
+    fn restore_states_json(&self, raw: &str) {
+        self.context.with(|ctx| {
+            if let Ok(f) = ctx.globals().get::<_, Function>("__zulvox_resetStates") {
+                let _ = f.call::<(&str,), ()>((raw,));
+            }
+        });
+    }
 }
 
 impl ScriptEngine for QuickJsScriptEngine {
     fn init_world(&mut self, world: &mut World) -> Result<(), String> {
+        self.staged_modules.clear();
         if self.ensure_entities_initialized(world) {
             self.sync_states_to_world(world);
         }
+        Ok(())
+    }
+
+    fn prepare_scene_modules(
+        &mut self,
+        world: &World,
+        target_scene: &SceneDocument,
+    ) -> Result<(), String> {
+        self.staged_modules.clear();
+        let mut required: BTreeMap<String, String> = BTreeMap::new();
+        for ent in &target_scene.entities {
+            if let Some(Component::Script(sc)) = ent.components.get("script") {
+                let rel = normalize_module_name(&sc.module);
+                required.entry(rel).or_insert_with(|| ent.id.clone());
+            }
+        }
+        for (id, ent) in &world.entities {
+            if ent.alive
+                && ent.persistent
+                && let Some(Component::Script(sc)) = ent.components.get("script")
+            {
+                let rel = normalize_module_name(&sc.module);
+                required.entry(rel).or_insert_with(|| id.clone());
+            }
+        }
+
+        let mut compiled_sources: Vec<(String, String, String)> = Vec::new();
+        for (mod_path, eid) in required {
+            if self.loaded_modules.contains(&mod_path) {
+                continue;
+            }
+            let src = self.load_module_source(&mod_path).map_err(|e| {
+                format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}': {e}",
+                    target_scene.meta.name
+                )
+            })?;
+            transpile_ts(&mod_path, &src).map_err(|diags| {
+                let msg = diags
+                    .into_iter()
+                    .map(|d| format!("{}:{}:{}: {} {}", d.file, d.line, d.col, d.code, d.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}': {msg}",
+                    target_scene.meta.name
+                )
+            })?;
+            compiled_sources.push((mod_path, eid, src));
+        }
+
+        for (mod_path, eid, src) in compiled_sources {
+            if let Err(errs) = self.compile_and_install_module(&mod_path, &src) {
+                self.rollback_staged_modules();
+                return Err(format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}': {}",
+                    target_scene.meta.name,
+                    errs.join("; ")
+                ));
+            }
+            self.staged_modules.push(mod_path);
+        }
+        Ok(())
+    }
+
+    fn init_transition_world(&mut self, world: &mut World) -> Result<(), String> {
+        let prev_states_json = self.context.with(|ctx| -> String {
+            ctx.globals()
+                .get::<_, Function>("__zulvox_getStatesJson")
+                .ok()
+                .and_then(|f| f.call::<(), String>(()).ok())
+                .unwrap_or_else(|| "{}".to_string())
+        });
+        let prev_total_errors = self.total_errors;
+        let prev_warnings_len = self.warnings.len();
+        self.push_world_states_to_js(world);
+
+        let paused_only = world.clock.simulation_paused;
+        let mut pending: Vec<(String, String, String)> = Vec::new();
+        for (id, ent) in &world.entities {
+            if !ent.alive || world.script_initialized.contains(id) {
+                continue;
+            }
+            if let Some(Component::Script(sc)) = ent.components.get("script") {
+                if paused_only && !sc.run_while_paused {
+                    continue;
+                }
+                let rel = normalize_module_name(&sc.module);
+                let props = if sc.props.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&sc.props).unwrap_or_default()
+                };
+                pending.push((id.clone(), rel, props));
+            }
+        }
+
+        let mut any_ran = false;
+        for (eid, mod_path, props_json) in pending {
+            if !self.loaded_modules.contains(&mod_path) {
+                let load_res = self.load_module_source(&mod_path).and_then(|src| {
+                    self.compile_and_install_module(&mod_path, &src)
+                        .map_err(|errs| errs.join("; "))
+                });
+                if let Err(err_msg) = load_res {
+                    self.restore_states_json(&prev_states_json);
+                    self.rollback_staged_modules();
+                    self.total_errors = prev_total_errors;
+                    self.warnings.truncate(prev_warnings_len);
+                    return Err(format!(
+                        "scene '{}' entity '{eid}' module '{mod_path}' load failed: {err_msg}",
+                        world.scene.meta.name
+                    ));
+                }
+                self.staged_modules.push(mod_path.clone());
+            }
+
+            if world.script_disabled_modules.contains(&mod_path) {
+                self.restore_states_json(&prev_states_json);
+                self.rollback_staged_modules();
+                self.total_errors = prev_total_errors;
+                self.warnings.truncate(prev_warnings_len);
+                return Err(format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}' is disabled",
+                    world.scene.meta.name
+                ));
+            }
+
+            if let Some(ent) = world.entities.get(&eid) {
+                let st_json = if ent.script_state.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&ent.script_state).unwrap_or_default()
+                };
+                self.context.with(|ctx| {
+                    if let Ok(f) = ctx.globals().get::<_, Function>("__zulvox_setStateJson") {
+                        let _ = f.call::<(&str, &str), ()>((eid.as_str(), st_json.as_str()));
+                    }
+                });
+            }
+
+            world.script_initialized.insert(eid.clone());
+
+            if self
+                .module_hooks
+                .get(&mod_path)
+                .is_some_and(|hooks| hooks.is_empty())
+            {
+                self.emit_zero_hook_warning(world, Some(&eid), &mod_path);
+                continue;
+            }
+
+            if !self.has_hook(&mod_path, "init") {
+                continue;
+            }
+
+            any_ran = true;
+            let mut host = ActiveHost {
+                world: world as *mut World,
+                active_stream: format!("script:{eid}:init"),
+                active_entity: Some(eid.clone()),
+                active_module: Some(mod_path.clone()),
+            };
+            self.reset_fuel();
+            let res = {
+                let _guard = HostGuard::enter(&mut host);
+                self.context.with(|ctx| -> Result<(), String> {
+                    let f: Function = ctx
+                        .globals()
+                        .get("__zulvox_callInit")
+                        .map_err(|e| format_js_exception(&ctx, e))?;
+                    f.call::<(&str, &str, &str), ()>((
+                        mod_path.as_str(),
+                        eid.as_str(),
+                        props_json.as_str(),
+                    ))
+                    .map_err(|e| format_js_exception(&ctx, e))
+                })
+            };
+            let timed_out = self.budget_exceeded.swap(false, Ordering::SeqCst);
+            self.disarm_fuel();
+
+            if timed_out {
+                self.restore_states_json(&prev_states_json);
+                self.rollback_staged_modules();
+                self.total_errors = prev_total_errors;
+                self.warnings.truncate(prev_warnings_len);
+                return Err(format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}' init exceeded interrupt budget ({})",
+                    world.scene.meta.name, self.config.call_interrupt_budget
+                ));
+            }
+            if let Err(msg) = res {
+                self.restore_states_json(&prev_states_json);
+                self.rollback_staged_modules();
+                self.total_errors = prev_total_errors;
+                self.warnings.truncate(prev_warnings_len);
+                return Err(format!(
+                    "scene '{}' entity '{eid}' module '{mod_path}' init failed: {msg}",
+                    world.scene.meta.name
+                ));
+            }
+        }
+
+        if any_ran {
+            self.sync_states_to_world(world);
+        }
+        self.staged_modules.clear();
         Ok(())
     }
 

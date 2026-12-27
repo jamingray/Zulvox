@@ -16,13 +16,13 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
+use zulvox_contract::storage::{atomic_replace_file, pak_cache_dir};
 use zulvox_contract::{ENGINE_VERSION, parse_manifest_json};
 
 use crate::ExportError;
@@ -252,39 +252,7 @@ fn read_project_metadata(project_root: &Path) -> (String, String, String) {
 }
 
 fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), ExportError> {
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
-
-    let write_res = (|| -> Result<(), ExportError> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, out_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
+    atomic_replace_file(out_path, bytes)?;
     Ok(())
 }
 
@@ -867,29 +835,48 @@ pub fn extract_pak_bytes_to_dir(
     Ok(())
 }
 
-fn cache_dir_for_sha(archive_sha256: &str) -> Result<PathBuf, ExportError> {
-    if archive_sha256.len() < 16 || !archive_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ExportError::PakCorrupted(format!(
-            "invalid archiveSha256 for cache key: '{archive_sha256}'"
-        )));
-    }
-    Ok(std::env::temp_dir()
-        .join("zulvox-pak")
-        .join(&archive_sha256[..16]))
+/// Computes the rebuildable read-only `.zpak` extraction directory
+/// (`<local_cache>/zulvox/pak/<sha16>` when `cache_base` is `None`).
+pub fn pak_cache_dir_for_sha(
+    cache_base: Option<&Path>,
+    archive_sha256: &str,
+) -> Result<PathBuf, ExportError> {
+    pak_cache_dir(cache_base, archive_sha256).map_err(|e| {
+        ExportError::PakCorrupted(format!(
+            "invalid archiveSha256 for cache key '{archive_sha256}': {e}"
+        ))
+    })
 }
 
-fn extract_verified_pak_to_cache(
+fn cache_dir_for_sha(
+    cache_base: Option<&Path>,
+    archive_sha256: &str,
+) -> Result<PathBuf, ExportError> {
+    pak_cache_dir_for_sha(cache_base, archive_sha256)
+}
+
+fn extract_verified_pak_to_cache_with_base(
     manifest: PakManifest,
     pak_bytes: &[u8],
+    cache_base: Option<&Path>,
 ) -> Result<(PathBuf, PakManifest), ExportError> {
-    let cache_dir = cache_dir_for_sha(&manifest.archive_sha256)?;
+    let cache_dir = cache_dir_for_sha(cache_base, &manifest.archive_sha256)?;
     let stamp_path = cache_dir.join(".ready");
     if let Ok(stamp) = fs::read_to_string(&stamp_path)
         && stamp.trim() == manifest.archive_sha256
+        && manifest
+            .entries
+            .iter()
+            .all(|e| validate_safe_rel_path(&e.path).is_ok_and(|rel| cache_dir.join(rel).is_file()))
     {
         return Ok((cache_dir, manifest));
     }
 
+    // Cache directory is strictly rebuildable read-only content: wipe any incomplete
+    // or stale extraction before re-extracting cleanly.
+    if cache_dir.exists() {
+        fs::remove_dir_all(&cache_dir)?;
+    }
     extract_pak_bytes_to_dir(&manifest, pak_bytes, &cache_dir)?;
     write_file_atomic(&stamp_path, manifest.archive_sha256.as_bytes())?;
     Ok((cache_dir, manifest))
@@ -898,11 +885,12 @@ fn extract_verified_pak_to_cache(
 /// Checks whether `exe_path` has a trailing `ZULVOXPK` footer.
 ///
 /// Returns `Ok(None)` when no footer is present (raw player executable).
-/// When present, verifies archive integrity strictly read-only, extracts to a
-/// content-addressed cache directory under `std::env::temp_dir()/zulvox-pak/<sha16>`,
-/// and returns `Ok(Some((cache_dir, manifest)))`.
-pub fn extract_embedded_to_cache(
+/// When present, verifies archive integrity strictly read-only, extracts to the
+/// rebuildable read-only cache directory `<local_cache>/zulvox/pak/<sha16>` (or
+/// `<cache_base>/pak/<sha16>` when supplied), and returns `Ok(Some((cache_dir, manifest)))`.
+pub fn extract_embedded_to_cache_with_base(
     exe_path: &Path,
+    cache_base: Option<&Path>,
 ) -> Result<Option<(PathBuf, PakManifest)>, ExportError> {
     let mut file = File::open(exe_path)?;
     let file_len = file.metadata()?.len();
@@ -922,16 +910,34 @@ pub fn extract_embedded_to_cache(
         return Err(ExportError::PakCorrupted(report.errors.join("; ")));
     }
     let (manifest, pak_slice, _, _, _) = read_pak_from_file(exe_path)?;
-    let cached = extract_verified_pak_to_cache(manifest, &pak_slice)?;
+    let cached = extract_verified_pak_to_cache_with_base(manifest, &pak_slice, cache_base)?;
     Ok(Some(cached))
 }
 
-/// Verifies a standalone `.zpak` file and extracts it to a content-addressed cache directory.
-pub fn extract_pak_file_to_cache(pak_path: &Path) -> Result<(PathBuf, PakManifest), ExportError> {
+/// Checks whether `exe_path` has a trailing `ZULVOXPK` footer and extracts it to
+/// the default rebuildable read-only cache directory (`<local_cache>/zulvox/pak/<sha16>`).
+pub fn extract_embedded_to_cache(
+    exe_path: &Path,
+) -> Result<Option<(PathBuf, PakManifest)>, ExportError> {
+    extract_embedded_to_cache_with_base(exe_path, None)
+}
+
+/// Verifies a standalone `.zpak` file and extracts it to a content-addressed cache directory
+/// under `cache_base` (or the OS local cache directory when `cache_base` is `None`).
+pub fn extract_pak_file_to_cache_with_base(
+    pak_path: &Path,
+    cache_base: Option<&Path>,
+) -> Result<(PathBuf, PakManifest), ExportError> {
     let report = verify_pak_file(pak_path);
     if !report.ok {
         return Err(ExportError::PakCorrupted(report.errors.join("; ")));
     }
     let (manifest, pak_slice, _, _, _) = read_pak_from_file(pak_path)?;
-    extract_verified_pak_to_cache(manifest, &pak_slice)
+    extract_verified_pak_to_cache_with_base(manifest, &pak_slice, cache_base)
+}
+
+/// Verifies a standalone `.zpak` file and extracts it to the default rebuildable
+/// read-only cache directory (`<local_cache>/zulvox/pak/<sha16>`).
+pub fn extract_pak_file_to_cache(pak_path: &Path) -> Result<(PathBuf, PakManifest), ExportError> {
+    extract_pak_file_to_cache_with_base(pak_path, None)
 }

@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zulvox_sim::{NetUiStatus, World, WorldSnapshot};
 
 use crate::protocol::{NetError, NetPacket, PlayerFrameInput};
 use crate::transport::NetTransport;
+
+pub const DEFAULT_MAX_STALL_TICKS: u64 = 180;
+pub const MAX_RESEND_HISTORY_TICKS: u64 = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,7 +59,7 @@ pub struct DesyncReport {
     pub remote_digest: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepOutcome {
     Advanced {
         tick: u64,
@@ -66,6 +69,17 @@ pub enum StepOutcome {
     WaitingForRemote {
         current_tick: u64,
         confirmed_tick: u64,
+    },
+    ResyncRequired {
+        current_tick: u64,
+        confirmed_tick: u64,
+        missing_from_tick: u64,
+        reason: String,
+    },
+    PeerTimedOut {
+        current_tick: u64,
+        confirmed_tick: u64,
+        missing_peers: Vec<u8>,
     },
 }
 
@@ -85,6 +99,18 @@ pub struct RollbackSession<T: NetTransport> {
     digests: BTreeMap<u64, String>,
     /// Pending remote checksums waiting for local confirmation of tick `k`.
     remote_checksums: BTreeMap<(u64, u8), String>,
+    /// Latest `ack_tick` received from each remote peer via `NetPacket::InputBundle`.
+    remote_ack_tick: BTreeMap<u8, u64>,
+    /// Highest tick received from each remote peer via `NetPacket::InputBundle`.
+    max_remote_tick: BTreeMap<u8, u64>,
+    /// Wall-clock timestamp (`now_ms`) of last packet heard from each remote peer.
+    last_heard_ms: BTreeMap<u8, u64>,
+    /// Remote peers that sent an explicit `NetPacket::Disconnect` without reconnecting yet.
+    disconnected_peers: BTreeSet<u8>,
+    /// Consecutive ticks spent stalled waiting on remote input.
+    stall_ticks_waiting: u64,
+    /// Configurable stall tick threshold before reporting `StepOutcome::PeerTimedOut`.
+    max_stall_ticks: u64,
     /// Earliest tick where a newly confirmed remote input disagreed with our applied prediction.
     earliest_misprediction: Option<u64>,
     last_local_target_tick: u64,
@@ -146,17 +172,30 @@ impl<T: NetTransport> RollbackSession<T> {
             }
         }
 
-        let last_local_target_tick = initial_world.clock.tick + config.input_delay_frames as u64;
+        let initial_tick = initial_world.clock.tick;
+        let mut remote_ack_tick = BTreeMap::new();
+        for p in 0..config.player_count {
+            if p != config.local_player {
+                remote_ack_tick.insert(p, initial_tick);
+            }
+        }
+        let last_local_target_tick = initial_tick + config.input_delay_frames as u64;
         Ok(Self {
             config,
             transport,
-            current_tick: initial_world.clock.tick,
-            confirmed_tick: initial_world.clock.tick,
+            current_tick: initial_tick,
+            confirmed_tick: initial_tick,
             snapshots,
             confirmed_inputs,
             applied_inputs,
             digests,
             remote_checksums: BTreeMap::new(),
+            remote_ack_tick,
+            max_remote_tick: BTreeMap::new(),
+            last_heard_ms: BTreeMap::new(),
+            disconnected_peers: BTreeSet::new(),
+            stall_ticks_waiting: 0,
+            max_stall_ticks: DEFAULT_MAX_STALL_TICKS,
             earliest_misprediction: None,
             last_local_target_tick,
             stats: RollbackStats::default(),
@@ -203,6 +242,13 @@ impl<T: NetTransport> RollbackSession<T> {
         }
         applied_inputs.insert(base_tick, base_map);
 
+        let mut remote_ack_tick = BTreeMap::new();
+        for p in 0..config.player_count {
+            if spectator || p != config.local_player {
+                remote_ack_tick.insert(p, base_tick);
+            }
+        }
+
         Ok(Self {
             config,
             transport,
@@ -213,6 +259,12 @@ impl<T: NetTransport> RollbackSession<T> {
             applied_inputs,
             digests,
             remote_checksums: BTreeMap::new(),
+            remote_ack_tick,
+            max_remote_tick: BTreeMap::new(),
+            last_heard_ms: BTreeMap::new(),
+            disconnected_peers: BTreeSet::new(),
+            stall_ticks_waiting: 0,
+            max_stall_ticks: DEFAULT_MAX_STALL_TICKS,
             earliest_misprediction: None,
             last_local_target_tick: base_tick,
             stats: RollbackStats::default(),
@@ -233,6 +285,35 @@ impl<T: NetTransport> RollbackSession<T> {
 
     pub fn confirmed_tick(&self) -> u64 {
         self.confirmed_tick
+    }
+
+    pub fn max_stall_ticks(&self) -> u64 {
+        self.max_stall_ticks
+    }
+
+    pub fn set_max_stall_ticks(&mut self, ticks: u64) {
+        self.max_stall_ticks = ticks.max(1);
+    }
+
+    pub fn with_max_stall_ticks(mut self, ticks: u64) -> Self {
+        self.max_stall_ticks = ticks.max(1);
+        self
+    }
+
+    pub fn stall_ticks_waiting(&self) -> u64 {
+        self.stall_ticks_waiting
+    }
+
+    pub fn remote_ack_tick(&self, peer_id: u8) -> Option<u64> {
+        self.remote_ack_tick.get(&peer_id).copied()
+    }
+
+    pub fn last_heard_ms(&self, peer_id: u8) -> Option<u64> {
+        self.last_heard_ms.get(&peer_id).copied()
+    }
+
+    pub fn disconnected_peers(&self) -> &BTreeSet<u8> {
+        &self.disconnected_peers
     }
 
     pub fn stats(&self) -> RollbackStats {
@@ -299,7 +380,7 @@ impl<T: NetTransport> RollbackSession<T> {
                     player_index,
                     start_tick,
                     inputs,
-                    ack_tick: _,
+                    ack_tick,
                 } => {
                     if (!self.spectator && player_index == self.config.local_player)
                         || player_index >= self.config.player_count
@@ -307,6 +388,15 @@ impl<T: NetTransport> RollbackSession<T> {
                         continue;
                     }
                     seen_remote.insert(player_index);
+                    self.disconnected_peers.remove(&player_index);
+                    self.last_heard_ms.insert(player_index, now_ms);
+                    let ack_entry = self.remote_ack_tick.entry(player_index).or_insert(0);
+                    *ack_entry = (*ack_entry).max(ack_tick);
+                    if !inputs.is_empty() {
+                        let last_tick = start_tick.saturating_add(inputs.len() as u64 - 1);
+                        let max_entry = self.max_remote_tick.entry(player_index).or_insert(0);
+                        *max_entry = (*max_entry).max(last_tick);
+                    }
                     for (offset, inp) in inputs.into_iter().enumerate() {
                         let tick = start_tick + offset as u64;
                         if tick == 0 || tick <= self.confirmed_tick {
@@ -338,18 +428,24 @@ impl<T: NetTransport> RollbackSession<T> {
                     tick,
                     digest_overall,
                 } => {
-                    if player_index != self.config.local_player {
+                    if (self.spectator || player_index != self.config.local_player)
+                        && player_index < self.config.player_count
+                    {
                         seen_remote.insert(player_index);
+                        self.disconnected_peers.remove(&player_index);
+                        self.last_heard_ms.insert(player_index, now_ms);
                         self.remote_checksums
                             .insert((tick, player_index), digest_overall);
                     }
                 }
                 NetPacket::Ping { seq, sent_ms } => {
+                    self.last_heard_ms.insert(from_peer, now_ms);
                     let _ = self
                         .transport
                         .send_to(from_peer, &NetPacket::Pong { seq, sent_ms });
                 }
                 NetPacket::Pong { seq: _, sent_ms } => {
+                    self.last_heard_ms.insert(from_peer, now_ms);
                     let rtt = now_ms.saturating_sub(sent_ms).min(u32::MAX as u64) as u32;
                     self.stats.ping_ms = rtt;
                 }
@@ -358,12 +454,22 @@ impl<T: NetTransport> RollbackSession<T> {
                     host_player: player_index,
                     ..
                 } => {
-                    if player_index != self.config.local_player {
+                    if (self.spectator || player_index != self.config.local_player)
+                        && player_index < self.config.player_count
+                    {
                         seen_remote.insert(player_index);
+                        self.disconnected_peers.remove(&player_index);
+                        self.last_heard_ms.insert(player_index, now_ms);
                     }
                 }
-                NetPacket::Disconnect { .. }
-                | NetPacket::LobbyAnnounce { .. }
+                NetPacket::Disconnect { player_index } => {
+                    if (self.spectator || player_index != self.config.local_player)
+                        && player_index < self.config.player_count
+                    {
+                        self.disconnected_peers.insert(player_index);
+                    }
+                }
+                NetPacket::LobbyAnnounce { .. }
                 | NetPacket::LobbyJoin { .. }
                 | NetPacket::LobbyState { .. }
                 | NetPacket::LobbyReady { .. }
@@ -460,6 +566,7 @@ impl<T: NetTransport> RollbackSession<T> {
     }
 
     fn advance_confirmed_tick(&mut self) {
+        let old_confirmed = self.confirmed_tick;
         let mut next = self.confirmed_tick + 1;
         loop {
             if next > self.current_tick {
@@ -493,8 +600,32 @@ impl<T: NetTransport> RollbackSession<T> {
             }
             next += 1;
         }
+        if self.confirmed_tick > old_confirmed {
+            self.stall_ticks_waiting = 0;
+        }
         self.check_pending_checksums();
         self.prune_history();
+    }
+
+    fn min_remote_ack(&self) -> u64 {
+        if self.spectator || self.config.player_count <= 1 {
+            return self.confirmed_tick;
+        }
+        self.remote_ack_tick
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(self.confirmed_tick)
+    }
+
+    fn missing_peers_at(&self, tick: u64) -> Vec<u8> {
+        let present = self.confirmed_inputs.get(&tick);
+        (0..self.config.player_count)
+            .filter(|&p| {
+                (self.spectator || p != self.config.local_player)
+                    && present.is_none_or(|m| !m.contains_key(&p))
+            })
+            .collect()
     }
 
     fn check_pending_checksums(&mut self) {
@@ -522,10 +653,15 @@ impl<T: NetTransport> RollbackSession<T> {
     }
 
     fn prune_history(&mut self) {
-        // Retain a safety margin behind `confirmed_tick` so checksums/rollbacks always succeed.
-        let keep_from = self
-            .confirmed_tick
-            .saturating_sub(self.config.max_rollback_frames as u64 + 8);
+        // Retain snapshots/inputs behind `min(confirmed_tick, min_remote_ack)` so unacknowledged
+        // local inputs remain available for ack-based gap repair, bounded by MAX_RESEND_HISTORY_TICKS.
+        let min_ack = self.min_remote_ack();
+        let anchor = self.confirmed_tick.min(min_ack);
+        let desired_keep_from = anchor.saturating_sub(self.config.max_rollback_frames as u64 + 8);
+        let max_retained_floor = self
+            .current_tick
+            .saturating_sub(MAX_RESEND_HISTORY_TICKS + self.config.max_rollback_frames as u64 + 16);
+        let keep_from = desired_keep_from.max(max_retained_floor);
         self.snapshots.retain(|&t, _| t >= keep_from);
         self.applied_inputs.retain(|&t, _| t >= keep_from);
         self.confirmed_inputs.retain(|&t, _| t >= keep_from);
@@ -534,15 +670,20 @@ impl<T: NetTransport> RollbackSession<T> {
         self.digests.retain(|&t, _| t >= keep_digests_from);
     }
 
-    /// Re-broadcasts the latest redundant window of local confirmed inputs to all remote peers.
+    /// Re-broadcasts unacknowledged local inputs starting from `min_remote_ack + 1`
+    /// (or at least the configured `input_redundancy` window), bounded by `MAX_RESEND_HISTORY_TICKS`.
     pub fn flush_redundancy(&mut self) {
         if self.spectator || self.config.player_count <= 1 || self.last_local_target_tick == 0 {
             return;
         }
         let end = self.last_local_target_tick;
         let window = self.config.input_redundancy.max(1) as u64;
-        let start = end.saturating_sub(window - 1).max(1);
-        let mut inputs = Vec::new();
+        let redundancy_start = end.saturating_sub(window - 1).max(1);
+        let min_ack = self.min_remote_ack();
+        let ack_start = min_ack.saturating_add(1).max(1);
+        let history_floor = end.saturating_sub(MAX_RESEND_HISTORY_TICKS - 1).max(1);
+        let start = redundancy_start.min(ack_start).max(history_floor);
+        let mut inputs = Vec::with_capacity((end.saturating_sub(start) + 1) as usize);
         for t in start..=end {
             if let Some(inp) = self
                 .confirmed_inputs
@@ -567,15 +708,30 @@ impl<T: NetTransport> RollbackSession<T> {
         }
     }
 
-    /// Polls remote packets, rolls back on misprediction, queues local input, and steps one tick.
+    /// Polls remote packets, rolls back on misprediction, advances confirmed prefix,
+    /// queues local input, and steps one tick.
     pub fn advance_tick(
         &mut self,
         world: &mut World,
         local_input: PlayerFrameInput,
     ) -> Result<StepOutcome, NetError> {
-        self.poll_network(0);
+        self.advance_tick_at(world, local_input, 0)
+    }
+
+    /// Wall-clock-aware variant of [`RollbackSession::advance_tick`].
+    pub fn advance_tick_at(
+        &mut self,
+        world: &mut World,
+        local_input: PlayerFrameInput,
+        now_ms: u64,
+    ) -> Result<StepOutcome, NetError> {
+        if world.is_recording() {
+            world.mark_unrecorded_net_inputs();
+        }
+        self.poll_network(now_ms);
         let resim_ticks = self.sync_and_rollback(world)?;
         let rolled_back = resim_ticks > 0;
+        self.advance_confirmed_tick();
 
         let target_tick = self.current_tick + 1 + self.config.input_delay_frames as u64;
         if !self.spectator {
@@ -588,17 +744,79 @@ impl<T: NetTransport> RollbackSession<T> {
             self.flush_redundancy();
         }
 
-        // Guard rollback window depth so peers wait gracefully under extreme packet loss.
-        if self.config.player_count > 1
-            && self.current_tick.saturating_sub(self.confirmed_tick)
+        if self.config.player_count > 1 {
+            let min_ack = self.min_remote_ack();
+            if !self.spectator
+                && self.last_local_target_tick.saturating_sub(min_ack) > MAX_RESEND_HISTORY_TICKS
+            {
+                return Ok(StepOutcome::ResyncRequired {
+                    current_tick: self.current_tick,
+                    confirmed_tick: self.confirmed_tick,
+                    missing_from_tick: min_ack + 1,
+                    reason: format!(
+                        "remote ack {min_ack} fell > {MAX_RESEND_HISTORY_TICKS} ticks behind local target {}",
+                        self.last_local_target_tick
+                    ),
+                });
+            }
+
+            let next_unconfirmed = self.confirmed_tick + 1;
+            for p in 0..self.config.player_count {
+                if !self.spectator && p == self.config.local_player {
+                    continue;
+                }
+                if let Some(&max_recv) = self.max_remote_tick.get(&p)
+                    && max_recv.saturating_sub(self.confirmed_tick) > MAX_RESEND_HISTORY_TICKS
+                    && self
+                        .confirmed_inputs
+                        .get(&next_unconfirmed)
+                        .is_none_or(|m| !m.contains_key(&p))
+                {
+                    return Ok(StepOutcome::ResyncRequired {
+                        current_tick: self.current_tick,
+                        confirmed_tick: self.confirmed_tick,
+                        missing_from_tick: next_unconfirmed,
+                        reason: format!(
+                            "peer {p} input gap from tick {next_unconfirmed} to {max_recv} exceeds {MAX_RESEND_HISTORY_TICKS} ticks"
+                        ),
+                    });
+                }
+            }
+
+            if self.current_tick.saturating_sub(self.confirmed_tick) > MAX_RESEND_HISTORY_TICKS {
+                return Ok(StepOutcome::ResyncRequired {
+                    current_tick: self.current_tick,
+                    confirmed_tick: self.confirmed_tick,
+                    missing_from_tick: next_unconfirmed,
+                    reason: format!(
+                        "rollback window {}..={} exceeds {MAX_RESEND_HISTORY_TICKS} ticks",
+                        self.confirmed_tick, self.current_tick
+                    ),
+                });
+            }
+
+            // Guard rollback window depth so peers wait gracefully under extreme packet loss.
+            if self.current_tick.saturating_sub(self.confirmed_tick)
                 >= self.config.max_rollback_frames as u64
-        {
-            self.stats.stall_frames += 1;
-            return Ok(StepOutcome::WaitingForRemote {
-                current_tick: self.current_tick,
-                confirmed_tick: self.confirmed_tick,
-            });
+            {
+                self.stats.stall_frames += 1;
+                self.stall_ticks_waiting += 1;
+                if self.stall_ticks_waiting >= self.max_stall_ticks {
+                    let missing_peers = self.missing_peers_at(next_unconfirmed);
+                    return Ok(StepOutcome::PeerTimedOut {
+                        current_tick: self.current_tick,
+                        confirmed_tick: self.confirmed_tick,
+                        missing_peers,
+                    });
+                }
+                return Ok(StepOutcome::WaitingForRemote {
+                    current_tick: self.current_tick,
+                    confirmed_tick: self.confirmed_tick,
+                });
+            }
         }
+
+        self.stall_ticks_waiting = 0;
 
         let next_tick = self.current_tick + 1;
         self.apply_tick_inputs(world, next_tick);
@@ -621,9 +839,9 @@ impl<T: NetTransport> RollbackSession<T> {
     /// Catches up confirmation after advancing stops (e.g. end of a finite headless simulation).
     pub fn pump_catchup(&mut self, world: &mut World) -> Result<u64, NetError> {
         self.poll_network(0);
-        self.flush_redundancy();
         let resim = self.sync_and_rollback(world)?;
         self.advance_confirmed_tick();
+        self.flush_redundancy();
         Ok(resim)
     }
 

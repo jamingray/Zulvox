@@ -2,11 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
+use zulvox_contract::storage::{
+    DEFAULT_APPLICATION_ID, StoragePaths, StorageReadError, atomic_replace_file,
+    read_with_backup_fallback, validate_application_id, write_durable_with_backup,
+};
 use zulvox_contract::{
     AntiAliasingMode, GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings,
     LowLatencyMode, PresentMode, ProjectUiConfig, RayTracingMode, SCHEMA_VERSION, SceneDocument,
     SettingsDocument, ShadowQuality, UiDocument, UiNode, UiNodeKind, UiScaleMode, UiStyle,
-    UpscalerMode, UpscalerQuality, WindowMode,
+    UpscalerMode, UpscalerQuality, WindowMode, parse_manifest_json,
 };
 
 pub const SETTINGS_ROW_COUNT: usize = 19;
@@ -1110,25 +1114,113 @@ pub fn apply_graphics_overlay_key(
     }
 }
 
-/// Loads `<root>/settings.json` and reports whether the file existed on disk.
-pub fn load_project_settings_with_presence(root: Option<&Path>) -> (SettingsDocument, bool) {
-    let Some(dir) = root else {
-        return (SettingsDocument::default(), false);
-    };
-    let path = dir.join("settings.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (SettingsDocument::default(), false);
-    };
-    let doc = serde_json::from_str::<SettingsDocument>(&raw).unwrap_or_default();
-    (doc, true)
+fn load_settings_from_file_with_backup(
+    path: &Path,
+) -> Result<Option<(SettingsDocument, bool)>, String> {
+    match read_with_backup_fallback(path) {
+        Ok((bytes, used_backup)) => match serde_json::from_slice::<SettingsDocument>(&bytes) {
+            Ok(doc) => Ok(Some((doc, used_backup))),
+            Err(primary_err) if !used_backup => {
+                let bak = StoragePaths::backup_path(path);
+                if bak.is_file() {
+                    let bak_bytes = std::fs::read(&bak).map_err(|e| {
+                        format!(
+                            "read settings backup '{}' after schema error ({primary_err}): {e}",
+                            bak.display()
+                        )
+                    })?;
+                    serde_json::from_slice::<SettingsDocument>(&bak_bytes)
+                        .map(|doc| Some((doc, true)))
+                        .map_err(|bak_err| {
+                            format!(
+                                "settings.json failed ({primary_err}) and backup failed ({bak_err})"
+                            )
+                        })
+                } else {
+                    Err(format!("parse settings.json: {primary_err}"))
+                }
+            }
+            Err(err) => Err(format!("parse settings backup: {err}")),
+        },
+        Err(StorageReadError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
-/// Loads `<root>/settings.json` if present and valid, otherwise returns [`SettingsDocument::default`].
+/// Resolves [`StoragePaths`] for graphics/user settings from `<project_root>/zulvox.project.json`
+/// (`application.id` + `profile`), selecting either durable per-user OS storage or project-local
+/// development storage (`.zulvox/`). Logs a warning if `application.id` uses `"dev.zulvox.game"`.
+pub fn resolve_settings_storage_paths(
+    project_root: &Path,
+    profile: Option<&str>,
+    durable_user_data: bool,
+) -> Result<StoragePaths, String> {
+    let manifest_path = project_root.join("zulvox.project.json");
+    let app_id = if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+        let manifest = parse_manifest_json(&raw)
+            .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+        manifest.application.id
+    } else {
+        DEFAULT_APPLICATION_ID.to_string()
+    };
+
+    let check = validate_application_id(&app_id).map_err(|e| e.to_string())?;
+    if let Some(warning) = check.warning.as_deref() {
+        tracing::warn!(app_id = %check.id, "{warning}");
+    }
+
+    if durable_user_data {
+        StoragePaths::resolve(&check.id, profile, project_root, None).map_err(|e| e.to_string())
+    } else {
+        StoragePaths::for_dev_project(project_root, &check.id, profile).map_err(|e| e.to_string())
+    }
+}
+
+/// Loads `settings.json` from `<root>/settings.json` using `.bak` recovery, surfacing corrupt
+/// primary/backup errors explicitly instead of silently returning defaults.
+pub fn try_load_project_settings_with_presence(
+    root: Option<&Path>,
+) -> Result<(SettingsDocument, bool), String> {
+    let Some(dir) = root else {
+        return Ok((SettingsDocument::default(), false));
+    };
+    let path = dir.join("settings.json");
+    match load_settings_from_file_with_backup(&path)? {
+        Some((doc, used_backup)) => {
+            if used_backup {
+                tracing::warn!(
+                    path = %path.display(),
+                    "recovered settings.json from .bak backup"
+                );
+            }
+            Ok((doc, true))
+        }
+        None => Ok((SettingsDocument::default(), false)),
+    }
+}
+
+/// Loads `<root>/settings.json` (recovering from `.bak` on corrupt primary) and reports whether
+/// valid settings existed on disk.
+pub fn load_project_settings_with_presence(root: Option<&Path>) -> (SettingsDocument, bool) {
+    match try_load_project_settings_with_presence(root) {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load settings.json");
+            (SettingsDocument::default(), false)
+        }
+    }
+}
+
+/// Loads `<root>/settings.json` if present and valid (or `.bak` recoverable), otherwise returns
+/// [`SettingsDocument::default`].
 pub fn load_project_settings(root: Option<&Path>) -> SettingsDocument {
     load_project_settings_with_presence(root).0
 }
 
-/// Saves `doc` to `<root>/settings.json` while preserving all non-graphics fields.
+/// Saves `doc` durably to `<root>/settings.json` via [`write_durable_with_backup`] (atomic
+/// replacement + `.bak` preservation) while preserving all non-graphics fields.
 pub fn save_project_settings(
     root: Option<&Path>,
     doc: &SettingsDocument,
@@ -1139,12 +1231,40 @@ pub fn save_project_settings(
         .ok_or_else(|| {
             "no project root or working directory available for settings.json".to_string()
         })?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create settings directory: {e}"))?;
     let path = dir.join("settings.json");
     let json =
         serde_json::to_string_pretty(doc).map_err(|e| format!("serialize settings.json: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("write settings.json: {e}"))?;
+    let payload = format!("{json}\n");
+    let bak = StoragePaths::backup_path(&path);
+    let write_res = if path.is_file()
+        && bak.is_file()
+        && let Ok(existing) = std::fs::read(&path)
+        && serde_json::from_slice::<SettingsDocument>(&existing).is_err()
+    {
+        atomic_replace_file(&path, payload.as_bytes())
+    } else {
+        write_durable_with_backup(&path, payload.as_bytes())
+    };
+    write_res.map_err(|e| format!("write settings.json: {e}"))?;
     Ok(path)
+}
+
+/// Loads `settings.json` from `paths.settings_path()` with `.bak` recovery.
+pub fn load_settings_from_storage(
+    paths: &StoragePaths,
+) -> Result<(SettingsDocument, bool), String> {
+    try_load_project_settings_with_presence(Some(&paths.user_data_dir))
+}
+
+/// Saves `doc` durably to `paths.settings_path()` with `.bak` preservation.
+pub fn save_settings_to_storage(
+    paths: &StoragePaths,
+    doc: &SettingsDocument,
+) -> Result<PathBuf, String> {
+    if let Some(warning) = paths.app_id_warning.as_deref() {
+        tracing::warn!(app_id = %paths.app_id, "{warning}");
+    }
+    save_project_settings(Some(&paths.user_data_dir), doc)
 }
 
 #[cfg(test)]

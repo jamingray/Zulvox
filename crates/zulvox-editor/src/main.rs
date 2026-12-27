@@ -271,7 +271,7 @@ impl ApplicationHandler for EditorRunner {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
-                self.app.play_cursor_captured = false;
+                self.app.clear_play_inputs();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut gpu) = self.gpu

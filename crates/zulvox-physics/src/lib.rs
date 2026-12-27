@@ -6,6 +6,8 @@
 mod dim2;
 mod dim3;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
@@ -65,6 +67,16 @@ pub struct CharacterStepResult {
     pub ground_normal: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_entity: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CharacterMoveRequest<'a> {
+    pub id: &'a str,
+    pub desired_delta: [f32; 3],
+    pub dt: f32,
+    pub step_height: f32,
+    pub slope_limit_deg: f32,
+    pub rotation: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +360,18 @@ impl PhysicsWorld {
                 step_height,
                 slope_limit_deg,
             ),
+        }
+    }
+
+    /// Evaluates all character sweeps against the consistent pre-controller physics state,
+    /// then publishes all resulting body/collider poses in sorted entity ID order.
+    pub fn move_characters_batch(
+        &mut self,
+        requests: &[CharacterMoveRequest<'_>],
+    ) -> BTreeMap<String, CharacterStepResult> {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.move_characters_batch(requests),
+            PhysicsInner::Dim2(p) => p.move_characters_batch(requests),
         }
     }
 

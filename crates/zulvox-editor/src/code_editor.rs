@@ -215,26 +215,15 @@ impl EditorApp {
                     self.set_status("Shader save blocked by WGSL diagnostics", true);
                     return Err("WGSL validation failed".to_string());
                 }
-                let out = self
-                    .workspace
-                    .write_shader(
-                        "human",
-                        &path,
-                        &content,
-                        Some(&format!("Edited shader '{path}'")),
-                    )
-                    .map_err(|e| format!("failed to write shader '{path}': {e}"))?;
+                let rev_id = self.write_shader_asset(
+                    &path,
+                    &content,
+                    Some(&format!("Edited shader '{path}'")),
+                )?;
                 self.code_editor.saved_buffer = content;
-                self.selected_revision = Some(out.revision_id.clone());
-                self.dirty_shader_reload = true;
                 self.dirty_temporal_reset = true;
-                self.refresh_asset_browser();
-                self.refresh_supervisor_caches();
-                self.set_status(
-                    format!("Saved & reloaded shader ({})", out.revision_id),
-                    false,
-                );
-                Ok(out.revision_id)
+                self.set_status(format!("Saved & reloaded shader ({rev_id})"), false);
+                Ok(rev_id)
             }
             CodeFileKind::Script => {
                 if let Err(errors) = transpile_ts(&path, &content) {
@@ -253,26 +242,15 @@ impl EditorApp {
                     self.set_status("Script save blocked by TS errors", true);
                     return Err("TypeScript syntax/sandbox check failed".to_string());
                 }
-                let out = self
-                    .workspace
-                    .write_script(
-                        "human",
-                        &path,
-                        &content,
-                        Some(&format!("Edited script '{path}'")),
-                    )
-                    .map_err(|e| format!("failed to write script '{path}': {e}"))?;
+                let rev_id = self.write_script_asset(
+                    &path,
+                    &content,
+                    Some(&format!("Edited script '{path}'")),
+                )?;
                 self.code_editor.saved_buffer = content;
-                self.selected_revision = Some(out.revision_id.clone());
-                self.reload_script_engine();
                 self.check_open_code();
-                self.refresh_asset_browser();
-                self.refresh_supervisor_caches();
-                self.set_status(
-                    format!("Saved & reloaded script ({})", out.revision_id),
-                    false,
-                );
-                Ok(out.revision_id)
+                self.set_status(format!("Saved & reloaded script ({rev_id})"), false);
+                Ok(rev_id)
             }
         }
     }
@@ -286,15 +264,11 @@ impl EditorApp {
         let rel_path = format!("assets/shaders/{stem}.shader.wgsl");
         let source = shader_template_source(template_id)
             .ok_or_else(|| format!("unknown shader template '{template_id}'"))?;
-        self.workspace
-            .write_shader(
-                "human",
-                &rel_path,
-                source,
-                Some(&format!("Created shader '{rel_path}' from '{template_id}'")),
-            )
-            .map_err(|e| format!("failed to create shader: {e}"))?;
-        self.refresh_asset_browser();
+        self.write_shader_asset(
+            &rel_path,
+            source,
+            Some(&format!("Created shader '{rel_path}' from '{template_id}'")),
+        )?;
         self.open_code_file(&rel_path)?;
         self.set_status(format!("Created {rel_path}"), false);
         Ok(rel_path)
@@ -304,15 +278,11 @@ impl EditorApp {
         let stem = sanitize_stem(file_stem);
         let rel_path = format!("scripts/{stem}.ts");
         let skeleton = "import type { ScriptContext } from \"@zulvox/api\";\n\ninterface State extends Record<string, unknown> {\n  elapsed: number;\n}\n\nexport function init(ctx: ScriptContext<State>): void {\n  ctx.state.elapsed = 0;\n}\n\nexport function update(ctx: ScriptContext<State>, dt: number): void {\n  ctx.state.elapsed += dt;\n}\n";
-        self.workspace
-            .write_script(
-                "human",
-                &rel_path,
-                skeleton,
-                Some(&format!("Created script '{rel_path}'")),
-            )
-            .map_err(|e| format!("failed to create script: {e}"))?;
-        self.refresh_asset_browser();
+        self.write_script_asset(
+            &rel_path,
+            skeleton,
+            Some(&format!("Created script '{rel_path}'")),
+        )?;
         self.open_code_file(&rel_path)?;
         self.set_status(format!("Created {rel_path}"), false);
         Ok(rel_path)

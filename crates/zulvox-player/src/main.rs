@@ -1,30 +1,35 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
+use zulvox_contract::storage::{StoragePaths, migrate_legacy_user_data_once};
 use zulvox_contract::{
-    GraphicsQualityPreset, ProjectManifest, RayTracingMode, WindowMode, parse_manifest_json,
-    parse_scene_json,
+    GraphicsQualityPreset, ProjectManifest, RayTracingMode, SceneDocument, WindowMode,
+    parse_manifest_json, parse_scene_json,
 };
 use zulvox_export::{extract_embedded_to_cache, extract_pak_file_to_cache, verify_pak_file};
-use zulvox_playtest::selftest::{execute_self_test, load_scenario, seed_world_from_scenario};
+use zulvox_playtest::selftest::{
+    SelfTestScenario, execute_self_test, load_scenario, seed_world_from_scenario,
+};
 use zulvox_playtest::{PlaytestConfig, run_playtest};
-use zulvox_script::{QuickJsScriptEngine, ScriptConfig};
-use zulvox_sim::World;
+use zulvox_script::{QuickJsScriptEngineFactory, ScriptConfig};
+use zulvox_sim::{ContentLoadReport, World};
 
 #[cfg(feature = "window")]
-use std::sync::Arc;
-#[cfg(feature = "window")]
 use zulvox_contract::{
-    GraphicsSettings, LowLatencyMode, PresentMode, ShadowQuality, UpscalerMode, UpscalerQuality,
+    GraphicsSettings, LowLatencyMode, PresentMode, SettingsDocument, ShadowQuality, UpscalerMode,
+    UpscalerQuality,
 };
 #[cfg(feature = "window")]
 use zulvox_query::{RenderBackend, RenderFrameRequest};
 #[cfg(feature = "window")]
+use zulvox_render::graphics_ui::load_settings_from_storage;
+#[cfg(feature = "window")]
 use zulvox_render::{
     SharedWgpuRenderer, WindowRunOptions, graphics_settings_from_scene_with_profile,
-    load_project_settings_with_presence, resolve_initial_overlay_state, run_play_window,
+    resolve_initial_overlay_state, run_play_window,
 };
 
 #[derive(Parser, Debug)]
@@ -109,6 +114,9 @@ struct Cli {
     /// Optional local split-screen override (`off`, `2h`, `2v`, `3`, `4`, `4g`).
     #[arg(long)]
     split_screen: Option<String>,
+    /// User storage profile name under durable per-user storage (defaults to `default`).
+    #[arg(long)]
+    profile: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -188,8 +196,20 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         );
     }
 
-    let project_root = resolve_project_root(cli.pak.as_deref(), cli.project.as_deref())?;
+    let content = resolve_content_source(cli.pak.as_deref(), cli.project.as_deref())?;
+    let project_root = content.project_root().to_path_buf();
+    let pak_cache_dir = content.pak_cache_dir().map(Path::to_path_buf);
     let (manifest, default_scene_path) = load_manifest(&project_root)?;
+    let is_selftest = cli.self_test.is_some();
+    let storage_paths = resolve_player_storage(
+        &manifest,
+        &project_root,
+        pak_cache_dir.as_deref(),
+        cli.profile.as_deref(),
+        None,
+        !is_selftest,
+    )?;
+
     let loaded_scenario = cli
         .self_test
         .as_deref()
@@ -210,10 +230,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     let scene = parse_scene_json(&raw_scene)
         .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
     let scene_name = scene.meta.name.clone();
-    let has_scripts = scene
-        .entities
-        .iter()
-        .any(|e| e.components.contains_key("script"));
 
     #[cfg(feature = "window")]
     let present_mode_override = cli
@@ -224,8 +240,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     #[cfg(feature = "window")]
     let render_profile = Some(manifest.render.profile.as_str());
     #[cfg(feature = "window")]
-    let (saved_settings, settings_present) =
-        load_project_settings_with_presence(Some(&project_root));
+    let (saved_settings, settings_present) = load_player_settings(&storage_paths);
     #[cfg(feature = "window")]
     let saved_graphics = saved_settings.graphics.clone();
     #[cfg(feature = "window")]
@@ -251,26 +266,21 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         render_res,
     );
 
-    let mut world = World::from_scene(scene, Some(&manifest), cli.seed);
     let scene_rel = scene_path
         .strip_prefix(&project_root)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| manifest.startup_scene.replace('\\', "/"));
-    world.set_active_scene_path(scene_rel);
-    let autoload_saves = cli.self_test.is_none();
-    world.set_project_save_root(Some(project_root.clone()), autoload_saves);
-    if let Some((_, ref scenario)) = loaded_scenario {
-        seed_world_from_scenario(&mut world, scenario)?;
-    }
-    if has_scripts {
-        let engine = QuickJsScriptEngine::new(Some(project_root.clone()), ScriptConfig::default())?;
-        world.attach_script_engine(Box::new(engine))?;
-    }
-    if loaded_scenario.is_some() && !world.has_initial_snapshot() {
-        world
-            .capture_initial_snapshot()
-            .map_err(|e| e.to_string())?;
-    }
+    let disk_enabled = !is_selftest;
+    let (mut world, _content_report) = build_player_world(
+        scene,
+        &manifest,
+        &project_root,
+        scene_rel,
+        storage_paths.clone(),
+        disk_enabled,
+        cli.seed,
+        loaded_scenario.as_ref().map(|(_, s)| s),
+    )?;
 
     #[cfg(feature = "window")]
     let need_offscreen = (cli.offscreen || cli.screenshot.is_some()) && !cli.window;
@@ -298,6 +308,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 render_height: render_res.map(|(_, rh)| rh),
                 graphics_preset,
                 initial_graphics: graphics_override.clone(),
+                storage_paths: Some(storage_paths.clone()),
                 ..WindowRunOptions::default()
             };
             let (mut overlay_state, _resizable) = resolve_initial_overlay_state(
@@ -442,20 +453,28 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let input_map = manifest.input.clone();
             let window_initial_graphics = graphics_override.or_else(|| {
-                if render_profile.is_some_and(|p| p.eq_ignore_ascii_case("standard")) {
-                    saved_graphics.clone().map(|mut sg| {
-                        clamp_graphics_for_render_profile(&mut sg, render_profile);
-                        sg
-                    })
-                } else {
-                    None
-                }
+                saved_graphics.clone().map(|mut sg| {
+                    clamp_graphics_for_render_profile(&mut sg, render_profile);
+                    sg
+                })
             });
             let opts = WindowRunOptions {
                 present_mode,
                 fps_cap,
-                width: cli.width.map(|w| w.max(64)),
-                height: cli.height.map(|h| h.max(64)),
+                width: cli
+                    .width
+                    .or_else(|| {
+                        (settings_present && saved_settings.width >= 64)
+                            .then_some(saved_settings.width)
+                    })
+                    .map(|w| w.max(64)),
+                height: cli
+                    .height
+                    .or_else(|| {
+                        (settings_present && saved_settings.height >= 64)
+                            .then_some(saved_settings.height)
+                    })
+                    .map(|h| h.max(64)),
                 window_mode: window_mode_override,
                 resizable: cli.resizable,
                 render_width: render_res.map(|(rw, _)| rw),
@@ -471,6 +490,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     .unwrap_or_default(),
                 split_screen: split_screen.clone(),
                 net: None,
+                storage_paths: Some(storage_paths),
             };
             let shared = Arc::new(tokio::sync::Mutex::new(world));
             run_play_window(shared, Some(project_root), input_map, opts)
@@ -541,11 +561,172 @@ fn discover_macos_app_bundle_pak(exe_path: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<PathBuf, String> {
+enum ContentSource {
+    PakCache(PathBuf),
+    ProjectDir(PathBuf),
+}
+
+impl ContentSource {
+    fn project_root(&self) -> &Path {
+        match self {
+            Self::PakCache(p) | Self::ProjectDir(p) => p,
+        }
+    }
+
+    fn pak_cache_dir(&self) -> Option<&Path> {
+        match self {
+            Self::PakCache(p) => Some(p.as_path()),
+            Self::ProjectDir(_) => None,
+        }
+    }
+}
+
+fn log_migration_report(legacy_dir: &Path, report: &zulvox_contract::storage::MigrationReport) {
+    if !report.migrated_files.is_empty() {
+        eprintln!(
+            "info: migrated legacy user data from '{}' ({})",
+            legacy_dir.display(),
+            report.migrated_files.join(", ")
+        );
+    }
+    if !report.conflicts.is_empty() {
+        eprintln!(
+            "warning: refused ambiguous legacy user-data merge from '{}' for [{}]; existing durable user files preserved",
+            legacy_dir.display(),
+            report.conflicts.join(", ")
+        );
+    }
+}
+
+fn resolve_player_storage(
+    manifest: &ProjectManifest,
+    project_root: &Path,
+    pak_cache_dir: Option<&Path>,
+    profile: Option<&str>,
+    user_data_base: Option<&Path>,
+    run_migration: bool,
+) -> Result<StoragePaths, String> {
+    let storage_paths = match user_data_base {
+        Some(base) => StoragePaths::resolve_with_user_data_base(
+            &manifest.application.id,
+            profile,
+            project_root,
+            pak_cache_dir,
+            base,
+        ),
+        None => StoragePaths::resolve(
+            &manifest.application.id,
+            profile,
+            project_root,
+            pak_cache_dir,
+        ),
+    }
+    .map_err(|e| e.to_string())?;
+
+    if let Some(warning) = storage_paths.app_id_warning.as_deref() {
+        eprintln!("warning: {warning}");
+    }
+
+    if run_migration {
+        let legacy_dot_zulvox = project_root.join(".zulvox");
+        if legacy_dot_zulvox.join("settings.json").is_file()
+            || legacy_dot_zulvox.join("saves").is_dir()
+        {
+            match migrate_legacy_user_data_once(
+                &legacy_dot_zulvox,
+                &storage_paths.user_data_dir,
+                "legacy-dot-zulvox",
+            ) {
+                Ok(report) => log_migration_report(&legacy_dot_zulvox, &report),
+                Err(err) => {
+                    eprintln!(
+                        "warning: legacy user data migration from '{}' failed ({err}); continuing without overwriting",
+                        legacy_dot_zulvox.display()
+                    );
+                }
+            }
+        }
+        if project_root.join("settings.json").is_file() || project_root.join("saves").is_dir() {
+            match migrate_legacy_user_data_once(
+                project_root,
+                &storage_paths.user_data_dir,
+                "legacy-root",
+            ) {
+                Ok(report) => log_migration_report(project_root, &report),
+                Err(err) => {
+                    eprintln!(
+                        "warning: legacy user data migration from '{}' failed ({err}); continuing without overwriting",
+                        project_root.display()
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(storage_paths)
+}
+
+#[cfg(feature = "window")]
+fn load_player_settings(storage_paths: &StoragePaths) -> (SettingsDocument, bool) {
+    match load_settings_from_storage(storage_paths) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!(
+                "error: failed to load graphics settings from '{}': {err}",
+                storage_paths.settings_path().display()
+            );
+            (SettingsDocument::default(), false)
+        }
+    }
+}
+
+#[cfg(all(feature = "window", test))]
+fn save_player_settings(
+    storage_paths: &StoragePaths,
+    doc: &SettingsDocument,
+) -> Result<PathBuf, String> {
+    zulvox_render::graphics_ui::save_settings_to_storage(storage_paths, doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_player_world(
+    scene: SceneDocument,
+    manifest: &ProjectManifest,
+    project_root: &Path,
+    active_scene_rel: String,
+    storage_paths: StoragePaths,
+    disk_enabled: bool,
+    seed: u64,
+    scenario: Option<&SelfTestScenario>,
+) -> Result<(World, ContentLoadReport), String> {
+    let mut world = World::from_scene(scene, Some(manifest), seed);
+    world.set_active_scene_path(active_scene_rel);
+    world.set_storage_paths(storage_paths, disk_enabled);
+    let content_report = world.load_project_content(project_root)?;
+    let factory = Arc::new(QuickJsScriptEngineFactory::new(ScriptConfig::default()));
+    world.set_script_engine_factory(factory);
+    if let Some(sc) = scenario {
+        seed_world_from_scenario(&mut world, sc)?;
+    }
+    if world.needs_scripts() {
+        world.ensure_script_engine()?;
+    }
+    if scenario.is_some() && !world.has_initial_snapshot() {
+        world
+            .capture_initial_snapshot()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok((world, content_report))
+}
+
+fn resolve_content_source(
+    pak: Option<&Path>,
+    project: Option<&Path>,
+) -> Result<ContentSource, String> {
     if let Some(pak_path) = pak {
         let (cache_dir, _manifest) = extract_pak_file_to_cache(pak_path)
             .map_err(|e| format!("failed to extract pak {}: {e}", pak_path.display()))?;
-        return Ok(cache_dir);
+        return Ok(ContentSource::PakCache(cache_dir));
     }
 
     if let Some(project_dir) = project {
@@ -556,7 +737,7 @@ fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<Pa
                 project_dir.display()
             ));
         }
-        return Ok(project_dir.to_path_buf());
+        return Ok(ContentSource::ProjectDir(project_dir.to_path_buf()));
     }
 
     let exe_path =
@@ -567,7 +748,7 @@ fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<Pa
             exe_path.display()
         )
     })? {
-        Some((cache_dir, _manifest)) => Ok(cache_dir),
+        Some((cache_dir, _manifest)) => Ok(ContentSource::PakCache(cache_dir)),
         None => {
             if let Some(bundle_pak) = discover_macos_app_bundle_pak(&exe_path) {
                 let (cache_dir, _manifest) =
@@ -577,7 +758,7 @@ fn resolve_project_root(pak: Option<&Path>, project: Option<&Path>) -> Result<Pa
                             bundle_pak.display()
                         )
                     })?;
-                return Ok(cache_dir);
+                return Ok(ContentSource::PakCache(cache_dir));
             }
             Err(
                 "no embedded ZPAK bundle found in this executable; pass --pak <file.zpak>, --project <dir>, or run an exported standalone binary"
@@ -1106,5 +1287,216 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_storage_isolates_app_ids_and_migrates_legacy_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "zulvox-player-storage-unit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pak_cache = base.join("pak-cache").join("deadbeef00112233");
+        let user_base = base.join("user-data");
+        std::fs::create_dir_all(pak_cache.join(".zulvox").join("saves")).unwrap();
+
+        let mut gen_default = zulvox_contract::generate_template(
+            zulvox_contract::ProjectTemplate::TwoDEmpty,
+            "Shared Name",
+        );
+        gen_default.manifest.application.id =
+            zulvox_contract::storage::DEFAULT_APPLICATION_ID.to_string();
+        gen_default.manifest.application.display_name = "Shared Name".to_string();
+        let default_paths = resolve_player_storage(
+            &gen_default.manifest,
+            &pak_cache,
+            Some(&pak_cache),
+            None,
+            Some(&user_base),
+            false,
+        )
+        .expect("default app id resolves");
+        assert!(default_paths.is_default_app_id);
+        assert!(default_paths.app_id_warning.is_some());
+        assert!(!default_paths.user_data_dir.exists());
+
+        // Seed legacy settings in pak_cache root and legacy save in pak_cache/.zulvox/saves.
+        #[cfg(feature = "window")]
+        let legacy_settings_json = serde_json::to_string(&SettingsDocument {
+            width: 1600,
+            height: 900,
+            ..SettingsDocument::default()
+        })
+        .unwrap();
+        #[cfg(not(feature = "window"))]
+        let legacy_settings_json =
+            r#"{"schemaVersion":1,"audioMaster":1.0,"audioMuted":false,"width":1600,"height":900}"#
+                .to_string();
+        std::fs::write(pak_cache.join("settings.json"), &legacy_settings_json).unwrap();
+        std::fs::write(
+            pak_cache.join(".zulvox").join("saves").join("slot_1.save.json"),
+            r#"{"schemaVersion":1,"slot":"slot_1","scene":"main","tick":42,"seed":1,"timestampUnixS":1,"goalsReached":[],"data":{},"checksum":""}"#,
+        )
+        .unwrap();
+
+        let mut gen_alpha = gen_default.clone();
+        gen_alpha.manifest.application.id = "com.zulvox.unit.alpha".to_string();
+        let mut gen_beta = gen_default;
+        gen_beta.manifest.application.id = "com.zulvox.unit.beta".to_string();
+
+        let alpha_paths = resolve_player_storage(
+            &gen_alpha.manifest,
+            &pak_cache,
+            Some(&pak_cache),
+            Some("p1"),
+            Some(&user_base),
+            true,
+        )
+        .expect("alpha storage resolves");
+        assert!(!alpha_paths.is_default_app_id);
+        assert!(alpha_paths.app_id_warning.is_none());
+        assert_ne!(alpha_paths.user_data_dir, pak_cache);
+        assert!(alpha_paths.settings_path().is_file());
+        assert!(alpha_paths.save_slot_path("slot_1").unwrap().is_file());
+        // Originals preserved untouched.
+        assert!(pak_cache.join("settings.json").is_file());
+        assert!(
+            pak_cache
+                .join(".zulvox")
+                .join("saves")
+                .join("slot_1.save.json")
+                .is_file()
+        );
+
+        let beta_paths = resolve_player_storage(
+            &gen_beta.manifest,
+            &pak_cache,
+            Some(&pak_cache),
+            Some("p1"),
+            Some(&user_base),
+            false,
+        )
+        .expect("beta storage resolves");
+        assert_ne!(alpha_paths.user_data_dir, beta_paths.user_data_dir);
+
+        // User edits settings in durable storage; re-running migration does not clobber it.
+        #[cfg(feature = "window")]
+        {
+            let (migrated_settings, migrated_present) = load_player_settings(&alpha_paths);
+            assert!(migrated_present);
+            assert_eq!(migrated_settings.width, 1600);
+            assert_eq!(migrated_settings.height, 900);
+            let mut updated = migrated_settings;
+            updated.width = 1920;
+            updated.height = 1080;
+            save_player_settings(&alpha_paths, &updated).expect("save user settings");
+            let _ = resolve_player_storage(
+                &gen_alpha.manifest,
+                &pak_cache,
+                Some(&pak_cache),
+                Some("p1"),
+                Some(&user_base),
+                true,
+            )
+            .expect("second migration run succeeds");
+            let (reloaded, present) = load_player_settings(&alpha_paths);
+            assert!(present);
+            assert_eq!(reloaded.width, 1920);
+            assert_eq!(reloaded.height, 1080);
+            // Pak cache settings.json stayed at legacy 1600x900 untouched.
+            let pak_raw = std::fs::read_to_string(pak_cache.join("settings.json")).unwrap();
+            assert!(pak_raw.contains("1600"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_player_world_title_to_solve_initializes_scripts_across_transition() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let temp_user = std::env::temp_dir().join(format!(
+            "zulvox-player-title-unit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        for (game_dir, play_btn) in [
+            ("games/aether-observatory-3d", "btn_play"),
+            ("games/verdant-spire-2d", "btn_play2"),
+        ] {
+            let project_root = workspace_root.join(game_dir);
+            let (manifest, _) = load_manifest(&project_root).expect("load game manifest");
+            let title_path = project_root.join("scenes/title.scene.json");
+            let title_scene =
+                parse_scene_json(&std::fs::read_to_string(&title_path).unwrap()).unwrap();
+            assert!(
+                !title_scene
+                    .entities
+                    .iter()
+                    .any(|e| e.components.contains_key("script")),
+                "{game_dir} title scene should be scriptless to exercise S1"
+            );
+
+            let (_, mut solve_scenario) =
+                load_scenario("solve", Some(&project_root)).expect("load solve scenario");
+            let mut steps = vec![zulvox_playtest::selftest::SelfTestStep::UiClick(
+                zulvox_playtest::selftest::UiClickStep {
+                    ui_click: play_btn.to_string(),
+                    width: None,
+                    height: None,
+                    frames: 2,
+                },
+            )];
+            steps.extend(solve_scenario.steps);
+            solve_scenario.steps = steps;
+            solve_scenario.max_frames += 10;
+
+            let storage_paths = resolve_player_storage(
+                &manifest,
+                &project_root,
+                None,
+                None,
+                Some(&temp_user),
+                false,
+            )
+            .expect("resolve storage");
+            let (mut world, content_report) = build_player_world(
+                title_scene,
+                &manifest,
+                &project_root,
+                "scenes/title.scene.json".to_string(),
+                storage_paths.clone(),
+                false,
+                0,
+                Some(&solve_scenario),
+            )
+            .expect("build player world");
+            assert!(content_report.scenes_loaded >= 2);
+            assert!(!world.needs_scripts());
+
+            let report = execute_self_test(
+                &mut world,
+                format!("{game_dir}-title-solve"),
+                &solve_scenario,
+            );
+            assert!(
+                report.ok,
+                "expected {game_dir} title -> {play_btn} -> solve to pass, failures: {:?}",
+                report.failures
+            );
+            assert_eq!(report.unexecuted_steps, 0);
+            assert_eq!(report.script_errors, 0);
+            assert!(!storage_paths.user_data_dir.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_user);
     }
 }
