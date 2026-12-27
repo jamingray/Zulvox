@@ -98,6 +98,7 @@ impl EditorRunner {
             gpu.renderer.set_project_root(desired_root.clone());
             gpu.renderer_root = desired_root;
             gpu.painter.unregister_external_texture(VIEWPORT_TEX_ID);
+            self.app.clear_dirty_project_reload();
             self.app.clear_viewport_target();
             self.app.connect_or_start_service();
         }

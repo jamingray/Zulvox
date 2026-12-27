@@ -344,7 +344,7 @@ fn d2_encode_snapshot_chunks_and_assembler_reordered_repeated_mismatched() {
 
     let (rt_tick, rt_digest, rt_snap) = assembled.expect("snapshot assembled");
     assert_eq!(rt_tick, world.clock.tick);
-    assert_eq!(rt_digest, world.digest().overall);
+    assert_eq!(rt_digest, world.digest_v2().overall);
 
     // 2. Restore assembled snapshot into a fresh World and compare future trigger edges + digests.
     let mut restored = World::from_scene(make_d2_four_player_scene(200), None, 1);

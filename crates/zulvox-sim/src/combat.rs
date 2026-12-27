@@ -1,6 +1,6 @@
 //! Deterministic RPG stats, status effects, and hitbox/hurtbox combat helpers (`v3.2.0`, `GAP-RPG1`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
@@ -170,6 +170,9 @@ fn apply_periodic_stat(st: &mut StatsRuntimeState, stat: &str, delta: f32, hp_de
     }
 }
 
+/// Maximum number of deduplicated hit IDs retained per entity (`SIM3`).
+pub const MAX_HIT_DEDUPE_PER_ENTITY: usize = 64;
+
 /// Per-entity combat runtime state tracking i-frames and per-hit-ID deduplication (`0xA9`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +181,37 @@ pub struct CombatRuntimeState {
     pub i_frame_timer_s: f32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hit_dedupe: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub hit_dedupe_order: VecDeque<String>,
+}
+
+impl CombatRuntimeState {
+    /// Records `hit_id` if unseen, evicting the oldest entry once `MAX_HIT_DEDUPE_PER_ENTITY` is reached.
+    ///
+    /// Returns `true` when `hit_id` was newly recorded, or `false` if it was already present.
+    pub fn record_hit(&mut self, hit_id: &str) -> bool {
+        if self.hit_dedupe.contains(hit_id) {
+            return false;
+        }
+        while self.hit_dedupe_order.len() >= MAX_HIT_DEDUPE_PER_ENTITY {
+            if let Some(oldest) = self.hit_dedupe_order.pop_front() {
+                self.hit_dedupe.remove(&oldest);
+            }
+        }
+        while self.hit_dedupe.len() >= MAX_HIT_DEDUPE_PER_ENTITY {
+            let _ = self.hit_dedupe.pop_first();
+        }
+        let owned = hit_id.to_string();
+        self.hit_dedupe_order.push_back(owned.clone());
+        self.hit_dedupe.insert(owned);
+        true
+    }
+
+    /// Clears both the hit-dedupe lookup set and its insertion-order eviction queue.
+    pub fn clear_hit_dedupe(&mut self) {
+        self.hit_dedupe.clear();
+        self.hit_dedupe_order.clear();
+    }
 }
 
 /// Returns `true` when `attacker_team` is permitted to hit `defender_team` and layers match.

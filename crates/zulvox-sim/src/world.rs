@@ -11,7 +11,7 @@ use zulvox_contract::storage::{
     validate_slot_name,
 };
 use zulvox_contract::{
-    AudioAttenuation, AudioBus, AudioZoneShape, Bounds3, CameraComponent, CameraKind,
+    AssetKind, AudioAttenuation, AudioBus, AudioZoneShape, Bounds3, CameraComponent, CameraKind,
     ColliderShape, Component, ControllerKind, EntityDoc, GraphicsCapabilities,
     GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, MovementSpace, NavAgentMode,
     PresentMode, ProjectManifest, ProjectUiConfig, RayTracingMode, ReverbPreset, RigidBodyKind,
@@ -31,17 +31,48 @@ use zulvox_profiler::{
 use zulvox_terrain::HeightfieldGrid;
 use zulvox_vfx::{VfxSummary, VfxSystem};
 
-use crate::digest::{StateDigest, compute_digest_with_dialogue};
+use crate::digest::{DigestVersion, StateDigest, compute_digest_v2, compute_digest_with_dialogue};
+use crate::effects::{ConfirmedAchievement, EffectConfirmationMode, EffectKey, IrreversibleEffect};
+use crate::lifecycle::{self, LiveEditClassification, LivePatchOutcome, RestartReason};
 use crate::replay::{DigestCheckpoint, ReplayCommandEvent, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
 use crate::script_api::{
     ScriptEngine, ScriptEngineFactory, ScriptLogEntry, ScriptReloadResult, ScriptRuntimeError,
     ScriptStats,
 };
+use crate::snapshot_envelope::{
+    AssetRefDigest, CachedSnapshotEnvelope, SNAPSHOT_VERSION_V2, SessionSnapshotConfig,
+    SubsceneSnapshotRecord, compute_asset_refs, compute_content_revision,
+    default_legacy_snapshot_version, opt_arc_scene_serde, verify_snapshot_before_restore,
+};
 
 const MAX_EVENT_HISTORY: usize = 512;
 const MAX_SCRIPT_LOGS: usize = 512;
 const MAX_SCRIPT_ERRORS: usize = 256;
+pub const DEFAULT_TOMBSTONE_RETENTION_TICKS: u64 = 64;
+pub const MAX_HEADLESS_QUEUE_LEN: usize = 1024;
+
+fn default_tombstone_retention_ticks() -> u64 {
+    DEFAULT_TOMBSTONE_RETENTION_TICKS
+}
+
+fn push_bounded<T>(queue: &mut Vec<T>, item: T, max_len: usize) {
+    if max_len == 0 {
+        return;
+    }
+    if queue.len() >= max_len {
+        let excess = queue.len() + 1 - max_len;
+        queue.drain(0..excess);
+    }
+    queue.push(item);
+}
+
+/// Compact tombstone retained briefly after dead entity cleanup for rollback/lookup (`SIM3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeadEntityTombstone {
+    pub tick_died: u64,
+}
 
 fn default_true() -> bool {
     true
@@ -114,6 +145,14 @@ pub enum SimError {
     ValidationFailed(usize),
     #[error("script error: {0}")]
     Script(String),
+    #[error("unsupported live mutation (restart required): {0:?}")]
+    UnsupportedLiveMutation(RestartReason),
+    #[error("incompatible snapshot: {0}")]
+    IncompatibleSnapshot(String),
+    #[error("missing snapshot content: {0}")]
+    ContentMissing(String),
+    #[error("snapshot rejected: {0}")]
+    SnapshotRejected(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,7 +256,7 @@ pub struct EntityState {
     pub shard_ttl_s: Option<f32>,
 }
 
-fn init_v32_states(
+pub(crate) fn init_v32_states(
     components: &BTreeMap<String, Component>,
 ) -> (
     Option<crate::combat::StatsRuntimeState>,
@@ -279,7 +318,8 @@ pub struct SceneTransitionOverlay {
 }
 
 /// Presentation-only gamepad rumble request (`v3.1.0`, strictly outside `StateDigest`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RumbleCommand {
     pub player_index: u8,
     pub low_freq: f32,
@@ -395,7 +435,8 @@ pub enum GraphicsCommand {
 }
 
 /// Non-digested audio DSP or adaptive music command queued by scripts (`v2.5.0`, outside `StateDigest`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AudioDspCommand {
     SetMusicState {
         state: String,
@@ -700,6 +741,24 @@ impl Default for NetLobbyState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorldSnapshot {
+    #[serde(default = "default_legacy_snapshot_version")]
+    pub snapshot_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_arc_scene_serde"
+    )]
+    pub active_scene: Option<Arc<SceneDocument>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscene_instances: BTreeMap<String, SubsceneSnapshotRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config: Option<SessionSnapshotConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_refs: BTreeMap<String, AssetRefDigest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub in_memory_saves: BTreeMap<String, SaveSlotDocument>,
     pub seed: u64,
     pub clock: SimClock,
     pub entities: BTreeMap<String, EntityState>,
@@ -758,6 +817,16 @@ pub struct WorldSnapshot {
     pub input_context_stack: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub paused_ticks: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dead_tombstones: BTreeMap<String, DeadEntityTombstone>,
+    #[serde(default = "default_tombstone_retention_ticks")]
+    pub tombstone_retention_ticks: u64,
+    #[serde(default)]
+    pub next_effect_seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unlocked_achievements: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub speculative_deleted_saves: BTreeSet<String>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -779,6 +848,17 @@ pub struct WorldSummary {
     pub nonfinite_scrubbed: u64,
 }
 
+#[derive(Default)]
+struct RestoredCatalogs {
+    anim_graphs: BTreeMap<String, zulvox_contract::AnimGraphDocument>,
+    anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
+    sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
+    behavior_trees: BTreeMap<String, zulvox_contract::BehaviorTreeDocument>,
+    dialogues: BTreeMap<String, zulvox_contract::DialogueDocument>,
+    spritesheets: BTreeMap<String, zulvox_contract::SpriteSheetDocument>,
+    item_databases: BTreeMap<String, zulvox_contract::ItemDatabaseDocument>,
+}
+
 pub struct World {
     pub scene: SceneDocument,
     /// Render profile declared by `zulvox.project.json` (e.g. `"standard"`, `"pbr"`, `"hd"`).
@@ -791,20 +871,20 @@ pub struct World {
     pub vfx: VfxSystem,
     pub terrain_grids: BTreeMap<String, HeightfieldGrid>,
     pub nav_grid: Option<NavGrid>,
-    nav_agent_states: BTreeMap<String, NavAgentState>,
-    camera_orbit: BTreeMap<String, [f32; 2]>,
-    script_rotated_entities: BTreeSet<String>,
-    in_script_step: bool,
+    pub(crate) nav_agent_states: BTreeMap<String, NavAgentState>,
+    pub(crate) camera_orbit: BTreeMap<String, [f32; 2]>,
+    pub(crate) script_rotated_entities: BTreeSet<String>,
+    pub(crate) in_script_step: bool,
     pub input: InputState,
     /// Per-player input states for players `1..=3` (player `0` lives in `input` for compatibility).
     pub player_inputs: BTreeMap<u8, InputState>,
     pub goals_reached: BTreeSet<String>,
-    fired_triggers: BTreeSet<String>,
-    player_vertical_vel: BTreeMap<String, f32>,
-    player_fell_out: BTreeSet<String>,
-    next_event_seq: u64,
-    last_script_event_seq: u64,
-    events: VecDeque<SimEvent>,
+    pub(crate) fired_triggers: BTreeSet<String>,
+    pub(crate) player_vertical_vel: BTreeMap<String, f32>,
+    pub(crate) player_fell_out: BTreeSet<String>,
+    pub(crate) next_event_seq: u64,
+    pub(crate) last_script_event_seq: u64,
+    pub(crate) events: VecDeque<SimEvent>,
     pub state_revision: u64,
     pub nonfinite_scrubbed: u64,
     pub active_sensor_pairs: BTreeSet<(String, String)>,
@@ -870,9 +950,9 @@ pub struct World {
     /// Presentation-only virtual camera rig & trauma shake state (strictly outside `StateDigest`).
     pub camera_rig: CameraRigState,
     /// Last-seen world positions of carving `navObstacle` entities for automatic grid invalidation.
-    prev_nav_obstacle_pos: BTreeMap<String, [f32; 3]>,
+    pub(crate) prev_nav_obstacle_pos: BTreeMap<String, [f32; 3]>,
     /// Previous-tick world positions of kinematic rigidbodies for moving-platform carry.
-    prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
+    pub(crate) prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
     /// Non-digested interactive UI widget value overrides (`v2.4.0`).
     pub ui_overrides: UiRuntimeOverrides,
     /// Non-digested per-entity runtime sprite overrides (`v3.4.0`, strictly outside `StateDigest`).
@@ -884,7 +964,7 @@ pub struct World {
     /// Manifest-level input map fallback for scene transitions when target scene omits `meta.input`.
     manifest_input_map: Option<zulvox_contract::InputMapConfig>,
     /// Accumulated ticks spent with `clock.simulation_paused == true` so `sim_time` freezes cleanly.
-    paused_ticks: u64,
+    pub(crate) paused_ticks: u64,
     /// Pending audio bus volume updates queued by `ui-audio-bus:*` widgets (outside `StateDigest`).
     pending_audio_bus_volumes: Vec<(AudioBus, f32)>,
     /// Pending audio DSP and adaptive music commands queued by scripts (outside `StateDigest`).
@@ -912,20 +992,21 @@ pub struct World {
     /// Non-digested action currently awaiting key press capture in the window runtime.
     pub pending_rebind_action: Option<String>,
     /// Snapshotted enhanced-input hold tick counters (`player_index -> action -> ticks`).
-    input_hold_ticks: BTreeMap<u8, BTreeMap<String, u32>>,
+    pub(crate) input_hold_ticks: BTreeMap<u8, BTreeMap<String, u32>>,
     /// Snapshotted tick index of last press edge for double-tap evaluation.
-    input_last_press_tick: BTreeMap<u8, BTreeMap<String, u64>>,
+    pub(crate) input_last_press_tick: BTreeMap<u8, BTreeMap<String, u64>>,
     /// Snapshotted actions whose enhanced trigger condition is active this tick.
-    input_triggered: BTreeSet<(u8, String)>,
+    pub(crate) input_triggered: BTreeSet<(u8, String)>,
     /// Manifest-level physics gravity fallback for scene transitions and live patches (`S2`).
     manifest_gravity: Option<[f32; 3]>,
     /// Optional three-tier durable storage layout for saves (`W3`).
     storage_paths: Option<StoragePaths>,
     /// Snapshotted actions whose enhanced trigger fired on the rising edge this tick.
-    input_just_triggered: BTreeSet<(u8, String)>,
-    script_engine: Option<Box<dyn ScriptEngine>>,
+    pub(crate) input_just_triggered: BTreeSet<(u8, String)>,
+    pub(crate) script_engine: Option<Box<dyn ScriptEngine>>,
     script_engine_factory: Option<Arc<dyn ScriptEngineFactory>>,
     recording: bool,
+    recording_digest_version: DigestVersion,
     replay_tick: u64,
     recorded_inputs: Vec<ReplayInputEvent>,
     recorded_commands: Vec<ReplayCommandEvent>,
@@ -935,6 +1016,22 @@ pub struct World {
     initial_replay_content_hash: Option<String>,
     in_ui_click_command: bool,
     last_transition_error: Option<String>,
+    pending_live_patches: VecDeque<serde_json::Value>,
+    pub(crate) subscene_owned_asset_keys: BTreeMap<String, Vec<String>>,
+    pub(crate) subscene_instances: BTreeMap<String, SubsceneSnapshotRecord>,
+    pub(crate) resource_refcounts: BTreeMap<(&'static str, String), BTreeSet<String>>,
+    pub dead_tombstones: BTreeMap<String, DeadEntityTombstone>,
+    pub tombstone_retention_ticks: u64,
+    cached_envelope: Arc<CachedSnapshotEnvelope>,
+    envelope_dirty: bool,
+    effect_confirmation_mode: EffectConfirmationMode,
+    pending_effects: BTreeMap<EffectKey, IrreversibleEffect>,
+    confirmed_effect_keys: BTreeSet<EffectKey>,
+    confirmed_achievements: Vec<ConfirmedAchievement>,
+    unlocked_achievements: BTreeSet<String>,
+    speculative_deleted_saves: BTreeSet<String>,
+    next_effect_seq: u64,
+    next_achievement_seq: u64,
 }
 
 impl World {
@@ -944,144 +1041,12 @@ impl World {
         let gravity = scene.effective_gravity(manifest);
         let fixed_dt = 1.0 / (tick_rate as f64);
 
-        let physics = PhysicsWorld::build_from_scene(&scene, gravity);
-        let mut entities = BTreeMap::new();
-        let mut terrain_grids = BTreeMap::new();
-        let mut vfx = VfxSystem::new();
-        let mut camera_orbit = BTreeMap::new();
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
-
-        for ent in &scene.entities {
-            let mut local_transform = ent.transform;
-            let (anim_clip, anim_playing) = match ent.components.get("animator") {
-                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
-                _ => (None, false),
-            };
-            if let Some(Component::Camera(cam)) = ent.components.get("camera")
-                && (cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some())
-            {
-                let (min_p, max_p) = camera_pitch_limits(cam);
-                let default_p = if cam.kind == CameraKind::FirstPerson {
-                    0.0
-                } else {
-                    22.0
-                };
-                let yaw = canonical_zero_f32(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
-                let pitch = canonical_zero_f32(
-                    cam.orbit_pitch_deg
-                        .unwrap_or(default_p)
-                        .to_radians()
-                        .clamp(min_p, max_p),
-                );
-                camera_orbit.insert(ent.id.clone(), [yaw, pitch]);
-                if cam.kind == CameraKind::FirstPerson {
-                    local_transform.rotation = scrub_quat(quat_from_yxz(yaw, pitch)).0;
-                }
-            }
-            if scene.meta.space == SceneSpace::ThreeD
-                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
-            {
-                terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
-            }
-            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
-                vfx.register_emitter(&ent.id, ent.transform.position, vc);
-            }
-            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
-                vfx.register_trail(&ent.id, ent.transform.position, tc);
-            }
-            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
-                has_nav_agent = true;
-                let r = if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                };
-                max_nav_radius = max_nav_radius.max(r);
-            }
-            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
-                init_v32_states(&ent.components.0);
-            entities.insert(
-                ent.id.clone(),
-                EntityState {
-                    id: ent.id.clone(),
-                    name: ent.name.clone(),
-                    parent: ent.parent.clone(),
-                    tags: ent.tags.clone(),
-                    alive: true,
-                    visible: true,
-                    collider_enabled: true,
-                    prev_transform: local_transform,
-                    transform: local_transform,
-                    prev_world_transform: local_transform,
-                    world_transform: local_transform,
-                    linear_velocity: [0.0, 0.0, 0.0],
-                    grounded: false,
-                    components: ent.components.0.clone(),
-                    script_state: BTreeMap::new(),
-                    anim_clip,
-                    anim_time: 0.0,
-                    anim_playing,
-                    anim_prev_clip: None,
-                    anim_prev_time: 0.0,
-                    anim_blend_elapsed: 0.0,
-                    anim_blend_duration: 0.0,
-                    anim_loop_override: None,
-                    anim_auto_override: None,
-                    anim_speed_override: None,
-                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => Some(j.enabled),
-                        _ => None,
-                    }),
-                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
-                        _ => None,
-                    }),
-                    anim_graph_state: None,
-                    ik_overrides: BTreeMap::new(),
-                    ground_entity: None,
-                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => {
-                            Some(crate::sequence::SequenceRuntimeState::new(
-                                sq.sequence.clone(),
-                                sq.start_time_s,
-                                sq.playing,
-                                sq.looped,
-                                sq.speed,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => {
-                            Some(crate::behavior::BehaviorRuntimeState::new(
-                                bh.tree.clone(),
-                                bh.enabled,
-                                bh.tick_interval_ticks,
-                                &bh.blackboard_overrides,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    hit_reaction: None,
-                    persistent: ent.persistent,
-                    sprite_anim_state: ent.components.get("spriteAnimator").and_then(|c| match c {
-                        Component::SpriteAnimator(sa) => {
-                            Some(crate::spritesheet::init_sprite_anim_state(sa, None))
-                        }
-                        _ => None,
-                    }),
-                    coyote_timer_s: 0.0,
-                    jump_buffer_timer_s: 0.0,
-                    stats_state,
-                    combat_state,
-                    inventory_state,
-                    vehicle_state,
-                    destructible_state,
-                    shard_ttl_s: None,
-                },
-            );
-        }
+        let space = scene.meta.space;
+        let physics = PhysicsWorld::new(space, gravity);
+        let entities = BTreeMap::new();
+        let terrain_grids = BTreeMap::new();
+        let vfx = VfxSystem::new();
+        let camera_orbit = BTreeMap::new();
 
         let manifest_input_map = manifest.map(|m| m.input.clone());
         let input_map = scene
@@ -1121,10 +1086,42 @@ impl World {
             ..NetLobbyState::default()
         };
 
+        let mut resource_refcounts = BTreeMap::new();
+        lifecycle::sync_main_resource_refcounts(
+            &mut resource_refcounts,
+            &scene.assets,
+            &BTreeMap::new(),
+        );
+        let ui_config = manifest.and_then(|m| m.ui.clone()).unwrap_or_default();
+        let render_profile = manifest.map(|m| m.render.profile.clone());
+        let initial_session_cfg = SessionSnapshotConfig {
+            manifest_gravity,
+            manifest_input_map: manifest_input_map.clone(),
+            render_profile: render_profile.clone(),
+            ui_config: ui_config.clone(),
+        };
+        let initial_scene_arc = Arc::new(scene.clone());
+        let initial_subscene_instances = BTreeMap::new();
+        let initial_asset_refs =
+            compute_asset_refs(&initial_scene_arc, &initial_subscene_instances, None);
+        let initial_content_rev = compute_content_revision(
+            &initial_scene_arc,
+            &initial_subscene_instances,
+            Some(&initial_session_cfg),
+            &initial_asset_refs,
+        );
+        let cached_envelope = Arc::new(CachedSnapshotEnvelope {
+            active_scene: initial_scene_arc,
+            subscene_instances: initial_subscene_instances.clone(),
+            session_config: initial_session_cfg,
+            asset_refs: initial_asset_refs,
+            content_revision: initial_content_rev,
+        });
+
         let mut world = Self {
-            ui_config: manifest.and_then(|m| m.ui.clone()).unwrap_or_default(),
+            ui_config,
             scene,
-            render_profile: manifest.map(|m| m.render.profile.clone()),
+            render_profile,
             clock: SimClock {
                 tick: 0,
                 tick_rate,
@@ -1220,6 +1217,7 @@ impl World {
             script_engine: None,
             script_engine_factory: None,
             recording: false,
+            recording_digest_version: DigestVersion::V2,
             replay_tick: 0,
             recorded_inputs: Vec::new(),
             recorded_commands: Vec::new(),
@@ -1229,8 +1227,45 @@ impl World {
             initial_replay_content_hash: None,
             in_ui_click_command: false,
             last_transition_error: None,
+            pending_live_patches: VecDeque::new(),
+            subscene_owned_asset_keys: BTreeMap::new(),
+            subscene_instances: initial_subscene_instances,
+            resource_refcounts,
+            dead_tombstones: BTreeMap::new(),
+            tombstone_retention_ticks: DEFAULT_TOMBSTONE_RETENTION_TICKS,
+            cached_envelope,
+            envelope_dirty: false,
+            effect_confirmation_mode: EffectConfirmationMode::Immediate,
+            pending_effects: BTreeMap::new(),
+            confirmed_effect_keys: BTreeSet::new(),
+            confirmed_achievements: Vec::new(),
+            unlocked_achievements: BTreeSet::new(),
+            speculative_deleted_saves: BTreeSet::new(),
+            next_effect_seq: 1,
+            next_achievement_seq: 1,
         };
-        world.refresh_world_transforms_inner(true);
+
+        // Shared two-pass entity construction in deterministic sorted entity ID order.
+        let mut sorted_docs: Vec<EntityDoc> = world.scene.entities.clone();
+        sorted_docs.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut sorted_ids = Vec::with_capacity(sorted_docs.len());
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
+        for doc in &sorted_docs {
+            if let Some(Component::NavAgent(nav)) = doc.components.get("navAgent") {
+                has_nav_agent = true;
+                let r = if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                };
+                max_nav_radius = max_nav_radius.max(r);
+            }
+            let st = lifecycle::construct_entity_pass1(&mut world, doc, space);
+            sorted_ids.push(doc.id.clone());
+            world.entities.insert(doc.id.clone(), st);
+        }
+        lifecycle::resolve_entity_links_pass2(&mut world, &sorted_ids, true, false);
         if has_nav_agent {
             let radius = if max_nav_radius > 0.0 {
                 max_nav_radius
@@ -1360,7 +1395,7 @@ impl World {
         self.refresh_world_transforms_inner(false);
     }
 
-    fn refresh_world_transforms_inner(&mut self, sync_prev: bool) {
+    pub(crate) fn refresh_world_transforms_inner(&mut self, sync_prev: bool) {
         let computed: BTreeMap<String, TransformDoc> = self
             .entities
             .keys()
@@ -1635,6 +1670,7 @@ impl World {
             self.scene_catalog.insert(rel, doc);
             report.scenes_loaded += 1;
         }
+        self.refresh_snapshot_envelope_cache();
 
         Ok(report)
     }
@@ -1663,6 +1699,7 @@ impl World {
         }
         self.project_root = root;
         self.save_disk_enabled = disk_enabled;
+        self.refresh_snapshot_envelope_cache();
     }
 
     pub fn set_active_scene_path(&mut self, path: impl Into<String>) {
@@ -1941,7 +1978,7 @@ impl World {
             }
             if let Some(hid) = hit_id
                 && !hid.is_empty()
-                && !cb.hit_dedupe.insert(hid.to_string())
+                && !cb.record_hit(hid)
             {
                 return None;
             }
@@ -2603,6 +2640,7 @@ impl World {
 
     fn step_combat_and_destructibles(&mut self, dt: f32) {
         let mut died_ids = Vec::new();
+        let mut expired_shard_ids = Vec::new();
         let all_ids: Vec<String> = self.entities.keys().cloned().collect();
         for id in &all_ids {
             let Some(ent) = self.entities.get_mut(id) else {
@@ -2618,8 +2656,7 @@ impl World {
                 ent.transform.position[2] += ent.linear_velocity[2] * dt;
                 *ttl -= dt;
                 if *ttl <= 0.0 {
-                    ent.alive = false;
-                    ent.visible = false;
+                    expired_shard_ids.push(id.clone());
                 }
                 continue;
             }
@@ -2636,6 +2673,9 @@ impl World {
                     died_ids.push(id.clone());
                 }
             }
+        }
+        for sid in expired_shard_ids {
+            let _ = self.despawn_entity(&sid);
         }
         for did in died_ids {
             self.emit_event(
@@ -2880,7 +2920,7 @@ impl World {
         let carried: BTreeMap<String, EntityState> = self
             .entities
             .iter()
-            .filter(|(_, e)| e.alive && e.persistent)
+            .filter(|(_, e)| e.alive && e.persistent && !lifecycle::is_equipment_socket_id(&e.id))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let carried_ids: BTreeSet<String> = carried.keys().cloned().collect();
@@ -2890,177 +2930,11 @@ impl World {
             .gravity
             .or(self.manifest_gravity)
             .unwrap_or_else(|| target_doc.effective_gravity(None));
-        let mut next_physics = PhysicsWorld::build_from_scene(&target_doc, gravity);
-        let mut next_entities = BTreeMap::new();
-        let mut next_terrain_grids = BTreeMap::new();
-        let mut next_vfx = VfxSystem::new();
-        let mut next_camera_orbit = BTreeMap::new();
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
-
-        for ent in &target_doc.entities {
-            let mut local_transform = ent.transform;
-            let (anim_clip, anim_playing) = match ent.components.get("animator") {
-                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
-                _ => (None, false),
-            };
-            if let Some(Component::Camera(cam)) = ent.components.get("camera")
-                && (cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some())
-            {
-                let (min_p, max_p) = camera_pitch_limits(cam);
-                let default_p = if cam.kind == CameraKind::FirstPerson {
-                    0.0
-                } else {
-                    22.0
-                };
-                let yaw = canonical_zero_f32(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
-                let pitch = canonical_zero_f32(
-                    cam.orbit_pitch_deg
-                        .unwrap_or(default_p)
-                        .to_radians()
-                        .clamp(min_p, max_p),
-                );
-                next_camera_orbit.insert(ent.id.clone(), [yaw, pitch]);
-                if cam.kind == CameraKind::FirstPerson {
-                    local_transform.rotation = scrub_quat(quat_from_yxz(yaw, pitch)).0;
-                }
-            }
-            if target_doc.meta.space == SceneSpace::ThreeD
-                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
-            {
-                next_terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
-            }
-            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
-                next_vfx.register_emitter(&ent.id, ent.transform.position, vc);
-            }
-            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
-                next_vfx.register_trail(&ent.id, ent.transform.position, tc);
-            }
-            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
-                has_nav_agent = true;
-                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                });
-            }
-            let (script_state, persistent) = if let Some(prev) = carried.get(&ent.id) {
-                (prev.script_state.clone(), true)
-            } else {
-                (BTreeMap::new(), ent.persistent)
-            };
-            let sa_state = ent.components.get("spriteAnimator").and_then(|c| match c {
-                Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
-                    sa,
-                    self.spritesheets.get(&sa.sheet),
-                )),
-                _ => None,
-            });
-            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
-                init_v32_states(&ent.components.0);
-            next_entities.insert(
-                ent.id.clone(),
-                EntityState {
-                    id: ent.id.clone(),
-                    name: ent.name.clone(),
-                    parent: ent.parent.clone(),
-                    tags: ent.tags.clone(),
-                    alive: true,
-                    visible: true,
-                    collider_enabled: true,
-                    prev_transform: local_transform,
-                    transform: local_transform,
-                    prev_world_transform: local_transform,
-                    world_transform: local_transform,
-                    linear_velocity: [0.0, 0.0, 0.0],
-                    grounded: false,
-                    components: ent.components.0.clone(),
-                    script_state,
-                    anim_clip,
-                    anim_time: 0.0,
-                    anim_playing,
-                    anim_prev_clip: None,
-                    anim_prev_time: 0.0,
-                    anim_blend_elapsed: 0.0,
-                    anim_blend_duration: 0.0,
-                    anim_loop_override: None,
-                    anim_auto_override: None,
-                    anim_speed_override: None,
-                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => Some(j.enabled),
-                        _ => None,
-                    }),
-                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
-                        _ => None,
-                    }),
-                    anim_graph_state: None,
-                    ik_overrides: BTreeMap::new(),
-                    ground_entity: None,
-                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => {
-                            Some(crate::sequence::SequenceRuntimeState::new(
-                                sq.sequence.clone(),
-                                sq.start_time_s,
-                                sq.playing,
-                                sq.looped,
-                                sq.speed,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => {
-                            Some(crate::behavior::BehaviorRuntimeState::new(
-                                bh.tree.clone(),
-                                bh.enabled,
-                                bh.tick_interval_ticks,
-                                &bh.blackboard_overrides,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    hit_reaction: None,
-                    persistent,
-                    sprite_anim_state: sa_state,
-                    coyote_timer_s: 0.0,
-                    jump_buffer_timer_s: 0.0,
-                    stats_state,
-                    combat_state,
-                    inventory_state,
-                    vehicle_state,
-                    destructible_state,
-                    shard_ttl_s: None,
-                },
-            );
-        }
-
-        // Carry over persistent entities that are absent from the target scene.
-        for (cid, mut cent) in carried {
-            if let std::collections::btree_map::Entry::Vacant(slot) = next_entities.entry(cid) {
-                cent.prev_transform = cent.transform;
-                cent.prev_world_transform = cent.world_transform;
-                cent.linear_velocity = [0.0, 0.0, 0.0];
-                cent.ground_entity = None;
-                let rb = cent.components.get("rigidbody").and_then(|c| match c {
-                    Component::RigidBody(r) => Some(r),
-                    _ => None,
-                });
-                let col = cent.components.get("collider").and_then(|c| match c {
-                    Component::Collider(c) => Some(c),
-                    _ => None,
-                });
-                let ctrl = cent.components.get("controller").and_then(|c| match c {
-                    Component::Controller(c) => Some(c),
-                    _ => None,
-                });
-                next_physics.upsert_entity(slot.key(), &cent.transform, rb, col, ctrl);
-                if let Some(Component::Joint(j)) = cent.components.get("joint") {
-                    next_physics.upsert_joint(slot.key(), j);
-                }
-                slot.insert(cent);
-            }
-        }
+        let next_physics = PhysicsWorld::new(target_doc.meta.space, gravity);
+        let next_entities = BTreeMap::new();
+        let next_terrain_grids = BTreeMap::new();
+        let next_vfx = VfxSystem::new();
+        let next_camera_orbit = BTreeMap::new();
 
         let next_input_map = target_doc
             .meta
@@ -3080,6 +2954,14 @@ impl World {
         let mut next_clock = self.clock.clone();
         next_clock.simulation_paused = false;
 
+        let mut next_resource_refcounts = BTreeMap::new();
+        lifecycle::sync_main_resource_refcounts(
+            &mut next_resource_refcounts,
+            &target_doc.assets,
+            &BTreeMap::new(),
+        );
+
+        let target_space = target_doc.meta.space;
         let mut candidate = World {
             scene: target_doc,
             render_profile: self.render_profile.clone(),
@@ -3176,6 +3058,7 @@ impl World {
             script_engine: None,
             script_engine_factory: None,
             recording: false,
+            recording_digest_version: self.recording_digest_version,
             replay_tick: 0,
             recorded_inputs: Vec::new(),
             recorded_commands: Vec::new(),
@@ -3185,6 +3068,22 @@ impl World {
             initial_replay_content_hash: None,
             in_ui_click_command: false,
             last_transition_error: None,
+            pending_live_patches: VecDeque::new(),
+            subscene_owned_asset_keys: BTreeMap::new(),
+            subscene_instances: BTreeMap::new(),
+            resource_refcounts: next_resource_refcounts,
+            dead_tombstones: BTreeMap::new(),
+            tombstone_retention_ticks: self.tombstone_retention_ticks,
+            cached_envelope: Arc::clone(&self.cached_envelope),
+            envelope_dirty: true,
+            effect_confirmation_mode: self.effect_confirmation_mode,
+            pending_effects: self.pending_effects.clone(),
+            confirmed_effect_keys: self.confirmed_effect_keys.clone(),
+            confirmed_achievements: self.confirmed_achievements.clone(),
+            unlocked_achievements: self.unlocked_achievements.clone(),
+            speculative_deleted_saves: self.speculative_deleted_saves.clone(),
+            next_effect_seq: self.next_effect_seq,
+            next_achievement_seq: self.next_achievement_seq,
         };
 
         if let Some(root) = candidate.project_root.clone() {
@@ -3194,6 +3093,64 @@ impl World {
             candidate.load_dialogues_from_root(&root);
             candidate.load_spritesheets_from_root(&root);
             candidate.load_item_databases_from_root(&root);
+        }
+
+        // Shared Pass 1 over target scene entities in sorted ID order + standalone carried persistent entities.
+        let mut sorted_target_docs: Vec<EntityDoc> = candidate.scene.entities.clone();
+        sorted_target_docs.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut all_ids = Vec::new();
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
+        for doc in &sorted_target_docs {
+            if let Some(Component::NavAgent(nav)) = doc.components.get("navAgent") {
+                has_nav_agent = true;
+                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                });
+            }
+            let mut st = lifecycle::construct_entity_pass1(&mut candidate, doc, target_space);
+            if let Some(prev) = carried.get(&doc.id) {
+                lifecycle::carry_persistent_entity_into_target(&mut st, prev);
+            }
+            all_ids.push(doc.id.clone());
+            candidate.entities.insert(doc.id.clone(), st);
+        }
+        for (cid, mut cent) in carried {
+            if !candidate.entities.contains_key(&cid) {
+                lifecycle::prepare_standalone_persistent_entity(&mut cent);
+                if let Some(Component::NavAgent(nav)) = cent.components.get("navAgent") {
+                    has_nav_agent = true;
+                    max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
+                        nav.radius.max(0.0)
+                    } else {
+                        0.45
+                    });
+                }
+                lifecycle::upsert_entity_physics_and_subsystems(
+                    &mut candidate,
+                    &cid,
+                    &cent.transform,
+                    &cent.components,
+                    target_space,
+                    true,
+                );
+                all_ids.push(cid.clone());
+                candidate.entities.insert(cid, cent);
+            }
+        }
+
+        // Shared Pass 2: resolve local refs & upsert joints after all bodies exist, then rebuild equipment sockets.
+        lifecycle::resolve_entity_links_pass2(&mut candidate, &all_ids, true, false);
+        for cid in &carried_ids {
+            if candidate
+                .entities
+                .get(cid)
+                .is_some_and(|e| e.inventory_state.is_some())
+            {
+                candidate.sync_equipment_sockets(cid);
+            }
         }
         candidate.refresh_world_transforms_inner(true);
         candidate.nav_grid = if has_nav_agent {
@@ -3312,11 +3269,17 @@ impl World {
         self.active_scene_path = candidate.active_scene_path;
         self.scene_generation = candidate.scene_generation;
         self.loaded_sub_scenes = candidate.loaded_sub_scenes;
+        self.subscene_owned_asset_keys = candidate.subscene_owned_asset_keys;
+        self.subscene_instances = candidate.subscene_instances;
+        self.resource_refcounts = candidate.resource_refcounts;
+        self.dead_tombstones = candidate.dead_tombstones;
+        self.tombstone_retention_ticks = candidate.tombstone_retention_ticks;
         self.scene_catalog = candidate.scene_catalog;
         self.spritesheets = candidate.spritesheets;
         self.item_databases = candidate.item_databases;
         self.script_engine = candidate.script_engine;
         self.last_transition_error = None;
+        self.refresh_snapshot_envelope_cache();
 
         let scene_gen = self.scene_generation;
         self.emit_event(
@@ -3329,7 +3292,8 @@ impl World {
         true
     }
 
-    /// Additively loads a sub-scene with deterministic `<prefix>::<id>` entity prefixing (`v3.1.0`, `GAP-W3`).
+    /// Additively loads a sub-scene with deterministic `<prefix>::<id>` entity & asset namespacing,
+    /// resource-level refcounting, two-pass construction, nav invalidation, and atomic script rollback (`S3`).
     pub fn load_sub_scene(&mut self, sub_scene_path: &str, prefix: &str) -> Result<usize, String> {
         let pfx = prefix.trim();
         if pfx.is_empty() || pfx.contains("::") {
@@ -3338,144 +3302,124 @@ impl World {
         if self.loaded_sub_scenes.contains_key(pfx) {
             return Ok(0);
         }
-        let (norm_path, sub_doc) = self.resolve_scene_doc(sub_scene_path)?;
-        for (k, v) in sub_doc.assets {
-            self.scene.assets.entry(k).or_insert(v);
+        let (norm_path, raw_sub_doc) = self.resolve_scene_doc(sub_scene_path)?;
+        let sub_doc = lifecycle::namespace_subscene_doc(&raw_sub_doc, pfx);
+        let sub_has_scripts = sub_doc
+            .entities
+            .iter()
+            .any(|e| e.components.contains_key("script"));
+
+        // Prepare scripts upfront before mutating world state.
+        let mut engine_opt = if sub_has_scripts {
+            self.script_engine.take()
+        } else {
+            None
+        };
+        let mut created_fresh = false;
+        if sub_has_scripts && engine_opt.is_none() {
+            let Some(ref factory) = self.script_engine_factory else {
+                return Err(format!(
+                    "sub-scene '{norm_path}' requires scripting, but no ScriptEngine or ScriptEngineFactory is configured"
+                ));
+            };
+            engine_opt = Some(factory.create_engine(self.project_root.as_deref())?);
+            created_fresh = true;
         }
+        if let Some(ref mut engine) = engine_opt
+            && let Err(err) = engine.prepare_scene_modules(self, &sub_doc)
+        {
+            if !created_fresh {
+                self.script_engine = engine_opt;
+            }
+            return Err(err);
+        }
+
+        let prev_nav_grid = self.nav_grid.take();
+        let prev_state_rev = self.state_revision;
+        let prev_nonfinite = self.nonfinite_scrubbed;
+        let prev_script_initialized = self.script_initialized.clone();
+
+        // Register namespaced asset keys and increment resource-level refcounts for `pfx`.
+        let mut owned_keys = Vec::new();
+        for (ns_key, decl) in &sub_doc.assets {
+            if !self.scene.assets.contains_key(ns_key) {
+                self.scene.assets.insert(ns_key.clone(), decl.clone());
+                owned_keys.push(ns_key.clone());
+            }
+            lifecycle::add_resource_ref(&mut self.resource_refcounts, decl, pfx);
+        }
+        self.subscene_owned_asset_keys
+            .insert(pfx.to_string(), owned_keys.clone());
+
         if let Some(root) = self.project_root.clone() {
-            self.load_spritesheets_from_root(&root);
-            self.load_item_databases_from_root(&root);
+            lifecycle::load_asset_keys_from_root(self, &root, &owned_keys);
         }
-        let local_ids: BTreeSet<String> = sub_doc.entities.iter().map(|e| e.id.clone()).collect();
-        let mut added = 0usize;
-        for mut ent in sub_doc.entities {
-            let new_id = format!("{pfx}::{}", ent.id);
-            ent.id = new_id.clone();
-            ent.parent = ent.parent.map(|par| {
-                if local_ids.contains(&par) {
-                    format!("{pfx}::{par}")
-                } else {
-                    par
-                }
-            });
-            if self.entities.contains_key(&new_id) {
+
+        // Pass 1: build entities, physics bodies, and 3D terrains in sorted ID order.
+        let space = self.scene.meta.space;
+        let mut sorted_docs = sub_doc.entities.clone();
+        sorted_docs.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut added_ids = Vec::new();
+        for doc in &sorted_docs {
+            if self.entities.contains_key(&doc.id) {
                 continue;
             }
-            let rb = ent.components.get("rigidbody").and_then(|c| match c {
-                Component::RigidBody(r) => Some(r),
-                _ => None,
-            });
-            let col = ent.components.get("collider").and_then(|c| match c {
-                Component::Collider(c) => Some(c),
-                _ => None,
-            });
-            let ctrl = ent.components.get("controller").and_then(|c| match c {
-                Component::Controller(c) => Some(c),
-                _ => None,
-            });
-            self.physics
-                .upsert_entity(&new_id, &ent.transform, rb, col, ctrl);
-            if let Some(Component::Joint(j)) = ent.components.get("joint") {
-                self.physics.upsert_joint(&new_id, j);
-            }
-            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
-                self.vfx
-                    .register_emitter(&new_id, ent.transform.position, vc);
-            }
-            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
-                self.vfx.register_trail(&new_id, ent.transform.position, tc);
-            }
-            if self.scene.meta.space == SceneSpace::ThreeD
-                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
-            {
-                self.terrain_grids
-                    .insert(new_id.clone(), zulvox_terrain::evaluate_terrain(tc));
-            }
-            let (anim_clip, anim_playing) = match ent.components.get("animator") {
-                Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
-                _ => (None, false),
-            };
-            let sa_state = ent.components.get("spriteAnimator").and_then(|c| match c {
-                Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
-                    sa,
-                    self.spritesheets.get(&sa.sheet),
-                )),
-                _ => None,
-            });
-            let behavior_state = ent.components.get("behavior").and_then(|c| match c {
-                Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
-                    bh.tree.clone(),
-                    bh.enabled,
-                    bh.tick_interval_ticks,
-                    &bh.blackboard_overrides,
-                )),
-                _ => None,
-            });
-            let sequence_state = ent.components.get("sequencer").and_then(|c| match c {
-                Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
-                    sq.sequence.clone(),
-                    sq.start_time_s,
-                    sq.playing,
-                    sq.looped,
-                    sq.speed,
-                )),
-                _ => None,
-            });
-            let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
-                init_v32_states(&ent.components.0);
-            self.entities.insert(
-                new_id,
-                EntityState {
-                    id: ent.id,
-                    name: ent.name,
-                    parent: ent.parent,
-                    tags: ent.tags,
-                    alive: true,
-                    visible: true,
-                    collider_enabled: true,
-                    prev_transform: ent.transform,
-                    transform: ent.transform,
-                    prev_world_transform: ent.transform,
-                    world_transform: ent.transform,
-                    linear_velocity: [0.0, 0.0, 0.0],
-                    grounded: false,
-                    components: ent.components.0,
-                    script_state: BTreeMap::new(),
-                    anim_clip,
-                    anim_time: 0.0,
-                    anim_playing,
-                    anim_prev_clip: None,
-                    anim_prev_time: 0.0,
-                    anim_blend_elapsed: 0.0,
-                    anim_blend_duration: 0.0,
-                    anim_loop_override: None,
-                    anim_auto_override: None,
-                    anim_speed_override: None,
-                    joint_enabled: None,
-                    joint_motor_target: None,
-                    anim_graph_state: None,
-                    ik_overrides: BTreeMap::new(),
-                    ground_entity: None,
-                    sequence_state,
-                    behavior_state,
-                    hit_reaction: None,
-                    persistent: ent.persistent,
-                    sprite_anim_state: sa_state,
-                    coyote_timer_s: 0.0,
-                    jump_buffer_timer_s: 0.0,
-                    stats_state,
-                    combat_state,
-                    inventory_state,
-                    vehicle_state,
-                    destructible_state,
-                    shard_ttl_s: None,
-                },
-            );
-            added += 1;
+            let st = lifecycle::construct_entity_pass1(self, doc, space);
+            added_ids.push(doc.id.clone());
+            self.entities.insert(doc.id.clone(), st);
         }
+
+        // Pass 2: resolve local references, upsert joints after all bodies exist, and invalidate nav_grid.
+        lifecycle::resolve_entity_links_pass2(self, &added_ids, true, true);
+        self.nav_grid = None;
         self.loaded_sub_scenes
             .insert(pfx.to_string(), norm_path.clone());
-        self.refresh_world_transforms_inner(true);
+        self.subscene_instances.insert(
+            pfx.to_string(),
+            SubsceneSnapshotRecord {
+                path: norm_path.clone(),
+                scene: Arc::new(raw_sub_doc),
+            },
+        );
+        self.envelope_dirty = true;
+
+        if let Some(mut engine) = engine_opt {
+            self.in_script_step = true;
+            let script_res = engine.init_transition_world(self);
+            self.in_script_step = false;
+            if let Err(err) = script_res {
+                // Roll back the staged sub-scene atomically.
+                for id in &added_ids {
+                    lifecycle::teardown_entity_resources(self, id);
+                    self.entities.remove(id);
+                }
+                for id in &added_ids {
+                    engine.on_entity_despawned(self, id);
+                }
+                self.script_initialized = prev_script_initialized;
+                lifecycle::remove_owned_asset_keys(self, &owned_keys);
+                lifecycle::remove_resource_scope(&mut self.resource_refcounts, pfx);
+                self.subscene_owned_asset_keys.remove(pfx);
+                if self.subscene_instances.remove(pfx).is_some() {
+                    self.envelope_dirty = true;
+                }
+                self.loaded_sub_scenes.remove(pfx);
+                self.nav_grid = prev_nav_grid;
+                self.state_revision = prev_state_rev;
+                self.nonfinite_scrubbed = prev_nonfinite;
+                self.refresh_world_transforms_inner(true);
+                self.refresh_snapshot_envelope_cache();
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                return Err(err);
+            }
+            self.refresh_world_transforms_inner(true);
+            self.script_engine = Some(engine);
+        }
+
+        self.refresh_snapshot_envelope_cache();
+        let added = added_ids.len();
         self.emit_event(
             "subscene-loaded",
             Some("world".to_string()),
@@ -3486,7 +3430,8 @@ impl World {
         Ok(added)
     }
 
-    /// Removes all entities belonging to an additively loaded sub-scene prefix (`v3.1.0`, `GAP-W3`).
+    /// Removes all entities, physics/VFX/terrain/nav/script registrations, and unreferenced assets
+    /// belonging to an additively loaded sub-scene prefix (`S3`).
     pub fn unload_sub_scene(&mut self, prefix: &str) -> usize {
         let pfx = prefix.trim();
         let needle = format!("{pfx}::");
@@ -3497,16 +3442,21 @@ impl World {
             .cloned()
             .collect();
         for id in &to_remove {
+            lifecycle::teardown_entity_resources(self, id);
             self.entities.remove(id);
-            self.physics.remove_entity(id);
-            self.vfx.remove_emitter(id);
-            self.vfx.remove_trail(id);
-            self.terrain_grids.remove(id);
-            self.player_vertical_vel.remove(id);
-            self.script_initialized.remove(id);
         }
+        if let Some(owned_keys) = self.subscene_owned_asset_keys.remove(pfx) {
+            lifecycle::remove_owned_asset_keys(self, &owned_keys);
+        }
+        if self.subscene_instances.remove(pfx).is_some() {
+            self.envelope_dirty = true;
+        }
+        lifecycle::remove_resource_scope(&mut self.resource_refcounts, pfx);
         let was_loaded = self.loaded_sub_scenes.remove(pfx).is_some();
         if was_loaded || !to_remove.is_empty() {
+            self.nav_grid = None;
+            self.refresh_world_transforms_inner(false);
+            self.refresh_snapshot_envelope_cache();
             self.emit_event(
                 "subscene-unloaded",
                 Some("world".to_string()),
@@ -3830,12 +3780,21 @@ impl World {
         if duration_ms == 0 || (low == 0.0 && high == 0.0) {
             return;
         }
-        self.rumble_queue.push(RumbleCommand {
+        let cmd = RumbleCommand {
             player_index,
             low_freq: low,
             high_freq: high,
             duration_ms,
-        });
+        };
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                push_bounded(&mut self.rumble_queue, cmd, MAX_HEADLESS_QUEUE_LEN);
+            }
+            EffectConfirmationMode::SpeculativeRollback => {
+                let key = self.alloc_effect_key(format!("haptic:{player_index}"));
+                self.enqueue_speculative_effect(key, IrreversibleEffect::Haptic { command: cmd });
+            }
+        }
     }
 
     pub fn drain_rumble_commands(&mut self) -> Vec<RumbleCommand> {
@@ -4810,6 +4769,7 @@ impl World {
                     && let Some(fname) = path.file_name().and_then(|n| n.to_str())
                     && fname.ends_with(".save.json")
                     && let Ok(Some(doc)) = Self::read_save_slot_with_backup(&path)
+                    && !self.speculative_deleted_saves.contains(&doc.slot)
                 {
                     merged.insert(doc.slot.clone(), doc);
                 }
@@ -4836,6 +4796,7 @@ impl World {
                     && let Some(fname) = path.file_name().and_then(|n| n.to_str())
                     && fname.ends_with(".save.json")
                     && let Some(doc) = Self::read_save_slot_with_backup(&path)?
+                    && !self.speculative_deleted_saves.contains(&doc.slot)
                 {
                     merged.insert(doc.slot.clone(), doc);
                 }
@@ -4851,6 +4812,9 @@ impl World {
         validate_slot_name(slot).map_err(|e| e.to_string())?;
         if let Some(doc) = self.in_memory_saves.get(slot) {
             return Ok(Some((doc.clone(), doc.verify_checksum())));
+        }
+        if self.speculative_deleted_saves.contains(slot) {
+            return Ok(None);
         }
         if self.save_disk_enabled
             && let Some(path) = self.resolve_save_slot_path(slot)?
@@ -4877,7 +4841,9 @@ impl World {
                         || e.tags.iter().any(|t| t == "player"))
             })
             .map(|e| e.world_transform.position);
-        let timestamp_unix_s = if self.save_disk_enabled {
+        let timestamp_unix_s = if self.save_disk_enabled
+            && self.effect_confirmation_mode == EffectConfirmationMode::Immediate
+        {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -4899,11 +4865,29 @@ impl World {
             checksum: String::new(),
         };
         doc.checksum = doc.compute_checksum();
-        if self.save_disk_enabled
-            && let Some(path) = self.resolve_save_slot_path(slot)?
-        {
-            let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-            Self::write_save_slot_durable_with_backup(&path, format!("{json}\n").as_bytes())?;
+        self.speculative_deleted_saves.remove(slot);
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                if self.save_disk_enabled
+                    && let Some(path) = self.resolve_save_slot_path(slot)?
+                {
+                    let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+                    Self::write_save_slot_durable_with_backup(
+                        &path,
+                        format!("{json}\n").as_bytes(),
+                    )?;
+                }
+            }
+            EffectConfirmationMode::SpeculativeRollback => {
+                let key = self.alloc_effect_key(format!("save:{slot}"));
+                self.enqueue_speculative_effect(
+                    key,
+                    IrreversibleEffect::SaveWrite {
+                        slot: slot.to_string(),
+                        document: doc.clone(),
+                    },
+                );
+            }
         }
         self.in_memory_saves.insert(slot.to_string(), doc.clone());
         Ok(doc)
@@ -4912,17 +4896,41 @@ impl World {
     pub fn save_delete(&mut self, slot: &str) -> Result<bool, String> {
         validate_slot_name(slot).map_err(|e| e.to_string())?;
         let mut removed = self.in_memory_saves.remove(slot).is_some();
-        if self.save_disk_enabled
-            && let Some(path) = self.resolve_save_slot_path(slot)?
-        {
-            if path.is_file() {
-                fs::remove_file(&path).map_err(|e| e.to_string())?;
-                removed = true;
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                if self.save_disk_enabled
+                    && let Some(path) = self.resolve_save_slot_path(slot)?
+                {
+                    if path.is_file() {
+                        fs::remove_file(&path).map_err(|e| e.to_string())?;
+                        removed = true;
+                    }
+                    let bak = StoragePaths::backup_path(&path);
+                    if bak.is_file() {
+                        fs::remove_file(&bak).map_err(|e| e.to_string())?;
+                        removed = true;
+                    }
+                }
             }
-            let bak = StoragePaths::backup_path(&path);
-            if bak.is_file() {
-                fs::remove_file(&bak).map_err(|e| e.to_string())?;
-                removed = true;
+            EffectConfirmationMode::SpeculativeRollback => {
+                if self.save_disk_enabled
+                    && let Some(path) = self.resolve_save_slot_path(slot)?
+                {
+                    let bak = StoragePaths::backup_path(&path);
+                    if !self.speculative_deleted_saves.contains(slot)
+                        && (path.is_file() || bak.is_file())
+                    {
+                        removed = true;
+                    }
+                }
+                self.speculative_deleted_saves.insert(slot.to_string());
+                let key = self.alloc_effect_key(format!("save:{slot}"));
+                self.enqueue_speculative_effect(
+                    key,
+                    IrreversibleEffect::SaveDelete {
+                        slot: slot.to_string(),
+                    },
+                );
             }
         }
         Ok(removed)
@@ -5428,130 +5436,13 @@ impl World {
         } else if self.entities.contains_key(&doc.id) {
             return Err(SimError::EntityAlreadyExists(doc.id));
         }
-        let (clean_pos, c1) = scrub_vec3(doc.transform.position);
-        let (clean_rot, c2) = scrub_quat(doc.transform.rotation);
-        let (clean_scale, c3) = scrub_vec3(doc.transform.scale);
-        self.nonfinite_scrubbed += c1 + c2 + c3;
-        doc.transform = TransformDoc {
-            position: clean_pos,
-            rotation: clean_rot,
-            scale: clean_scale,
-        };
 
-        let rb = doc.components.get("rigidbody").and_then(|c| match c {
-            Component::RigidBody(r) => Some(r),
-            _ => None,
-        });
-        let col = doc.components.get("collider").and_then(|c| match c {
-            Component::Collider(c) => Some(c),
-            _ => None,
-        });
-        let ctrl = doc.components.get("controller").and_then(|c| match c {
-            Component::Controller(c) => Some(c),
-            _ => None,
-        });
-        self.physics
-            .upsert_entity(&doc.id, &doc.transform, rb, col, ctrl);
-
-        let (anim_clip, anim_playing) = match doc.components.get("animator") {
-            Some(Component::Animator(a)) => (Some(a.clip.clone()), a.playing),
-            _ => (None, false),
-        };
-        if let Some(Component::Vfx(vc)) = doc.components.get("vfx") {
-            self.vfx
-                .register_emitter(&doc.id, doc.transform.position, vc);
-        }
-        if let Some(Component::Trail(tc)) = doc.components.get("trail") {
-            self.vfx.register_trail(&doc.id, doc.transform.position, tc);
-        }
-        if self.scene.meta.space == SceneSpace::ThreeD
-            && let Some(Component::Terrain(tc)) = doc.components.get("terrain")
-        {
-            self.terrain_grids
-                .insert(doc.id.clone(), zulvox_terrain::evaluate_terrain(tc));
-        }
-        if doc.components.contains_key("collider") || doc.components.contains_key("terrain") {
-            self.nav_grid = None;
-        }
-
-        let (joint_enabled, joint_motor_target) = match doc.components.get("joint") {
-            Some(Component::Joint(j)) => {
-                self.physics.upsert_joint(&doc.id, j);
-                (
-                    Some(j.enabled),
-                    j.motor_target_position.or(j.motor_target_velocity),
-                )
-            }
-            _ => (None, None),
-        };
-        let behavior_state = doc.components.get("behavior").and_then(|c| match c {
-            Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
-                bh.tree.clone(),
-                bh.enabled,
-                bh.tick_interval_ticks,
-                &bh.blackboard_overrides,
-            )),
-            _ => None,
-        });
-        let sprite_anim_state = doc.components.get("spriteAnimator").and_then(|c| match c {
-            Component::SpriteAnimator(sa) => Some(crate::spritesheet::init_sprite_anim_state(
-                sa,
-                self.spritesheets.get(&sa.sheet),
-            )),
-            _ => None,
-        });
-        let (stats_state, combat_state, inventory_state, vehicle_state, destructible_state) =
-            init_v32_states(&doc.components.0);
         let id = doc.id.clone();
-        self.entities.insert(
-            id.clone(),
-            EntityState {
-                id: id.clone(),
-                name: doc.name,
-                parent: doc.parent,
-                tags: doc.tags,
-                alive: true,
-                visible: true,
-                collider_enabled: true,
-                prev_transform: doc.transform,
-                transform: doc.transform,
-                prev_world_transform: doc.transform,
-                world_transform: doc.transform,
-                linear_velocity: [0.0, 0.0, 0.0],
-                grounded: false,
-                components: doc.components.0,
-                script_state: BTreeMap::new(),
-                anim_clip,
-                anim_time: 0.0,
-                anim_playing,
-                anim_prev_clip: None,
-                anim_prev_time: 0.0,
-                anim_blend_elapsed: 0.0,
-                anim_blend_duration: 0.0,
-                anim_loop_override: None,
-                anim_auto_override: None,
-                anim_speed_override: None,
-                joint_enabled,
-                joint_motor_target,
-                anim_graph_state: None,
-                ik_overrides: BTreeMap::new(),
-                ground_entity: None,
-                sequence_state: None,
-                behavior_state,
-                hit_reaction: None,
-                persistent: doc.persistent,
-                sprite_anim_state,
-                coyote_timer_s: 0.0,
-                jump_buffer_timer_s: 0.0,
-                stats_state,
-                combat_state,
-                inventory_state,
-                vehicle_state,
-                destructible_state,
-                shard_ttl_s: None,
-            },
-        );
-        self.refresh_world_transforms_inner(true);
+        self.dead_tombstones.remove(&id);
+        let space = self.scene.meta.space;
+        let ent_state = lifecycle::construct_entity_pass1(self, &doc, space);
+        self.entities.insert(id.clone(), ent_state);
+        lifecycle::resolve_entity_links_pass2(self, std::slice::from_ref(&id), true, false);
         self.state_revision += 1;
         Ok(id)
     }
@@ -5566,22 +5457,73 @@ impl World {
         ent.alive = false;
         ent.visible = false;
         ent.collider_enabled = false;
-        self.physics.remove_entity(id);
-        self.vfx.remove_emitter(id);
-        self.vfx.remove_trail(id);
-        self.nav_agent_states.remove(id);
-        self.camera_orbit.remove(id);
-        self.script_rotated_entities.remove(id);
-        self.sprite_overrides.remove(id);
-        self.nav_grid = None;
-        self.script_initialized.remove(id);
-        self.active_sensor_pairs.retain(|(a, b)| a != id && b != id);
-        if let Some(mut engine) = self.script_engine.take() {
-            engine.on_entity_despawned(self, id);
-            self.script_engine = Some(engine);
-        }
+        lifecycle::teardown_entity_resources(self, id);
         self.state_revision += 1;
         true
+    }
+
+    pub fn set_tombstone_retention_ticks(&mut self, ticks: u64) {
+        self.tombstone_retention_ticks = ticks;
+    }
+
+    pub fn tombstone_retention_ticks(&self) -> u64 {
+        self.tombstone_retention_ticks
+    }
+
+    pub fn dead_tombstones(&self) -> &BTreeMap<String, DeadEntityTombstone> {
+        &self.dead_tombstones
+    }
+
+    pub fn is_entity_dead_or_tombstoned(&self, id: &str) -> bool {
+        self.entities.get(id).is_some_and(|e| !e.alive) || self.dead_tombstones.contains_key(id)
+    }
+
+    fn cleanup_dead_barrier(&mut self) {
+        let dead_ids: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|(_, ent)| !ent.alive)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in dead_ids {
+            lifecycle::teardown_entity_resources(self, &id);
+            self.entities.remove(&id);
+            if self.tombstone_retention_ticks > 0 {
+                self.dead_tombstones.insert(
+                    id,
+                    DeadEntityTombstone {
+                        tick_died: self.clock.tick,
+                    },
+                );
+            }
+        }
+        let tick = self.clock.tick;
+        let retention = self.tombstone_retention_ticks;
+        self.dead_tombstones
+            .retain(|_, ts| tick.saturating_sub(ts.tick_died) < retention);
+        self.fired_triggers.retain(|k| {
+            let mut has_colon = false;
+            for (pos, _) in k.match_indices(':') {
+                has_colon = true;
+                let prefix = &k[..pos];
+                if self.entities.contains_key(prefix) || self.dead_tombstones.contains_key(prefix) {
+                    return true;
+                }
+            }
+            !has_colon
+        });
+        self.active_sensor_pairs.retain(|(a, b)| {
+            self.entities.get(a).is_some_and(|e| e.alive)
+                && self.entities.get(b).is_some_and(|e| e.alive)
+        });
+    }
+
+    pub fn set_recording_digest_version(&mut self, version: DigestVersion) {
+        self.recording_digest_version = version;
+    }
+
+    pub fn recording_digest_version(&self) -> DigestVersion {
+        self.recording_digest_version
     }
 
     pub fn enable_recording(&mut self, on: bool) {
@@ -5593,7 +5535,7 @@ impl World {
                 self.initial_replay_content_hash = Some(self.replay_content_hash());
                 self.recorded_checkpoints.push(DigestCheckpoint {
                     tick: self.replay_tick,
-                    digest: self.digest(),
+                    digest: self.digest_with_version(self.recording_digest_version),
                 });
             } else if self.initial_replay_content_hash.is_none() {
                 self.initial_replay_scene_path = self.active_scene_path.clone();
@@ -5644,7 +5586,7 @@ impl World {
                 .last()
                 .is_some_and(|c| c.tick == self.replay_tick)
         {
-            let digest = self.digest();
+            let digest = self.digest_with_version(self.recording_digest_version);
             if let Some(last) = self.recorded_checkpoints.last_mut() {
                 last.digest = digest;
             }
@@ -5657,7 +5599,7 @@ impl World {
         } else {
             self.clock.tick
         };
-        let final_digest = self.digest();
+        let final_digest = self.digest_with_version(self.recording_digest_version);
         let mut checkpoints = self.recorded_checkpoints.clone();
         if let Some(last) = checkpoints.last_mut()
             && last.tick == total_ticks
@@ -5981,10 +5923,11 @@ impl World {
         };
         let clean_ref = ref_distance.filter(|v| v.is_finite() && *v > 0.0);
         let clean_rolloff = rolloff.filter(|v| v.is_finite() && *v >= 0.0);
-        self.pending_audio_cues.push(AudioCue {
+        let asset_name = asset.into();
+        let cue = AudioCue {
             seq,
             tick: self.clock.tick,
-            asset: asset.into(),
+            asset: asset_name.clone(),
             position: clean_pos,
             volume: clean_vol,
             spatial,
@@ -5993,7 +5936,16 @@ impl World {
             attenuation,
             ref_distance: clean_ref,
             rolloff: clean_rolloff,
-        });
+        };
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                push_bounded(&mut self.pending_audio_cues, cue, MAX_HEADLESS_QUEUE_LEN);
+            }
+            EffectConfirmationMode::SpeculativeRollback => {
+                let key = self.alloc_effect_key(format!("audio:{asset_name}"));
+                self.enqueue_speculative_effect(key, IrreversibleEffect::AudioCue { cue });
+            }
+        }
         seq
     }
 
@@ -6066,7 +6018,11 @@ impl World {
             }
             GraphicsCommand::Save => {}
         }
-        self.pending_graphics_commands.push(cmd);
+        push_bounded(
+            &mut self.pending_graphics_commands,
+            cmd,
+            MAX_HEADLESS_QUEUE_LEN,
+        );
     }
 
     /// Captures the current world state as the reset baseline for `ui-reset` and `POST /reset`.
@@ -6088,7 +6044,18 @@ impl World {
     /// Unlike raw `World::restore` (which stays pure for deterministic rollback networking), this
     /// helper implements explicit player-facing gameplay restart semantics.
     pub fn reset_to_snapshot(&mut self, snap: &WorldSnapshot) -> Result<(), SimError> {
+        let preserved_saves = if self.effect_confirmation_mode == EffectConfirmationMode::Immediate
+        {
+            Some(self.in_memory_saves.clone())
+        } else {
+            None
+        };
         self.restore(snap)?;
+        if let Some(saves) = preserved_saves {
+            for (slot, doc) in saves {
+                self.in_memory_saves.entry(slot).or_insert(doc);
+            }
+        }
         self.clock.paused = false;
         self.clock.simulation_paused = false;
         self.builtin_overlay_open = false;
@@ -6295,8 +6262,11 @@ impl World {
                         && let Ok(v) = val_s.parse::<f32>()
                         && v.is_finite()
                     {
-                        self.pending_audio_bus_volumes
-                            .push((bus, v.clamp(0.0, 1.0)));
+                        push_bounded(
+                            &mut self.pending_audio_bus_volumes,
+                            (bus, v.clamp(0.0, 1.0)),
+                            MAX_HEADLESS_QUEUE_LEN,
+                        );
                         builtin_handled = true;
                     } else if let Some(scene_rel) = act.strip_prefix("ui-scene-load:") {
                         if self.queue_scene_transition(scene_rel, 0.25) {
@@ -6397,8 +6367,11 @@ impl World {
                 && let Some(v) = value
                 && v.is_finite()
             {
-                self.pending_audio_bus_volumes
-                    .push((bus, v.clamp(0.0, 1.0)));
+                push_bounded(
+                    &mut self.pending_audio_bus_volumes,
+                    (bus, v.clamp(0.0, 1.0)),
+                    MAX_HEADLESS_QUEUE_LEN,
+                );
             } else if act == "ui-graphics-window-mode"
                 && let Some(opt) = option
             {
@@ -6430,7 +6403,19 @@ impl World {
 
     /// Queues a non-digested audio DSP or adaptive music command for the active audio backend.
     pub fn enqueue_audio_dsp_command(&mut self, cmd: AudioDspCommand) {
-        self.pending_audio_dsp_commands.push(cmd);
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                push_bounded(
+                    &mut self.pending_audio_dsp_commands,
+                    cmd,
+                    MAX_HEADLESS_QUEUE_LEN,
+                );
+            }
+            EffectConfirmationMode::SpeculativeRollback => {
+                let key = self.alloc_effect_key("audio_dsp");
+                self.enqueue_speculative_effect(key, IrreversibleEffect::AudioDsp { command: cmd });
+            }
+        }
     }
 
     /// Drains all pending audio DSP and adaptive music commands.
@@ -7016,6 +7001,15 @@ impl World {
                 rolloff,
             );
         }
+        if name == "achievement-unlock"
+            && let Some(ach_id) = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or(target.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        {
+            self.unlock_achievement(ach_id, data.clone());
+        }
         if name == "vfx-burst" {
             let pos = data
                 .get("position")
@@ -7261,7 +7255,10 @@ impl World {
     pub fn step_tick(&mut self) {
         let tick_start = std::time::Instant::now();
 
-        // 0. Apply any queued tick-boundary scene transition before advancing physics/scripts.
+        // 0. Apply any queued between-tick live patches and pending scene transition before advancing simulation.
+        while let Some(patch_ops) = self.pending_live_patches.pop_front() {
+            let _ = self.apply_live_patch_detailed_inner(&patch_ops, true);
+        }
         if self.pending_scene_transition.is_some() {
             self.apply_pending_scene_transition();
         }
@@ -7313,6 +7310,7 @@ impl World {
             }
             self.last_script_event_seq = self.latest_event_seq();
             self.refresh_world_transforms();
+            self.cleanup_dead_barrier();
             let scripts_us = t_scripts.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
             // 8. Clear per-tick input edge flags and tick timed holds.
@@ -7326,7 +7324,7 @@ impl World {
             if self.recording && self.replay_tick.is_multiple_of(self.clock.tick_rate as u64) {
                 self.recorded_checkpoints.push(DigestCheckpoint {
                     tick: self.replay_tick,
-                    digest: self.digest(),
+                    digest: self.digest_with_version(self.recording_digest_version),
                 });
             }
 
@@ -8529,6 +8527,7 @@ impl World {
         }
         self.last_script_event_seq = self.latest_event_seq();
         self.refresh_world_transforms();
+        self.cleanup_dead_barrier();
         let scripts_us = t_scripts.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 8. Clear per-tick input edge flags and tick timed holds.
@@ -8542,7 +8541,7 @@ impl World {
         if self.recording && self.replay_tick.is_multiple_of(self.clock.tick_rate as u64) {
             self.recorded_checkpoints.push(DigestCheckpoint {
                 tick: self.replay_tick,
-                digest: self.digest(),
+                digest: self.digest_with_version(self.recording_digest_version),
             });
         }
 
@@ -8646,6 +8645,220 @@ impl World {
         )
     }
 
+    pub fn digest_v2(&self) -> StateDigest {
+        compute_digest_v2(self)
+    }
+
+    pub fn digest_with_version(&self, version: DigestVersion) -> StateDigest {
+        match version {
+            DigestVersion::V1 => self.digest(),
+            DigestVersion::V2 => self.digest_v2(),
+        }
+    }
+
+    pub fn set_effect_confirmation_mode(&mut self, mode: EffectConfirmationMode) {
+        self.effect_confirmation_mode = mode;
+    }
+
+    pub fn effect_confirmation_mode(&self) -> EffectConfirmationMode {
+        self.effect_confirmation_mode
+    }
+
+    pub fn pending_effects(&self) -> &BTreeMap<EffectKey, IrreversibleEffect> {
+        &self.pending_effects
+    }
+
+    fn alloc_effect_key(&mut self, source: impl Into<String>) -> EffectKey {
+        let seq = self.next_effect_seq;
+        self.next_effect_seq += 1;
+        EffectKey {
+            tick: self.clock.tick,
+            source: source.into(),
+            sequence: seq,
+        }
+    }
+
+    fn enqueue_speculative_effect(&mut self, key: EffectKey, effect: IrreversibleEffect) {
+        if self.confirmed_effect_keys.contains(&key) {
+            return;
+        }
+        self.pending_effects.insert(key, effect);
+    }
+
+    /// Discards any buffered speculative effects produced after `restore_tick` (`D3`).
+    pub fn discard_speculative_effects_after(&mut self, restore_tick: u64) -> usize {
+        let before = self.pending_effects.len();
+        self.pending_effects.retain(|k, _| k.tick <= restore_tick);
+        before - self.pending_effects.len()
+    }
+
+    /// Commits all buffered irreversible effects up to `confirmed_tick`, deduplicated by `EffectKey` (`D3`).
+    pub fn confirm_effects_up_to(&mut self, confirmed_tick: u64) -> usize {
+        let ready_keys: Vec<EffectKey> = self
+            .pending_effects
+            .keys()
+            .filter(|k| k.tick <= confirmed_tick)
+            .cloned()
+            .collect();
+        let mut committed = 0usize;
+        for key in ready_keys {
+            let Some(effect) = self.pending_effects.remove(&key) else {
+                continue;
+            };
+            if !self.confirmed_effect_keys.insert(key.clone()) {
+                continue;
+            }
+            committed += 1;
+            self.commit_irreversible_effect(key.tick, effect);
+        }
+        let prune_before = confirmed_tick.saturating_sub(self.tombstone_retention_ticks.max(64));
+        self.confirmed_effect_keys
+            .retain(|k| k.tick >= prune_before);
+        committed
+    }
+
+    fn commit_irreversible_effect(&mut self, tick: u64, effect: IrreversibleEffect) {
+        match effect {
+            IrreversibleEffect::SaveWrite { slot, document } => {
+                self.speculative_deleted_saves.remove(&slot);
+                if self.save_disk_enabled
+                    && let Ok(Some(path)) = self.resolve_save_slot_path(&slot)
+                    && let Ok(json) = serde_json::to_string_pretty(&document)
+                {
+                    let _ = Self::write_save_slot_durable_with_backup(
+                        &path,
+                        format!("{json}\n").as_bytes(),
+                    );
+                }
+            }
+            IrreversibleEffect::SaveDelete { slot } => {
+                self.speculative_deleted_saves.remove(&slot);
+                if self.save_disk_enabled
+                    && let Ok(Some(path)) = self.resolve_save_slot_path(&slot)
+                {
+                    if path.is_file() {
+                        let _ = fs::remove_file(&path);
+                    }
+                    let bak = StoragePaths::backup_path(&path);
+                    if bak.is_file() {
+                        let _ = fs::remove_file(&bak);
+                    }
+                }
+            }
+            IrreversibleEffect::AchievementUnlock { id, data } => {
+                let seq = self.next_achievement_seq;
+                self.next_achievement_seq += 1;
+                push_bounded(
+                    &mut self.confirmed_achievements,
+                    ConfirmedAchievement {
+                        seq,
+                        tick,
+                        id,
+                        data,
+                    },
+                    MAX_HEADLESS_QUEUE_LEN,
+                );
+            }
+            IrreversibleEffect::AudioCue { cue } => {
+                push_bounded(&mut self.pending_audio_cues, cue, MAX_HEADLESS_QUEUE_LEN);
+            }
+            IrreversibleEffect::AudioDsp { command } => {
+                push_bounded(
+                    &mut self.pending_audio_dsp_commands,
+                    command,
+                    MAX_HEADLESS_QUEUE_LEN,
+                );
+            }
+            IrreversibleEffect::Haptic { command } => {
+                push_bounded(&mut self.rumble_queue, command, MAX_HEADLESS_QUEUE_LEN);
+            }
+        }
+    }
+
+    /// Unlocks an achievement deterministically (immediately in `Immediate` mode, or buffered until
+    /// `confirm_effects_up_to` in `SpeculativeRollback` mode) (`D3`).
+    pub fn unlock_achievement(&mut self, id: &str, data: serde_json::Value) -> bool {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !self.unlocked_achievements.insert(trimmed.to_string()) {
+            return false;
+        }
+        let clean_id = trimmed.to_string();
+        match self.effect_confirmation_mode {
+            EffectConfirmationMode::Immediate => {
+                let seq = self.next_achievement_seq;
+                self.next_achievement_seq += 1;
+                push_bounded(
+                    &mut self.confirmed_achievements,
+                    ConfirmedAchievement {
+                        seq,
+                        tick: self.clock.tick,
+                        id: clean_id,
+                        data,
+                    },
+                    MAX_HEADLESS_QUEUE_LEN,
+                );
+            }
+            EffectConfirmationMode::SpeculativeRollback => {
+                let key = self.alloc_effect_key(format!("achievement:{clean_id}"));
+                self.enqueue_speculative_effect(
+                    key,
+                    IrreversibleEffect::AchievementUnlock { id: clean_id, data },
+                );
+            }
+        }
+        true
+    }
+
+    /// Drains only confirmed achievement unlocks (`D3`).
+    pub fn drain_confirmed_achievements(&mut self) -> Vec<ConfirmedAchievement> {
+        std::mem::take(&mut self.confirmed_achievements)
+    }
+
+    fn current_session_snapshot_config(&self) -> SessionSnapshotConfig {
+        SessionSnapshotConfig {
+            manifest_gravity: self.manifest_gravity,
+            manifest_input_map: self.manifest_input_map.clone(),
+            render_profile: self.render_profile.clone(),
+            ui_config: self.ui_config.clone(),
+        }
+    }
+
+    pub(crate) fn refresh_snapshot_envelope_cache(&mut self) {
+        let active_scene = Arc::new(self.scene.clone());
+        let subscene_instances = self.subscene_instances.clone();
+        let session_config = self.current_session_snapshot_config();
+        let asset_refs = compute_asset_refs(
+            &active_scene,
+            &subscene_instances,
+            self.project_root.as_deref(),
+        );
+        let content_revision = compute_content_revision(
+            &active_scene,
+            &subscene_instances,
+            Some(&session_config),
+            &asset_refs,
+        );
+        self.cached_envelope = Arc::new(CachedSnapshotEnvelope {
+            active_scene,
+            subscene_instances,
+            session_config,
+            asset_refs,
+            content_revision,
+        });
+        self.envelope_dirty = false;
+    }
+
+    pub fn subscene_instances(&self) -> &BTreeMap<String, SubsceneSnapshotRecord> {
+        &self.subscene_instances
+    }
+
+    pub fn content_revision(&self) -> &str {
+        &self.cached_envelope.content_revision
+    }
+
     pub fn snapshot(&self) -> Result<WorldSnapshot, SimError> {
         let physics = self.physics.snapshot()?;
         let vfx = if self.vfx.emitters().is_empty() && self.vfx.trails().is_empty() {
@@ -8653,7 +8866,47 @@ impl World {
         } else {
             Some(self.vfx.clone())
         };
+        let (active_scene, subscene_instances, session_config, asset_refs, content_revision) =
+            if !self.envelope_dirty {
+                (
+                    Arc::clone(&self.cached_envelope.active_scene),
+                    self.cached_envelope.subscene_instances.clone(),
+                    self.cached_envelope.session_config.clone(),
+                    self.cached_envelope.asset_refs.clone(),
+                    self.cached_envelope.content_revision.clone(),
+                )
+            } else {
+                let cur_session_cfg = self.current_session_snapshot_config();
+                let active_scene = Arc::new(self.scene.clone());
+                let subscene_instances = self.subscene_instances.clone();
+                let asset_refs = compute_asset_refs(
+                    &active_scene,
+                    &subscene_instances,
+                    self.project_root.as_deref(),
+                );
+                let content_revision = compute_content_revision(
+                    &active_scene,
+                    &subscene_instances,
+                    Some(&cur_session_cfg),
+                    &asset_refs,
+                );
+                (
+                    active_scene,
+                    subscene_instances,
+                    cur_session_cfg,
+                    asset_refs,
+                    content_revision,
+                )
+            };
+
         Ok(WorldSnapshot {
+            snapshot_version: SNAPSHOT_VERSION_V2,
+            content_revision: Some(content_revision),
+            active_scene: Some(active_scene),
+            subscene_instances,
+            session_config: Some(session_config),
+            asset_refs,
+            in_memory_saves: self.in_memory_saves.clone(),
             seed: self.seed,
             clock: self.clock.clone(),
             entities: self.entities.clone(),
@@ -8689,253 +8942,1174 @@ impl World {
             input_just_triggered: self.input_just_triggered.clone(),
             input_context_stack: self.input_context_stack.clone(),
             paused_ticks: self.paused_ticks,
+            dead_tombstones: self.dead_tombstones.clone(),
+            tombstone_retention_ticks: self.tombstone_retention_ticks,
+            next_effect_seq: self.next_effect_seq,
+            unlocked_achievements: self.unlocked_achievements.clone(),
+            speculative_deleted_saves: self.speculative_deleted_saves.clone(),
             physics,
         })
     }
 
-    pub fn restore(&mut self, snap: &WorldSnapshot) -> Result<(), SimError> {
-        self.physics.restore(&snap.physics)?;
-        self.seed = snap.seed;
-        self.rng = DeterministicRng::new(snap.seed);
-        self.clock = snap.clock.clone();
-        self.entities = snap.entities.clone();
-        self.input = snap.input.clone();
-        self.player_inputs = snap.player_inputs.clone();
-        self.goals_reached = snap.goals_reached.clone();
-        self.fired_triggers = snap.fired_triggers.clone();
-        self.player_vertical_vel = snap.player_vertical_vel.clone();
-        self.player_fell_out = snap.player_fell_out.clone();
-        self.next_event_seq = snap.next_event_seq;
-        self.last_script_event_seq = snap
-            .last_script_event_seq
-            .unwrap_or_else(|| snap.next_event_seq.saturating_sub(1));
-        self.events = snap.events.iter().cloned().collect();
-        self.state_revision = snap.state_revision;
-        self.nonfinite_scrubbed = snap.nonfinite_scrubbed;
-        self.active_sensor_pairs = snap.active_sensor_pairs.clone();
-        self.script_initialized = snap.script_initialized.clone();
-        self.script_disabled_modules = snap.script_disabled_modules.clone();
-        self.script_rng_draws = snap.script_rng_draws.clone();
-        self.next_spawn_seq = snap.next_spawn_seq.max(1);
-        self.vfx = snap.vfx.clone().unwrap_or_default();
-        self.nav_agent_states = snap.nav_agent_states.clone();
-        self.camera_orbit = snap.camera_orbit.clone();
-        self.script_rotated_entities = snap.script_rotated_entities.clone();
-        self.prev_kinematic_pos = snap.prev_kinematic_pos.clone();
-        self.dialogue_state = snap.dialogue_state.clone();
-        self.active_scene_path = snap.active_scene_path.clone();
-        self.scene_generation = snap.scene_generation;
-        self.loaded_sub_scenes = snap.loaded_sub_scenes.clone();
-        self.pending_scene_transition = snap.pending_scene_transition.clone();
-        self.input_hold_ticks = snap.input_hold_ticks.clone();
-        self.input_last_press_tick = snap.input_last_press_tick.clone();
-        self.input_triggered = snap.input_triggered.clone();
-        self.input_just_triggered = snap.input_just_triggered.clone();
-        self.input_context_stack = snap.input_context_stack.clone();
-        self.paused_ticks = snap.paused_ticks;
-        self.nav_grid = None;
-        self.refresh_world_transforms_inner(true);
-        if let Some(mut engine) = self.script_engine.take() {
-            let res = engine.on_world_restored(self);
-            self.script_engine = Some(engine);
-            res.map_err(SimError::Script)?;
+    fn load_catalogs_for_restore(
+        root: &Path,
+        scene: &SceneDocument,
+        entities: &BTreeMap<String, EntityState>,
+    ) -> Result<RestoredCatalogs, SimError> {
+        let mut out = RestoredCatalogs::default();
+        for (key, decl) in &scene.assets {
+            let rel = lifecycle::normalize_asset_path(&decl.path);
+            if crate::snapshot_envelope::is_builtin_or_virtual_asset_path(&rel) {
+                continue;
+            }
+            if rel.is_empty() || rel.contains("..") || Path::new(&rel).is_absolute() {
+                return Err(SimError::IncompatibleSnapshot(format!(
+                    "invalid asset path '{}' for {:?} asset '{key}'",
+                    decl.path, decl.kind
+                )));
+            }
+            let full = root.join(&rel);
+            match decl.kind {
+                AssetKind::AnimGraph => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read animgraph asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_anim_graph_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse animgraph asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.anim_graphs.insert(key.clone(), doc);
+                }
+                AssetKind::Mesh => {
+                    if !full.is_file() {
+                        return Err(SimError::ContentMissing(format!(
+                            "missing mesh asset '{key}' at '{}'",
+                            decl.path
+                        )));
+                    }
+                    if zulvox_anim::is_skinned_gltf(&full) {
+                        let asset = zulvox_anim::load_skinned_gltf(&full).map_err(|e| {
+                            SimError::IncompatibleSnapshot(format!(
+                                "failed to load skinned mesh '{key}' at '{}': {e}",
+                                decl.path
+                            ))
+                        })?;
+                        let durs: BTreeMap<String, f32> = asset
+                            .clips
+                            .iter()
+                            .map(|(k, c)| (k.clone(), c.duration_s))
+                            .collect();
+                        out.anim_clip_durations.insert(key.clone(), durs);
+                    }
+                }
+                AssetKind::Sequence => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read sequence asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_sequence_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse sequence asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.sequences.insert(key.clone(), doc);
+                }
+                AssetKind::Behavior => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read behavior asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_behavior_tree_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse behavior asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.behavior_trees.insert(key.clone(), doc);
+                }
+                AssetKind::Dialogue => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read dialogue asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_dialogue_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse dialogue asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.dialogues.insert(key.clone(), doc);
+                }
+                AssetKind::SpriteSheet => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read spritesheet asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_spritesheet_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse spritesheet asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.spritesheets.insert(key.clone(), doc);
+                }
+                AssetKind::Items => {
+                    let text = fs::read_to_string(&full).map_err(|e| {
+                        SimError::ContentMissing(format!(
+                            "failed to read items asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    let doc = zulvox_contract::parse_items_json(&text).map_err(|e| {
+                        SimError::IncompatibleSnapshot(format!(
+                            "failed to parse items asset '{key}' at '{}': {e}",
+                            decl.path
+                        ))
+                    })?;
+                    out.item_databases.insert(key.clone(), doc);
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        let mut seen_extra_graphs = BTreeSet::new();
+        for (eid, ent) in entities {
+            if !ent.alive {
+                continue;
+            }
+            if let Some(Component::Animator(a)) = ent.components.get("animator")
+                && let Some(ref gpath) = a.graph
+                && !out.anim_graphs.contains_key(gpath)
+                && seen_extra_graphs.insert(gpath.clone())
+            {
+                let rel = lifecycle::normalize_asset_path(gpath);
+                if rel.is_empty() || rel.contains("..") || Path::new(&rel).is_absolute() {
+                    return Err(SimError::IncompatibleSnapshot(format!(
+                        "invalid animator.graph path '{gpath}' on entity '{eid}'"
+                    )));
+                }
+                let full = root.join(&rel);
+                let text = fs::read_to_string(&full).map_err(|e| {
+                    SimError::ContentMissing(format!(
+                        "failed to read animator.graph '{gpath}' on entity '{eid}': {e}"
+                    ))
+                })?;
+                let doc = zulvox_contract::parse_anim_graph_json(&text).map_err(|e| {
+                    SimError::IncompatibleSnapshot(format!(
+                        "failed to parse animator.graph '{gpath}' on entity '{eid}': {e}"
+                    ))
+                })?;
+                out.anim_graphs.insert(gpath.clone(), doc);
+            }
+        }
+        Ok(out)
     }
 
-    /// Applies an RFC 6902 patch atomically to the live scene and rebuilds affected physics bodies.
-    pub fn apply_live_patch(
-        &mut self,
-        patch_ops: &serde_json::Value,
-    ) -> Result<(serde_json::Value, ValidationReport), SimError> {
-        let outcome = apply_scene_patch(&self.scene, patch_ops)?;
-        let report = zulvox_critic::validate_scene(&outcome.scene, None, None);
-        if !report.ok {
-            return Err(SimError::ValidationFailed(report.errors));
-        }
+    pub fn restore(&mut self, snap: &WorldSnapshot) -> Result<(), SimError> {
+        verify_snapshot_before_restore(snap, self.scene.meta.space, self.project_root.as_deref())?;
 
-        // Sync entities & physics cleanly.
-        let mut next_entities = BTreeMap::new();
-        let mut next_terrain_grids = BTreeMap::new();
-        let mut next_vfx = VfxSystem::new();
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
-        for ent in &outcome.scene.entities {
-            let old_ent = self.entities.get(&ent.id);
-            let prev_t = old_ent.map(|old| old.transform).unwrap_or(ent.transform);
-            let script_state = old_ent
-                .map(|old| old.script_state.clone())
-                .unwrap_or_default();
-            let prev_vis = old_ent.map(|old| old.visible).unwrap_or(true);
-            let prev_col = old_ent.map(|old| old.collider_enabled).unwrap_or(true);
-            let (anim_clip, anim_time, anim_playing) = match ent.components.get("animator") {
-                Some(Component::Animator(a)) => match old_ent.and_then(|o| o.anim_clip.as_ref()) {
-                    Some(prev_clip) => (
-                        Some(prev_clip.clone()),
-                        old_ent.map(|o| o.anim_time).unwrap_or(0.0),
-                        a.playing,
-                    ),
-                    None => (Some(a.clip.clone()), 0.0, a.playing),
-                },
-                _ => (None, 0.0, false),
-            };
-            if outcome.scene.meta.space == SceneSpace::ThreeD
-                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
-            {
-                next_terrain_grids.insert(ent.id.clone(), zulvox_terrain::evaluate_terrain(tc));
-            }
-            if let Some(Component::Vfx(vc)) = ent.components.get("vfx") {
-                next_vfx.register_emitter(&ent.id, ent.transform.position, vc);
-            }
-            if let Some(Component::Trail(tc)) = ent.components.get("trail") {
-                next_vfx.register_trail(&ent.id, ent.transform.position, tc);
-            }
-            if let Some(Component::NavAgent(nav)) = ent.components.get("navAgent") {
-                has_nav_agent = true;
-                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                });
-            }
-            next_entities.insert(
-                ent.id.clone(),
-                EntityState {
-                    id: ent.id.clone(),
-                    name: ent.name.clone(),
-                    parent: ent.parent.clone(),
-                    tags: ent.tags.clone(),
-                    alive: true,
-                    visible: prev_vis,
-                    collider_enabled: prev_col,
-                    prev_transform: prev_t,
-                    transform: ent.transform,
-                    prev_world_transform: prev_t,
-                    world_transform: ent.transform,
-                    linear_velocity: [0.0, 0.0, 0.0],
-                    grounded: false,
-                    components: ent.components.0.clone(),
-                    script_state,
-                    anim_clip,
-                    anim_time,
-                    anim_playing,
-                    anim_prev_clip: None,
-                    anim_prev_time: 0.0,
-                    anim_blend_elapsed: 0.0,
-                    anim_blend_duration: 0.0,
-                    anim_loop_override: None,
-                    anim_auto_override: None,
-                    anim_speed_override: None,
-                    joint_enabled: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => Some(j.enabled),
-                        _ => None,
-                    }),
-                    joint_motor_target: ent.components.get("joint").and_then(|c| match c {
-                        Component::Joint(j) => j.motor_target_position.or(j.motor_target_velocity),
-                        _ => None,
-                    }),
-                    anim_graph_state: None,
-                    ik_overrides: BTreeMap::new(),
-                    ground_entity: None,
-                    sequence_state: ent.components.get("sequencer").and_then(|c| match c {
-                        Component::Sequencer(sq) => {
-                            Some(crate::sequence::SequenceRuntimeState::new(
-                                sq.sequence.clone(),
-                                sq.start_time_s,
-                                sq.playing,
-                                sq.looped,
-                                sq.speed,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    behavior_state: ent.components.get("behavior").and_then(|c| match c {
-                        Component::Behavior(bh) => {
-                            Some(crate::behavior::BehaviorRuntimeState::new(
-                                bh.tree.clone(),
-                                bh.enabled,
-                                bh.tick_interval_ticks,
-                                &bh.blackboard_overrides,
-                            ))
-                        }
-                        _ => None,
-                    }),
-                    hit_reaction: old_ent.and_then(|o| o.hit_reaction),
-                    persistent: ent.persistent,
-                    sprite_anim_state: old_ent.and_then(|o| o.sprite_anim_state.clone()).or_else(
-                        || {
-                            ent.components.get("spriteAnimator").and_then(|c| match c {
-                                Component::SpriteAnimator(sa) => {
-                                    Some(crate::spritesheet::init_sprite_anim_state(
-                                        sa,
-                                        self.spritesheets.get(&sa.sheet),
-                                    ))
-                                }
-                                _ => None,
-                            })
-                        },
-                    ),
-                    coyote_timer_s: old_ent.map(|o| o.coyote_timer_s).unwrap_or(0.0),
-                    jump_buffer_timer_s: old_ent.map(|o| o.jump_buffer_timer_s).unwrap_or(0.0),
-                    stats_state: old_ent
-                        .and_then(|o| o.stats_state.clone())
-                        .or_else(|| init_v32_states(&ent.components.0).0),
-                    combat_state: old_ent
-                        .and_then(|o| o.combat_state.clone())
-                        .or_else(|| init_v32_states(&ent.components.0).1),
-                    inventory_state: old_ent
-                        .and_then(|o| o.inventory_state.clone())
-                        .or_else(|| init_v32_states(&ent.components.0).2),
-                    vehicle_state: old_ent
-                        .and_then(|o| o.vehicle_state.clone())
-                        .or_else(|| init_v32_states(&ent.components.0).3),
-                    destructible_state: old_ent
-                        .and_then(|o| o.destructible_state.clone())
-                        .or_else(|| init_v32_states(&ent.components.0).4),
-                    shard_ttl_s: old_ent.and_then(|o| o.shard_ttl_s),
-                },
-            );
-        }
-
-        let gravity = outcome
-            .scene
+        let is_v2 = snap.snapshot_version >= SNAPSHOT_VERSION_V2;
+        let mut candidate_scene: SceneDocument = if is_v2 {
+            snap.active_scene
+                .as_deref()
+                .expect("verified active_scene")
+                .clone()
+        } else {
+            self.scene.clone()
+        };
+        let candidate_session_cfg: SessionSnapshotConfig = if is_v2 {
+            snap.session_config
+                .clone()
+                .unwrap_or_else(|| self.current_session_snapshot_config())
+        } else {
+            self.current_session_snapshot_config()
+        };
+        let candidate_gravity = candidate_scene
             .meta
             .gravity
-            .or(self.manifest_gravity)
-            .unwrap_or_else(|| outcome.scene.effective_gravity(None));
-        self.physics = PhysicsWorld::build_from_scene(&outcome.scene, gravity);
-        self.terrain_grids = next_terrain_grids;
-        self.vfx = next_vfx;
-        self.entities = next_entities;
-        self.camera_orbit
-            .retain(|id, _| self.entities.contains_key(id));
-        self.script_rotated_entities.clear();
-        self.scene = outcome.scene;
-        self.input_map = self
-            .scene
+            .or(candidate_session_cfg.manifest_gravity)
+            .unwrap_or_else(|| candidate_scene.effective_gravity(None));
+
+        let mut candidate_physics =
+            PhysicsWorld::new(candidate_scene.meta.space, candidate_gravity);
+        candidate_physics.restore(&snap.physics)?;
+
+        let mut candidate_terrain_grids = BTreeMap::new();
+        if candidate_scene.meta.space == SceneSpace::ThreeD {
+            for (id, ent) in &snap.entities {
+                if ent.alive
+                    && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                {
+                    candidate_terrain_grids
+                        .insert(id.clone(), zulvox_terrain::evaluate_terrain(tc));
+                }
+            }
+        }
+
+        let candidate_input_map = candidate_scene
             .meta
             .input
             .clone()
-            .or_else(|| self.manifest_input_map.clone());
-        self.refresh_world_transforms_inner(true);
-        self.nav_grid = if has_nav_agent {
-            let r = if max_nav_radius > 0.0 {
+            .or_else(|| candidate_session_cfg.manifest_input_map.clone());
+
+        let candidate_subscene_instances = if is_v2 {
+            snap.subscene_instances.clone()
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut candidate_subscene_owned_asset_keys: BTreeMap<String, Vec<String>> =
+            BTreeMap::new();
+        let mut all_subscene_keys: BTreeSet<String> = BTreeSet::new();
+        let mut candidate_resource_refcounts: BTreeMap<(&'static str, String), BTreeSet<String>> =
+            BTreeMap::new();
+        for (pfx, sub_rec) in &candidate_subscene_instances {
+            let pfx_tag = format!("{pfx}::");
+            let mut owned = Vec::new();
+            for (k, decl) in &sub_rec.scene.assets {
+                let ns_key = if k.starts_with(&pfx_tag) {
+                    k.clone()
+                } else {
+                    format!("{pfx_tag}{k}")
+                };
+                candidate_scene
+                    .assets
+                    .entry(ns_key.clone())
+                    .or_insert_with(|| decl.clone());
+                all_subscene_keys.insert(ns_key.clone());
+                owned.push(ns_key);
+                lifecycle::add_resource_ref(&mut candidate_resource_refcounts, decl, pfx);
+            }
+            candidate_subscene_owned_asset_keys.insert(pfx.clone(), owned);
+        }
+        for (k, decl) in &candidate_scene.assets {
+            if !all_subscene_keys.contains(k) {
+                lifecycle::add_resource_ref(&mut candidate_resource_refcounts, decl, "__main__");
+            }
+        }
+
+        let catalogs = if let Some(ref root) = self.project_root {
+            Self::load_catalogs_for_restore(root, &candidate_scene, &snap.entities)?
+        } else {
+            RestoredCatalogs {
+                anim_graphs: self.anim_graphs.clone(),
+                anim_clip_durations: self.anim_clip_durations.clone(),
+                sequences: self.sequences.clone(),
+                behavior_trees: self.behavior_trees.clone(),
+                dialogues: self.dialogues.clone(),
+                spritesheets: self.spritesheets.clone(),
+                item_databases: self.item_databases.clone(),
+            }
+        };
+
+        let mut has_nav_agent = false;
+        let mut max_nav_radius = 0.0_f32;
+        for ent in snap.entities.values() {
+            if ent.alive
+                && let Some(Component::NavAgent(nav)) = ent.components.get("navAgent")
+            {
+                has_nav_agent = true;
+                let r = if nav.radius.is_finite() {
+                    nav.radius.max(0.0)
+                } else {
+                    0.45
+                };
+                max_nav_radius = max_nav_radius.max(r);
+            }
+        }
+        let candidate_nav_grid = if has_nav_agent {
+            let radius = if max_nav_radius > 0.0 {
                 max_nav_radius
             } else {
                 0.45
             };
             Some(build_nav_grid(
-                &self.scene,
-                &self.entities,
-                &self.terrain_grids,
-                r,
+                &candidate_scene,
+                &snap.entities,
+                &candidate_terrain_grids,
+                radius,
             ))
         } else {
             None
         };
-        self.state_revision += 1;
 
-        Ok((outcome.inverse_patch, report))
+        let mut candidate_prev_nav_obstacle_pos = BTreeMap::new();
+        for (eid, ent) in &snap.entities {
+            if ent.alive
+                && let Some(Component::NavObstacle(no)) = ent.components.get("navObstacle")
+                && no.enabled
+                && no.carve
+            {
+                candidate_prev_nav_obstacle_pos.insert(eid.clone(), ent.world_transform.position);
+            }
+        }
+
+        let candidate_in_memory_saves = if is_v2 {
+            snap.in_memory_saves.clone()
+        } else {
+            self.in_memory_saves.clone()
+        };
+
+        let candidate_scene_arc = Arc::new(candidate_scene.clone());
+        let candidate_asset_refs = compute_asset_refs(
+            &candidate_scene_arc,
+            &candidate_subscene_instances,
+            self.project_root.as_deref(),
+        );
+        let candidate_content_rev = compute_content_revision(
+            &candidate_scene_arc,
+            &candidate_subscene_instances,
+            Some(&candidate_session_cfg),
+            &candidate_asset_refs,
+        );
+        let candidate_cached_envelope = Arc::new(CachedSnapshotEnvelope {
+            active_scene: candidate_scene_arc,
+            subscene_instances: candidate_subscene_instances.clone(),
+            session_config: candidate_session_cfg.clone(),
+            asset_refs: candidate_asset_refs,
+            content_revision: candidate_content_rev,
+        });
+
+        let mut candidate = World {
+            scene: candidate_scene,
+            render_profile: candidate_session_cfg.render_profile.clone(),
+            clock: snap.clock.clone(),
+            seed: snap.seed,
+            rng: DeterministicRng::new(snap.seed),
+            entities: snap.entities.clone(),
+            physics: candidate_physics,
+            vfx: snap.vfx.clone().unwrap_or_default(),
+            terrain_grids: candidate_terrain_grids,
+            nav_grid: candidate_nav_grid,
+            nav_agent_states: snap.nav_agent_states.clone(),
+            camera_orbit: snap.camera_orbit.clone(),
+            script_rotated_entities: snap.script_rotated_entities.clone(),
+            in_script_step: false,
+            input: snap.input.clone(),
+            player_inputs: snap.player_inputs.clone(),
+            goals_reached: snap.goals_reached.clone(),
+            fired_triggers: snap.fired_triggers.clone(),
+            player_vertical_vel: snap.player_vertical_vel.clone(),
+            player_fell_out: snap.player_fell_out.clone(),
+            next_event_seq: snap.next_event_seq,
+            last_script_event_seq: snap
+                .last_script_event_seq
+                .unwrap_or_else(|| snap.next_event_seq.saturating_sub(1)),
+            events: snap.events.iter().cloned().collect(),
+            state_revision: snap.state_revision,
+            nonfinite_scrubbed: snap.nonfinite_scrubbed,
+            active_sensor_pairs: snap.active_sensor_pairs.clone(),
+            script_initialized: snap.script_initialized.clone(),
+            script_disabled_modules: snap.script_disabled_modules.clone(),
+            script_rng_draws: snap.script_rng_draws.clone(),
+            next_spawn_seq: snap.next_spawn_seq.max(1),
+            script_logs: self.script_logs.clone(),
+            script_errors: self.script_errors.clone(),
+            pending_audio_cues: self.pending_audio_cues.clone(),
+            next_audio_seq: self.next_audio_seq,
+            graphics_state: self.graphics_state.clone(),
+            graphics_capabilities: self.graphics_capabilities.clone(),
+            ui_config: candidate_session_cfg.ui_config.clone(),
+            builtin_overlay_open: self.builtin_overlay_open,
+            was_paused_before_overlay: self.was_paused_before_overlay,
+            ui_scale_override: self.ui_scale_override,
+            window_mode: self.window_mode,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            manifest_render_width: self.manifest_render_width,
+            manifest_render_height: self.manifest_render_height,
+            initial_snapshot: None,
+            pending_graphics_commands: self.pending_graphics_commands.clone(),
+            profiler: FlightRecorder::new(0),
+            net_status: self.net_status.clone(),
+            net_lobby: self.net_lobby.clone(),
+            in_memory_saves: candidate_in_memory_saves,
+            project_root: self.project_root.clone(),
+            save_disk_enabled: self.save_disk_enabled,
+            anim_graphs: catalogs.anim_graphs,
+            anim_clip_durations: catalogs.anim_clip_durations,
+            sequences: catalogs.sequences,
+            behavior_trees: catalogs.behavior_trees,
+            dialogues: catalogs.dialogues,
+            dialogue_state: snap.dialogue_state.clone(),
+            camera_rig: self.camera_rig.clone(),
+            prev_nav_obstacle_pos: candidate_prev_nav_obstacle_pos,
+            prev_kinematic_pos: snap.prev_kinematic_pos.clone(),
+            ui_overrides: self.ui_overrides.clone(),
+            sprite_overrides: self.sprite_overrides.clone(),
+            input_context_stack: snap.input_context_stack.clone(),
+            input_map: candidate_input_map,
+            manifest_input_map: candidate_session_cfg.manifest_input_map.clone(),
+            paused_ticks: snap.paused_ticks,
+            pending_audio_bus_volumes: self.pending_audio_bus_volumes.clone(),
+            pending_audio_dsp_commands: self.pending_audio_dsp_commands.clone(),
+            active_scene_path: snap.active_scene_path.clone(),
+            scene_generation: snap.scene_generation,
+            loaded_sub_scenes: snap.loaded_sub_scenes.clone(),
+            scene_catalog: self.scene_catalog.clone(),
+            spritesheets: catalogs.spritesheets,
+            item_databases: catalogs.item_databases,
+            pending_scene_transition: snap.pending_scene_transition.clone(),
+            transition_overlay: self.transition_overlay.clone(),
+            rumble_queue: self.rumble_queue.clone(),
+            input_rebind_overrides: self.input_rebind_overrides.clone(),
+            pending_rebind_action: self.pending_rebind_action.clone(),
+            input_hold_ticks: snap.input_hold_ticks.clone(),
+            input_last_press_tick: snap.input_last_press_tick.clone(),
+            input_triggered: snap.input_triggered.clone(),
+            input_just_triggered: snap.input_just_triggered.clone(),
+            manifest_gravity: candidate_session_cfg.manifest_gravity,
+            storage_paths: self.storage_paths.clone(),
+            script_engine: None,
+            script_engine_factory: None,
+            recording: false,
+            recording_digest_version: self.recording_digest_version,
+            replay_tick: 0,
+            recorded_inputs: Vec::new(),
+            recorded_commands: Vec::new(),
+            recorded_checkpoints: Vec::new(),
+            unrecorded_net_inputs: false,
+            initial_replay_scene_path: None,
+            initial_replay_content_hash: None,
+            in_ui_click_command: false,
+            last_transition_error: None,
+            pending_live_patches: VecDeque::new(),
+            subscene_owned_asset_keys: candidate_subscene_owned_asset_keys,
+            subscene_instances: candidate_subscene_instances,
+            resource_refcounts: candidate_resource_refcounts,
+            dead_tombstones: snap.dead_tombstones.clone(),
+            tombstone_retention_ticks: snap.tombstone_retention_ticks,
+            cached_envelope: candidate_cached_envelope,
+            envelope_dirty: false,
+            effect_confirmation_mode: self.effect_confirmation_mode,
+            pending_effects: self.pending_effects.clone(),
+            confirmed_effect_keys: self.confirmed_effect_keys.clone(),
+            confirmed_achievements: self.confirmed_achievements.clone(),
+            unlocked_achievements: snap.unlocked_achievements.clone(),
+            speculative_deleted_saves: snap.speculative_deleted_saves.clone(),
+            next_effect_seq: snap.next_effect_seq.max(1),
+            next_achievement_seq: self.next_achievement_seq,
+        };
+        candidate.refresh_world_transforms_inner(true);
+
+        let mut engine_opt = self.script_engine.take();
+        let mut created_fresh = false;
+        if engine_opt.is_none()
+            && candidate.needs_scripts()
+            && let Some(ref factory) = self.script_engine_factory
+        {
+            match factory.create_engine(self.project_root.as_deref()) {
+                Ok(eng) => {
+                    engine_opt = Some(eng);
+                    created_fresh = true;
+                }
+                Err(err) => return Err(SimError::Script(err)),
+            }
+        }
+        if let Some(mut engine) = engine_opt {
+            let mut check_scene = candidate.scene.clone();
+            let existing_ids: BTreeSet<String> =
+                check_scene.entities.iter().map(|e| e.id.clone()).collect();
+            for (eid, ent) in &candidate.entities {
+                if ent.alive && !existing_ids.contains(eid) && ent.components.contains_key("script")
+                {
+                    let mut doc = EntityDoc::new(eid.clone(), ent.name.clone());
+                    doc.components.0 = ent.components.clone();
+                    check_scene.entities.push(doc);
+                }
+            }
+            if let Err(err) = engine.prepare_scene_modules(&candidate, &check_scene) {
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                return Err(SimError::Script(err));
+            }
+            if let Err(err) = engine.on_world_restored(&mut candidate) {
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                return Err(SimError::Script(err));
+            }
+            candidate.script_engine = Some(engine);
+        }
+
+        // Atomic commit into `self`.
+        self.scene = candidate.scene;
+        self.render_profile = candidate.render_profile;
+        self.ui_config = candidate.ui_config;
+        self.manifest_gravity = candidate.manifest_gravity;
+        self.manifest_input_map = candidate.manifest_input_map;
+        self.input_map = candidate.input_map;
+        self.seed = candidate.seed;
+        self.rng = candidate.rng;
+        self.clock = candidate.clock;
+        self.entities = candidate.entities;
+        self.physics = candidate.physics;
+        self.vfx = candidate.vfx;
+        self.terrain_grids = candidate.terrain_grids;
+        self.nav_grid = candidate.nav_grid;
+        self.prev_nav_obstacle_pos = candidate.prev_nav_obstacle_pos;
+        self.input = candidate.input;
+        self.player_inputs = candidate.player_inputs;
+        self.goals_reached = candidate.goals_reached;
+        self.fired_triggers = candidate.fired_triggers;
+        self.player_vertical_vel = candidate.player_vertical_vel;
+        self.player_fell_out = candidate.player_fell_out;
+        self.next_event_seq = candidate.next_event_seq;
+        self.last_script_event_seq = candidate.last_script_event_seq;
+        self.events = candidate.events;
+        self.state_revision = candidate.state_revision;
+        self.nonfinite_scrubbed = candidate.nonfinite_scrubbed;
+        self.active_sensor_pairs = candidate.active_sensor_pairs;
+        self.script_initialized = candidate.script_initialized;
+        self.script_disabled_modules = candidate.script_disabled_modules;
+        self.script_rng_draws = candidate.script_rng_draws;
+        self.next_spawn_seq = candidate.next_spawn_seq;
+        self.nav_agent_states = candidate.nav_agent_states;
+        self.camera_orbit = candidate.camera_orbit;
+        self.script_rotated_entities = candidate.script_rotated_entities;
+        self.prev_kinematic_pos = candidate.prev_kinematic_pos;
+        self.dialogue_state = candidate.dialogue_state;
+        self.active_scene_path = candidate.active_scene_path;
+        self.scene_generation = candidate.scene_generation;
+        self.loaded_sub_scenes = candidate.loaded_sub_scenes;
+        self.pending_scene_transition = candidate.pending_scene_transition;
+        self.input_hold_ticks = candidate.input_hold_ticks;
+        self.input_last_press_tick = candidate.input_last_press_tick;
+        self.input_triggered = candidate.input_triggered;
+        self.input_just_triggered = candidate.input_just_triggered;
+        self.input_context_stack = candidate.input_context_stack;
+        self.paused_ticks = candidate.paused_ticks;
+        self.dead_tombstones = candidate.dead_tombstones;
+        self.tombstone_retention_ticks = candidate.tombstone_retention_ticks;
+        self.in_memory_saves = candidate.in_memory_saves;
+        self.anim_graphs = candidate.anim_graphs;
+        self.anim_clip_durations = candidate.anim_clip_durations;
+        self.sequences = candidate.sequences;
+        self.behavior_trees = candidate.behavior_trees;
+        self.dialogues = candidate.dialogues;
+        self.spritesheets = candidate.spritesheets;
+        self.item_databases = candidate.item_databases;
+        self.subscene_owned_asset_keys = candidate.subscene_owned_asset_keys;
+        self.subscene_instances = candidate.subscene_instances;
+        self.resource_refcounts = candidate.resource_refcounts;
+        self.cached_envelope = candidate.cached_envelope;
+        self.envelope_dirty = candidate.envelope_dirty;
+        self.script_engine = candidate.script_engine;
+        self.unlocked_achievements = candidate.unlocked_achievements;
+        self.speculative_deleted_saves = candidate.speculative_deleted_saves;
+        self.next_effect_seq = candidate.next_effect_seq;
+        self.discard_speculative_effects_after(snap.clock.tick);
+        self.pending_live_patches.clear();
+        Ok(())
+    }
+
+    pub fn resource_refcounts(&self) -> &BTreeMap<(&'static str, String), BTreeSet<String>> {
+        &self.resource_refcounts
+    }
+
+    pub fn resource_refcount(&self, kind: AssetKind, path: &str) -> usize {
+        let key = (
+            lifecycle::asset_kind_tag(kind),
+            lifecycle::normalize_asset_path(path),
+        );
+        self.resource_refcounts.get(&key).map_or(0, BTreeSet::len)
+    }
+
+    pub fn pending_live_patch_count(&self) -> usize {
+        self.pending_live_patches.len()
+    }
+
+    /// Validates and classifies an RFC 6902 patch against the active scene without mutating world state (`S3`).
+    pub fn classify_live_patch(
+        &self,
+        patch_ops: &serde_json::Value,
+    ) -> Result<LiveEditClassification, SimError> {
+        let outcome = apply_scene_patch(&self.scene, patch_ops)?;
+        let classification = lifecycle::classify_live_patch(&self.scene, &outcome.scene, patch_ops);
+        if matches!(
+            classification,
+            LiveEditClassification::UnsupportedLiveMutation { .. }
+        ) {
+            return Ok(classification);
+        }
+        let report = zulvox_critic::validate_scene(&outcome.scene, None, None);
+        if !report.ok {
+            return Err(SimError::ValidationFailed(report.errors));
+        }
+        Ok(classification)
+    }
+
+    /// Validates and classifies an RFC 6902 live patch upfront and queues it for deterministic
+    /// application at the next between-tick boundary (`step_tick` step `0.`) (`S3`).
+    pub fn queue_live_patch(
+        &mut self,
+        patch_ops: serde_json::Value,
+    ) -> Result<LivePatchOutcome, SimError> {
+        let mut staged_scene = self.scene.clone();
+        for pending_ops in &self.pending_live_patches {
+            staged_scene = apply_scene_patch(&staged_scene, pending_ops)?.scene;
+        }
+        let outcome = apply_scene_patch(&staged_scene, &patch_ops)?;
+        let classification =
+            lifecycle::classify_live_patch(&staged_scene, &outcome.scene, &patch_ops);
+        if let LiveEditClassification::UnsupportedLiveMutation { reason, .. } = &classification {
+            return Err(SimError::UnsupportedLiveMutation(reason.clone()));
+        }
+        let report = zulvox_critic::validate_scene(&outcome.scene, None, None);
+        if !report.ok {
+            return Err(SimError::ValidationFailed(report.errors));
+        }
+        self.pending_live_patches.push_back(patch_ops);
+        Ok(LivePatchOutcome {
+            classification,
+            inverse_patch: outcome.inverse_patch,
+            validation: report,
+            state_revision: self.state_revision,
+            applied_between_ticks: true,
+        })
+    }
+
+    /// Applies an RFC 6902 patch atomically to the live scene, preserving unaffected running gameplay
+    /// state and rejecting unsupported root/structural mutations with `SimError::UnsupportedLiveMutation`.
+    pub fn apply_live_patch(
+        &mut self,
+        patch_ops: &serde_json::Value,
+    ) -> Result<(serde_json::Value, ValidationReport), SimError> {
+        let detailed = self.apply_live_patch_detailed(patch_ops)?;
+        Ok((detailed.inverse_patch, detailed.validation))
+    }
+
+    /// Applies an RFC 6902 patch atomically and returns the full [`LivePatchOutcome`] (`S3`).
+    ///
+    /// If invoked while `in_script_step == true`, the patch is validated/classified upfront and
+    /// queued for deterministic between-tick execution instead of mutating mid-tick.
+    pub fn apply_live_patch_detailed(
+        &mut self,
+        patch_ops: &serde_json::Value,
+    ) -> Result<LivePatchOutcome, SimError> {
+        if self.in_script_step {
+            return self.queue_live_patch(patch_ops.clone());
+        }
+        self.apply_live_patch_detailed_inner(patch_ops, false)
+    }
+
+    fn apply_live_patch_detailed_inner(
+        &mut self,
+        patch_ops: &serde_json::Value,
+        applied_between_ticks: bool,
+    ) -> Result<LivePatchOutcome, SimError> {
+        let outcome = apply_scene_patch(&self.scene, patch_ops)?;
+        let classification = lifecycle::classify_live_patch(&self.scene, &outcome.scene, patch_ops);
+        if let LiveEditClassification::UnsupportedLiveMutation { reason, .. } = &classification {
+            return Err(SimError::UnsupportedLiveMutation(reason.clone()));
+        }
+        let report = zulvox_critic::validate_scene(&outcome.scene, None, None);
+        if !report.ok {
+            return Err(SimError::ValidationFailed(report.errors));
+        }
+
+        match &classification {
+            LiveEditClassification::UnsupportedLiveMutation { reason, .. } => {
+                return Err(SimError::UnsupportedLiveMutation(reason.clone()));
+            }
+            LiveEditClassification::PresentationOnly {
+                affected_entities, ..
+            } => {
+                let new_by_id: BTreeMap<String, EntityDoc> = outcome
+                    .scene
+                    .entities
+                    .iter()
+                    .map(|e| (e.id.clone(), e.clone()))
+                    .collect();
+                for id in affected_entities {
+                    if let (Some(ent), Some(new_doc)) =
+                        (self.entities.get_mut(id), new_by_id.get(id))
+                        && ent.alive
+                    {
+                        lifecycle::apply_presentation_entity_update(ent, new_doc);
+                    }
+                }
+                self.scene = outcome.scene;
+                self.envelope_dirty = true;
+                lifecycle::sync_main_resource_refcounts(
+                    &mut self.resource_refcounts,
+                    &self.scene.assets,
+                    &self.subscene_owned_asset_keys,
+                );
+                self.refresh_snapshot_envelope_cache();
+                self.state_revision += 1;
+            }
+            LiveEditClassification::PatchableSimulation {
+                added_entities,
+                removed_entities,
+                modified_entities,
+                ..
+            } => {
+                let old_by_id: BTreeMap<String, EntityDoc> = self
+                    .scene
+                    .entities
+                    .iter()
+                    .map(|e| (e.id.clone(), e.clone()))
+                    .collect();
+                let new_by_id: BTreeMap<String, EntityDoc> = outcome
+                    .scene
+                    .entities
+                    .iter()
+                    .map(|e| (e.id.clone(), e.clone()))
+                    .collect();
+
+                // Prepare any added/changed script modules atomically before mutating world state.
+                let mut prepared_new_engine: Option<Box<dyn ScriptEngine>> = None;
+                let has_script_changes = added_entities.iter().any(|id| {
+                    new_by_id
+                        .get(id)
+                        .is_some_and(|d| d.components.contains_key("script"))
+                }) || modified_entities.iter().any(|id| {
+                    let old_mod = old_by_id
+                        .get(id)
+                        .and_then(|o| o.components.get("script"))
+                        .and_then(|c| match c {
+                            Component::Script(s) => Some(s.module.as_str()),
+                            _ => None,
+                        });
+                    let new_mod = new_by_id
+                        .get(id)
+                        .and_then(|d| d.components.get("script"))
+                        .and_then(|c| match c {
+                            Component::Script(s) => Some(s.module.as_str()),
+                            _ => None,
+                        });
+                    new_mod.is_some()
+                        && (old_mod != new_mod || !self.script_initialized.contains(id))
+                });
+                if has_script_changes {
+                    if let Some(mut engine) = self.script_engine.take() {
+                        let prep_res = engine.prepare_scene_modules(self, &outcome.scene);
+                        self.script_engine = Some(engine);
+                        prep_res.map_err(SimError::Script)?;
+                    } else if let Some(ref factory) = self.script_engine_factory {
+                        let mut engine = factory
+                            .create_engine(self.project_root.as_deref())
+                            .map_err(SimError::Script)?;
+                        engine
+                            .prepare_scene_modules(self, &outcome.scene)
+                            .map_err(SimError::Script)?;
+                        prepared_new_engine = Some(engine);
+                    }
+                }
+
+                let old_eff_gravity = self.effective_gravity();
+                let new_eff_gravity = outcome
+                    .scene
+                    .meta
+                    .gravity
+                    .or(self.manifest_gravity)
+                    .unwrap_or(match outcome.scene.meta.space {
+                        SceneSpace::ThreeD => [0.0, -9.81, 0.0],
+                        SceneSpace::TwoD => [0.0, -18.0, 0.0],
+                    });
+                if old_eff_gravity != new_eff_gravity {
+                    self.physics.set_gravity(new_eff_gravity);
+                }
+                if self.scene.meta.input != outcome.scene.meta.input {
+                    self.input_map = outcome
+                        .scene
+                        .meta
+                        .input
+                        .clone()
+                        .or_else(|| self.manifest_input_map.clone());
+                }
+                if self.scene.meta.bounds != outcome.scene.meta.bounds {
+                    self.nav_grid = None;
+                }
+
+                let changed_asset_keys: Vec<String> = outcome
+                    .scene
+                    .assets
+                    .iter()
+                    .filter(|(k, decl)| self.scene.assets.get(*k) != Some(*decl))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let removed_asset_keys: Vec<String> = self
+                    .scene
+                    .assets
+                    .keys()
+                    .filter(|k| !outcome.scene.assets.contains_key(*k))
+                    .cloned()
+                    .collect();
+
+                for id in removed_entities {
+                    lifecycle::teardown_entity_resources(self, id);
+                    self.script_initialized.remove(id);
+                    self.entities.remove(id);
+                }
+
+                let space = outcome.scene.meta.space;
+                let mut touched_ids = BTreeSet::new();
+                let mut added_new_ids = Vec::new();
+                for id in added_entities {
+                    if let Some(new_doc) = new_by_id.get(id) {
+                        self.dead_tombstones.remove(id);
+                        if self.entities.contains_key(id) {
+                            self.reconcile_modified_entity(None, new_doc, space);
+                        } else {
+                            let st = lifecycle::construct_entity_pass1(self, new_doc, space);
+                            self.entities.insert(id.clone(), st);
+                            added_new_ids.push(id.clone());
+                        }
+                        touched_ids.insert(id.clone());
+                    }
+                }
+                for id in modified_entities {
+                    if let (Some(old_doc), Some(new_doc)) = (old_by_id.get(id), new_by_id.get(id)) {
+                        self.reconcile_modified_entity(Some(old_doc), new_doc, space);
+                        touched_ids.insert(id.clone());
+                    }
+                }
+
+                // Also re-link any joint whose target_entity was rebuilt in Pass 1.
+                let dependent_joint_ids: Vec<String> = self
+                    .entities
+                    .iter()
+                    .filter_map(|(id, ent)| {
+                        if !ent.alive {
+                            return None;
+                        }
+                        if let Some(Component::Joint(j)) = ent.components.get("joint")
+                            && touched_ids.contains(&j.target_entity)
+                        {
+                            return Some(id.clone());
+                        }
+                        None
+                    })
+                    .collect();
+                for jid in dependent_joint_ids {
+                    touched_ids.insert(jid);
+                }
+
+                self.scene = outcome.scene;
+                self.envelope_dirty = true;
+                lifecycle::remove_owned_asset_keys(self, &removed_asset_keys);
+                lifecycle::sync_main_resource_refcounts(
+                    &mut self.resource_refcounts,
+                    &self.scene.assets,
+                    &self.subscene_owned_asset_keys,
+                );
+                if let Some(root) = self.project_root.clone()
+                    && !changed_asset_keys.is_empty()
+                {
+                    lifecycle::load_asset_keys_from_root(self, &root, &changed_asset_keys);
+                }
+
+                let pass2_ids: Vec<String> = touched_ids.into_iter().collect();
+                lifecycle::resolve_entity_links_pass2(self, &pass2_ids, false, false);
+                for id in &added_new_ids {
+                    if let Some(ent) = self.entities.get_mut(id) {
+                        ent.prev_world_transform = ent.world_transform;
+                    }
+                }
+
+                let needs_script_init = pass2_ids.iter().any(|id| {
+                    self.entities.get(id).is_some_and(|e| {
+                        e.alive
+                            && e.components.contains_key("script")
+                            && !self.script_initialized.contains(id)
+                    })
+                });
+                if let Some(mut engine) = prepared_new_engine {
+                    if needs_script_init {
+                        self.in_script_step = true;
+                        let init_res = engine.init_world(self);
+                        self.in_script_step = false;
+                        self.script_engine = Some(engine);
+                        init_res.map_err(SimError::Script)?;
+                    } else {
+                        self.script_engine = Some(engine);
+                    }
+                } else if needs_script_init && let Some(mut engine) = self.script_engine.take() {
+                    self.in_script_step = true;
+                    let init_res = engine.init_world(self);
+                    self.in_script_step = false;
+                    self.script_engine = Some(engine);
+                    init_res.map_err(SimError::Script)?;
+                }
+
+                self.state_revision += 1;
+                self.refresh_snapshot_envelope_cache();
+            }
+        }
+
+        if self.recording {
+            self.recorded_commands
+                .push(ReplayCommandEvent::LivePatchRevision {
+                    tick: self.replay_tick,
+                    state_revision: self.state_revision,
+                    patch_ops: patch_ops.clone(),
+                    classification: Some(classification.clone()),
+                });
+            self.update_checkpoint_at_current_replay_tick();
+        }
+
+        Ok(LivePatchOutcome {
+            classification,
+            inverse_patch: outcome.inverse_patch,
+            validation: report,
+            state_revision: self.state_revision,
+            applied_between_ticks,
+        })
+    }
+
+    fn reconcile_modified_entity(
+        &mut self,
+        old_doc: Option<&EntityDoc>,
+        new_doc: &EntityDoc,
+        space: SceneSpace,
+    ) {
+        let Some(alive) = self.entities.get(&new_doc.id).map(|e| e.alive) else {
+            return;
+        };
+        if !alive {
+            return;
+        }
+
+        let transform_changed = old_doc.is_none_or(|o| o.transform != new_doc.transform);
+        let comp_changed =
+            |k: &str| old_doc.is_none_or(|o| o.components.get(k) != new_doc.components.get(k));
+        let physics_changed = comp_changed("rigidbody")
+            || comp_changed("collider")
+            || comp_changed("controller")
+            || comp_changed("terrain");
+        let nav_changed = old_doc.is_none_or(|o| {
+            lifecycle::entity_affects_nav(&o.components.0)
+                || lifecycle::entity_affects_nav(&new_doc.components.0)
+        }) && (transform_changed
+            || comp_changed("collider")
+            || comp_changed("terrain")
+            || comp_changed("navObstacle")
+            || comp_changed("navLink")
+            || comp_changed("navCostZone"));
+
+        let clean_transform_opt = if transform_changed {
+            let (clean_pos, c1) = scrub_vec3(new_doc.transform.position);
+            let (clean_rot, c2) = scrub_quat(new_doc.transform.rotation);
+            let (clean_scale, c3) = scrub_vec3(new_doc.transform.scale);
+            self.nonfinite_scrubbed += c1 + c2 + c3;
+            Some(TransformDoc {
+                position: clean_pos,
+                rotation: clean_rot,
+                scale: clean_scale,
+            })
+        } else {
+            None
+        };
+
+        let prev_script_module: Option<String> = self
+            .entities
+            .get(&new_doc.id)
+            .and_then(|e| e.components.get("script"))
+            .and_then(|c| match c {
+                Component::Script(s) => Some(s.module.clone()),
+                _ => None,
+            });
+        let next_script_module: Option<&str> =
+            new_doc.components.get("script").and_then(|c| match c {
+                Component::Script(s) => Some(s.module.as_str()),
+                _ => None,
+            });
+        let script_reset =
+            next_script_module.is_none() || prev_script_module.as_deref() != next_script_module;
+        if script_reset {
+            self.script_initialized.remove(&new_doc.id);
+        }
+
+        let spritesheets_ref = &self.spritesheets;
+        let (live_transform, live_vel, live_col_enabled) = {
+            let ent = self
+                .entities
+                .get_mut(&new_doc.id)
+                .expect("checked entity exists");
+            ent.name = new_doc.name.clone();
+            ent.tags = new_doc.tags.clone();
+            ent.parent = new_doc.parent.clone();
+            ent.persistent = new_doc.persistent;
+            if let Some(ct) = clean_transform_opt {
+                ent.prev_transform = ent.transform;
+                ent.transform = ct;
+            }
+            ent.components = new_doc.components.0.clone();
+            if script_reset {
+                ent.script_state.clear();
+            }
+
+            if !new_doc.components.contains_key("stats") {
+                ent.stats_state = None;
+            } else if comp_changed("stats") {
+                ent.stats_state = init_v32_states(&new_doc.components.0).0;
+            }
+            if !new_doc.components.contains_key("hurtbox")
+                && !new_doc.components.contains_key("hitbox")
+            {
+                ent.combat_state = None;
+            } else if ent.combat_state.is_none() {
+                ent.combat_state = Some(crate::combat::CombatRuntimeState::default());
+            }
+            if !new_doc.components.contains_key("inventory") {
+                ent.inventory_state = None;
+            } else if comp_changed("inventory") {
+                ent.inventory_state = init_v32_states(&new_doc.components.0).2;
+            }
+            if !new_doc.components.contains_key("vehicle") {
+                ent.vehicle_state = None;
+            } else if comp_changed("vehicle") {
+                ent.vehicle_state = init_v32_states(&new_doc.components.0).3;
+            }
+            if !new_doc.components.contains_key("destructible") {
+                ent.destructible_state = None;
+            } else if comp_changed("destructible") {
+                ent.destructible_state = init_v32_states(&new_doc.components.0).4;
+            }
+            if !new_doc.components.contains_key("joint") {
+                ent.joint_enabled = None;
+                ent.joint_motor_target = None;
+            }
+            if !new_doc.components.contains_key("sequencer") {
+                ent.sequence_state = None;
+            } else if comp_changed("sequencer") {
+                ent.sequence_state = new_doc.components.get("sequencer").and_then(|c| match c {
+                    Component::Sequencer(sq) => Some(crate::sequence::SequenceRuntimeState::new(
+                        sq.sequence.clone(),
+                        sq.start_time_s,
+                        sq.playing,
+                        sq.looped,
+                        sq.speed,
+                    )),
+                    _ => None,
+                });
+            }
+            if !new_doc.components.contains_key("behavior") {
+                ent.behavior_state = None;
+            } else if comp_changed("behavior") {
+                ent.behavior_state = new_doc.components.get("behavior").and_then(|c| match c {
+                    Component::Behavior(bh) => Some(crate::behavior::BehaviorRuntimeState::new(
+                        bh.tree.clone(),
+                        bh.enabled,
+                        bh.tick_interval_ticks,
+                        &bh.blackboard_overrides,
+                    )),
+                    _ => None,
+                });
+            }
+            if !new_doc.components.contains_key("animator") {
+                ent.anim_clip = None;
+                ent.anim_playing = false;
+            } else if comp_changed("animator")
+                && let Some(Component::Animator(a)) = new_doc.components.get("animator")
+            {
+                ent.anim_clip = Some(a.clip.clone());
+                ent.anim_playing = a.playing;
+            }
+            if !new_doc.components.contains_key("spriteAnimator") {
+                ent.sprite_anim_state = None;
+            } else if comp_changed("spriteAnimator") {
+                ent.sprite_anim_state =
+                    new_doc
+                        .components
+                        .get("spriteAnimator")
+                        .and_then(|c| match c {
+                            Component::SpriteAnimator(sa) => {
+                                Some(crate::spritesheet::init_sprite_anim_state(
+                                    sa,
+                                    spritesheets_ref.get(&sa.sheet),
+                                ))
+                            }
+                            _ => None,
+                        });
+            }
+
+            (ent.transform, ent.linear_velocity, ent.collider_enabled)
+        };
+
+        if !new_doc.components.contains_key("joint") {
+            let _ = self.physics.remove_joint(&new_doc.id);
+        }
+        if !new_doc.components.contains_key("vfx") {
+            self.vfx.remove_emitter(&new_doc.id);
+        } else if comp_changed("vfx")
+            && let Some(Component::Vfx(vc)) = new_doc.components.get("vfx")
+        {
+            self.vfx
+                .register_emitter(&new_doc.id, live_transform.position, vc);
+        }
+        if !new_doc.components.contains_key("trail") {
+            self.vfx.remove_trail(&new_doc.id);
+        } else if comp_changed("trail")
+            && let Some(Component::Trail(tc)) = new_doc.components.get("trail")
+        {
+            self.vfx
+                .register_trail(&new_doc.id, live_transform.position, tc);
+        }
+        if !new_doc.components.contains_key("camera") {
+            self.camera_orbit.remove(&new_doc.id);
+        } else if comp_changed("camera")
+            && let Some(Component::Camera(cam)) = new_doc.components.get("camera")
+            && (cam.orbit_yaw_deg.is_some() || cam.orbit_pitch_deg.is_some())
+        {
+            let (min_p, max_p) = camera_pitch_limits(cam);
+            let default_p = if cam.kind == CameraKind::FirstPerson {
+                0.0
+            } else {
+                22.0
+            };
+            let yaw = canonical_zero_f32(cam.orbit_yaw_deg.unwrap_or(0.0).to_radians());
+            let pitch = canonical_zero_f32(
+                cam.orbit_pitch_deg
+                    .unwrap_or(default_p)
+                    .to_radians()
+                    .clamp(min_p, max_p),
+            );
+            self.camera_orbit.insert(new_doc.id.clone(), [yaw, pitch]);
+        }
+
+        if physics_changed {
+            lifecycle::upsert_entity_physics_and_subsystems(
+                self,
+                &new_doc.id,
+                &live_transform,
+                &new_doc.components.0,
+                space,
+                false,
+            );
+            if !transform_changed && live_vel != [0.0, 0.0, 0.0] {
+                let _ = self.physics.set_linear_velocity(&new_doc.id, live_vel);
+            }
+            if !live_col_enabled {
+                let _ = self.physics.set_collider_enabled(&new_doc.id, false);
+            }
+        } else if transform_changed && new_doc.parent.is_none() {
+            self.physics.set_pose(
+                &new_doc.id,
+                live_transform.position,
+                live_transform.rotation,
+            );
+        }
+
+        if nav_changed {
+            self.nav_grid = None;
+        }
     }
 
     fn active_camera_for_player(&self, player_index: u8) -> Option<(String, CameraComponent)> {
@@ -9722,7 +10896,7 @@ fn build_nav_grid(
     grid
 }
 
-fn camera_pitch_limits(cam: &CameraComponent) -> (f32, f32) {
+pub(crate) fn camera_pitch_limits(cam: &CameraComponent) -> (f32, f32) {
     let (def_min, def_max) = match cam.kind {
         CameraKind::FirstPerson => (-80.0_f32, 80.0_f32),
         _ => (-55.0_f32, 75.0_f32),
@@ -9745,7 +10919,7 @@ fn wrap_angle_rad(mut a: f32) -> f32 {
     a
 }
 
-fn quat_from_yxz(yaw: f32, pitch: f32) -> [f32; 4] {
+pub(crate) fn quat_from_yxz(yaw: f32, pitch: f32) -> [f32; 4] {
     let (sy, cy) = (yaw * 0.5).sin_cos();
     let (sx, cx) = (pitch * 0.5).sin_cos();
     hier_quat_norm([cy * sx, sy * cx, -sy * sx, cy * cx])

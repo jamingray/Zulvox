@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f32::consts::{PI, TAU};
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -993,6 +993,20 @@ impl IblResources {
         self.cached_key = None;
     }
 
+    /// Invalidates cached IBL cubemaps if the cached equirectangular source path matches
+    /// any normalized path in `targets`. Returns `true` if invalidated.
+    pub fn invalidate_if_matching(&mut self, targets: &BTreeSet<String>) -> bool {
+        let matches = self
+            .cached_key
+            .as_ref()
+            .and_then(|k| k.env_path.as_deref())
+            .is_some_and(|p| targets.contains(&crate::asset_cache::normalize_asset_source(p)));
+        if matches {
+            self.cached_key = None;
+        }
+        matches
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_cubemap(
         &mut self,
@@ -1009,11 +1023,8 @@ impl IblResources {
 
         let (resolved_rel, file_len, file_mtime_secs) = if cfg.preset == IblPreset::Equirect {
             let rel = cfg.environment_map.as_deref().map(|raw| {
-                assets
-                    .get(raw)
-                    .map(|d| d.path.as_str())
-                    .unwrap_or(raw)
-                    .to_string()
+                let resolved = assets.get(raw).map(|d| d.path.as_str()).unwrap_or(raw);
+                crate::asset_cache::normalize_asset_source(resolved)
             });
             let (len, mtime) = rel
                 .as_deref()

@@ -632,7 +632,7 @@ fn four_peer_asymmetric_delay_and_disconnect_reconnect_converge() {
         }
         ref_world.step_tick();
     }
-    let expected_digest = ref_world.digest().overall;
+    let expected_digest = ref_world.digest_v2().overall;
 
     let mut worlds: Vec<World> = (0..4)
         .map(|_| World::from_scene(scene.clone(), None, seed))

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use zulvox_sim::{NetUiStatus, World, WorldSnapshot};
+use zulvox_sim::{DigestVersion, EffectConfirmationMode, NetUiStatus, World, WorldSnapshot};
 
 use crate::protocol::{NetError, NetPacket, PlayerFrameInput};
 use crate::transport::NetTransport;
@@ -119,6 +119,7 @@ pub struct RollbackSession<T: NetTransport> {
     connected_peers: u8,
     next_ping_seq: u64,
     spectator: bool,
+    digest_version: DigestVersion,
 }
 
 impl<T: NetTransport> RollbackSession<T> {
@@ -126,6 +127,15 @@ impl<T: NetTransport> RollbackSession<T> {
         config: RollbackConfig,
         transport: T,
         initial_world: &World,
+    ) -> Result<Self, NetError> {
+        Self::new_with_digest_version(config, transport, initial_world, DigestVersion::V2)
+    }
+
+    pub fn new_with_digest_version(
+        config: RollbackConfig,
+        transport: T,
+        initial_world: &World,
+        digest_version: DigestVersion,
     ) -> Result<Self, NetError> {
         if !(1..=4).contains(&config.player_count) {
             return Err(NetError::InvalidConfig(format!(
@@ -148,7 +158,7 @@ impl<T: NetTransport> RollbackSession<T> {
         let snap0 = initial_world
             .snapshot()
             .map_err(|e| NetError::Sim(e.to_string()))?;
-        let d0 = initial_world.digest().overall;
+        let d0 = initial_world.digest_with_version(digest_version).overall;
 
         let mut snapshots = BTreeMap::new();
         snapshots.insert(0, snap0);
@@ -203,6 +213,7 @@ impl<T: NetTransport> RollbackSession<T> {
             connected_peers: 0,
             next_ping_seq: 1,
             spectator: false,
+            digest_version,
         })
     }
 
@@ -213,6 +224,24 @@ impl<T: NetTransport> RollbackSession<T> {
         snapshot: WorldSnapshot,
         world: &mut World,
         spectator: bool,
+    ) -> Result<Self, NetError> {
+        Self::from_snapshot_with_digest_version(
+            config,
+            transport,
+            snapshot,
+            world,
+            spectator,
+            DigestVersion::V2,
+        )
+    }
+
+    pub fn from_snapshot_with_digest_version(
+        config: RollbackConfig,
+        transport: T,
+        snapshot: WorldSnapshot,
+        world: &mut World,
+        spectator: bool,
+        digest_version: DigestVersion,
     ) -> Result<Self, NetError> {
         if !(1..=4).contains(&config.player_count) {
             return Err(NetError::InvalidConfig(format!(
@@ -229,8 +258,9 @@ impl<T: NetTransport> RollbackSession<T> {
         world
             .restore(&snapshot)
             .map_err(|e| NetError::Sim(e.to_string()))?;
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         let base_tick = snapshot.clock.tick;
-        let digest = world.digest().overall;
+        let digest = world.digest_with_version(digest_version).overall;
         let mut snapshots = BTreeMap::new();
         snapshots.insert(base_tick, snapshot);
         let mut digests = BTreeMap::new();
@@ -238,7 +268,7 @@ impl<T: NetTransport> RollbackSession<T> {
         let mut applied_inputs = BTreeMap::new();
         let mut base_map = BTreeMap::new();
         for p in 0..config.player_count {
-            base_map.insert(p, PlayerFrameInput::idle());
+            base_map.insert(p, PlayerFrameInput::from_input_state(world.player_input(p)));
         }
         applied_inputs.insert(base_tick, base_map);
 
@@ -272,7 +302,21 @@ impl<T: NetTransport> RollbackSession<T> {
             connected_peers: 0,
             next_ping_seq: 1,
             spectator,
+            digest_version,
         })
+    }
+
+    pub fn digest_version(&self) -> DigestVersion {
+        self.digest_version
+    }
+
+    pub fn set_digest_version(&mut self, digest_version: DigestVersion) {
+        self.digest_version = digest_version;
+    }
+
+    pub fn with_digest_version(mut self, digest_version: DigestVersion) -> Self {
+        self.digest_version = digest_version;
+        self
     }
 
     pub fn is_spectator(&self) -> bool {
@@ -541,19 +585,19 @@ impl<T: NetTransport> RollbackSession<T> {
             });
         };
 
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         world
             .restore(&snap)
             .map_err(|e| NetError::Sim(e.to_string()))?;
+        world.discard_speculative_effects_after(restore_tick);
 
         let target = self.current_tick;
         let depth = target.saturating_sub(restore_tick);
         for t in bad_tick..=target {
             self.apply_tick_inputs(world, t);
             world.step_tick();
-            // Suppress duplicated audio cues during deterministic rollback re-simulation.
-            let _ = world.drain_audio_cues();
             let s = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
-            let d = world.digest().overall;
+            let d = world.digest_with_version(self.digest_version).overall;
             self.snapshots.insert(t, s);
             self.digests.insert(t, d);
         }
@@ -561,11 +605,11 @@ impl<T: NetTransport> RollbackSession<T> {
         self.stats.rollbacks += 1;
         self.stats.max_rollback_depth = self.stats.max_rollback_depth.max(depth);
         self.stats.resimulated_ticks += depth;
-        self.advance_confirmed_tick();
+        self.advance_confirmed_tick(world);
         Ok(depth)
     }
 
-    fn advance_confirmed_tick(&mut self) {
+    fn advance_confirmed_tick(&mut self, world: &mut World) {
         let old_confirmed = self.confirmed_tick;
         let mut next = self.confirmed_tick + 1;
         loop {
@@ -603,6 +647,7 @@ impl<T: NetTransport> RollbackSession<T> {
         if self.confirmed_tick > old_confirmed {
             self.stall_ticks_waiting = 0;
         }
+        world.confirm_effects_up_to(self.confirmed_tick);
         self.check_pending_checksums();
         self.prune_history();
     }
@@ -728,10 +773,11 @@ impl<T: NetTransport> RollbackSession<T> {
         if world.is_recording() {
             world.mark_unrecorded_net_inputs();
         }
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         self.poll_network(now_ms);
         let resim_ticks = self.sync_and_rollback(world)?;
         let rolled_back = resim_ticks > 0;
-        self.advance_confirmed_tick();
+        self.advance_confirmed_tick(world);
 
         let target_tick = self.current_tick + 1 + self.config.input_delay_frames as u64;
         if !self.spectator {
@@ -824,10 +870,10 @@ impl<T: NetTransport> RollbackSession<T> {
         self.current_tick = next_tick;
 
         let snap = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
-        let digest = world.digest().overall;
+        let digest = world.digest_with_version(self.digest_version).overall;
         self.snapshots.insert(next_tick, snap);
         self.digests.insert(next_tick, digest);
-        self.advance_confirmed_tick();
+        self.advance_confirmed_tick(world);
 
         Ok(StepOutcome::Advanced {
             tick: next_tick,
@@ -838,9 +884,10 @@ impl<T: NetTransport> RollbackSession<T> {
 
     /// Catches up confirmation after advancing stops (e.g. end of a finite headless simulation).
     pub fn pump_catchup(&mut self, world: &mut World) -> Result<u64, NetError> {
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         self.poll_network(0);
         let resim = self.sync_and_rollback(world)?;
-        self.advance_confirmed_tick();
+        self.advance_confirmed_tick(world);
         self.flush_redundancy();
         Ok(resim)
     }
@@ -857,6 +904,7 @@ impl<T: NetTransport> RollbackSession<T> {
         let Some(snap) = self.snapshots.get(&base_tick).cloned() else {
             return Ok(());
         };
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         world
             .restore(&snap)
             .map_err(|e| NetError::Sim(e.to_string()))?;
@@ -868,15 +916,14 @@ impl<T: NetTransport> RollbackSession<T> {
                 .map_err(|e| NetError::Sim(e.to_string()))?;
         }
         let corrupted = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
-        let d = world.digest().overall;
+        let d = world.digest_with_version(self.digest_version).overall;
         self.snapshots.insert(base_tick, corrupted);
         self.digests.insert(base_tick, d);
         for t in (base_tick + 1)..=self.current_tick {
             self.apply_tick_inputs(world, t);
             world.step_tick();
-            let _ = world.drain_audio_cues();
             let s = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
-            let dt = world.digest().overall;
+            let dt = world.digest_with_version(self.digest_version).overall;
             self.snapshots.insert(t, s);
             self.digests.insert(t, dt);
         }

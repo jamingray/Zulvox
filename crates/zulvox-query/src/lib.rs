@@ -28,7 +28,7 @@ use zulvox_contract::{
     UiNodeKind,
 };
 use zulvox_profiler::{DEFAULT_REGRESSION_THRESHOLD_PCT, ProfileSummary, diff_profiles};
-use zulvox_sim::{EntityState, GraphicsCommand, InputCommand, World, WorldSnapshot};
+use zulvox_sim::{EntityState, GraphicsCommand, InputCommand, SimError, World, WorldSnapshot};
 
 pub use render_api::{
     CameraBasisInfo, CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick,
@@ -1281,22 +1281,48 @@ async fn post_snapshot(State(state): State<AppState>, Json(snap): Json<WorldSnap
         Ok(()) => Json(json!({
             "ok": true,
             "frame": w.clock.tick,
+            "snapshotVersion": snap.snapshot_version,
+            "contentRevision": w.content_revision(),
             "digest": w.digest(),
         }))
         .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+        Err(e) => {
+            let code = match &e {
+                SimError::ContentMissing(_) => "content_missing",
+                SimError::IncompatibleSnapshot(_) => "incompatible_snapshot",
+                SimError::SnapshotRejected(_) => "snapshot_rejected",
+                SimError::Physics(_) => "incompatible_snapshot",
+                SimError::Script(_) => "script_restore_failed",
+                _ => "bad_request",
+            };
+            json_error(StatusCode::BAD_REQUEST, code, e.to_string())
+        }
     }
 }
 
 async fn post_live_patch(State(state): State<AppState>, Json(ops): Json<Value>) -> Response {
     let mut w = state.world.lock().await;
-    match w.apply_live_patch(&ops) {
-        Ok((inverse, validation)) => Json(json!({
+    match w.apply_live_patch_detailed(&ops) {
+        Ok(outcome) => Json(json!({
             "ok": true,
-            "inversePatch": inverse,
-            "validation": validation,
+            "inversePatch": outcome.inverse_patch,
+            "validation": outcome.validation,
+            "classification": outcome.classification,
+            "stateRevision": outcome.state_revision,
+            "appliedBetweenTicks": outcome.applied_between_ticks,
         }))
         .into_response(),
+        Err(SimError::UnsupportedLiveMutation(reason)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "unsupported_live_mutation",
+                "restartRequired": true,
+                "restartReason": reason,
+                "message": format!("unsupported live mutation (restart required): {reason:?}"),
+            })),
+        )
+            .into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
     }
 }

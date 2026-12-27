@@ -8,11 +8,14 @@ pub mod behavior;
 pub mod combat;
 pub mod dialogue;
 pub mod digest;
+pub mod effects;
 pub mod inventory;
+pub mod lifecycle;
 pub mod replay;
 pub mod rng;
 pub mod script_api;
 pub mod sequence;
+pub mod snapshot_envelope;
 pub mod spritesheet;
 pub mod vehicle_destructible;
 pub mod world;
@@ -25,9 +28,14 @@ pub use dialogue::{
     DialogueRuntimeState, eval_dialogue_condition, eval_dialogue_condition_with_inventory,
 };
 pub use digest::{
-    StateDigest, compute_digest, compute_digest_with_dialogue, compute_digest_with_vfx,
+    DigestVersion, StateDigest, SubsystemDigests, compute_digest, compute_digest_v2,
+    compute_digest_with_dialogue, compute_digest_with_vfx,
 };
+pub use effects::{ConfirmedAchievement, EffectConfirmationMode, EffectKey, IrreversibleEffect};
 pub use inventory::{InventoryRuntimeState, roll_loot_table};
+pub use lifecycle::{
+    ComponentPersistencePolicy, LiveEditClassification, LivePatchOutcome, RestartReason,
+};
 pub use replay::{
     DigestCheckpoint, ReplayCommandEvent, ReplayFile, ReplayInputEvent, ReplayVerifyResult,
     ReplayVerifyStatus, verify_replay, verify_replay_world,
@@ -40,6 +48,10 @@ pub use script_api::{
 pub use sequence::{
     FiredSequenceEvent, SequenceRuntimeState, SequenceSample, evaluate_sequence_track,
     sample_sequence_at, step_sequence,
+};
+pub use snapshot_envelope::{
+    AssetRefDigest, SNAPSHOT_VERSION_V1, SNAPSHOT_VERSION_V2, SessionSnapshotConfig,
+    SubsceneSnapshotRecord, compute_asset_refs, compute_content_revision,
 };
 pub use spritesheet::{
     FiredSpriteAnimEvent, SpriteAnimRuntimeState, init_sprite_anim_state,

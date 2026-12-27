@@ -6,7 +6,7 @@ use std::net::{SocketAddr, UdpSocket};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use zulvox_sim::{World, WorldSnapshot};
+use zulvox_sim::{DigestVersion, World, WorldSnapshot};
 
 use crate::protocol::{
     LobbySlotInfo, MAX_PACKET_BYTES, NetError, NetPacket, decode_packet, encode_packet,
@@ -266,10 +266,33 @@ impl LanDiscoveryScanner {
 
 /// Serializes `world.snapshot()` into `<= 32 KB` base64-encoded `SnapshotChunk` packets.
 pub fn encode_snapshot_chunks(transfer_id: u32, world: &World) -> Result<Vec<NetPacket>, NetError> {
+    encode_snapshot_chunks_with_version(transfer_id, world, DigestVersion::V2)
+}
+
+/// Serializes `world.snapshot()` into `<= 32 KB` base64-encoded `SnapshotChunk` packets tagged
+/// with the requested [`DigestVersion`].
+pub fn encode_snapshot_chunks_with_version(
+    transfer_id: u32,
+    world: &World,
+    version: DigestVersion,
+) -> Result<Vec<NetPacket>, NetError> {
     let snap = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+    encode_snapshot_chunks_from_snapshot(
+        transfer_id,
+        &snap,
+        world.digest_with_version(version).overall,
+    )
+}
+
+/// Serializes an explicit [`WorldSnapshot`] into `<= 32 KB` base64-encoded `SnapshotChunk` packets.
+pub fn encode_snapshot_chunks_from_snapshot(
+    transfer_id: u32,
+    snap: &WorldSnapshot,
+    digest_overall: impl Into<String>,
+) -> Result<Vec<NetPacket>, NetError> {
     let tick = snap.clock.tick;
-    let digest_overall = world.digest().overall;
-    let raw = serde_json::to_vec(&snap).map_err(|e| NetError::Codec(e.to_string()))?;
+    let digest_overall = digest_overall.into();
+    let raw = serde_json::to_vec(snap).map_err(|e| NetError::Codec(e.to_string()))?;
     let chunks: Vec<&[u8]> = if raw.is_empty() {
         vec![&[]]
     } else {

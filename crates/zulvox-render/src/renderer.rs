@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -25,6 +25,10 @@ use zulvox_query::{
 };
 use zulvox_sim::World;
 
+use crate::asset_cache::{
+    AssetCacheKind, AssetCacheStats, AssetResidencyTracker, TypedAssetKey, cache_id_matches_source,
+    hash_import_options, is_safe_relative_path as is_safe_cache_rel_path, normalize_asset_source,
+};
 use crate::camera::{
     ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera,
     resolve_camera_for_player,
@@ -71,7 +75,7 @@ use crate::shadow::{
 use crate::splitscreen::{
     SplitScreenBlitPass, ViewportRect, build_player_badges_doc, compute_split_viewports,
 };
-use crate::streaming::{AssetStreamQueue, DecodedTexturePayload, StreamingStats};
+use crate::streaming::{AssetStreamQueue, CompletedTexture, DecodedTexturePayload, StreamingStats};
 use crate::streamline::{
     D3D12_STATE_COPY_SOURCE, D3D12_STATE_NON_PIXEL_SRV, D3D12_STATE_RENDER_TARGET,
     SlCameraFrameParams, SlDlssOptions, SlDlssRrInputs, SlDlssSrInputs, SlDlssdOptions,
@@ -431,6 +435,7 @@ struct DrawItem {
     buffer: DrawBuffer,
     material_key: MaterialKey,
     custom_shader_key: Option<String>,
+    custom_shader_source: Option<String>,
     is_alpha_2d: bool,
     is_unlit_2d: bool,
     is_lit_2d: bool,
@@ -777,6 +782,8 @@ pub struct WgpuRenderer {
     supports_astc: bool,
     nvidia_probe: NvidiaProbeReport,
     project_root: Option<PathBuf>,
+    project_generation: u64,
+    residency_tracker: AssetResidencyTracker,
     frame_bgl: wgpu::BindGroupLayout,
     draws_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
@@ -807,6 +814,7 @@ pub struct WgpuRenderer {
     vfx_mesh: Option<GpuDynamicMesh>,
     textures: BTreeMap<String, GpuTexture>,
     stream_queue: AssetStreamQueue,
+    pending_stream_keys: HashMap<(String, u64, u64, u64), TypedAssetKey>,
     async_streaming: bool,
     material_bgs: HashMap<MaterialKey, wgpu::BindGroup>,
     shadow_resources: ShadowResources,
@@ -834,7 +842,9 @@ pub struct WgpuRenderer {
     last_postfx_grade: ResolvedPostFxGrade,
     last_lut_key: Option<String>,
     pub selected_entity_id: Option<String>,
-    material_docs: HashMap<String, Option<MaterialDocument>>,
+    material_docs: HashMap<String, MaterialDocument>,
+    material_deps: HashMap<String, BTreeSet<String>>,
+    known_asset_aliases: HashMap<String, BTreeSet<String>>,
     foliage_cache: HashMap<String, (u64, Vec<FoliageInstance>)>,
     probes: ReflectionProbeManager,
     upscaler: TemporalUpscaler,
@@ -1264,7 +1274,7 @@ impl WgpuRenderer {
         let resample_blit = ResampleBlitPass::new(&device);
         let light2d = Light2dPass::new(&device);
         let mut ui_pass = UiPass::new(&device, &queue);
-        ui_pass.set_project_root(project_root.clone());
+        ui_pass.set_project_root_with_generation(project_root.clone(), 0);
         let supports_bc = device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
@@ -1282,6 +1292,8 @@ impl WgpuRenderer {
             supports_astc,
             nvidia_probe,
             project_root,
+            project_generation: 0,
+            residency_tracker: AssetResidencyTracker::new(),
             frame_bgl,
             draws_bgl,
             tex_bgl,
@@ -1312,6 +1324,7 @@ impl WgpuRenderer {
             vfx_mesh: None,
             textures: BTreeMap::new(),
             stream_queue: AssetStreamQueue::default(),
+            pending_stream_keys: HashMap::new(),
             async_streaming: false,
             material_bgs: HashMap::new(),
             shadow_resources,
@@ -1340,6 +1353,8 @@ impl WgpuRenderer {
             last_lut_key: None,
             selected_entity_id: None,
             material_docs: HashMap::new(),
+            material_deps: HashMap::new(),
+            known_asset_aliases: HashMap::new(),
             foliage_cache: HashMap::new(),
             probes,
             upscaler,
@@ -1506,7 +1521,7 @@ impl WgpuRenderer {
                     world.ui_scale_override,
                 ),
             );
-            self.ensure_custom_pipelines(world, &items, color_format);
+            self.ensure_custom_pipelines(&items, color_format);
             if !items.is_empty() {
                 self.ensure_draws_capacity(items.len());
                 let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -1676,6 +1691,196 @@ impl WgpuRenderer {
     pub fn invalidate_custom_shaders(&mut self) {
         self.custom_pipelines.clear();
         self.custom_blend_pipelines.clear();
+        self.residency_tracker
+            .bump_revisions_for_kind(AssetCacheKind::Shader);
+    }
+
+    pub fn project_generation(&self) -> u64 {
+        self.project_generation
+    }
+
+    pub fn ui_project_generation(&self) -> u64 {
+        self.ui_pass.project_generation()
+    }
+
+    pub fn script_dependency_revision(&self) -> u64 {
+        self.residency_tracker.script_revision()
+    }
+
+    pub fn invalidate_scripts(&mut self) -> u64 {
+        self.residency_tracker.bump_script_revision()
+    }
+
+    pub fn asset_cache_stats(&self) -> AssetCacheStats {
+        self.residency_tracker
+            .stats()
+            .combine(self.ui_pass.cache_stats())
+    }
+
+    /// Invalidates cached assets matching `rel_path_or_key` and all dependent resources
+    /// (materials, material bind groups, mesh sub-entries, custom pipelines, LUTs, UI images,
+    /// fonts, and script revision counters).
+    pub fn invalidate_asset(&mut self, rel_path_or_key: &str) {
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        let norm = normalize_asset_source(rel_path_or_key);
+        if !norm.is_empty() {
+            targets.insert(norm.clone());
+        }
+        if let Some(aliases) = self.known_asset_aliases.get(rel_path_or_key) {
+            for a in aliases {
+                targets.insert(a.clone());
+            }
+        }
+        let lower = norm.to_ascii_lowercase();
+        if lower.ends_with(".ts") || lower.ends_with(".js") || lower.ends_with(".mjs") {
+            self.residency_tracker.bump_script_revision();
+        }
+
+        // Find any materials that match directly or depend on `targets` / `rel_path_or_key`.
+        let mut evicted_material_ids: BTreeSet<String> = BTreeSet::new();
+        let mut mat_sources_to_bump: BTreeSet<String> = BTreeSet::new();
+        for (mat_id, mat_doc) in &self.material_docs {
+            let direct_hit = targets.iter().any(|t| cache_id_matches_source(mat_id, t));
+            let dep_hit = self.material_deps.get(mat_id).is_some_and(|deps| {
+                deps.contains(rel_path_or_key) || deps.iter().any(|d| targets.contains(d))
+            }) || [
+                mat_doc.albedo_map.as_deref(),
+                mat_doc.normal_map.as_deref(),
+                mat_doc.metallic_roughness_map.as_deref(),
+                mat_doc.emissive_map.as_deref(),
+                mat_doc.ao_map.as_deref(),
+                mat_doc.shader.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|r| r == rel_path_or_key || targets.contains(&normalize_asset_source(r)));
+            if direct_hit || dep_hit {
+                evicted_material_ids.insert(mat_id.clone());
+                if let Some(src) = Self::extract_source_from_cache_id(mat_id) {
+                    mat_sources_to_bump.insert(src);
+                }
+            }
+        }
+
+        for t in &targets {
+            self.residency_tracker.bump_dependency_revision(t);
+        }
+        for m in &mat_sources_to_bump {
+            if !targets.contains(m) {
+                self.residency_tracker.bump_dependency_revision(m);
+            }
+        }
+
+        // Evict matching static/multi/skinned meshes and their embedded textures.
+        let mut evicted_mesh_ids: BTreeSet<String> = BTreeSet::new();
+        self.meshes.retain(|k, _| {
+            let hit = targets.iter().any(|t| cache_id_matches_source(k, t));
+            if hit {
+                evicted_mesh_ids.insert(k.clone());
+            }
+            !hit
+        });
+        self.static_multi_meshes.retain(|k, subkeys| {
+            let hit = targets.iter().any(|t| cache_id_matches_source(k, t));
+            if hit {
+                evicted_mesh_ids.insert(k.clone());
+                for sk in subkeys {
+                    evicted_mesh_ids.insert(sk.clone());
+                }
+            }
+            !hit
+        });
+        let mut evicted_skin_ids: BTreeSet<String> = BTreeSet::new();
+        self.skinned_assets.retain(|k, _| {
+            let hit = targets.iter().any(|t| cache_id_matches_source(k, t));
+            if hit {
+                evicted_skin_ids.insert(k.clone());
+            }
+            !hit
+        });
+        self.skinned_meshes
+            .retain(|_, gm| !evicted_skin_ids.contains(&gm.asset_key));
+
+        // Evict matching textures and embedded textures of evicted meshes/skins.
+        let mut any_tex_or_mat = !evicted_material_ids.is_empty();
+        self.textures.retain(|k, _| {
+            let direct = targets.iter().any(|t| cache_id_matches_source(k, t));
+            let mesh_emb = evicted_mesh_ids.iter().any(|mid| {
+                k == &format!("mesh-albedo:{mid}")
+                    || k == &format!("mesh-normal:{mid}")
+                    || k == &format!("mesh-mr:{mid}")
+                    || k == &format!("mesh-emissive:{mid}")
+                    || k == &format!("mesh-ao:{mid}")
+            });
+            let skin_emb = evicted_skin_ids
+                .iter()
+                .any(|sid| k.starts_with(&format!("skin-tex:{sid}:")));
+            let hit = direct || mesh_emb || skin_emb;
+            if hit {
+                any_tex_or_mat = true;
+            }
+            !hit
+        });
+
+        self.material_docs
+            .retain(|k, _| !evicted_material_ids.contains(k));
+        self.material_deps
+            .retain(|k, _| !evicted_material_ids.contains(k));
+        if any_tex_or_mat || !evicted_mesh_ids.is_empty() || !evicted_skin_ids.is_empty() {
+            self.material_bgs.clear();
+            self.foliage_cache.clear();
+        }
+
+        // Evict matching custom shader pipelines.
+        self.custom_pipelines
+            .retain(|(k, _), _| !targets.iter().any(|t| cache_id_matches_source(k, t)));
+        self.custom_blend_pipelines
+            .retain(|(k, _), _| !targets.iter().any(|t| cache_id_matches_source(k, t)));
+
+        // Evict matching LUTs.
+        let mut lut_evicted = false;
+        self.lut_cache.retain(|k, _| {
+            let hit = targets.iter().any(|t| cache_id_matches_source(k, t));
+            if hit {
+                lut_evicted = true;
+            }
+            !hit
+        });
+        if lut_evicted {
+            self.last_lut_key = None;
+        }
+
+        self.residency_tracker.invalidate_matching(|k| {
+            targets.contains(&k.resolved_source) || mat_sources_to_bump.contains(&k.resolved_source)
+        });
+        self.pending_stream_keys
+            .retain(|_, k| !targets.contains(&k.resolved_source));
+
+        if self.ibl.invalidate_if_matching(&targets)
+            || lower.ends_with(".hdr")
+            || lower.ends_with(".exr")
+        {
+            self.ibl.invalidate();
+            self.group3_cache = None;
+            self.glass_bg_cache = None;
+        }
+
+        self.ui_pass.invalidate_asset(rel_path_or_key);
+        for t in &targets {
+            if t != rel_path_or_key {
+                self.ui_pass.invalidate_asset(t);
+            }
+        }
+    }
+
+    fn extract_source_from_cache_id(cache_id: &str) -> Option<String> {
+        let base = cache_id.split('#').next().unwrap_or(cache_id);
+        let rest = base.strip_prefix("asset:")?;
+        let (_, after_kind) = rest.split_once(':')?;
+        let (_, after_pgen) = after_kind.split_once(':')?;
+        let (before_rev, _) = after_pgen.rsplit_once(":r")?;
+        let (source, _) = before_rev.rsplit_once(":o")?;
+        Some(source.to_string())
     }
 
     pub fn reset_temporal_caches(&mut self) {
@@ -1687,7 +1892,12 @@ impl WgpuRenderer {
     /// keeping the swapchain surface, Streamline bridge, built-in primitives, and fallback
     /// textures alive while dropping project-scoped caches.
     pub fn set_project_root(&mut self, project_root: Option<PathBuf>) {
-        self.project_root = project_root;
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.project_root = project_root.clone();
+        self.stream_queue.invalidate_in_flight();
+        self.pending_stream_keys.clear();
+        self.ui_pass
+            .set_project_root_with_generation(project_root, self.project_generation);
         self.lut_cache.clear();
         self.last_lut_key = None;
         self.custom_pipelines.clear();
@@ -1701,16 +1911,23 @@ impl WgpuRenderer {
         self.textures.retain(|k, _| {
             matches!(
                 k.as_str(),
-                "__white" | "__flat_normal" | "__white_linear" | "__black"
+                "__white"
+                    | "__flat_normal"
+                    | "__white_linear"
+                    | "__black"
+                    | "__streaming_placeholder"
             )
         });
         self.material_bgs.clear();
         self.material_docs.clear();
+        self.material_deps.clear();
+        self.known_asset_aliases.clear();
         self.foliage_cache.clear();
         self.group3_cache = None;
         self.glass_bg_cache = None;
         self.prev_view_proj = None;
         self.last_scene_dxr_mode = None;
+        self.residency_tracker.clear_all_entries();
         self.dxr.reset_scene_caches();
         self.ibl.invalidate();
         self.upscaler.reset_history();
@@ -2045,76 +2262,102 @@ impl WgpuRenderer {
         path.split(['/', '\\']).all(|seg| seg != "..")
     }
 
-    fn ensure_custom_pipelines(
-        &mut self,
-        world: &World,
-        items: &[DrawItem],
-        format: wgpu::TextureFormat,
-    ) {
+    fn ensure_custom_pipelines(&mut self, items: &[DrawItem], format: wgpu::TextureFormat) {
         for item in items {
-            let Some(ref shader_key) = item.custom_shader_key else {
+            let (Some(shader_cache_id), Some(shader_source)) =
+                (&item.custom_shader_key, &item.custom_shader_source)
+            else {
                 continue;
             };
-            let cache_key = (shader_key.clone(), format);
-            if item.is_translucent_3d || item.is_alpha_2d {
-                if !self.custom_blend_pipelines.contains_key(&cache_key) {
-                    let built = self.compile_custom_pipeline(world, shader_key, format, true);
-                    self.custom_blend_pipelines.insert(cache_key, built);
+            let is_blend = item.is_translucent_3d || item.is_alpha_2d;
+            let cache_key = (shader_cache_id.clone(), format);
+            let already_compiled = if is_blend {
+                self.custom_blend_pipelines
+                    .get(&cache_key)
+                    .is_some_and(Option::is_some)
+            } else {
+                self.custom_pipelines
+                    .get(&cache_key)
+                    .is_some_and(Option::is_some)
+            };
+            let mut opt_h = DefaultHasher::new();
+            is_blend.hash(&mut opt_h);
+            format.hash(&mut opt_h);
+            let dep_rev = self.residency_tracker.dependency_revision(shader_source);
+            let typed_key = TypedAssetKey::new(
+                self.project_generation,
+                AssetCacheKind::Shader,
+                shader_source,
+                opt_h.finish(),
+                dep_rev,
+            );
+            if already_compiled {
+                self.residency_tracker.touch(&typed_key, self.frame_counter);
+                continue;
+            }
+            if !self
+                .residency_tracker
+                .can_attempt(&typed_key, self.frame_counter)
+            {
+                continue;
+            }
+            match self.compile_custom_pipeline_from_source(
+                shader_cache_id,
+                shader_source,
+                format,
+                is_blend,
+            ) {
+                Ok((pipe, src_bytes)) => {
+                    self.residency_tracker.mark_resident(
+                        typed_key,
+                        src_bytes,
+                        0,
+                        self.frame_counter,
+                    );
+                    if is_blend {
+                        self.custom_blend_pipelines.insert(cache_key, Some(pipe));
+                    } else {
+                        self.custom_pipelines.insert(cache_key, Some(pipe));
+                    }
                 }
-            } else if !self.custom_pipelines.contains_key(&cache_key) {
-                let built = self.compile_custom_pipeline(world, shader_key, format, false);
-                self.custom_pipelines.insert(cache_key, built);
+                Err(err) => {
+                    tracing::warn!(
+                        shader_key = %shader_cache_id,
+                        path = %shader_source,
+                        %err,
+                        "custom shader pipeline unavailable; falling back to standard PBR"
+                    );
+                    self.residency_tracker
+                        .mark_failed(typed_key, err, self.frame_counter);
+                }
             }
         }
     }
 
-    fn compile_custom_pipeline(
+    fn compile_custom_pipeline_from_source(
         &self,
-        world: &World,
         shader_key: &str,
+        rel_path: &str,
         format: wgpu::TextureFormat,
         alpha_blend: bool,
-    ) -> Option<wgpu::RenderPipeline> {
-        let decl = world.scene.assets.get(shader_key)?;
-        if decl.kind != AssetKind::Shader {
-            tracing::warn!(
-                shader_key,
-                kind = ?decl.kind,
-                "custom shader asset does not have kind 'shader'; falling back to standard PBR"
-            );
-            return None;
+    ) -> Result<(wgpu::RenderPipeline, u64), String> {
+        if !Self::is_safe_relative_path(rel_path) {
+            return Err("custom shader path is not project-relative".to_string());
         }
-        if !Self::is_safe_relative_path(&decl.path) {
-            tracing::warn!(
-                shader_key,
-                path = %decl.path,
-                "custom shader path is not project-relative; falling back to standard PBR"
-            );
-            return None;
-        }
-        let root = self.project_root.as_ref()?;
-        let full = root.join(&decl.path);
-        let source = match std::fs::read_to_string(&full) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(
-                    shader_key,
-                    path = %decl.path,
-                    %err,
-                    "failed to read custom shader file; falling back to standard PBR"
-                );
-                return None;
-            }
-        };
-        let report = zulvox_critic::validate_wgsl_source(&source, Some(&decl.path));
+        let root = self
+            .project_root
+            .as_ref()
+            .ok_or_else(|| "no project root set".to_string())?;
+        let full = root.join(rel_path);
+        let source = std::fs::read_to_string(&full)
+            .map_err(|err| format!("failed to read custom shader file: {err}"))?;
+        let src_bytes = source.len() as u64;
+        let report = zulvox_critic::validate_wgsl_source(&source, Some(rel_path));
         if !report.ok {
-            tracing::warn!(
-                shader_key,
-                path = %decl.path,
-                findings = ?report.findings,
-                "custom shader failed validation; falling back to standard PBR"
-            );
-            return None;
+            return Err(format!(
+                "custom shader failed validation: {:?}",
+                report.findings
+            ));
         }
         let composed = compose_custom_pbr_wgsl(&source);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2186,15 +2429,9 @@ impl WgpuRenderer {
                 cache: None,
             });
         if let Some(err) = pollster::block_on(scope.pop()) {
-            tracing::warn!(
-                shader_key,
-                path = %decl.path,
-                %err,
-                "GPU validation rejected custom shader pipeline; falling back to standard PBR"
-            );
-            return None;
+            return Err(format!("GPU validation rejected custom shader: {err}"));
         }
-        Some(pipeline)
+        Ok((pipeline, src_bytes))
     }
 
     fn ensure_draws_capacity(&mut self, needed: usize) {
@@ -2388,28 +2625,82 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    fn apply_streamed_texture(
-        &mut self,
-        key: String,
-        payload: Result<DecodedTexturePayload, String>,
-    ) {
-        match payload {
+    fn apply_streamed_texture(&mut self, item: CompletedTexture) {
+        let typed_key_opt = self.pending_stream_keys.remove(&(
+            item.key.clone(),
+            item.project_generation,
+            item.scene_generation,
+            item.dependency_revision,
+        ));
+        let is_stale_project = item.project_generation != self.project_generation;
+        let is_stale_scene = item.scene_generation != self.last_scene_generation;
+        let resolved_src = typed_key_opt
+            .as_ref()
+            .map(|tk| tk.resolved_source.clone())
+            .or_else(|| Self::extract_source_from_cache_id(&item.key));
+        let is_stale_rev = resolved_src.as_deref().is_some_and(|src| {
+            self.residency_tracker.dependency_revision(src) != item.dependency_revision
+        });
+        if is_stale_project || is_stale_scene || is_stale_rev {
+            self.residency_tracker.record_stale_discarded();
+            if let Some(tk) = typed_key_opt {
+                self.residency_tracker.remove(&tk);
+            }
+            return;
+        }
+
+        let key = item.key;
+        match item.payload {
             Ok(DecodedTexturePayload::Rgba8 {
                 width,
                 height,
                 rgba,
                 srgb,
             }) => {
+                let cpu_bytes = rgba.len() as u64;
+                let gpu_bytes = u64::from(width) * u64::from(height) * 4;
                 self.upload_texture_rgba(&key, width, height, &rgba, srgb);
                 self.material_bgs.clear();
+                if let Some(tk) = typed_key_opt {
+                    self.residency_tracker.mark_resident(
+                        tk,
+                        cpu_bytes,
+                        gpu_bytes,
+                        self.frame_counter,
+                    );
+                }
             }
             Ok(DecodedTexturePayload::Ktx2(img)) => {
-                if let Err(err) = self.upload_texture_ktx2(&key, &img) {
-                    tracing::warn!(%key, %err, "KTX2 upload failed during streaming");
+                let bytes: u64 = img.levels.iter().map(|l| l.data.len() as u64).sum();
+                match self.upload_texture_ktx2(&key, &img) {
+                    Ok(()) => {
+                        if let Some(tk) = typed_key_opt {
+                            self.residency_tracker.mark_resident(
+                                tk,
+                                bytes,
+                                bytes,
+                                self.frame_counter,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%key, %err, "KTX2 upload failed during streaming");
+                        if let Some(tk) = typed_key_opt {
+                            self.residency_tracker.mark_failed(
+                                tk,
+                                err.to_string(),
+                                self.frame_counter,
+                            );
+                        }
+                    }
                 }
             }
             Err(err) => {
                 tracing::warn!(%key, %err, "async texture stream failed");
+                if let Some(tk) = typed_key_opt {
+                    self.residency_tracker
+                        .mark_failed(tk, err, self.frame_counter);
+                }
             }
         }
     }
@@ -2419,7 +2710,7 @@ impl WgpuRenderer {
         let ready = self.stream_queue.poll_ready(budget);
         let n = ready.len();
         for item in ready {
-            self.apply_streamed_texture(item.key, item.payload);
+            self.apply_streamed_texture(item);
         }
         n
     }
@@ -2429,33 +2720,129 @@ impl WgpuRenderer {
         let ready = self.stream_queue.drain_blocking();
         let n = ready.len();
         for item in ready {
-            self.apply_streamed_texture(item.key, item.payload);
+            self.apply_streamed_texture(item);
         }
         n
     }
 
+    fn texture_typed_key(&self, rel_path: &str, srgb: bool) -> TypedAssetKey {
+        let resolved_source = normalize_asset_source(rel_path);
+        let dep_rev = self.residency_tracker.dependency_revision(&resolved_source);
+        let import_options = hash_import_options(&[u8::from(srgb)]);
+        TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::Texture,
+            &resolved_source,
+            import_options,
+            dep_rev,
+        )
+    }
+
     fn load_image_texture(&mut self, rel_path: &str, srgb: bool) -> Option<(String, u32, u32)> {
-        let key = format!("tex:{}:{rel_path}", if srgb { "srgb" } else { "lin" });
+        let resolved_source = normalize_asset_source(rel_path);
+        if !is_safe_cache_rel_path(&resolved_source) {
+            return None;
+        }
+        let typed_key = self.texture_typed_key(&resolved_source, srgb);
+        let key = typed_key.to_cache_id();
         if let Some(t) = self.textures.get(&key) {
+            self.residency_tracker.touch(&typed_key, self.frame_counter);
             return Some((key, t.width, t.height));
         }
+        if !self
+            .residency_tracker
+            .can_attempt(&typed_key, self.frame_counter)
+        {
+            if self.async_streaming
+                && self.stream_queue.is_in_flight_tagged(
+                    &key,
+                    self.project_generation,
+                    self.last_scene_generation,
+                    typed_key.dependency_revision,
+                )
+            {
+                let p = self.textures.get("__streaming_placeholder")?;
+                return Some(("__streaming_placeholder".to_string(), p.width, p.height));
+            }
+            return None;
+        }
         let root = self.project_root.as_ref()?;
-        let full = root.join(rel_path);
+        let full = root.join(&resolved_source);
         if self.async_streaming {
-            self.stream_queue.request_texture(key, full, srgb);
+            let queued = self.stream_queue.request_texture_tagged(
+                key.clone(),
+                full,
+                srgb,
+                self.project_generation,
+                self.last_scene_generation,
+                typed_key.dependency_revision,
+            );
+            if queued {
+                self.residency_tracker.mark_pending(
+                    typed_key.clone(),
+                    self.project_generation,
+                    self.last_scene_generation,
+                );
+                self.pending_stream_keys.insert(
+                    (
+                        key,
+                        self.project_generation,
+                        self.last_scene_generation,
+                        typed_key.dependency_revision,
+                    ),
+                    typed_key,
+                );
+            }
             let p = self.textures.get("__streaming_placeholder")?;
             return Some(("__streaming_placeholder".to_string(), p.width, p.height));
         }
-        let bytes = std::fs::read(&full).ok()?;
+        let bytes = match std::fs::read(&full) {
+            Ok(b) => b,
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
+                return None;
+            }
+        };
         if is_ktx2_path(&full) || is_ktx2_bytes(&bytes) {
-            let img = parse_ktx2(&bytes).ok()?;
+            let img = match parse_ktx2(&bytes) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.residency_tracker
+                        .mark_failed(typed_key, e, self.frame_counter);
+                    return None;
+                }
+            };
             let (w, h) = (img.width, img.height);
-            self.upload_texture_ktx2(&key, &img).ok()?;
+            let total_bytes: u64 = img.levels.iter().map(|l| l.data.len() as u64).sum();
+            if let Err(e) = self.upload_texture_ktx2(&key, &img) {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
+                return None;
+            }
+            self.residency_tracker.mark_resident(
+                typed_key,
+                total_bytes,
+                total_bytes,
+                self.frame_counter,
+            );
             return Some((key, w, h));
         }
-        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i.to_rgba8(),
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
+                return None;
+            }
+        };
         let (w, h) = img.dimensions();
-        self.upload_texture_rgba(&key, w, h, img.as_raw(), srgb);
+        let raw = img.into_raw();
+        let cpu_bytes = raw.len() as u64;
+        let gpu_bytes = u64::from(w) * u64::from(h) * 4;
+        self.upload_texture_rgba(&key, w, h, &raw, srgb);
+        self.residency_tracker
+            .mark_resident(typed_key, cpu_bytes, gpu_bytes, self.frame_counter);
         Some((key, w, h))
     }
 
@@ -2466,12 +2853,16 @@ impl WgpuRenderer {
         srgb: bool,
     ) -> Option<String> {
         let raw = opt_ref?;
-        let rel_path = world
-            .scene
-            .assets
-            .get(raw)
-            .map(|d| d.path.as_str())
-            .unwrap_or(raw);
+        let rel_path = if let Some(decl) = world.scene.assets.get(raw) {
+            let norm = normalize_asset_source(&decl.path);
+            self.known_asset_aliases
+                .entry(raw.to_string())
+                .or_default()
+                .insert(norm);
+            decl.path.as_str()
+        } else {
+            raw
+        };
         if !Self::is_safe_relative_path(rel_path) {
             return None;
         }
@@ -2633,6 +3024,25 @@ impl WgpuRenderer {
         }
     }
 
+    fn cpu_mesh_byte_sizes(cpu: &CpuMesh) -> (u64, u64) {
+        let vert_bytes = (cpu.vertices.len() * std::mem::size_of::<Vertex3D>()) as u64;
+        let idx_bytes = (cpu.indices.len() * std::mem::size_of::<u32>()) as u64;
+        let emb_bytes: u64 = [
+            cpu.texture_rgba.as_ref().map(|(_, _, b)| b.len() as u64),
+            cpu.normal_rgba.as_ref().map(|(_, _, b)| b.len() as u64),
+            cpu.metallic_roughness_rgba
+                .as_ref()
+                .map(|(_, _, b)| b.len() as u64),
+            cpu.emissive_rgba.as_ref().map(|(_, _, b)| b.len() as u64),
+            cpu.ao_rgba.as_ref().map(|(_, _, b)| b.len() as u64),
+        ]
+        .into_iter()
+        .flatten()
+        .sum();
+        let total = vert_bytes + idx_bytes + emb_bytes;
+        (total, total)
+    }
+
     fn ensure_mesh_asset(&mut self, world: &World, asset_key: &str) -> Option<MeshAssetRef> {
         if asset_key.starts_with("builtin:") {
             return self
@@ -2640,40 +3050,126 @@ impl WgpuRenderer {
                 .contains_key(asset_key)
                 .then(|| MeshAssetRef::Static(asset_key.to_string()));
         }
-        if self.skinned_assets.contains_key(asset_key) {
-            return Some(MeshAssetRef::Skinned(asset_key.to_string()));
+        let decl = world.scene.assets.get(asset_key)?;
+        if !Self::is_safe_relative_path(&decl.path) {
+            return None;
         }
-        if let Some(keys) = self.static_multi_meshes.get(asset_key) {
+        let resolved_source = normalize_asset_source(&decl.path);
+        self.known_asset_aliases
+            .entry(asset_key.to_string())
+            .or_default()
+            .insert(resolved_source.clone());
+        let dep_rev = self.residency_tracker.dependency_revision(&resolved_source);
+        let typed_key = TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::Mesh,
+            &resolved_source,
+            0,
+            dep_rev,
+        );
+        let cache_id = typed_key.to_cache_id();
+        let skinned_typed_key = TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::SkinnedMesh,
+            &resolved_source,
+            0,
+            dep_rev,
+        );
+        let skinned_cache_id = skinned_typed_key.to_cache_id();
+
+        if self.skinned_assets.contains_key(&skinned_cache_id) {
+            self.residency_tracker
+                .touch(&skinned_typed_key, self.frame_counter);
+            return Some(MeshAssetRef::Skinned(skinned_cache_id));
+        }
+        if let Some(keys) = self.static_multi_meshes.get(&cache_id) {
+            self.residency_tracker.touch(&typed_key, self.frame_counter);
             return Some(MeshAssetRef::StaticMulti(keys.clone()));
         }
-        if self.meshes.contains_key(asset_key) {
-            return Some(MeshAssetRef::Static(asset_key.to_string()));
+        if self.meshes.contains_key(&cache_id) {
+            self.residency_tracker.touch(&typed_key, self.frame_counter);
+            return Some(MeshAssetRef::Static(cache_id));
         }
-        let decl = world.scene.assets.get(asset_key)?;
-        let root = self.project_root.as_ref()?;
-        let full = root.join(&decl.path);
-        if full.exists()
-            && zulvox_anim::is_skinned_gltf(&full)
-            && let Ok(asset) = zulvox_anim::load_skinned_gltf(&full)
+        if !self
+            .residency_tracker
+            .can_attempt(&typed_key, self.frame_counter)
         {
-            self.skinned_assets.insert(asset_key.to_string(), asset);
-            return Some(MeshAssetRef::Skinned(asset_key.to_string()));
+            return None;
         }
-        let cpus = load_gltf_meshes(&full).ok()?;
+        let root = self.project_root.as_ref()?;
+        let full = root.join(&resolved_source);
+        if full.exists() && zulvox_anim::is_skinned_gltf(&full) {
+            match zulvox_anim::load_skinned_gltf(&full) {
+                Ok(asset) => {
+                    let vert_bytes = (asset.vertices.len() * 64) as u64;
+                    let idx_bytes = (asset.indices.len() * 4) as u64;
+                    let tex_bytes: u64 = asset.textures.iter().map(|t| t.rgba.len() as u64).sum();
+                    self.residency_tracker.mark_resident(
+                        skinned_typed_key,
+                        vert_bytes + idx_bytes + tex_bytes,
+                        vert_bytes + idx_bytes + tex_bytes,
+                        self.frame_counter,
+                    );
+                    self.skinned_assets.insert(skinned_cache_id.clone(), asset);
+                    return Some(MeshAssetRef::Skinned(skinned_cache_id));
+                }
+                Err(err) => {
+                    self.residency_tracker.mark_failed(
+                        typed_key,
+                        err.to_string(),
+                        self.frame_counter,
+                    );
+                    return None;
+                }
+            }
+        }
+        let cpus = match load_gltf_meshes(&full) {
+            Ok(c) if !c.is_empty() => c,
+            Ok(_) => {
+                self.residency_tracker.mark_failed(
+                    typed_key,
+                    "glTF contains no mesh primitives",
+                    self.frame_counter,
+                );
+                return None;
+            }
+            Err(err) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, err, self.frame_counter);
+                return None;
+            }
+        };
         if cpus.len() == 1 {
-            let gpu = self.upload_cpu_mesh(asset_key, &cpus[0], None);
-            self.meshes.insert(asset_key.to_string(), gpu);
-            Some(MeshAssetRef::Static(asset_key.to_string()))
+            let (cpu_bytes, gpu_bytes) = Self::cpu_mesh_byte_sizes(&cpus[0]);
+            let gpu = self.upload_cpu_mesh(&cache_id, &cpus[0], None);
+            self.residency_tracker.mark_resident(
+                typed_key,
+                cpu_bytes,
+                gpu_bytes,
+                self.frame_counter,
+            );
+            self.meshes.insert(cache_id.clone(), gpu);
+            Some(MeshAssetRef::Static(cache_id))
         } else {
+            let mut total_cpu = 0u64;
+            let mut total_gpu = 0u64;
             let mut keys = Vec::with_capacity(cpus.len());
             for (i, cpu) in cpus.iter().enumerate() {
-                let sub_key = format!("{asset_key}#sub{i}");
+                let (c, g) = Self::cpu_mesh_byte_sizes(cpu);
+                total_cpu = total_cpu.saturating_add(c);
+                total_gpu = total_gpu.saturating_add(g);
+                let sub_key = format!("{cache_id}#sub{i}");
                 let gpu = self.upload_cpu_mesh(&sub_key, cpu, None);
                 self.meshes.insert(sub_key.clone(), gpu);
                 keys.push(sub_key);
             }
-            self.static_multi_meshes
-                .insert(asset_key.to_string(), keys.clone());
+            self.residency_tracker.mark_resident(
+                typed_key,
+                total_cpu,
+                total_gpu,
+                self.frame_counter,
+            );
+            self.static_multi_meshes.insert(cache_id, keys.clone());
             Some(MeshAssetRef::StaticMulti(keys))
         }
     }
@@ -2930,20 +3426,75 @@ impl WgpuRenderer {
     }
 
     fn load_material_doc(&mut self, world: &World, key: &str) -> Option<MaterialDocument> {
-        if let Some(cached) = self.material_docs.get(key) {
-            return cached.clone();
+        let decl = world.scene.assets.get(key)?;
+        if decl.kind != AssetKind::Material || !Self::is_safe_relative_path(&decl.path) {
+            return None;
         }
-        let doc = (|| {
-            let decl = world.scene.assets.get(key)?;
-            if decl.kind != AssetKind::Material {
+        let resolved_source = normalize_asset_source(&decl.path);
+        self.known_asset_aliases
+            .entry(key.to_string())
+            .or_default()
+            .insert(resolved_source.clone());
+        let dep_rev = self.residency_tracker.dependency_revision(&resolved_source);
+        let typed_key = TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::Material,
+            &resolved_source,
+            0,
+            dep_rev,
+        );
+        let cache_id = typed_key.to_cache_id();
+        if let Some(cached) = self.material_docs.get(&cache_id) {
+            self.residency_tracker.touch(&typed_key, self.frame_counter);
+            return Some(cached.clone());
+        }
+        if !self
+            .residency_tracker
+            .can_attempt(&typed_key, self.frame_counter)
+        {
+            return None;
+        }
+        let root = self.project_root.as_ref()?;
+        let text = match std::fs::read_to_string(root.join(&resolved_source)) {
+            Ok(t) => t,
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
                 return None;
             }
-            let root = self.project_root.as_ref()?;
-            let text = std::fs::read_to_string(root.join(&decl.path)).ok()?;
-            parse_material_json(&text).ok()
-        })();
-        self.material_docs.insert(key.to_string(), doc.clone());
-        doc
+        };
+        let doc = match parse_material_json(&text) {
+            Ok(d) => d,
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
+                return None;
+            }
+        };
+        let mut deps = BTreeSet::new();
+        for raw_ref in [
+            doc.albedo_map.as_deref(),
+            doc.normal_map.as_deref(),
+            doc.metallic_roughness_map.as_deref(),
+            doc.emissive_map.as_deref(),
+            doc.ao_map.as_deref(),
+            doc.shader.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            deps.insert(raw_ref.to_string());
+            if let Some(d) = world.scene.assets.get(raw_ref) {
+                deps.insert(normalize_asset_source(&d.path));
+            } else {
+                deps.insert(normalize_asset_source(raw_ref));
+            }
+        }
+        self.residency_tracker
+            .mark_resident(typed_key, text.len() as u64, 0, self.frame_counter);
+        self.material_deps.insert(cache_id.clone(), deps);
+        self.material_docs.insert(cache_id, doc.clone());
+        Some(doc)
     }
 
     fn resolve_effective_mesh_material<'a>(
@@ -3655,6 +4206,14 @@ impl WgpuRenderer {
         if let Some(ref cfg) = setup.ibl_cfg
             && cfg.enabled
         {
+            if let Some(ref raw_env) = cfg.environment_map
+                && let Some(decl) = world.scene.assets.get(raw_env)
+            {
+                self.known_asset_aliases
+                    .entry(raw_env.clone())
+                    .or_default()
+                    .insert(normalize_asset_source(&decl.path));
+            }
             self.ibl.ensure_cubemap(
                 &self.device,
                 &self.queue,
@@ -3726,6 +4285,56 @@ impl WgpuRenderer {
         }
     }
 
+    pub fn sync_scene_generation(&mut self, scene_generation: u64) {
+        if scene_generation != self.last_scene_generation {
+            self.foliage_cache.clear();
+            self.meshes.retain(|k, _| {
+                !k.starts_with("terrain:")
+                    && !k.starts_with("tilemap:")
+                    && !k.starts_with("sprite:")
+            });
+            self.skinned_meshes.clear();
+            self.material_bgs.clear();
+            self.group3_cache = None;
+            self.glass_scene_gen = 0;
+            self.glass_bg_cache = None;
+            self.prev_view_proj = None;
+            self.upscaler.reset_history();
+            self.last_scene_generation = scene_generation;
+        }
+    }
+
+    fn resolve_shader_cache_ref(
+        &mut self,
+        world: &World,
+        shader_key: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(raw) = shader_key else {
+            return (None, None);
+        };
+        let Some(decl) = world.scene.assets.get(raw) else {
+            return (None, None);
+        };
+        if decl.kind != AssetKind::Shader || !Self::is_safe_relative_path(&decl.path) {
+            return (None, None);
+        }
+        let resolved_source = normalize_asset_source(&decl.path);
+        self.known_asset_aliases
+            .entry(raw.to_string())
+            .or_default()
+            .insert(resolved_source.clone());
+        let dep_rev = self.residency_tracker.dependency_revision(&resolved_source);
+        let cache_id = TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::Shader,
+            &resolved_source,
+            0,
+            dep_rev,
+        )
+        .to_cache_id();
+        (Some(cache_id), Some(resolved_source))
+    }
+
     fn prepare_draws(
         &mut self,
         world: &World,
@@ -3734,20 +4343,7 @@ impl WgpuRenderer {
         viewport_h: u32,
         ui_scale: f32,
     ) -> (Vec<DrawItem>, Vec<Option<String>>) {
-        if world.scene_generation != self.last_scene_generation {
-            self.foliage_cache.clear();
-            self.meshes.retain(|k, _| {
-                !k.starts_with("terrain:")
-                    && !k.starts_with("tilemap:")
-                    && !k.starts_with("sprite:")
-            });
-            self.group3_cache = None;
-            self.glass_scene_gen = 0;
-            self.glass_bg_cache = None;
-            self.prev_view_proj = None;
-            self.upscaler.reset_history();
-            self.last_scene_generation = world.scene_generation;
-        }
+        self.sync_scene_generation(world.scene_generation);
         let snap_step = cam.snap_step;
         let cam_planes = extract_frustum_planes(cam.view_proj);
         let mut id_to_entity: Vec<Option<String>> = vec![None];
@@ -3981,7 +4577,8 @@ impl WgpuRenderer {
                         )
                 };
                 let normal_mat = model.inverse().transpose();
-                let custom_shader_key = mesh.shader.clone();
+                let (custom_shader_key, custom_shader_source) =
+                    self.resolve_shader_cache_ref(world, mesh.shader.as_deref());
                 let custom_params = if custom_shader_key.is_some() {
                     pack_shader_params(&mesh.shader_params)
                 } else {
@@ -4151,6 +4748,7 @@ impl WgpuRenderer {
                                 buffer: DrawBuffer::Static(mesh_key),
                                 material_key,
                                 custom_shader_key: custom_shader_key.clone(),
+                                custom_shader_source: custom_shader_source.clone(),
                                 is_alpha_2d: false,
                                 is_unlit_2d: false,
                                 is_lit_2d: false,
@@ -4319,6 +4917,7 @@ impl WgpuRenderer {
                                 buffer: DrawBuffer::Static(mesh_key),
                                 material_key,
                                 custom_shader_key: custom_shader_key.clone(),
+                                custom_shader_source: custom_shader_source.clone(),
                                 is_alpha_2d: false,
                                 is_unlit_2d: false,
                                 is_lit_2d: false,
@@ -4516,6 +5115,7 @@ impl WgpuRenderer {
                                     },
                                     material_key,
                                     custom_shader_key: custom_shader_key.clone(),
+                                    custom_shader_source: custom_shader_source.clone(),
                                     is_alpha_2d: false,
                                     is_unlit_2d: false,
                                     is_lit_2d: false,
@@ -4610,6 +5210,7 @@ impl WgpuRenderer {
                         buffer: DrawBuffer::Static(mesh_key),
                         material_key: MaterialKey::albedo_only("__white".to_string(), false),
                         custom_shader_key: None,
+                        custom_shader_source: None,
                         is_alpha_2d: false,
                         is_unlit_2d: false,
                         is_lit_2d: false,
@@ -4788,6 +5389,7 @@ impl WgpuRenderer {
                                     buffer: DrawBuffer::Static(mesh_key.clone()),
                                     material_key: mat_key.clone(),
                                     custom_shader_key: None,
+                                    custom_shader_source: None,
                                     is_alpha_2d: false,
                                     is_unlit_2d: false,
                                     is_lit_2d: false,
@@ -4803,13 +5405,9 @@ impl WgpuRenderer {
                             }
                         }
                     } else {
-                        let tex_opt = world
-                            .scene
-                            .assets
-                            .get(&fol.asset)
-                            .and_then(|decl| self.load_image_texture(&decl.path, true));
+                        let tex_opt = self.resolve_mesh_map(world, Some(&fol.asset), true);
                         let (tex_key, use_tex) = match tex_opt {
-                            Some((tk, _, _)) => (tk, 1.0),
+                            Some(tk) => (tk, 1.0),
                             None => ("__white".to_string(), 0.0),
                         };
                         let base_color = fol
@@ -4840,6 +5438,7 @@ impl WgpuRenderer {
                                 buffer: DrawBuffer::Static(qkey.clone()),
                                 material_key: mat_key.clone(),
                                 custom_shader_key: None,
+                                custom_shader_source: None,
                                 is_alpha_2d: true,
                                 is_unlit_2d: true,
                                 is_lit_2d: false,
@@ -4864,16 +5463,25 @@ impl WgpuRenderer {
                     occs.truncate(rem);
                     occluders_2d.extend(occs);
                 }
-                let tex_info = world
-                    .scene
-                    .assets
-                    .get(&tm.tileset)
-                    .and_then(|decl| self.load_image_texture(&decl.path, true));
-                let normal_info = tm
-                    .normal_tileset
-                    .as_deref()
-                    .and_then(|k| world.scene.assets.get(k))
-                    .and_then(|decl| self.load_image_texture(&decl.path, false));
+                let tex_info = if let Some(decl) = world.scene.assets.get(&tm.tileset) {
+                    let norm = normalize_asset_source(&decl.path);
+                    self.known_asset_aliases
+                        .entry(tm.tileset.clone())
+                        .or_default()
+                        .insert(norm);
+                    self.load_image_texture(&decl.path, true)
+                } else {
+                    None
+                };
+                let normal_info = tm.normal_tileset.as_deref().and_then(|k| {
+                    let decl = world.scene.assets.get(k)?;
+                    let norm = normalize_asset_source(&decl.path);
+                    self.known_asset_aliases
+                        .entry(k.to_string())
+                        .or_default()
+                        .insert(norm);
+                    self.load_image_texture(&decl.path, false)
+                });
                 let dims = tex_info.as_ref().map(|(_, w, h)| (*w, *h));
                 let mut hasher = DefaultHasher::new();
                 eid.hash(&mut hasher);
@@ -4934,6 +5542,7 @@ impl WgpuRenderer {
                             nearest: true,
                         },
                         custom_shader_key: None,
+                        custom_shader_source: None,
                         is_alpha_2d: false,
                         is_unlit_2d: !is_lit_2d,
                         is_lit_2d,
@@ -4976,24 +5585,24 @@ impl WgpuRenderer {
                         anim_sheet_doc
                     {
                         let resolved = if let Some(explicit_asset) = eff_asset_override.flatten() {
-                            world
-                                .scene
-                                .assets
-                                .get(explicit_asset)
-                                .map(|d| d.path.as_str())
-                                .or_else(|| {
-                                    Self::is_safe_relative_path(explicit_asset)
-                                        .then_some(explicit_asset)
-                                })
+                            if let Some(d) = world.scene.assets.get(explicit_asset) {
+                                self.known_asset_aliases
+                                    .entry(explicit_asset.to_string())
+                                    .or_default()
+                                    .insert(normalize_asset_source(&d.path));
+                                Some(d.path.as_str())
+                            } else {
+                                Self::is_safe_relative_path(explicit_asset)
+                                    .then_some(explicit_asset)
+                            }
+                        } else if let Some(d) = world.scene.assets.get(&sheet_doc.texture) {
+                            self.known_asset_aliases
+                                .entry(sheet_doc.texture.clone())
+                                .or_default()
+                                .insert(normalize_asset_source(&d.path));
+                            Some(d.path.as_str())
                         } else {
-                            Some(
-                                world
-                                    .scene
-                                    .assets
-                                    .get(&sheet_doc.texture)
-                                    .map(|d| d.path.as_str())
-                                    .unwrap_or(sheet_doc.texture.as_str()),
-                            )
+                            Some(sheet_doc.texture.as_str())
                         };
                         let uv_rect = if let Some(sa) = sa_opt {
                             if ov_sheet_key.is_none() || ov_sheet_key == Some(sa.sheet_id.as_str())
@@ -5012,12 +5621,15 @@ impl WgpuRenderer {
                         (resolved, uv_rect, sa_opt.and_then(|sa| sa.flip_x_override))
                     } else {
                         let p = eff_asset.and_then(|key| {
-                            world
-                                .scene
-                                .assets
-                                .get(key)
-                                .map(|decl| decl.path.as_str())
-                                .or_else(|| Self::is_safe_relative_path(key).then_some(key))
+                            if let Some(decl) = world.scene.assets.get(key) {
+                                self.known_asset_aliases
+                                    .entry(key.to_string())
+                                    .or_default()
+                                    .insert(normalize_asset_source(&decl.path));
+                                Some(decl.path.as_str())
+                            } else {
+                                Self::is_safe_relative_path(key).then_some(key)
+                            }
                         });
                         (
                             p,
@@ -5028,22 +5640,30 @@ impl WgpuRenderer {
                         )
                     };
                     let tex_info = tex_path_opt.and_then(|p| self.load_image_texture(p, true));
-                    let normal_info = sp
-                        .normal_map
-                        .as_deref()
-                        .and_then(|key| world.scene.assets.get(key))
-                        .and_then(|decl| self.load_image_texture(&decl.path, false));
+                    let normal_info = sp.normal_map.as_deref().and_then(|key| {
+                        let decl = world.scene.assets.get(key)?;
+                        self.known_asset_aliases
+                            .entry(key.to_string())
+                            .or_default()
+                            .insert(normalize_asset_source(&decl.path));
+                        self.load_image_texture(&decl.path, false)
+                    });
                     let eff_palette_lut = ov
                         .and_then(|o| o.palette_lut.as_ref())
                         .map(|opt| opt.as_deref())
                         .unwrap_or(sp.palette_lut.as_deref());
                     let lut_info = eff_palette_lut.and_then(|key| {
-                        let p = world
-                            .scene
-                            .assets
-                            .get(key)
-                            .map(|decl| decl.path.as_str())
-                            .or_else(|| Self::is_safe_relative_path(key).then_some(key))?;
+                        let p = if let Some(decl) = world.scene.assets.get(key) {
+                            self.known_asset_aliases
+                                .entry(key.to_string())
+                                .or_default()
+                                .insert(normalize_asset_source(&decl.path));
+                            decl.path.as_str()
+                        } else if Self::is_safe_relative_path(key) {
+                            key
+                        } else {
+                            return None;
+                        };
                         self.load_image_texture(p, true)
                     });
                     let (tex_key, use_tex) = match tex_info {
@@ -5192,7 +5812,8 @@ impl WgpuRenderer {
                         if eff_flip_y { 1.0 } else { 0.0 },
                         has_palette_lut,
                     ];
-                    let custom_shader_key = sp.shader.clone();
+                    let (custom_shader_key, custom_shader_source) =
+                        self.resolve_shader_cache_ref(world, sp.shader.as_deref());
                     let mut custom_params = if custom_shader_key.is_some() {
                         pack_shader_params(&sp.shader_params)
                     } else {
@@ -5221,6 +5842,7 @@ impl WgpuRenderer {
                             buffer: DrawBuffer::Static(mesh_key.clone()),
                             material_key: mat_key.clone(),
                             custom_shader_key: custom_shader_key.clone(),
+                            custom_shader_source: custom_shader_source.clone(),
                             is_alpha_2d: true,
                             is_unlit_2d: !is_lit_2d,
                             is_lit_2d,
@@ -5273,6 +5895,7 @@ impl WgpuRenderer {
                 buffer: DrawBuffer::Vfx,
                 material_key: MaterialKey::albedo_only("__white".to_string(), false),
                 custom_shader_key: None,
+                custom_shader_source: None,
                 is_alpha_2d: true,
                 is_unlit_2d: true,
                 is_lit_2d: false,
@@ -6838,22 +7461,66 @@ impl WgpuRenderer {
 
     fn resolve_lut_key(&mut self, world: &World, lut_asset: Option<&str>) -> Option<String> {
         let raw = lut_asset?;
-        let rel_path = world
-            .scene
-            .assets
-            .get(raw)
-            .map(|a| a.path.as_str())
-            .unwrap_or(raw);
-        let key = format!("lut:{rel_path}");
+        let rel_path = if let Some(a) = world.scene.assets.get(raw) {
+            let norm = normalize_asset_source(&a.path);
+            self.known_asset_aliases
+                .entry(raw.to_string())
+                .or_default()
+                .insert(norm);
+            a.path.as_str()
+        } else {
+            raw
+        };
+        if !Self::is_safe_relative_path(rel_path) {
+            return None;
+        }
+        let resolved_source = normalize_asset_source(rel_path);
+        let dep_rev = self.residency_tracker.dependency_revision(&resolved_source);
+        let typed_key = TypedAssetKey::new(
+            self.project_generation,
+            AssetCacheKind::Lut3d,
+            &resolved_source,
+            0,
+            dep_rev,
+        );
+        let key = typed_key.to_cache_id();
         if self.lut_cache.contains_key(&key) {
+            self.residency_tracker.touch(&typed_key, self.frame_counter);
             return Some(key);
         }
+        if !self
+            .residency_tracker
+            .can_attempt(&typed_key, self.frame_counter)
+        {
+            return None;
+        }
         let root = self.project_root.as_ref()?;
-        let full = root.join(rel_path);
-        let text = std::fs::read_to_string(&full).ok()?;
-        let cube = parse_cube_lut(&text).ok()?;
+        let full = root.join(&resolved_source);
+        let text = match std::fs::read_to_string(&full) {
+            Ok(t) => t,
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e.to_string(), self.frame_counter);
+                return None;
+            }
+        };
+        let cube = match parse_cube_lut(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                self.residency_tracker
+                    .mark_failed(typed_key, e, self.frame_counter);
+                return None;
+            }
+        };
         let size = cube.size;
         let (tex, view) = upload_lut_texture(&self.device, &self.queue, &key, &cube);
+        let gpu_bytes = u64::from(size).pow(3) * 16;
+        self.residency_tracker.mark_resident(
+            typed_key,
+            text.len() as u64,
+            gpu_bytes,
+            self.frame_counter,
+        );
         self.lut_cache.insert(key.clone(), (tex, view, size));
         Some(key)
     }
@@ -7289,7 +7956,7 @@ impl WgpuRenderer {
                     .get(raw)
                     .map(|a| a.path.as_str())
                     .unwrap_or(raw);
-                let k = format!("tex:srgb:{rel}");
+                let k = self.texture_typed_key(rel, true).to_cache_id();
                 self.textures.contains_key(&k).then_some(k)
             });
             let (use_tex, albedo_view) = match tex_key.as_deref() {
@@ -8836,7 +9503,7 @@ impl WgpuRenderer {
                 world.ui_scale_override,
             ),
         );
-        self.ensure_custom_pipelines(world, &items, color_format);
+        self.ensure_custom_pipelines(&items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -9145,7 +9812,7 @@ impl WgpuRenderer {
                 world.ui_scale_override,
             ),
         );
-        self.ensure_custom_pipelines(world, &items, color_format);
+        self.ensure_custom_pipelines(&items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -9452,6 +10119,7 @@ impl WgpuRenderer {
         req: &RenderFrameRequest,
         frame_count: u32,
     ) -> Result<RenderedFrame, RenderError> {
+        self.sync_scene_generation(world.scene_generation);
         self.drain_streaming_sync();
         let req_render_res = match (req.render_width, req.render_height) {
             (Some(rw), Some(rh)) => Some((rw, rh)),
@@ -9630,7 +10298,7 @@ impl WgpuRenderer {
                 self.ensure_color_pipelines(color_format);
 
                 let (items, _) = self.prepare_draws(world, alpha, &cam, h, frame_ui_scale);
-                self.ensure_custom_pipelines(world, &items, color_format);
+                self.ensure_custom_pipelines(&items, color_format);
                 if !items.is_empty() {
                     self.ensure_draws_capacity(items.len());
                     let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
@@ -9852,7 +10520,7 @@ impl WgpuRenderer {
                 world.ui_scale_override,
             ),
         );
-        self.ensure_custom_pipelines(world, &items, color_format);
+        self.ensure_custom_pipelines(&items, color_format);
         if !items.is_empty() {
             self.ensure_draws_capacity(items.len());
             let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();

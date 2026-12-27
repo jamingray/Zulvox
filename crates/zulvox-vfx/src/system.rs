@@ -18,6 +18,10 @@ const MIN_LIFETIME_S: f32 = 1e-4;
 /// Domain separation tag folded into per-draw ChaCha8 seeds.
 const RNG_DOMAIN_TAG: &[u8; 8] = b"ZLVX_VFX";
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Single simulated particle instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Particle {
@@ -41,6 +45,8 @@ pub struct EmitterRuntime {
     pub accum: f32,
     pub rng_draws: u64,
     pub particles: Vec<Particle>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub one_shot: bool,
 }
 
 /// Lightweight per-emitter diagnostic snapshot.
@@ -109,8 +115,37 @@ impl VfxSystem {
         self.emitters.get(id)
     }
 
-    /// Registers (or replaces) an emitter and immediately spawns `comp.burst` if `> 0`.
+    /// Registers (or replaces) a persistent emitter and immediately spawns `comp.burst` if `> 0`.
     pub fn register_emitter(&mut self, id: &str, position: [f32; 3], comp: &VfxEmitterComponent) {
+        self.register_emitter_inner(id, position, comp, false);
+    }
+
+    /// Registers (or replaces) a one-shot emitter that retires automatically once its particles expire.
+    pub fn register_one_shot_emitter(
+        &mut self,
+        id: &str,
+        position: [f32; 3],
+        comp: &VfxEmitterComponent,
+    ) {
+        self.register_emitter_inner(id, position, comp, true);
+    }
+
+    /// Marks an existing emitter as one-shot so it retires once all particles expire.
+    pub fn mark_one_shot(&mut self, id: &str) -> bool {
+        let Some(emitter) = self.emitters.get_mut(id) else {
+            return false;
+        };
+        emitter.one_shot = true;
+        true
+    }
+
+    fn register_emitter_inner(
+        &mut self,
+        id: &str,
+        position: [f32; 3],
+        comp: &VfxEmitterComponent,
+        one_shot: bool,
+    ) {
         let config = sanitize_config(resolve_emitter(comp));
         let pos = scrub_vec3(position).0;
         let mut runtime = EmitterRuntime {
@@ -120,6 +155,7 @@ impl VfxSystem {
             accum: 0.0,
             rng_draws: 0,
             particles: Vec::new(),
+            one_shot,
         };
         let burst = runtime.config.burst;
         if burst > 0 {
@@ -296,6 +332,7 @@ impl VfxSystem {
                 accum: 0.0,
                 rng_draws: 0,
                 particles: Vec::new(),
+                one_shot: true,
             };
             spawn_particles(&mut runtime, pos, &config, count, seed);
             self.emitters.insert(id.to_string(), runtime);
@@ -368,6 +405,10 @@ impl VfxSystem {
                 }
             }
         }
+
+        // Retire exhausted one-shot transient emitters deterministically.
+        self.emitters
+            .retain(|_, emitter| !emitter.one_shot || !emitter.particles.is_empty());
     }
 
     /// Returns the total number of live particles across all emitters.

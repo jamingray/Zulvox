@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{ProjectManifest, SceneDocument};
-use zulvox_sim::World;
+use zulvox_sim::{DigestVersion, World};
 
-use crate::lobby::{SnapshotAssembler, encode_snapshot_chunks};
+use crate::lobby::{SnapshotAssembler, encode_snapshot_chunks_with_version};
 use crate::protocol::{BTN_JUMP, NetError, NetPacket, PlayerFrameInput};
 use crate::rollback::{DesyncReport, RollbackConfig, RollbackSession, StepOutcome};
 use crate::transport::{NetCondition, NetTransport, SimulatedNetHub, UdpTransport};
@@ -116,6 +116,7 @@ fn build_reference_digest(
     scene: &SceneDocument,
     manifest: Option<&ProjectManifest>,
     cfg: &NetSimConfig,
+    digest_version: DigestVersion,
     attach_script: &dyn Fn(&mut World) -> Result<(), String>,
 ) -> Result<String, NetError> {
     let mut world = World::from_scene(scene.clone(), manifest, cfg.seed);
@@ -136,7 +137,7 @@ fn build_reference_digest(
         }
         world.step_tick();
     }
-    Ok(world.digest().overall)
+    Ok(world.digest_with_version(digest_version).overall)
 }
 
 /// Runs a headless multi-peer deterministic rollback simulation over [`SimulatedNetHub`].
@@ -146,13 +147,26 @@ pub fn run_net_simulation(
     cfg: &NetSimConfig,
     attach_script: &dyn Fn(&mut World) -> Result<(), String>,
 ) -> Result<NetSimReport, NetError> {
+    run_net_simulation_with_digest_version(scene, manifest, cfg, DigestVersion::V2, attach_script)
+}
+
+/// Runs a headless multi-peer deterministic rollback simulation over [`SimulatedNetHub`]
+/// using the specified [`DigestVersion`] for checksums and reference verification.
+pub fn run_net_simulation_with_digest_version(
+    scene: &SceneDocument,
+    manifest: Option<&ProjectManifest>,
+    cfg: &NetSimConfig,
+    digest_version: DigestVersion,
+    attach_script: &dyn Fn(&mut World) -> Result<(), String>,
+) -> Result<NetSimReport, NetError> {
     if !(1..=4).contains(&cfg.players) {
         return Err(NetError::InvalidConfig(format!(
             "players {} must be in 1..=4",
             cfg.players
         )));
     }
-    let reference_digest = build_reference_digest(scene, manifest, cfg, attach_script)?;
+    let reference_digest =
+        build_reference_digest(scene, manifest, cfg, digest_version, attach_script)?;
     let hub = SimulatedNetHub::new(
         cfg.seed ^ 0x5A5A_1900,
         NetCondition {
@@ -177,7 +191,7 @@ pub fn run_net_simulation(
             desync_check_interval: cfg.desync_check_interval,
             input_redundancy: cfg.input_redundancy,
         };
-        let sess = RollbackSession::new(rcfg, hub.peer(p), &w)?;
+        let sess = RollbackSession::new_with_digest_version(rcfg, hub.peer(p), &w, digest_version)?;
         worlds.push(w);
         sessions.push(sess);
     }
@@ -302,7 +316,8 @@ pub fn run_udp_loopback_verification(
         input_redundancy: 8,
         inject_desync_tick: None,
     };
-    let reference_digest = build_reference_digest(scene, manifest, &cfg, attach_script)?;
+    let reference_digest =
+        build_reference_digest(scene, manifest, &cfg, DigestVersion::V2, attach_script)?;
 
     let mut host_tx = UdpTransport::bind("127.0.0.1:0")?;
     let mut client_tx = UdpTransport::bind("127.0.0.1:0")?;
@@ -345,7 +360,7 @@ pub fn run_udp_loopback_verification(
     attach_script(&mut w0).map_err(NetError::Sim)?;
     attach_script(&mut w1).map_err(NetError::Sim)?;
 
-    let mut s0 = RollbackSession::new(
+    let mut s0 = RollbackSession::new_with_digest_version(
         RollbackConfig {
             player_count: 2,
             local_player: 0,
@@ -356,8 +371,9 @@ pub fn run_udp_loopback_verification(
         },
         host_tx,
         &w0,
+        DigestVersion::V2,
     )?;
-    let mut s1 = RollbackSession::new(
+    let mut s1 = RollbackSession::new_with_digest_version(
         RollbackConfig {
             player_count: 2,
             local_player: 1,
@@ -368,6 +384,7 @@ pub fn run_udp_loopback_verification(
         },
         client_tx,
         &w1,
+        DigestVersion::V2,
     )?;
 
     let max_steps = ticks + 120;
@@ -565,7 +582,7 @@ pub fn run_late_join_and_spectator_verification(
         local_player: 1,
         ..cfg0.clone()
     };
-    let mut s0 = RollbackSession::new(
+    let mut s0 = RollbackSession::new_with_digest_version(
         cfg0.clone(),
         FanoutPeerTransport {
             inner: hub.peer(0),
@@ -573,8 +590,9 @@ pub fn run_late_join_and_spectator_verification(
             record_from: 0,
         },
         &w0,
+        DigestVersion::V2,
     )?;
-    let mut s1 = RollbackSession::new(
+    let mut s1 = RollbackSession::new_with_digest_version(
         cfg1.clone(),
         FanoutPeerTransport {
             inner: hub.peer(1),
@@ -582,6 +600,7 @@ pub fn run_late_join_and_spectator_verification(
             record_from: 1,
         },
         &w1,
+        DigestVersion::V2,
     )?;
 
     // Phase A: run Host + Peer 1 up to join_tick and wait for confirmation.
@@ -619,7 +638,7 @@ pub fn run_late_join_and_spectator_verification(
     }
 
     // Chunked snapshot transfer via SnapshotAssembler.
-    let chunks = encode_snapshot_chunks(1, &w0)?;
+    let chunks = encode_snapshot_chunks_with_version(1, &w0, s0.digest_version())?;
     let chunks_transferred = chunks.len();
     let mut assembler = SnapshotAssembler::default();
     let mut assembled = None;
@@ -648,7 +667,8 @@ pub fn run_late_join_and_spectator_verification(
     let Some((snap_tick, snap_digest, snap)) = assembled else {
         return Err(NetError::Codec("snapshot transfer incomplete".to_string()));
     };
-    if snap_tick != join_tick || snap_digest != w0.digest().overall {
+    if snap_tick != join_tick || snap_digest != w0.digest_with_version(s0.digest_version()).overall
+    {
         return Err(NetError::Sim(format!(
             "snapshot mismatch at join_tick={join_tick}: got tick={snap_tick}"
         )));
@@ -657,23 +677,30 @@ pub fn run_late_join_and_spectator_verification(
     // Restore Late-Joiner (paired against a snapshot-synced Host replica on its own hub) + Spectator.
     let hub_late = SimulatedNetHub::new(seed ^ 0x1A7E_0002, net_cond);
     let mut w_host_late = World::from_scene(scene.clone(), manifest, seed);
-    let mut s_host_late = RollbackSession::from_snapshot(
+    let mut s_host_late = RollbackSession::from_snapshot_with_digest_version(
         cfg0.clone(),
         hub_late.peer(0),
         snap.clone(),
         &mut w_host_late,
         false,
+        s0.digest_version(),
     )?;
     let mut w_late = World::from_scene(scene.clone(), manifest, seed);
-    let mut s_late =
-        RollbackSession::from_snapshot(cfg1, hub_late.peer(1), snap.clone(), &mut w_late, false)?;
+    let mut s_late = RollbackSession::from_snapshot_with_digest_version(
+        cfg1,
+        hub_late.peer(1),
+        snap.clone(),
+        &mut w_late,
+        false,
+        s0.digest_version(),
+    )?;
     let mut w_spec = World::from_scene(scene.clone(), manifest, seed);
     let cfg_spec = RollbackConfig {
         player_count: 2,
         local_player: 2,
         ..cfg0
     };
-    let mut s_spec = RollbackSession::from_snapshot(
+    let mut s_spec = RollbackSession::from_snapshot_with_digest_version(
         cfg_spec,
         TapRecvTransport {
             tap: Arc::clone(&tap),
@@ -682,6 +709,7 @@ pub fn run_late_join_and_spectator_verification(
         snap,
         &mut w_spec,
         true,
+        s0.digest_version(),
     )?;
 
     // Phase B: continue Host + Peer 1, run Late-Joiner + Spectator through final_tick.

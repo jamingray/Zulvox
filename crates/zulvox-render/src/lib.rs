@@ -3,6 +3,7 @@
 //!
 //! All graphics and windowing crates (`wgpu`, `winit`, `gltf`, `image`) are isolated here.
 
+pub mod asset_cache;
 pub mod camera;
 pub mod clouds;
 pub mod decal;
@@ -37,6 +38,10 @@ pub mod upscaler;
 pub mod virtual_geo;
 pub mod window;
 
+pub use asset_cache::{
+    AssetCacheKind, AssetCacheStats, AssetResidencyState, AssetResidencyTracker,
+    MAX_ASSET_LOAD_RETRIES, TypedAssetKey,
+};
 pub use camera::{
     ResolvedCamera, camera_from_basis, interpolate_transform, pixel_ray, project_point,
     resolve_camera, resolve_camera_for_player,

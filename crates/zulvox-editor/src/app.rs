@@ -271,7 +271,10 @@ pub struct EditorApp {
     pub(crate) env_draft: EnvironmentConfig,
     pub(crate) env_dirty: bool,
     pub(crate) dirty_shader_reload: bool,
+    pub(crate) dirty_script_reload: bool,
+    pub(crate) dirty_project_reload: bool,
     pub(crate) dirty_temporal_reset: bool,
+    pub(crate) pending_invalidated_assets: Vec<String>,
     pub(crate) add_component_key: String,
     pub(crate) add_component_popup_open: bool,
     pub(crate) add_component_filter: String,
@@ -567,7 +570,10 @@ impl EditorApp {
             env_draft: EnvironmentConfig::default(),
             env_dirty: false,
             dirty_shader_reload: false,
+            dirty_script_reload: false,
+            dirty_project_reload: false,
             dirty_temporal_reset: false,
+            pending_invalidated_assets: Vec::new(),
             add_component_key: "light".to_string(),
             add_component_popup_open: false,
             add_component_filter: String::new(),
@@ -806,6 +812,7 @@ impl EditorApp {
                 target_comp,
             } => match self.trigger_native_import_with(&path, self.import_ground) {
                 Ok(rel_path) => {
+                    self.pending_invalidated_assets.push(rel_path.clone());
                     if let (Some(sel_id), Some(comp_name)) = (entity_id, target_comp)
                         && let Some(ent) = self.scene_doc.entity(&sel_id).cloned()
                     {
@@ -904,6 +911,7 @@ impl EditorApp {
         self.project_settings_modal = None;
         self.show_welcome_overlay = false;
         self.viewport_target = None;
+        self.dirty_project_reload = true;
         self.dirty_shader_reload = true;
         self.dirty_temporal_reset = true;
 
@@ -1275,6 +1283,8 @@ impl EditorApp {
                 self.known_head_revision = Some(out.revision_id.clone());
                 self.record_undo_rev(out.revision_id.clone());
                 self.selected_revision = Some(out.revision_id.clone());
+                self.dirty_script_reload = true;
+                self.pending_invalidated_assets.push(rel_path.to_string());
                 self.reload_script_engine();
                 self.refresh_asset_browser();
                 self.refresh_supervisor_caches();
@@ -1309,6 +1319,7 @@ impl EditorApp {
                 self.record_undo_rev(out.revision_id.clone());
                 self.selected_revision = Some(out.revision_id.clone());
                 self.dirty_shader_reload = true;
+                self.pending_invalidated_assets.push(rel_path.to_string());
                 self.refresh_asset_browser();
                 self.refresh_supervisor_caches();
                 Ok(out.revision_id)
@@ -1346,6 +1357,8 @@ impl EditorApp {
                 self.known_head_revision = Some(rep.revision_id.clone());
                 self.record_undo_rev(rep.revision_id.clone());
                 self.selected_revision = Some(rep.revision_id.clone());
+                self.pending_invalidated_assets.push(old_rel.to_string());
+                self.pending_invalidated_assets.push(rep.new_path.clone());
                 self.reload_scene_from_disk();
                 self.set_status(
                     format!(
@@ -2274,6 +2287,17 @@ impl EditorApp {
                 self.known_head_revision = Some(new_rev.clone());
                 self.selected_revision = Some(new_rev.clone());
                 self.reload_scene_from_disk();
+                if let Some(ref rec) = self.revision_cache {
+                    for f in &rec.changed_files {
+                        self.pending_invalidated_assets.push(f.clone());
+                        if f.ends_with(".wgsl") {
+                            self.dirty_shader_reload = true;
+                        }
+                        if f.ends_with(".ts") || f.ends_with(".js") || f.ends_with(".mjs") {
+                            self.dirty_script_reload = true;
+                        }
+                    }
+                }
                 self.set_status(format!("Reverted {rev_id} -> {new_rev}"), false);
                 Some(new_rev)
             }
@@ -2492,6 +2516,10 @@ impl EditorApp {
 
     /// Renders the live 3D/2D `World` into the offscreen viewport texture registered as `TextureId::User(1)`
     /// and fulfills any pending click-to-pick request.
+    pub fn clear_dirty_project_reload(&mut self) {
+        self.dirty_project_reload = false;
+    }
+
     pub fn render_viewport(
         &mut self,
         renderer: &mut WgpuRenderer,
@@ -2499,9 +2527,28 @@ impl EditorApp {
         pixels_per_point: f32,
     ) {
         let start = Instant::now();
+        if self.dirty_project_reload {
+            let root_opt = self.workspace.as_ref().map(|w| w.root().to_path_buf());
+            renderer.set_project_root(root_opt);
+            self.dirty_project_reload = false;
+            self.dirty_shader_reload = false;
+            self.dirty_script_reload = false;
+            self.pending_invalidated_assets.clear();
+            self.dirty_temporal_reset = true;
+        }
         if self.dirty_shader_reload {
             renderer.invalidate_custom_shaders();
             self.dirty_shader_reload = false;
+            self.dirty_temporal_reset = true;
+        }
+        if self.dirty_script_reload {
+            renderer.invalidate_scripts();
+            self.dirty_script_reload = false;
+        }
+        if !self.pending_invalidated_assets.is_empty() {
+            for asset in self.pending_invalidated_assets.drain(..) {
+                renderer.invalidate_asset(&asset);
+            }
             self.dirty_temporal_reset = true;
         }
         renderer.ignore_manifest_render_res = true;
@@ -4196,6 +4243,7 @@ impl EditorApp {
                 self.known_head_revision = Some(out.revision_id.clone());
                 self.record_undo_rev(out.revision_id.clone());
                 self.selected_revision = Some(out.revision_id.clone());
+                self.pending_invalidated_assets.push(rel_path.to_string());
                 self.refresh_supervisor_caches();
                 self.set_status(format!("Saved {rel_path} ({})", out.revision_id), false);
                 Ok(out.revision_id)

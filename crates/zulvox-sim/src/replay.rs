@@ -33,6 +33,13 @@ pub enum ReplayCommandEvent {
         tick: u64,
         scene_path: String,
     },
+    LivePatchRevision {
+        tick: u64,
+        state_revision: u64,
+        patch_ops: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        classification: Option<crate::lifecycle::LiveEditClassification>,
+    },
 }
 
 impl ReplayCommandEvent {
@@ -40,7 +47,8 @@ impl ReplayCommandEvent {
         match self {
             Self::UiClick { tick, .. }
             | Self::Reset { tick }
-            | Self::SceneTransition { tick, .. } => *tick,
+            | Self::SceneTransition { tick, .. }
+            | Self::LivePatchRevision { tick, .. } => *tick,
         }
     }
 }
@@ -280,6 +288,12 @@ fn execute_replay_command(world: &mut World, cmd: &ReplayCommandEvent) -> Result
             }
             Ok(())
         }
+        ReplayCommandEvent::LivePatchRevision { patch_ops, .. } => {
+            world
+                .apply_live_patch_detailed(patch_ops)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
     }
 }
 
@@ -340,7 +354,7 @@ pub fn verify_replay_world(world: &mut World, replay: &ReplayFile) -> ReplayVeri
     // Check tick 0 checkpoint if recorded.
     while cp_idx < replay.checkpoints.len() && replay.checkpoints[cp_idx].tick == 0 {
         let expected = &replay.checkpoints[cp_idx].digest;
-        let actual = world.digest();
+        let actual = world.digest_with_version(expected.version);
         if actual.overall != expected.overall {
             return mismatch(world, 0, expected, actual, cp_idx);
         }
@@ -367,7 +381,7 @@ pub fn verify_replay_world(world: &mut World, replay: &ReplayFile) -> ReplayVeri
 
         while cp_idx < replay.checkpoints.len() && replay.checkpoints[cp_idx].tick == next_tick {
             let expected = &replay.checkpoints[cp_idx].digest;
-            let actual = world.digest();
+            let actual = world.digest_with_version(expected.version);
             if actual.overall != expected.overall {
                 return mismatch(world, next_tick, expected, actual, cp_idx);
             }
@@ -400,7 +414,7 @@ pub fn verify_replay_world(world: &mut World, replay: &ReplayFile) -> ReplayVeri
 
     if replay.version >= 2 {
         if let Some(ref fd) = replay.final_digest {
-            let actual = world.digest();
+            let actual = world.digest_with_version(fd.version);
             if actual.overall != fd.overall {
                 return mismatch(world, replay.total_ticks, fd, actual, cp_idx);
             }
@@ -520,6 +534,22 @@ fn mismatch(
         ("scripts", "scriptState")
     } else if actual.tick != expected.tick {
         ("tick", "clock.tick")
+    } else if let (Some(a_sub), Some(e_sub)) = (&actual.subsystems, &expected.subsystems) {
+        if a_sub.clock != e_sub.clock {
+            ("clock", "clock")
+        } else if a_sub.input != e_sub.input {
+            ("input", "input")
+        } else if a_sub.scene != e_sub.scene {
+            ("scene", "scene")
+        } else if a_sub.gameplay != e_sub.gameplay {
+            ("gameplay", "gameplay")
+        } else if a_sub.ai != e_sub.ai {
+            ("ai", "ai")
+        } else if a_sub.rng != e_sub.rng {
+            ("rng", "rng")
+        } else {
+            ("overall", "overall")
+        }
     } else {
         ("overall", "overall")
     };

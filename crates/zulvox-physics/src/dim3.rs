@@ -17,7 +17,9 @@ use rapier3d::geometry::{
 };
 use rapier3d::glamx::Quat;
 use rapier3d::math::{AngVector, Pose3, Vec3};
-use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilter};
+use rapier3d::pipeline::{
+    ActiveEvents, CollisionPipeline, EventHandler, PhysicsPipeline, QueryFilter,
+};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     ColliderComponent, ColliderShape, ControllerComponent, JointComponent, JointKind,
@@ -101,6 +103,20 @@ pub struct Physics3D {
 fn handle_key(h: ColliderHandle) -> String {
     let (idx, gen_id) = h.into_raw_parts();
     format!("{idx}:{gen_id}")
+}
+
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    let clean = if v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    };
+    out.extend_from_slice(&clean.to_le_bytes());
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
 }
 
 fn pose_from_transform(t: &TransformDoc) -> Pose3 {
@@ -191,6 +207,45 @@ impl Physics3D {
             character_ids: BTreeSet::new(),
             last_grounded: BTreeMap::new(),
         }
+    }
+
+    pub fn set_gravity(&mut self, gravity: [f32; 3]) {
+        let gx = if gravity[0].is_finite() {
+            gravity[0]
+        } else {
+            0.0
+        };
+        let gy = if gravity[1].is_finite() {
+            gravity[1]
+        } else {
+            0.0
+        };
+        let gz = if gravity[2].is_finite() {
+            gravity[2]
+        } else {
+            0.0
+        };
+        if (self.gravity[0] - gx).abs() > 1e-6
+            || (self.gravity[1] - gy).abs() > 1e-6
+            || (self.gravity[2] - gz).abs() > 1e-6
+        {
+            self.gravity = [gx, gy, gz];
+            for (_, body) in self.bodies.iter_mut() {
+                if body.is_dynamic() {
+                    body.wake_up(true);
+                }
+            }
+        }
+    }
+
+    pub fn gravity(&self) -> [f32; 3] {
+        self.gravity
+    }
+
+    pub fn has_joint(&self, id: &str) -> bool {
+        self.entity_joints
+            .get(id)
+            .is_some_and(|(jh, _)| self.impulse_joints.contains(*jh))
     }
 
     pub fn upsert_entity(
@@ -1102,25 +1157,25 @@ impl Physics3D {
     }
 
     pub fn sync_query_pipeline(&mut self) {
-        let prev_dt = self.integration_parameters.dt;
-        self.integration_parameters.dt = 0.0;
-        let gravity = Vec3::new(self.gravity[0], self.gravity[1], self.gravity[2]);
-        self.pipeline.step(
-            gravity,
-            &self.integration_parameters,
-            &mut self.islands,
+        let mut dummy_islands = IslandManager::new();
+        CollisionPipeline::new().step(
+            self.integration_parameters.prediction_distance(),
+            &mut dummy_islands,
             &mut self.broad_phase,
             &mut self.narrow_phase,
             &mut self.bodies,
             &mut self.colliders,
-            &mut self.impulse_joints,
-            &mut self.multibody_joints,
-            &mut self.soft_bodies,
-            &mut self.ccd_solver,
             &(),
             &(),
         );
-        self.integration_parameters.dt = prev_dt;
+        for &bh in self.entity_bodies.values() {
+            if let Some(body) = self.bodies.get_mut(bh)
+                && !body.is_fixed()
+                && !body.is_sleeping()
+            {
+                self.islands.wake_up(&mut self.bodies, bh, false);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1213,6 +1268,157 @@ impl Physics3D {
             normal: [hit.normal.x, hit.normal.y, hit.normal.z],
             is_sensor,
         })
+    }
+
+    pub fn authoritative_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(b"PHYS3D");
+        push_f32(&mut out, self.gravity[0]);
+        push_f32(&mut out, self.gravity[1]);
+        push_f32(&mut out, self.gravity[2]);
+        push_f32(&mut out, self.integration_parameters.dt);
+
+        out.extend_from_slice(&(self.last_grounded.len() as u64).to_le_bytes());
+        for (id, &g) in &self.last_grounded {
+            push_str(&mut out, id);
+            out.push(u8::from(g));
+        }
+
+        out.extend_from_slice(&(self.character_ids.len() as u64).to_le_bytes());
+        for id in &self.character_ids {
+            push_str(&mut out, id);
+        }
+
+        out.extend_from_slice(&(self.entity_bodies.len() as u64).to_le_bytes());
+        for (id, &bh) in &self.entity_bodies {
+            push_str(&mut out, id);
+            if let Some(body) = self.bodies.get(bh) {
+                out.push(1);
+                let bt = if body.is_fixed() {
+                    0u8
+                } else if body.is_dynamic() {
+                    1u8
+                } else {
+                    2u8
+                };
+                out.push(bt);
+                let pose = body.position();
+                push_f32(&mut out, pose.translation.x);
+                push_f32(&mut out, pose.translation.y);
+                push_f32(&mut out, pose.translation.z);
+                let q = pose.rotation;
+                for c in [q.x, q.y, q.z, q.w] {
+                    push_f32(&mut out, c);
+                }
+                let lv = body.linvel();
+                push_f32(&mut out, lv.x);
+                push_f32(&mut out, lv.y);
+                push_f32(&mut out, lv.z);
+                let av = body.angvel();
+                push_f32(&mut out, av.x);
+                push_f32(&mut out, av.y);
+                push_f32(&mut out, av.z);
+                push_f32(&mut out, body.gravity_scale());
+                push_f32(&mut out, body.linear_damping());
+                push_f32(&mut out, body.angular_damping());
+                out.push(u8::from(body.is_sleeping()));
+                out.push(u8::from(body.is_ccd_enabled()));
+                out.extend_from_slice(&body.locked_axes().bits().to_le_bytes());
+                push_f32(&mut out, body.mass());
+            } else {
+                out.push(0);
+            }
+        }
+
+        out.extend_from_slice(&(self.entity_colliders.len() as u64).to_le_bytes());
+        for (id, &ch) in &self.entity_colliders {
+            push_str(&mut out, id);
+            if let Some(col) = self.colliders.get(ch) {
+                out.push(1);
+                out.push(u8::from(col.is_enabled()));
+                out.push(u8::from(col.is_sensor()));
+                let cg = col.collision_groups();
+                out.extend_from_slice(&cg.memberships.bits().to_le_bytes());
+                out.extend_from_slice(&cg.filter.bits().to_le_bytes());
+                out.push(cg.test_mode as u8);
+                let sg = col.solver_groups();
+                out.extend_from_slice(&sg.memberships.bits().to_le_bytes());
+                out.extend_from_slice(&sg.filter.bits().to_le_bytes());
+                out.push(sg.test_mode as u8);
+                push_f32(&mut out, col.friction());
+                push_f32(&mut out, col.restitution());
+                let pose = col.position();
+                push_f32(&mut out, pose.translation.x);
+                push_f32(&mut out, pose.translation.y);
+                push_f32(&mut out, pose.translation.z);
+                let q = pose.rotation;
+                for c in [q.x, q.y, q.z, q.w] {
+                    push_f32(&mut out, c);
+                }
+            } else {
+                out.push(0);
+            }
+        }
+
+        out.extend_from_slice(&(self.entity_joints.len() as u64).to_le_bytes());
+        for (id, &(jh, kind)) in &self.entity_joints {
+            push_str(&mut out, id);
+            out.push(kind as u8);
+            if let Some(j) = self.impulse_joints.get(jh) {
+                out.push(1);
+                out.push(u8::from(j.data.is_enabled()));
+                out.push(u8::from(j.data.contacts_enabled));
+                out.extend_from_slice(&j.data.locked_axes.bits().to_le_bytes());
+                out.extend_from_slice(&j.data.limit_axes.bits().to_le_bytes());
+                out.extend_from_slice(&j.data.motor_axes.bits().to_le_bytes());
+                let a1 = j.data.local_anchor1();
+                let a2 = j.data.local_anchor2();
+                push_f32(&mut out, a1.x);
+                push_f32(&mut out, a1.y);
+                push_f32(&mut out, a1.z);
+                push_f32(&mut out, a2.x);
+                push_f32(&mut out, a2.y);
+                push_f32(&mut out, a2.z);
+                for axis in [
+                    JointAxis::LinX,
+                    JointAxis::LinY,
+                    JointAxis::LinZ,
+                    JointAxis::AngX,
+                    JointAxis::AngY,
+                    JointAxis::AngZ,
+                ] {
+                    if let Some(lim) = j.data.limits(axis) {
+                        out.push(1);
+                        push_f32(&mut out, lim.min);
+                        push_f32(&mut out, lim.max);
+                    } else {
+                        out.push(0);
+                    }
+                    if let Some(mot) = j.data.motor(axis) {
+                        out.push(1);
+                        push_f32(&mut out, mot.target_vel);
+                        push_f32(&mut out, mot.target_pos);
+                        push_f32(&mut out, mot.stiffness);
+                        push_f32(&mut out, mot.damping);
+                        push_f32(&mut out, mot.max_force);
+                    } else {
+                        out.push(0);
+                    }
+                }
+            } else {
+                out.push(0);
+            }
+        }
+
+        let contacts = self.active_contacts();
+        out.extend_from_slice(&(contacts.len() as u64).to_le_bytes());
+        for c in contacts {
+            push_str(&mut out, &c.entity_a);
+            push_str(&mut out, &c.entity_b);
+            out.push(u8::from(c.is_sensor));
+        }
+
+        out
     }
 }
 
@@ -1358,5 +1564,53 @@ mod tests {
             target_rot,
             pose.rotation
         );
+    }
+
+    #[test]
+    fn remove_target_entity_cleans_owner_joint_in_3d() {
+        let mut phys = Physics3D::new([0.0, -9.81, 0.0]);
+        let t_a = TransformDoc {
+            position: [0.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        let t_b = TransformDoc {
+            position: [1.0, 2.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        let dyn_rb = RigidBodyComponent {
+            kind: RigidBodyKind::Dynamic,
+            mass: None,
+            friction: None,
+            restitution: None,
+            ccd: false,
+            lock_axes: None,
+            gravity_scale: 1.0,
+        };
+        phys.upsert_entity("a", &t_a, Some(&dyn_rb), None, None);
+        phys.upsert_entity("b", &t_b, Some(&dyn_rb), None, None);
+        let joint = JointComponent {
+            kind: JointKind::Fixed,
+            target_entity: "b".to_string(),
+            local_anchor_a: [0.0; 3],
+            local_anchor_b: [0.0; 3],
+            axis: None,
+            limits: None,
+            motor_target_velocity: None,
+            motor_target_position: None,
+            motor_stiffness: None,
+            motor_damping: None,
+            motor_max_force: None,
+            rest_length: None,
+            stiffness: None,
+            damping: None,
+            contacts_enabled: false,
+            enabled: true,
+        };
+        assert!(phys.upsert_joint("a", &joint));
+        assert!(phys.has_joint("a"));
+        phys.remove_entity("b");
+        assert!(!phys.has_joint("a"));
     }
 }

@@ -114,6 +114,30 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_gravity(&mut self, gravity: [f32; 3]) {
+        match &mut self.inner {
+            PhysicsInner::Dim3(p) => p.set_gravity(gravity),
+            PhysicsInner::Dim2(p) => p.set_gravity([gravity[0], gravity[1]]),
+        }
+    }
+
+    pub fn gravity(&self) -> [f32; 3] {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => p.gravity(),
+            PhysicsInner::Dim2(p) => {
+                let g = p.gravity();
+                [g[0], g[1], 0.0]
+            }
+        }
+    }
+
+    pub fn has_joint(&self, id: &str) -> bool {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => p.has_joint(id),
+            PhysicsInner::Dim2(p) => p.has_joint(id),
+        }
+    }
+
     /// Populates physics bodies and colliders from a `SceneDocument` in deterministic sorted ID order.
     pub fn build_from_scene(scene: &SceneDocument, gravity: [f32; 3]) -> Self {
         let mut world = Self::new(scene.meta.space, gravity);
@@ -397,6 +421,29 @@ impl PhysicsWorld {
             PhysicsInner::Dim3(p) => p.active_contacts(),
             PhysicsInner::Dim2(p) => p.active_contacts(),
         }
+    }
+
+    /// Canonical byte representation of all authoritative physics state (gravity, grounded,
+    /// characters, bodies, colliders, joints, and active contacts) for `DigestVersion::V2`.
+    pub fn authoritative_bytes(&self) -> Vec<u8> {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => p.authoritative_bytes(),
+            PhysicsInner::Dim2(p) => p.authoritative_bytes(),
+        }
+    }
+
+    /// Deterministic 128-bit hex hash of [`PhysicsWorld::authoritative_bytes`].
+    pub fn authoritative_hash(&self) -> String {
+        let bytes = self.authoritative_bytes();
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x9e3779b97f4a7c15;
+        for &b in &bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_add(u64::from(b) ^ (h1 >> 17));
+            h2 = h2.wrapping_mul(0xff51afd7ed558ccd);
+        }
+        format!("{h1:016x}{h2:016x}")
     }
 
     pub fn raycast(

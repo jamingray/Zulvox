@@ -6,6 +6,10 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Declaration, Statement, VariableDeclarationKind};
+use oxc_parser::Source;
+use oxc_span::SourceType;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
     Context, Ctx, Error as JsError, Exception, Function, Module, Object, Runtime, TypedArray, Value,
@@ -1001,6 +1005,22 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
                         parse_json_arg(&data_json)
                     };
                     w.emit_targeted_event(name, h.active_entity.clone(), target, data);
+                })
+            },
+        )?,
+    )?;
+    host.set(
+        "achievementUnlock",
+        Function::new(
+            ctx.clone(),
+            |id: String, data_json: String| -> rquickjs::Result<bool> {
+                with_host(|_, w| {
+                    let data = if data_json.is_empty() {
+                        json!({})
+                    } else {
+                        parse_json_arg(&data_json)
+                    };
+                    w.unlock_achievement(&id, data)
                 })
             },
         )?,
@@ -2703,6 +2723,9 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     emitTo(target, name, data) {
       host.eventEmitTo(unwrapId(target), name, data === undefined ? "" : JSON.stringify(data));
     },
+    unlockAchievement(id, data) {
+      return host.achievementUnlock(String(id), data === undefined ? "" : JSON.stringify(data));
+    },
   };
 
   const graphics = {
@@ -3136,6 +3159,47 @@ fn install_host_bindings(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       h.fn.call(h.ctx, makeCtx(id, propsJson));
     }
   };
+  const __zulvox_baseline_globals = new Set(Object.getOwnPropertyNames(globalThis));
+  const __zulvox_module_snapshots = Object.create(null);
+  function __zulvox_snapshotExports(ns) {
+    const snap = Object.create(null);
+    for (const k of Object.keys(ns)) {
+      const v = ns[k];
+      if (typeof v !== "function") {
+        try { snap[k] = JSON.stringify(v); } catch (_) {}
+      }
+    }
+    return snap;
+  }
+  globalThis.__zulvox_recordModuleSnapshot = function(modName) {
+    const ns = globalThis.__zulvox_modules[modName];
+    if (ns) {
+      __zulvox_module_snapshots[modName] = __zulvox_snapshotExports(ns);
+    }
+  };
+  globalThis.__zulvox_detectModuleMutations = function() {
+    const out = [];
+    for (const name of Object.getOwnPropertyNames(globalThis)) {
+      if (!__zulvox_baseline_globals.has(name) && !name.startsWith("__zulvox_")) {
+        out.push({ module: null, symbol: "globalThis." + name });
+        __zulvox_baseline_globals.add(name);
+      }
+    }
+    for (const modName of Object.keys(__zulvox_module_snapshots)) {
+      const prev = __zulvox_module_snapshots[modName];
+      const ns = globalThis.__zulvox_modules[modName];
+      if (!ns || !prev) continue;
+      for (const k of Object.keys(prev)) {
+        let curStr;
+        try { curStr = JSON.stringify(ns[k]); } catch (_) { continue; }
+        if (curStr !== prev[k]) {
+          out.push({ module: modName, symbol: k });
+          prev[k] = curStr;
+        }
+      }
+    }
+    return JSON.stringify(out);
+  };
 })();
 "#;
     let _: Value = ctx.eval(bootstrap)?;
@@ -3195,6 +3259,45 @@ impl ScriptEngineFactory for QuickJsScriptEngineFactory {
     }
 }
 
+fn detect_mutable_module_bindings(filename: &str, source_text: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::ts());
+    let parsed = Source::from_str(source_text, source_type, &allocator).parse();
+    let mut found = Vec::new();
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::VariableDeclaration(vd)
+                if matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                ) =>
+            {
+                for d in &vd.declarations {
+                    if let Some(ident) = d.id.get_binding_identifier() {
+                        found.push(ident.name.to_string());
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => {
+                if let Declaration::VariableDeclaration(vd) = &exp.declaration
+                    && matches!(
+                        vd.kind,
+                        VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                    )
+                {
+                    for d in &vd.declarations {
+                        if let Some(ident) = d.id.get_binding_identifier() {
+                            found.push(ident.name.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Embedded sandboxed QuickJS script engine implementing `zulvox_sim::ScriptEngine`.
 pub struct QuickJsScriptEngine {
     project_root: Option<PathBuf>,
@@ -3204,10 +3307,13 @@ pub struct QuickJsScriptEngine {
     fuel_remaining: Arc<AtomicU64>,
     budget_exceeded: Arc<AtomicBool>,
     module_versions: BTreeMap<String, u64>,
+    module_sources: BTreeMap<String, String>,
     loaded_modules: BTreeSet<String>,
     module_hooks: BTreeMap<String, ModuleHooks>,
     staged_modules: Vec<String>,
     warnings: Vec<String>,
+    warned_module_state: BTreeSet<(Option<String>, String)>,
+    pending_module_warnings: Vec<(Option<String>, String)>,
     last_tick_calls: u64,
     ticks_since_gc: u64,
     total_errors: usize,
@@ -3262,10 +3368,13 @@ impl QuickJsScriptEngine {
             fuel_remaining,
             budget_exceeded,
             module_versions: BTreeMap::new(),
+            module_sources: BTreeMap::new(),
             loaded_modules: BTreeSet::new(),
             module_hooks: BTreeMap::new(),
             staged_modules: Vec::new(),
             warnings: Vec::new(),
+            warned_module_state: BTreeSet::new(),
+            pending_module_warnings: Vec::new(),
             last_tick_calls: 0,
             ticks_since_gc: 0,
             total_errors: 0,
@@ -3311,19 +3420,27 @@ impl QuickJsScriptEngine {
         module_path: &str,
         source_text: &str,
     ) -> Result<(), Vec<String>> {
-        let rel = normalize_module_name(module_path);
-        let transpiled = transpile_ts(&rel, source_text).map_err(|diags| {
+        self.compile_and_install_module_inner(module_path, source_text, true)
+    }
+
+    fn compile_module_into_context(
+        &self,
+        context: &Context,
+        rel: &str,
+        source_text: &str,
+        next_ver: u64,
+    ) -> Result<u8, Vec<String>> {
+        let transpiled = transpile_ts(rel, source_text).map_err(|diags| {
             diags
                 .into_iter()
                 .map(|d| format!("{}:{}:{}: {} {}", d.file, d.line, d.col, d.code, d.message))
                 .collect::<Vec<_>>()
         })?;
 
-        let next_ver = self.module_versions.get(&rel).copied().unwrap_or(0) + 1;
         let versioned_name = format!("{rel}#v{next_ver}");
         self.reset_fuel();
 
-        let eval_res = self.context.with(|ctx| -> Result<u8, String> {
+        let eval_res = context.with(|ctx| -> Result<u8, String> {
             let declared =
                 Module::declare(ctx.clone(), versioned_name.as_str(), transpiled.js_code)
                     .map_err(|e| format_js_exception(&ctx, e))?;
@@ -3338,14 +3455,20 @@ impl QuickJsScriptEngine {
                 .globals()
                 .get("__zulvox_modules")
                 .map_err(|e| format_js_exception(&ctx, e))?;
-            mods.set(rel.as_str(), ns)
+            mods.set(rel, ns)
                 .map_err(|e| format_js_exception(&ctx, e))?;
+            if let Ok(snap_fn) = ctx
+                .globals()
+                .get::<_, Function>("__zulvox_recordModuleSnapshot")
+            {
+                let _ = snap_fn.call::<(&str,), ()>((rel,));
+            }
             let mask_fn: Function = ctx
                 .globals()
                 .get("__zulvox_moduleHooksMask")
                 .map_err(|e| format_js_exception(&ctx, e))?;
             let mask: u8 = mask_fn
-                .call((rel.as_str(),))
+                .call((rel,))
                 .map_err(|e| format_js_exception(&ctx, e))?;
             Ok(mask)
         });
@@ -3358,15 +3481,112 @@ impl QuickJsScriptEngine {
                 "module '{rel}' exceeded interrupt budget during load"
             )]);
         }
-        let hooks_mask = match eval_res {
-            Ok(mask) => mask,
-            Err(msg) => return Err(vec![msg]),
-        };
+        eval_res.map_err(|msg| vec![msg])
+    }
+
+    fn compile_and_install_module_inner(
+        &mut self,
+        module_path: &str,
+        source_text: &str,
+        check_diagnostics: bool,
+    ) -> Result<(), Vec<String>> {
+        let rel = normalize_module_name(module_path);
+        let next_ver = self.module_versions.get(&rel).copied().unwrap_or(0) + 1;
+        let hooks_mask =
+            self.compile_module_into_context(&self.context, &rel, source_text, next_ver)?;
 
         self.module_versions.insert(rel.clone(), next_ver);
+        self.module_sources
+            .insert(rel.clone(), source_text.to_string());
         self.loaded_modules.insert(rel.clone());
-        self.module_hooks.insert(rel, ModuleHooks(hooks_mask));
+        self.module_hooks
+            .insert(rel.clone(), ModuleHooks(hooks_mask));
+
+        if check_diagnostics {
+            for sym in detect_mutable_module_bindings(&rel, source_text) {
+                self.record_module_state_warning(None, Some(rel.clone()), sym);
+            }
+        }
         Ok(())
+    }
+
+    fn record_module_state_warning(
+        &mut self,
+        world: Option<&mut World>,
+        mod_path: Option<String>,
+        symbol: String,
+    ) {
+        let key = (mod_path.clone(), symbol.clone());
+        if !self.warned_module_state.insert(key.clone()) {
+            return;
+        }
+        let mod_desc = mod_path.as_deref().unwrap_or("<global>");
+        let msg = format!(
+            "ZSC_MODULE_LEVEL_STATE: script module '{mod_desc}' declares or mutates module-level state '{symbol}'; store rollback state in ctx.state instead"
+        );
+        self.warnings.push(msg.clone());
+        if let Some(w) = world {
+            w.push_script_log(ScriptLogEntry {
+                tick: w.clock.tick,
+                entity_id: None,
+                module: mod_path.clone(),
+                level: "warn".to_string(),
+                message: msg,
+                data: Some(json!({
+                    "code": "ZSC_MODULE_LEVEL_STATE",
+                    "module": mod_path,
+                    "symbol": symbol,
+                })),
+            });
+        } else {
+            self.pending_module_warnings.push(key);
+        }
+    }
+
+    fn flush_pending_module_warnings(&mut self, world: &mut World) {
+        if self.pending_module_warnings.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_module_warnings);
+        for (mod_path, symbol) in pending {
+            let mod_desc = mod_path.as_deref().unwrap_or("<global>");
+            let msg = format!(
+                "ZSC_MODULE_LEVEL_STATE: script module '{mod_desc}' declares or mutates module-level state '{symbol}'; store rollback state in ctx.state instead"
+            );
+            world.push_script_log(ScriptLogEntry {
+                tick: world.clock.tick,
+                entity_id: None,
+                module: mod_path.clone(),
+                level: "warn".to_string(),
+                message: msg,
+                data: Some(json!({
+                    "code": "ZSC_MODULE_LEVEL_STATE",
+                    "module": mod_path,
+                    "symbol": symbol,
+                })),
+            });
+        }
+    }
+
+    fn check_runtime_module_mutations(&mut self, world: &mut World) {
+        #[derive(serde::Deserialize)]
+        struct MutatedBinding {
+            module: Option<String>,
+            symbol: String,
+        }
+        let raw_opt = self.context.with(|ctx| -> Option<String> {
+            let f: Function = ctx.globals().get("__zulvox_detectModuleMutations").ok()?;
+            f.call::<(), String>(()).ok()
+        });
+        let Some(raw) = raw_opt else {
+            return;
+        };
+        let Ok(items) = serde_json::from_str::<Vec<MutatedBinding>>(&raw) else {
+            return;
+        };
+        for item in items {
+            self.record_module_state_warning(Some(world), item.module, item.symbol);
+        }
     }
 
     fn record_error(
@@ -3685,6 +3905,7 @@ impl QuickJsScriptEngine {
         });
         for rel in staged {
             self.module_versions.remove(&rel);
+            self.module_sources.remove(&rel);
             self.loaded_modules.remove(&rel);
             self.module_hooks.remove(&rel);
         }
@@ -3702,7 +3923,9 @@ impl QuickJsScriptEngine {
 impl ScriptEngine for QuickJsScriptEngine {
     fn init_world(&mut self, world: &mut World) -> Result<(), String> {
         self.staged_modules.clear();
-        if self.ensure_entities_initialized(world) {
+        let did_init = self.ensure_entities_initialized(world);
+        self.flush_pending_module_warnings(world);
+        if did_init {
             self.sync_states_to_world(world);
         }
         Ok(())
@@ -3912,6 +4135,7 @@ impl ScriptEngine for QuickJsScriptEngine {
         if any_ran {
             self.sync_states_to_world(world);
         }
+        self.flush_pending_module_warnings(world);
         self.staged_modules.clear();
         Ok(())
     }
@@ -3921,6 +4145,7 @@ impl ScriptEngine for QuickJsScriptEngine {
         let paused_only = world.clock.simulation_paused;
         let mut cursor = world.latest_event_seq();
         let did_init = self.ensure_entities_initialized(world);
+        self.flush_pending_module_warnings(world);
 
         // Group alive scripted entities deterministically by (module_path, entity_id) using scratch buffer.
         let mut instances = std::mem::take(&mut self.scratch_instances);
@@ -4193,6 +4418,7 @@ impl ScriptEngine for QuickJsScriptEngine {
         if did_init || self.last_tick_calls > 0 {
             self.sync_states_to_world(world);
         }
+        self.check_runtime_module_mutations(world);
 
         // Throttle QuickJS GC to avoid full heap sweep overhead on every simulation tick.
         self.ticks_since_gc += 1;
@@ -4245,6 +4471,7 @@ impl ScriptEngine for QuickJsScriptEngine {
             };
         }
 
+        self.flush_pending_module_warnings(world);
         world.script_disabled_modules.remove(&rel);
         let reloaded_entities: Vec<String> = world
             .entities
@@ -4292,6 +4519,79 @@ impl ScriptEngine for QuickJsScriptEngine {
     }
 
     fn on_world_restored(&mut self, world: &mut World) -> Result<(), String> {
+        let mut required_modules: BTreeSet<String> = BTreeSet::new();
+        for ent in &world.scene.entities {
+            if let Some(Component::Script(sc)) = ent.components.get("script") {
+                required_modules.insert(normalize_module_name(&sc.module));
+            }
+        }
+        for ent in world.entities.values() {
+            if ent.alive
+                && let Some(Component::Script(sc)) = ent.components.get("script")
+            {
+                required_modules.insert(normalize_module_name(&sc.module));
+            }
+        }
+
+        let mut sources_to_eval: Vec<(String, String)> = Vec::with_capacity(required_modules.len());
+        for mod_path in &required_modules {
+            let src = if let Some(s) = self.module_sources.get(mod_path) {
+                s.clone()
+            } else {
+                let loaded = self.load_module_source(mod_path)?;
+                transpile_ts(mod_path, &loaded).map_err(|diags| {
+                    diags
+                        .into_iter()
+                        .map(|d| {
+                            format!("{}:{}:{}: {} {}", d.file, d.line, d.col, d.code, d.message)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })?;
+                loaded
+            };
+            sources_to_eval.push((mod_path.clone(), src));
+        }
+
+        let new_context = Context::full(&self.runtime)
+            .map_err(|e| format!("failed to recreate QuickJS context: {e}"))?;
+        new_context
+            .with(|ctx| install_host_bindings(&ctx))
+            .map_err(|e| format!("failed to reinstall Zulvox JS bindings: {e}"))?;
+
+        let mut new_loaded = BTreeSet::new();
+        let mut new_hooks = BTreeMap::new();
+        let mut new_versions = BTreeMap::new();
+        let mut new_sources = BTreeMap::new();
+
+        for (mod_path, src) in sources_to_eval {
+            let next_ver = self.module_versions.get(&mod_path).copied().unwrap_or(0) + 1;
+            let hooks_mask = self
+                .compile_module_into_context(&new_context, &mod_path, &src, next_ver)
+                .map_err(|errs| {
+                    format!(
+                        "failed to re-evaluate module '{mod_path}' on restore: {}",
+                        errs.join("; ")
+                    )
+                })?;
+            new_versions.insert(mod_path.clone(), next_ver);
+            new_sources.insert(mod_path.clone(), src);
+            new_loaded.insert(mod_path.clone());
+            new_hooks.insert(mod_path, ModuleHooks(hooks_mask));
+        }
+
+        self.context = new_context;
+        self.loaded_modules = new_loaded;
+        self.module_hooks = new_hooks;
+        for (mod_path, ver) in new_versions {
+            self.module_versions.insert(mod_path, ver);
+        }
+        for (mod_path, src) in new_sources {
+            self.module_sources.insert(mod_path, src);
+        }
+        self.staged_modules.clear();
+        self.ticks_since_gc = 0;
+
         self.push_world_states_to_js(world);
         Ok(())
     }

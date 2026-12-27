@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,6 +27,9 @@ pub enum DecodedTexturePayload {
 #[derive(Debug)]
 pub struct CompletedTexture {
     pub key: String,
+    pub project_generation: u64,
+    pub scene_generation: u64,
+    pub dependency_revision: u64,
     pub payload: Result<DecodedTexturePayload, String>,
 }
 
@@ -43,14 +45,17 @@ struct StreamRequest {
     key: String,
     path: PathBuf,
     srgb: bool,
+    project_generation: u64,
+    scene_generation: u64,
+    dependency_revision: u64,
 }
 
 /// Bounded worker-pool queue for off-thread texture disk reads and decoding.
 pub struct AssetStreamQueue {
     req_tx: Option<Sender<StreamRequest>>,
     done_rx: Receiver<CompletedTexture>,
-    in_flight: HashSet<String>,
-    pending_count: Arc<AtomicUsize>,
+    in_flight: HashSet<(String, u64, u64, u64)>,
+    active_jobs: usize,
     completed_count: usize,
     failed_count: usize,
     workers: Vec<thread::JoinHandle<()>>,
@@ -63,13 +68,11 @@ impl AssetStreamQueue {
         let (req_tx, req_rx) = mpsc::channel::<StreamRequest>();
         let (done_tx, done_rx) = mpsc::channel::<CompletedTexture>();
         let req_rx = Arc::new(Mutex::new(req_rx));
-        let pending_count = Arc::new(AtomicUsize::new(0));
         let mut workers = Vec::with_capacity(count);
 
         for i in 0..count {
             let rx = Arc::clone(&req_rx);
             let tx = done_tx.clone();
-            let pending = Arc::clone(&pending_count);
             let handle = thread::Builder::new()
                 .name(format!("zulvox-asset-stream-{i}"))
                 .spawn(move || {
@@ -87,9 +90,11 @@ impl AssetStreamQueue {
                         let payload = load_and_decode_texture(&req.path, req.srgb);
                         let _ = tx.send(CompletedTexture {
                             key: req.key,
+                            project_generation: req.project_generation,
+                            scene_generation: req.scene_generation,
+                            dependency_revision: req.dependency_revision,
                             payload,
                         });
-                        pending.fetch_sub(1, Ordering::AcqRel);
                     }
                 })
                 .expect("spawn asset stream worker");
@@ -100,7 +105,7 @@ impl AssetStreamQueue {
             req_tx: Some(req_tx),
             done_rx,
             in_flight: HashSet::new(),
-            pending_count,
+            active_jobs: 0,
             completed_count: 0,
             failed_count: 0,
             workers,
@@ -110,28 +115,64 @@ impl AssetStreamQueue {
     /// Enqueues a texture read+decode request if `key` is not already in flight.
     /// Returns `true` if newly queued.
     pub fn request_texture(&mut self, key: impl Into<String>, path: PathBuf, srgb: bool) -> bool {
+        self.request_texture_tagged(key, path, srgb, 0, 0, 0)
+    }
+
+    /// Enqueues a generation- and revision-tagged texture read+decode request if not already in flight.
+    /// Returns `true` if newly queued.
+    pub fn request_texture_tagged(
+        &mut self,
+        key: impl Into<String>,
+        path: PathBuf,
+        srgb: bool,
+        project_generation: u64,
+        scene_generation: u64,
+        dependency_revision: u64,
+    ) -> bool {
         let key = key.into();
-        if self.in_flight.contains(&key) {
+        let tag = (
+            key.clone(),
+            project_generation,
+            scene_generation,
+            dependency_revision,
+        );
+        if self.in_flight.contains(&tag) {
             return false;
         }
         let Some(ref tx) = self.req_tx else {
             return false;
         };
-        self.in_flight.insert(key.clone());
-        self.pending_count.fetch_add(1, Ordering::AcqRel);
+        self.in_flight.insert(tag.clone());
+        self.active_jobs += 1;
         if tx
             .send(StreamRequest {
-                key: key.clone(),
+                key,
                 path,
                 srgb,
+                project_generation,
+                scene_generation,
+                dependency_revision,
             })
             .is_err()
         {
-            self.in_flight.remove(&key);
-            self.pending_count.fetch_sub(1, Ordering::AcqRel);
+            self.in_flight.remove(&tag);
+            self.active_jobs = self.active_jobs.saturating_sub(1);
             return false;
         }
         true
+    }
+
+    /// Removes in-flight tracking entries older than `min_project_gen` so superseded project
+    /// loads never block fresh requests.
+    pub fn cancel_stale(&mut self, min_project_gen: u64) {
+        self.in_flight
+            .retain(|(_, pgen, _, _)| *pgen >= min_project_gen);
+    }
+
+    /// Clears all in-flight tracking entries so subsequent requests for the same key or path
+    /// are never blocked by superseded jobs.
+    pub fn invalidate_in_flight(&mut self) {
+        self.in_flight.clear();
     }
 
     /// Drains up to `budget` completed texture payloads without blocking.
@@ -149,10 +190,10 @@ impl AssetStreamQueue {
         out
     }
 
-    /// Blocks until every currently in-flight request completes and returns them all.
+    /// Blocks until every currently queued or in-flight request completes and returns them all.
     pub fn drain_blocking(&mut self) -> Vec<CompletedTexture> {
         let mut out = Vec::new();
-        while !self.in_flight.is_empty() {
+        while self.active_jobs > 0 || !self.in_flight.is_empty() {
             match self.done_rx.recv() {
                 Ok(item) => {
                     self.record_completed(&item);
@@ -161,11 +202,21 @@ impl AssetStreamQueue {
                 Err(_) => break,
             }
         }
+        while let Ok(item) = self.done_rx.try_recv() {
+            self.record_completed(&item);
+            out.push(item);
+        }
         out
     }
 
     fn record_completed(&mut self, item: &CompletedTexture) {
-        self.in_flight.remove(&item.key);
+        self.in_flight.remove(&(
+            item.key.clone(),
+            item.project_generation,
+            item.scene_generation,
+            item.dependency_revision,
+        ));
+        self.active_jobs = self.active_jobs.saturating_sub(1);
         if item.payload.is_ok() {
             self.completed_count += 1;
         } else {
@@ -175,14 +226,29 @@ impl AssetStreamQueue {
 
     pub fn stats(&self) -> StreamingStats {
         StreamingStats {
-            pending: self.pending_count.load(Ordering::Acquire),
+            pending: self.active_jobs,
             completed: self.completed_count,
             failed: self.failed_count,
         }
     }
 
     pub fn is_in_flight(&self, key: &str) -> bool {
-        self.in_flight.contains(key)
+        self.in_flight.iter().any(|(k, _, _, _)| k == key)
+    }
+
+    pub fn is_in_flight_tagged(
+        &self,
+        key: &str,
+        project_generation: u64,
+        scene_generation: u64,
+        dependency_revision: u64,
+    ) -> bool {
+        self.in_flight.contains(&(
+            key.to_string(),
+            project_generation,
+            scene_generation,
+            dependency_revision,
+        ))
     }
 }
 

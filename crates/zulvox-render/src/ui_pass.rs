@@ -1,9 +1,15 @@
 //! Screen-space alpha-blended 2D UI overlay pass with SDF rounded bordered rects
 //! and an embedded crisp 8x12 ASCII bitmap font atlas (`32..=126`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+use crate::asset_cache::{
+    AssetCacheKind, AssetCacheStats, AssetResidencyTracker, MAX_ASSET_LOAD_RETRIES, TypedAssetKey,
+    cache_id_matches_source, hash_import_options, is_safe_relative_path as is_safe_cache_rel_path,
+    normalize_asset_source,
+};
 
 use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont};
 use bytemuck::{Pod, Zeroable};
@@ -408,6 +414,7 @@ enum CpuFontData {
         tex_w: u32,
         tex_h: u32,
         rgba: Vec<u8>,
+        tex_source: String,
         line_height: f32,
         base_size: f32,
         anti_alias: bool,
@@ -419,8 +426,12 @@ enum CpuFontData {
 #[derive(Default)]
 struct UiFontLibraryInner {
     project_root: Option<PathBuf>,
+    project_generation: u64,
     assets: BTreeMap<String, AssetDecl>,
-    fonts: HashMap<String, Option<CpuFontData>>,
+    dependency_revisions: HashMap<String, u64>,
+    fonts: HashMap<(u64, String, u64), CpuFontData>,
+    failed_attempts: HashMap<(u64, String, u64), u32>,
+    bitmap_tex_deps: HashMap<String, String>,
 }
 
 /// CPU-side custom font & bitmap font loader and [`UiFontMetrics`] implementation (`v3.4.0`, `GAP-1`).
@@ -439,18 +450,35 @@ impl UiFontLibrary {
         Self {
             inner: Mutex::new(UiFontLibraryInner {
                 project_root,
+                project_generation: 0,
                 assets: BTreeMap::new(),
+                dependency_revisions: HashMap::new(),
                 fonts: HashMap::new(),
+                failed_attempts: HashMap::new(),
+                bitmap_tex_deps: HashMap::new(),
             }),
         }
     }
 
     pub fn set_project_root(&self, root: Option<PathBuf>) {
+        let next_gen = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.project_root != root {
+                guard.project_generation.wrapping_add(1)
+            } else {
+                guard.project_generation
+            }
+        };
+        self.set_project_root_with_generation(root, next_gen);
+    }
+
+    pub fn set_project_root_with_generation(&self, root: Option<PathBuf>, project_generation: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.project_root != root {
-            guard.project_root = root;
-            guard.fonts.clear();
-        }
+        guard.project_root = root;
+        guard.project_generation = project_generation;
+        guard.fonts.clear();
+        guard.failed_attempts.clear();
+        guard.bitmap_tex_deps.clear();
     }
 
     pub fn sync_assets(&self, assets: &BTreeMap<String, AssetDecl>) {
@@ -458,30 +486,88 @@ impl UiFontLibrary {
         if guard.assets != *assets {
             guard.assets = assets.clone();
             guard.fonts.clear();
+            guard.failed_attempts.clear();
         }
     }
 
-    fn resolve_font(&self, font_ref: &str) -> Option<(String, CpuFontData)> {
+    pub fn invalidate_asset(&self, rel_path_or_key: &str) -> Vec<String> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let rel = guard
+        let mut targets = BTreeSet::new();
+        let norm = normalize_asset_source(rel_path_or_key);
+        if !norm.is_empty() {
+            targets.insert(norm.clone());
+        }
+        if let Some(decl) = guard.assets.get(rel_path_or_key) {
+            targets.insert(normalize_asset_source(&decl.path));
+        }
+        let dependent_fonts: Vec<String> = guard
+            .bitmap_tex_deps
+            .iter()
+            .filter(|(_, tex_src)| targets.contains(*tex_src))
+            .map(|(font_src, _)| font_src.clone())
+            .collect();
+        for f in dependent_fonts {
+            targets.insert(f);
+        }
+        for t in &targets {
+            let rev = guard.dependency_revisions.entry(t.clone()).or_insert(0);
+            *rev = rev.wrapping_add(1);
+        }
+        guard.fonts.retain(|(_, src, _), _| !targets.contains(src));
+        guard
+            .failed_attempts
+            .retain(|(_, src, _), _| !targets.contains(src));
+        guard
+            .bitmap_tex_deps
+            .retain(|font_src, tex_src| !targets.contains(font_src) && !targets.contains(tex_src));
+        targets.into_iter().collect()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.failed_attempts.len()
+    }
+
+    fn resolve_font(&self, font_ref: &str) -> Option<(TypedAssetKey, CpuFontData)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_rel = guard
             .assets
             .get(font_ref)
             .map(|d| d.path.as_str())
-            .unwrap_or(font_ref)
-            .trim()
-            .replace('\\', "/");
-        if rel.is_empty() || !is_safe_rel_path(&rel) {
+            .unwrap_or(font_ref);
+        let rel = normalize_asset_source(raw_rel);
+        if rel.is_empty() || !is_safe_cache_rel_path(&rel) {
             return None;
         }
-        if let Some(cached) = guard.fonts.get(&rel) {
-            return cached.clone().map(|d| (rel, d));
+        let pgen = guard.project_generation;
+        let dep_rev = guard.dependency_revisions.get(&rel).copied().unwrap_or(0);
+        let cache_key = (pgen, rel.clone(), dep_rev);
+        if let Some(cached) = guard.fonts.get(&cache_key) {
+            let typed = TypedAssetKey::new(pgen, AssetCacheKind::Font, &rel, 0, dep_rev);
+            return Some((typed, cached.clone()));
+        }
+        let attempts = guard.failed_attempts.get(&cache_key).copied().unwrap_or(0);
+        if attempts >= MAX_ASSET_LOAD_RETRIES {
+            return None;
         }
         let loaded = guard
             .project_root
             .as_deref()
             .and_then(|root| load_cpu_font(root, &guard.assets, &rel));
-        guard.fonts.insert(rel.clone(), loaded.clone());
-        loaded.map(|d| (rel, d))
+        if let Some(data) = loaded {
+            if let CpuFontData::Bitmap { ref tex_source, .. } = data {
+                guard
+                    .bitmap_tex_deps
+                    .insert(rel.clone(), tex_source.clone());
+            }
+            guard.failed_attempts.remove(&cache_key);
+            guard.fonts.insert(cache_key, data.clone());
+            let typed = TypedAssetKey::new(pgen, AssetCacheKind::Font, &rel, 0, dep_rev);
+            Some((typed, data))
+        } else {
+            guard.failed_attempts.insert(cache_key, attempts + 1);
+            None
+        }
     }
 
     pub fn measure_line_width(&self, line: &str, font_size: f32, font_asset: Option<&str>) -> f32 {
@@ -747,7 +833,7 @@ fn load_cpu_font(
     if lower.ends_with(".font.json") {
         let raw = std::fs::read_to_string(&full).ok()?;
         let doc: FontDocument = parse_font_json(&raw).ok()?;
-        let (_tex_rel_key, tex_full) =
+        let (tex_rel_key, tex_full) =
             resolve_font_texture_path(project_root, assets, font_rel, &doc.texture)?;
         let (tex_w, tex_h, rgba) = decode_image_rgba(&tex_full)?;
         let mut glyphs = HashMap::new();
@@ -806,6 +892,7 @@ fn load_cpu_font(
             tex_w,
             tex_h,
             rgba,
+            tex_source: normalize_asset_source(&tex_rel_key),
             line_height,
             base_size,
             anti_alias: doc.anti_alias,
@@ -898,7 +985,6 @@ fn load_cpu_font(
         let page_file = page0_file?;
         let (tex_rel_key, tex_full) =
             resolve_font_texture_path(project_root, assets, font_rel, &page_file)?;
-        let _ = tex_rel_key;
         let (tex_w, tex_h, rgba) = decode_image_rgba(&tex_full)?;
         let base_size = info_size.or(common_base).unwrap_or(lh).max(1.0);
         let fallback_advance = glyphs
@@ -909,6 +995,7 @@ fn load_cpu_font(
             tex_w,
             tex_h,
             rgba,
+            tex_source: normalize_asset_source(&tex_rel_key),
             line_height: lh,
             base_size,
             anti_alias: smooth_aa,
@@ -1344,6 +1431,16 @@ impl DynamicGlyphAtlas {
             }
         }
     }
+
+    fn approx_cpu_bytes(&self) -> u64 {
+        self.pages.iter().map(|p| p.pixels.len() as u64).sum()
+    }
+
+    fn approx_gpu_bytes(&self) -> u64 {
+        let per_page = u64::from(ATLAS_W) * u64::from(ATLAS_H) * 4;
+        let mips_factor = if self.anti_alias { 131 } else { 100 }; // ~1.31x for 3 mips
+        (self.pages.len() as u64) * per_page * mips_factor / 100
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1449,6 +1546,9 @@ struct UiFontRenderCtx<'a> {
     default_atlas: &'a mut DynamicGlyphAtlas,
     custom_ttf: &'a mut HashMap<(String, bool), DynamicGlyphAtlas>,
     bitmap_gpu: &'a mut HashMap<(String, bool), BitmapFontGpu>,
+    residency: &'a mut AssetResidencyTracker,
+    bitmap_font_deps: &'a mut HashMap<String, String>,
+    frame: u64,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     bgl: &'a wgpu::BindGroupLayout,
@@ -1483,13 +1583,14 @@ fn push_text_unified(
 
     if let Some(ref mut fc) = font_ctx {
         if let Some(ref font_ref) = node.font_asset
-            && let Some((resolved_key, cpu_font)) = fc.font_library.resolve_font(font_ref)
+            && let Some((base_typed_key, cpu_font)) = fc.font_library.resolve_font(font_ref)
         {
             match cpu_font {
                 CpuFontData::Bitmap {
                     tex_w,
                     tex_h,
                     rgba,
+                    tex_source,
                     line_height,
                     base_size,
                     anti_alias: doc_aa,
@@ -1498,6 +1599,13 @@ fn push_text_unified(
                     ..
                 } => {
                     let eff_aa = node.font_anti_alias.unwrap_or(doc_aa);
+                    let mut typed_key = base_typed_key;
+                    let mut opt_bytes = Vec::with_capacity(2 + tex_source.len());
+                    opt_bytes.push(u8::from(eff_aa));
+                    opt_bytes.push(1);
+                    opt_bytes.extend_from_slice(tex_source.as_bytes());
+                    typed_key.import_options = hash_import_options(&opt_bytes);
+                    let resolved_key = typed_key.to_cache_id();
                     let cache_key = (resolved_key.clone(), eff_aa);
                     if !fc.bitmap_gpu.contains_key(&cache_key) {
                         let tex = fc.device.create_texture(&wgpu::TextureDescriptor {
@@ -1557,6 +1665,16 @@ fn push_text_unified(
                         });
                         fc.bitmap_gpu
                             .insert(cache_key.clone(), BitmapFontGpu { _tex: tex, bg });
+                        fc.bitmap_font_deps.insert(resolved_key.clone(), tex_source);
+                        let gpu_bytes = u64::from(tex_w.max(1)) * u64::from(tex_h.max(1)) * 4;
+                        fc.residency.mark_resident(
+                            typed_key,
+                            rgba.len() as u64,
+                            gpu_bytes,
+                            fc.frame,
+                        );
+                    } else {
+                        fc.residency.touch(&typed_key, fc.frame);
                     }
                     let base = if base_size > 0.0 {
                         base_size
@@ -1636,13 +1754,18 @@ fn push_text_unified(
                 }
                 CpuFontData::Ttf { font } => {
                     let eff_aa = node.font_anti_alias.unwrap_or(true);
+                    let mut typed_key = base_typed_key;
+                    typed_key.import_options = hash_import_options(&[u8::from(eff_aa), 2]);
+                    let resolved_key = typed_key.to_cache_id();
                     let cache_key = (resolved_key.clone(), eff_aa);
                     let sampler = if eff_aa {
                         fc.linear_sampler
                     } else {
                         fc.nearest_sampler
                     };
+                    let mut newly_created = false;
                     let atlas_dyn = fc.custom_ttf.entry(cache_key).or_insert_with(|| {
+                        newly_created = true;
                         DynamicGlyphAtlas::from_font(
                             font.clone(),
                             eff_aa,
@@ -1652,6 +1775,16 @@ fn push_text_unified(
                             sampler,
                         )
                     });
+                    if newly_created {
+                        fc.residency.mark_resident(
+                            typed_key.clone(),
+                            atlas_dyn.approx_cpu_bytes(),
+                            atlas_dyn.approx_gpu_bytes(),
+                            fc.frame,
+                        );
+                    } else {
+                        fc.residency.touch(&typed_key, fc.frame);
+                    }
                     let line_h = fs * LINE_HEIGHT_FACTOR;
                     let total_h = lines.len() as f32 * line_h;
                     let start_y = if centered {
@@ -2019,8 +2152,11 @@ fn clip_quad_to_rect(
 
 struct UiImageCtx<'a> {
     project_root: Option<&'a std::path::Path>,
+    project_generation: u64,
+    frame: u64,
     assets: Option<&'a BTreeMap<String, zulvox_contract::AssetDecl>>,
-    cache: &'a mut HashMap<String, Option<UiImageTex>>,
+    cache: &'a mut HashMap<String, UiImageTex>,
+    residency: &'a mut AssetResidencyTracker,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     bgl: &'a wgpu::BindGroupLayout,
@@ -2034,34 +2170,59 @@ fn ensure_ui_image(ctx: &mut UiImageCtx<'_>, raw_ref: &str) -> Option<(String, u
         .and_then(|a| a.get(raw_ref))
         .map(|d| d.path.as_str())
         .unwrap_or(raw_ref);
-    let key = rel.replace('\\', "/");
-    if let Some(entry) = ctx.cache.get(&key) {
-        return entry.as_ref().map(|t| (key, t.width, t.height));
+    let resolved_source = normalize_asset_source(rel);
+    if !is_safe_cache_rel_path(&resolved_source) {
+        return None;
+    }
+    let dep_rev = ctx.residency.dependency_revision(&resolved_source);
+    let typed_key = TypedAssetKey::new(
+        ctx.project_generation,
+        AssetCacheKind::UiImage,
+        &resolved_source,
+        0,
+        dep_rev,
+    );
+    let cache_id = typed_key.to_cache_id();
+    if let Some(entry) = ctx.cache.get(&cache_id) {
+        ctx.residency.touch(&typed_key, ctx.frame);
+        return Some((cache_id, entry.width, entry.height));
+    }
+    if !ctx.residency.can_attempt(&typed_key, ctx.frame) {
+        return None;
     }
     let root = ctx.project_root?;
-    if !is_safe_rel_path(&key) {
-        ctx.cache.insert(key, None);
-        return None;
-    }
-    let full = root.join(&key);
-    let Ok(bytes) = std::fs::read(&full) else {
-        ctx.cache.insert(key, None);
-        return None;
+    let full = root.join(&resolved_source);
+    let bytes = match std::fs::read(&full) {
+        Ok(b) => b,
+        Err(e) => {
+            ctx.residency
+                .mark_failed(typed_key, e.to_string(), ctx.frame);
+            return None;
+        }
     };
     let (w, h, rgba) = if crate::ktx2::is_ktx2_path(&full) || crate::ktx2::is_ktx2_bytes(&bytes) {
-        let Ok(img) = crate::ktx2::parse_ktx2(&bytes) else {
-            ctx.cache.insert(key, None);
-            return None;
+        let img = match crate::ktx2::parse_ktx2(&bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                ctx.residency.mark_failed(typed_key, e, ctx.frame);
+                return None;
+            }
         };
-        let Ok(dec) = crate::ktx2::decode_ktx2_level0_to_rgba(&img) else {
-            ctx.cache.insert(key, None);
-            return None;
-        };
-        dec
+        match crate::ktx2::decode_ktx2_level0_to_rgba(&img) {
+            Ok(d) => d,
+            Err(e) => {
+                ctx.residency.mark_failed(typed_key, e, ctx.frame);
+                return None;
+            }
+        }
     } else {
-        let Ok(img) = image::load_from_memory(&bytes) else {
-            ctx.cache.insert(key, None);
-            return None;
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                ctx.residency
+                    .mark_failed(typed_key, e.to_string(), ctx.frame);
+                return None;
+            }
         };
         let rgba8 = img.to_rgba8();
         let (iw, ih) = rgba8.dimensions();
@@ -2130,17 +2291,21 @@ fn ensure_ui_image(ctx: &mut UiImageCtx<'_>, raw_ref: &str) -> Option<(String, u
             },
         ],
     });
+    let cpu_bytes = rgba.len() as u64;
+    let gpu_bytes = u64::from(w) * u64::from(h) * 4;
+    ctx.residency
+        .mark_resident(typed_key, cpu_bytes, gpu_bytes, ctx.frame);
     ctx.cache.insert(
-        key.clone(),
-        Some(UiImageTex {
+        cache_id.clone(),
+        UiImageTex {
             _tex: tex,
             bg_linear,
             bg_nearest,
             width: w,
             height: h,
-        }),
+        },
     );
-    Some((key, w, h))
+    Some((cache_id, w, h))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3373,7 +3538,13 @@ pub struct UiPass {
     bitmap_font_gpu: HashMap<(String, bool), BitmapFontGpu>,
     default_font_asset: Option<String>,
     project_root: Option<std::path::PathBuf>,
-    image_cache: HashMap<String, Option<UiImageTex>>,
+    project_generation: u64,
+    frame_counter: u64,
+    image_cache: HashMap<String, UiImageTex>,
+    image_residency: AssetResidencyTracker,
+    font_residency: AssetResidencyTracker,
+    bitmap_font_deps: HashMap<String, String>,
+    known_assets: BTreeMap<String, AssetDecl>,
     layers: Vec<UiLayerBuffers>,
     slot_batches: Vec<Vec<UiLayerBuffers>>,
     pub focused_id: Option<String>,
@@ -3465,7 +3636,13 @@ impl UiPass {
             bitmap_font_gpu: HashMap::new(),
             default_font_asset: None,
             project_root: None,
+            project_generation: 0,
+            frame_counter: 0,
             image_cache: HashMap::new(),
+            image_residency: AssetResidencyTracker::new(),
+            font_residency: AssetResidencyTracker::new(),
+            bitmap_font_deps: HashMap::new(),
+            known_assets: BTreeMap::new(),
             layers,
             slot_batches: vec![Vec::new()],
             focused_id: None,
@@ -3478,11 +3655,83 @@ impl UiPass {
 
     /// Sets the project root directory used for resolving `imageAsset` and custom font UI assets.
     pub fn set_project_root(&mut self, root: Option<std::path::PathBuf>) {
-        self.font_library.set_project_root(root.clone());
+        let next_gen = self.project_generation.wrapping_add(1);
+        self.set_project_root_with_generation(root, next_gen);
+    }
+
+    /// Sets the project root directory and generation, clearing all project-scoped UI image and
+    /// font caches.
+    pub fn set_project_root_with_generation(
+        &mut self,
+        root: Option<std::path::PathBuf>,
+        project_generation: u64,
+    ) {
+        self.project_generation = project_generation;
+        self.font_library
+            .set_project_root_with_generation(root.clone(), project_generation);
         self.project_root = root;
         self.image_cache.clear();
         self.custom_ttf_atlases.clear();
         self.bitmap_font_gpu.clear();
+        self.bitmap_font_deps.clear();
+        self.known_assets.clear();
+        self.image_residency.clear_all_entries();
+        self.font_residency.clear_all_entries();
+    }
+
+    pub fn project_generation(&self) -> u64 {
+        self.project_generation
+    }
+
+    pub fn cache_stats(&self) -> AssetCacheStats {
+        let mut stats = self
+            .image_residency
+            .stats()
+            .combine(self.font_residency.stats());
+        stats.failed_count += self.font_library.failed_count();
+        stats
+    }
+
+    /// Invalidates UI images, custom TTF fonts, and bitmap fonts matching `rel_path_or_key` or
+    /// depending on a texture at `rel_path_or_key`.
+    pub fn invalidate_asset(&mut self, rel_path_or_key: &str) {
+        let mut targets = BTreeSet::new();
+        let norm = normalize_asset_source(rel_path_or_key);
+        if !norm.is_empty() {
+            targets.insert(norm);
+        }
+        if let Some(decl) = self.known_assets.get(rel_path_or_key) {
+            targets.insert(normalize_asset_source(&decl.path));
+        }
+        for src in self.font_library.invalidate_asset(rel_path_or_key) {
+            targets.insert(src);
+        }
+        for t in &targets {
+            self.image_residency.bump_dependency_revision(t);
+            self.font_residency.bump_dependency_revision(t);
+        }
+        let dependent_bitmap_ids: Vec<String> = self
+            .bitmap_font_deps
+            .iter()
+            .filter(|(_, tex_src)| targets.contains(*tex_src))
+            .map(|(cache_id, _)| cache_id.clone())
+            .collect();
+        self.image_cache
+            .retain(|cache_id, _| !targets.iter().any(|t| cache_id_matches_source(cache_id, t)));
+        self.custom_ttf_atlases.retain(|(cache_id, _), _| {
+            !targets.iter().any(|t| cache_id_matches_source(cache_id, t))
+        });
+        self.bitmap_font_gpu.retain(|(cache_id, _), _| {
+            !dependent_bitmap_ids.contains(cache_id)
+                && !targets.iter().any(|t| cache_id_matches_source(cache_id, t))
+        });
+        self.bitmap_font_deps.retain(|cache_id, tex_src| {
+            !dependent_bitmap_ids.contains(cache_id) && !targets.contains(tex_src)
+        });
+        self.image_residency
+            .invalidate_matching(|k| targets.contains(&k.resolved_source));
+        self.font_residency
+            .invalidate_matching(|k| targets.contains(&k.resolved_source));
     }
 
     /// Returns the number of allocated dynamic Unicode font atlas pages.
@@ -3623,7 +3872,11 @@ impl UiPass {
         let logical_h = (height as f32 / eff_scale).max(1.0);
         if let Some(a) = assets {
             self.font_library.sync_assets(a);
+            for (k, v) in a {
+                self.known_assets.insert(k.clone(), v.clone());
+            }
         }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         let default_font_opt = if slot == 0 {
             self.default_font_asset.clone()
         } else {
@@ -3631,8 +3884,11 @@ impl UiPass {
         };
         let mut img_ctx = UiImageCtx {
             project_root: self.project_root.as_deref(),
+            project_generation: self.project_generation,
+            frame: self.frame_counter,
             assets,
             cache: &mut self.image_cache,
+            residency: &mut self.image_residency,
             device,
             queue,
             bgl: &self.font_bgl,
@@ -3644,6 +3900,9 @@ impl UiPass {
             default_atlas: &mut self.glyph_atlas,
             custom_ttf: &mut self.custom_ttf_atlases,
             bitmap_gpu: &mut self.bitmap_font_gpu,
+            residency: &mut self.font_residency,
+            bitmap_font_deps: &mut self.bitmap_font_deps,
+            frame: self.frame_counter,
             device,
             queue,
             bgl: &self.font_bgl,
@@ -3747,17 +4006,13 @@ impl UiPass {
                     .bitmap_font_gpu
                     .get(&(key.clone(), anti_alias))
                     .map(|bf| &bf.bg),
-                UiBindTarget::Image { ref key, pixelated } => {
-                    self.image_cache.get(key).and_then(|o| {
-                        o.as_ref().map(|t| {
-                            if pixelated {
-                                &t.bg_nearest
-                            } else {
-                                &t.bg_linear
-                            }
-                        })
-                    })
-                }
+                UiBindTarget::Image { ref key, pixelated } => self.image_cache.get(key).map(|t| {
+                    if pixelated {
+                        &t.bg_nearest
+                    } else {
+                        &t.bg_linear
+                    }
+                }),
             };
             if let Some(bg) = bg {
                 let bl = &self.slot_batches[slot][bi];

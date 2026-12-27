@@ -2946,6 +2946,7 @@ impl PlayApp {
             return;
         };
         let frame_id = self.total_rendered;
+        gpu.renderer.sync_scene_generation(scene_generation);
         gpu.renderer.pump_streaming(4);
         gpu.renderer.set_external_frame_id(Some(frame_id));
         let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
