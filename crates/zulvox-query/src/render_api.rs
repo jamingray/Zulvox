@@ -3,12 +3,16 @@
 //! Keeps `zulvox-query` completely free of `wgpu`/`winit`/`gltf`/`image` dependencies while
 //! allowing `zulvox-render` to plug into served workers via `RenderBackend`.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     CameraKind, CameraProjection, Component, GraphicsCapabilities, GraphicsSettings,
     SplitScreenConfig,
 };
-use zulvox_sim::World;
+use zulvox_profiler::FrameSample;
+use zulvox_sim::{EntityState, ExtractedFrameData, World};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +60,10 @@ pub struct RenderedFrame {
     pub stamp: String,
     pub adapter: String,
     pub backend: String,
+    pub frame_id: u64,
+    pub state_revision: u64,
+    pub content_revision: String,
+    pub frame_sample: Option<FrameSample>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -134,6 +142,12 @@ pub struct InspectReport {
     pub width: u32,
     pub height: u32,
     pub tick: u64,
+    #[serde(default)]
+    pub frame_id: u64,
+    #[serde(default)]
+    pub state_revision: u64,
+    #[serde(default)]
+    pub content_revision: String,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub projection: String,
@@ -151,6 +165,30 @@ pub trait RenderBackend: Send + Sync {
     fn render_png(&self, world: &World, req: &RenderFrameRequest) -> Result<RenderedFrame, String>;
     fn inspect(&self, world: &World, req: &InspectRequest) -> Result<InspectReport, String>;
     fn adapter_info(&self) -> (String, String);
+
+    fn supports_extracted_rendering(&self) -> bool {
+        false
+    }
+
+    fn render_png_extracted(
+        &self,
+        _extracted: Arc<ExtractedFrameData>,
+        _req: &RenderFrameRequest,
+    ) -> Result<RenderedFrame, String> {
+        Err("render_png_extracted unsupported by this backend".to_string())
+    }
+
+    fn inspect_extracted(
+        &self,
+        _extracted: Arc<ExtractedFrameData>,
+        _req: &InspectRequest,
+    ) -> Result<InspectReport, String> {
+        Err("inspect_extracted unsupported by this backend".to_string())
+    }
+
+    fn take_last_frame_sample(&self) -> Option<FrameSample> {
+        None
+    }
 
     fn graphics_capabilities(&self) -> Option<GraphicsCapabilities> {
         None
@@ -258,16 +296,24 @@ pub fn resolve_entity_world_transform(
     id: &str,
     alpha: f32,
 ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
+    resolve_entity_world_transform_in(&world.entities, id, alpha)
+}
+
+fn resolve_entity_world_transform_in(
+    entities: &BTreeMap<String, EntityState>,
+    id: &str,
+    alpha: f32,
+) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
     let a = alpha.clamp(0.0, 1.0);
     let mut chain: Vec<&str> = Vec::with_capacity(8);
     let mut cur = id;
-    while let Some(ent) = world.entities.get(cur) {
+    while let Some(ent) = entities.get(cur) {
         if chain.contains(&cur) {
             break;
         }
         chain.push(cur);
         match ent.parent.as_deref() {
-            Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => cur = pid,
+            Some(pid) if !pid.is_empty() && entities.contains_key(pid) => cur = pid,
             _ => break,
         }
     }
@@ -278,7 +324,7 @@ pub fn resolve_entity_world_transform(
     let mut rot = [0.0_f32, 0.0, 0.0, 1.0];
     let mut scale = [1.0_f32; 3];
     for eid in chain.into_iter().rev() {
-        let ent = world.entities.get(eid)?;
+        let ent = entities.get(eid)?;
         let lp = lerp3(ent.prev_transform.position, ent.transform.position, a);
         let lr = slerp_quat(ent.prev_transform.rotation, ent.transform.rotation, a);
         let ls = lerp3(ent.prev_transform.scale, ent.transform.scale, a);
@@ -337,9 +383,96 @@ fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ])
 }
 
+struct CameraWorldView<'a> {
+    entities: &'a BTreeMap<String, EntityState>,
+    camera_rig: &'a zulvox_sim::CameraRigState,
+    world: Option<&'a World>,
+    extracted: Option<&'a ExtractedFrameData>,
+}
+
+impl<'a> CameraWorldView<'a> {
+    fn from_world(world: &'a World) -> Self {
+        Self {
+            entities: &world.entities,
+            camera_rig: &world.camera_rig,
+            world: Some(world),
+            extracted: None,
+        }
+    }
+
+    fn from_extracted(extracted: &'a ExtractedFrameData) -> Self {
+        Self {
+            entities: &extracted.entities,
+            camera_rig: &extracted.camera_rig,
+            world: None,
+            extracted: Some(extracted),
+        }
+    }
+
+    fn camera_orbit_angles(&self, id: &str) -> Option<[f32; 2]> {
+        if let Some(w) = self.world {
+            w.camera_orbit_angles(id)
+        } else if let Some(ex) = self.extracted {
+            ex.camera_orbit_angles(id)
+        } else {
+            None
+        }
+    }
+
+    fn vcam_rail_position(&self, vcid: &str, spline_id: &str, progress: f32) -> Option<[f32; 3]> {
+        if let Some(w) = self.world {
+            w.sample_spline_world(spline_id, progress)
+                .map(|s| s.position)
+        } else if let Some(ex) = self.extracted {
+            ex.spline_samples_for_vcams.get(vcid).copied()
+        } else {
+            None
+        }
+    }
+
+    fn camera_pullback_hit_distance(
+        &self,
+        cam_id: &str,
+        look_at: [f32; 3],
+        dir: [f32; 3],
+        full_dist: f32,
+        exclude: Option<&str>,
+    ) -> Option<f32> {
+        if let Some(w) = self.world {
+            w.raycast_solid(look_at, dir, full_dist, exclude)
+                .map(|h| h.distance)
+        } else if let Some(ex) = self.extracted {
+            ex.camera_pullback_hits.get(cam_id).copied()
+        } else {
+            None
+        }
+    }
+}
+
 /// Resolves the active camera basis in pure Rust math (shared logically with `zulvox-render`).
 pub fn resolve_camera_basis(
     world: &World,
+    alpha: f32,
+    override_cam: Option<&CameraOverride>,
+) -> CameraBasisInfo {
+    resolve_camera_basis_in(&CameraWorldView::from_world(world), alpha, override_cam)
+}
+
+/// Resolves the active camera basis from an immutable [`ExtractedFrameData`] snapshot.
+pub fn resolve_camera_basis_extracted(
+    extracted: &ExtractedFrameData,
+    alpha: f32,
+    override_cam: Option<&CameraOverride>,
+) -> CameraBasisInfo {
+    resolve_camera_basis_in(
+        &CameraWorldView::from_extracted(extracted),
+        alpha,
+        override_cam,
+    )
+}
+
+fn resolve_camera_basis_in(
+    view: &CameraWorldView<'_>,
     alpha: f32,
     override_cam: Option<&CameraOverride>,
 ) -> CameraBasisInfo {
@@ -365,7 +498,7 @@ pub fn resolve_camera_basis(
         };
     }
 
-    let primary = world
+    let primary = view
         .entities
         .values()
         .find_map(|e| match e.components.get("camera") {
@@ -373,8 +506,7 @@ pub fn resolve_camera_basis(
             _ => None,
         })
         .or_else(|| {
-            world
-                .entities
+            view.entities
                 .values()
                 .find_map(|e| match e.components.get("camera") {
                     Some(Component::Camera(c)) if e.alive => Some((e, c)),
@@ -383,7 +515,7 @@ pub fn resolve_camera_basis(
         });
 
     let base_cam = if let Some((cam_ent, cam)) = primary {
-        build_camera_basis_from_entity(world, cam_ent, cam, a)
+        build_camera_basis_from_entity_in(view, cam_ent, cam, a)
     } else {
         CameraBasisInfo {
             entity_id: None,
@@ -402,12 +534,12 @@ pub fn resolve_camera_basis(
 
     // Resolve highest-priority enabled virtual camera (outside `StateDigest`).
     let mut best_vcam: Option<(i32, &str)> = None;
-    for (eid, ent) in &world.entities {
+    for (eid, ent) in view.entities {
         if !ent.alive {
             continue;
         }
         if let Some(Component::VirtualCamera(vc)) = ent.components.get("virtualCamera") {
-            let enabled = world
+            let enabled = view
                 .camera_rig
                 .enabled_overrides
                 .get(eid)
@@ -416,7 +548,7 @@ pub fn resolve_camera_basis(
             if !enabled {
                 continue;
             }
-            let prio = world
+            let prio = view
                 .camera_rig
                 .priority_overrides
                 .get(eid)
@@ -429,24 +561,24 @@ pub fn resolve_camera_basis(
     }
 
     let mut result = if let Some((_, vcid)) = best_vcam {
-        let cur = build_vcam_basis(world, vcid, &base_cam, a);
-        let dur = world.camera_rig.blend_duration_s;
+        let cur = build_vcam_basis_in(view, vcid, &base_cam, a);
+        let dur = view.camera_rig.blend_duration_s;
         if dur > 1e-4
-            && world.camera_rig.blend_elapsed_s < dur
-            && let Some(prev_id) = world.camera_rig.prev_vcam.as_deref()
+            && view.camera_rig.blend_elapsed_s < dur
+            && let Some(prev_id) = view.camera_rig.prev_vcam.as_deref()
             && prev_id != vcid
         {
-            let prev = if world
+            let prev = if view
                 .entities
                 .get(prev_id)
                 .is_some_and(|e| e.alive && e.components.contains_key("virtualCamera"))
             {
-                build_vcam_basis(world, prev_id, &base_cam, a)
+                build_vcam_basis_in(view, prev_id, &base_cam, a)
             } else {
                 base_cam.clone()
             };
-            let u = (world.camera_rig.blend_elapsed_s / dur).clamp(0.0, 1.0);
-            let t = match world.camera_rig.blend_curve {
+            let u = (view.camera_rig.blend_elapsed_s / dur).clamp(0.0, 1.0);
+            let t = match view.camera_rig.blend_curve {
                 zulvox_contract::CameraBlendCurve::Linear => u,
                 zulvox_contract::CameraBlendCurve::Cubic => 1.0 - (1.0 - u).powi(3),
                 zulvox_contract::CameraBlendCurve::EaseInOut => u * u * (3.0 - 2.0 * u),
@@ -472,10 +604,10 @@ pub fn resolve_camera_basis(
     };
 
     // Apply deterministic harmonic trauma shake (outside `StateDigest`).
-    let trauma = world.camera_rig.shake_trauma;
+    let trauma = view.camera_rig.shake_trauma;
     if trauma > 1e-4 {
-        let amp = trauma * trauma * world.camera_rig.shake_max_offset.max(0.05);
-        let tt = world.camera_rig.shake_time_s * 37.0;
+        let amp = trauma * trauma * view.camera_rig.shake_max_offset.max(0.05);
+        let tt = view.camera_rig.shake_time_s * 37.0;
         let ox = (tt * 1.13).sin() * amp;
         let oy = (tt * 1.71 + 1.2).sin() * amp * 0.8;
         let oz = if result.projection == "orthographic" {
@@ -489,21 +621,26 @@ pub fn resolve_camera_basis(
     result
 }
 
-fn build_vcam_basis(world: &World, vcid: &str, base: &CameraBasisInfo, a: f32) -> CameraBasisInfo {
-    let Some(ent) = world.entities.get(vcid) else {
+fn build_vcam_basis_in(
+    view: &CameraWorldView<'_>,
+    vcid: &str,
+    base: &CameraBasisInfo,
+    a: f32,
+) -> CameraBasisInfo {
+    let Some(ent) = view.entities.get(vcid) else {
         return base.clone();
     };
     let Some(Component::VirtualCamera(vc)) = ent.components.get("virtualCamera") else {
         return base.clone();
     };
-    let (vpos, vrot, _) = resolve_entity_world_transform(world, vcid, a).unwrap_or((
+    let (vpos, vrot, _) = resolve_entity_world_transform_in(view.entities, vcid, a).unwrap_or((
         ent.world_transform.position,
         ent.world_transform.rotation,
         ent.world_transform.scale,
     ));
-    let target_ent = vc.target.as_deref().and_then(|tid| world.entities.get(tid));
+    let target_ent = vc.target.as_deref().and_then(|tid| view.entities.get(tid));
     let (tgt_base, tgt_vel) = if let Some(te) = target_ent {
-        let tp = resolve_entity_world_transform(world, &te.id, a)
+        let tp = resolve_entity_world_transform_in(view.entities, &te.id, a)
             .map(|(p, _, _)| p)
             .unwrap_or(te.world_transform.position);
         (tp, te.linear_velocity)
@@ -517,9 +654,9 @@ fn build_vcam_basis(world: &World, vcid: &str, base: &CameraBasisInfo, a: f32) -
     let eye = match vc.mode {
         zulvox_contract::VirtualCameraMode::Rail => {
             if let Some(se_id) = vc.rail_spline.as_deref()
-                && let Some(sample) = world.sample_spline_world(se_id, vc.rail_progress)
+                && let Some(pos) = view.vcam_rail_position(vcid, se_id, vc.rail_progress)
             {
-                add3(sample.position, vc.offset)
+                add3(pos, vc.offset)
             } else {
                 add3(look, vc.offset)
             }
@@ -586,10 +723,30 @@ pub fn resolve_camera_basis_for_player(
     alpha: f32,
     player_index: u8,
 ) -> CameraBasisInfo {
+    resolve_camera_basis_for_player_in(&CameraWorldView::from_world(world), alpha, player_index)
+}
+
+/// Resolves the camera basis for a specific split-screen `player_index` from [`ExtractedFrameData`].
+pub fn resolve_camera_basis_for_player_extracted(
+    extracted: &ExtractedFrameData,
+    alpha: f32,
+    player_index: u8,
+) -> CameraBasisInfo {
+    resolve_camera_basis_for_player_in(
+        &CameraWorldView::from_extracted(extracted),
+        alpha,
+        player_index,
+    )
+}
+
+fn resolve_camera_basis_for_player_in(
+    view: &CameraWorldView<'_>,
+    alpha: f32,
+    player_index: u8,
+) -> CameraBasisInfo {
     let a = alpha.clamp(0.0, 1.0);
     if let Some((cam_ent, cam)) =
-        world
-            .entities
+        view.entities
             .values()
             .find_map(|e| match e.components.get("camera") {
                 Some(Component::Camera(c)) if e.alive && c.player_index == Some(player_index) => {
@@ -598,22 +755,22 @@ pub fn resolve_camera_basis_for_player(
                 _ => None,
             })
     {
-        return build_camera_basis_from_entity(world, cam_ent, cam, a);
+        return build_camera_basis_from_entity_in(view, cam_ent, cam, a);
     }
 
     if player_index == 0 {
-        return resolve_camera_basis(world, a, None);
+        return resolve_camera_basis_in(view, a, None);
     }
 
-    let base = resolve_camera_basis(world, a, None);
-    if let Some(player_ent) = world.entities.values().find(|e| {
+    let base = resolve_camera_basis_in(view, a, None);
+    if let Some(player_ent) = view.entities.values().find(|e| {
         e.alive
             && matches!(
                 e.components.get("controller"),
                 Some(Component::Controller(ctrl)) if ctrl.player_index == Some(player_index)
             )
     }) {
-        let tp = resolve_entity_world_transform(world, &player_ent.id, a)
+        let tp = resolve_entity_world_transform_in(view.entities, &player_ent.id, a)
             .map(|(p, _, _)| p)
             .unwrap_or_else(|| {
                 lerp3(
@@ -646,13 +803,13 @@ pub fn resolve_camera_basis_for_player(
     base
 }
 
-fn build_camera_basis_from_entity(
-    world: &World,
+fn build_camera_basis_from_entity_in(
+    view: &CameraWorldView<'_>,
     cam_ent: &zulvox_sim::EntityState,
     cam: &zulvox_contract::CameraComponent,
     a: f32,
 ) -> CameraBasisInfo {
-    let (cam_pos, cam_rot, _) = resolve_entity_world_transform(world, &cam_ent.id, a)
+    let (cam_pos, cam_rot, _) = resolve_entity_world_transform_in(view.entities, &cam_ent.id, a)
         .unwrap_or_else(|| {
             (
                 lerp3(
@@ -671,7 +828,7 @@ fn build_camera_basis_from_entity(
     let target_world = cam
         .target
         .as_deref()
-        .and_then(|tid| resolve_entity_world_transform(world, tid, a));
+        .and_then(|tid| resolve_entity_world_transform_in(view.entities, tid, a));
 
     let projection = match (cam.kind, cam.projection) {
         (CameraKind::Ortho2d, _) | (_, CameraProjection::Orthographic) => "orthographic",
@@ -696,7 +853,7 @@ fn build_camera_basis_from_entity(
                 let cr = norm_quat(cam_rot);
                 let is_cam_rotated = (1.0 - cr[3].abs()) > 1e-4;
                 let mut desired_eye =
-                    if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+                    if let Some([yaw, pitch]) = view.camera_orbit_angles(&cam_ent.id) {
                         let orbit_rot = quat_from_yxz(yaw, -pitch);
                         add3(look_at, quat_rotate(orbit_rot, [0.0, 0.0, dist]))
                     } else if is_cam_rotated {
@@ -723,18 +880,22 @@ fn build_camera_basis_from_entity(
                     if full_dist > 1e-3 {
                         let dir = scale3(delta, 1.0 / full_dist);
                         let margin = cam.collision_margin.unwrap_or(0.25).max(0.0);
-                        if let Some(hit) =
-                            world.raycast_solid(look_at, dir, full_dist, cam.target.as_deref())
-                            && hit.distance < full_dist
+                        if let Some(hit_dist) = view.camera_pullback_hit_distance(
+                            &cam_ent.id,
+                            look_at,
+                            dir,
+                            full_dist,
+                            cam.target.as_deref(),
+                        ) && hit_dist < full_dist
                         {
-                            let clamped = (hit.distance - margin).max(0.35).min(full_dist);
+                            let clamped = (hit_dist - margin).max(0.35).min(full_dist);
                             desired_eye = add3(look_at, scale3(dir, clamped));
                         }
                     }
                 }
                 (desired_eye, look_at)
             } else {
-                let rot = if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+                let rot = if let Some([yaw, pitch]) = view.camera_orbit_angles(&cam_ent.id) {
                     quat_from_yxz(yaw, -pitch)
                 } else {
                     cam_rot
@@ -755,7 +916,7 @@ fn build_camera_basis_from_entity(
             } else {
                 cam_pos
             };
-            let rot = if let Some([yaw, pitch]) = world.camera_orbit_angles(&cam_ent.id) {
+            let rot = if let Some([yaw, pitch]) = view.camera_orbit_angles(&cam_ent.id) {
                 quat_from_yxz(yaw, pitch)
             } else {
                 cam_rot

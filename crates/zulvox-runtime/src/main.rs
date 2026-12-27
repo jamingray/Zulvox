@@ -14,12 +14,13 @@ use zulvox_audio::{
 };
 use zulvox_contract::storage::{DEFAULT_APPLICATION_ID, StoragePaths};
 use zulvox_contract::{
-    AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, GraphicsQualityPreset, GraphicsSettings,
-    LowLatencyMode, PresentMode, ProjectManifest, ProjectTemplate, RayTracingMode,
-    SaveSlotDocument, SceneSpace, ShadowQuality, SplitScreenConfig, SplitScreenLayout,
-    UpscalerMode, UpscalerQuality, WindowMode, build_contract_freeze_snapshot,
-    default_input_map_2d, default_input_map_3d, generate_template, list_shader_templates,
-    parse_manifest_json, parse_scene_json, render_for_ai_markdown,
+    AssetGenKind, AssetGenRequest, ContractFreezeSnapshot, ExtendedContractFreezeSnapshot,
+    GraphicsQualityPreset, GraphicsSettings, LowLatencyMode, PresentMode, ProjectManifest,
+    ProjectTemplate, RayTracingMode, SaveSlotDocument, SceneSpace, ShadowQuality,
+    SplitScreenConfig, SplitScreenLayout, UpscalerMode, UpscalerQuality, WindowMode,
+    build_contract_freeze_snapshot, build_extended_contract_freeze_snapshot, default_input_map_2d,
+    default_input_map_3d, generate_template, list_shader_templates, parse_manifest_json,
+    parse_scene_json, render_for_ai_markdown,
 };
 use zulvox_critic::{
     Finding, resolve_ui_validation_config, validate_scene_json, validate_scene_ui_with_project,
@@ -30,7 +31,10 @@ use zulvox_export::{
     execute_signing_plan, export_project, probe_signing_tools, run_export_matrix,
     validate_project_tree, verify_export_target, verify_release_checksums,
 };
-use zulvox_net::{NetSimConfig, run_net_simulation, run_udp_loopback_verification};
+use zulvox_net::{
+    CoordinatorState, NetSimConfig, PlayerFrameInput, RuntimeTier, SessionCoordinator,
+    SessionCoordinatorConfig, run_net_simulation, run_udp_loopback_verification,
+};
 use zulvox_playtest::selftest::{execute_self_test, load_scenario, seed_world_from_scenario};
 use zulvox_playtest::{PlaytestConfig, measure_character_feel, run_playtest};
 use zulvox_procgen::{
@@ -181,6 +185,8 @@ enum Commands {
     ExportMatrix(Box<ExportMatrixArgs>),
     /// Emit or verify the deterministic v1.0.0 canonical contract freeze snapshot.
     ContractFreeze(Box<ContractFreezeArgs>),
+    /// Run the unified workspace release qualification gate (X1-X3).
+    ReleaseGate(Box<ReleaseGateArgs>),
     /// Inspect configured asset-generation hooks and invoke local or opt-in external generators.
     Assets {
         #[command(subcommand)]
@@ -207,6 +213,44 @@ enum NetCommands {
     Loopback(Box<NetLoopbackArgs>),
     /// Start the WebSocket room relay server (`/health`, `/ws/relay/{room}`) for browser/remote peers.
     Relay(Box<NetRelayArgs>),
+    /// Run a live `SessionCoordinator` UDP peer (`host`, `join`, or `spectate`) against a project/scene (`N2`).
+    Session(Box<NetSessionArgs>),
+}
+
+#[derive(clap::Args)]
+struct NetSessionArgs {
+    path: PathBuf,
+    /// Session role (`host`, `join`, or `spectate`).
+    #[arg(long, default_value = "host")]
+    role: String,
+    /// Local UDP bind address (defaults to `127.0.0.1:0` for join/spectate or `127.0.0.1:7800` for host).
+    #[arg(long)]
+    bind: Option<String>,
+    /// Host UDP address to join when `--role join` or `--role spectate`.
+    #[arg(long)]
+    host_addr: Option<String>,
+    /// Room code for the lobby.
+    #[arg(long, default_value = "DEFAULT")]
+    room: String,
+    /// Local display name in the lobby.
+    #[arg(long, default_value = "Player")]
+    name: String,
+    /// Maximum players (1..=4).
+    #[arg(long, default_value_t = 2)]
+    players: u8,
+    /// Simulation ticks to run once playing/spectating begins.
+    #[arg(long, default_value_t = 60)]
+    ticks: u64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 2)]
+    input_delay: u32,
+    #[arg(long, default_value_t = 12)]
+    max_rollback: u32,
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -265,6 +309,25 @@ struct ContractFreezeArgs {
     /// Optional existing freeze JSON file to compare against the current contract.
     #[arg(long)]
     check: Option<PathBuf>,
+    /// Check or emit the extended freeze (14 frozen v3.4.0 schemas + AnimationGraphDocument & SequenceDocument).
+    #[arg(long)]
+    extended: bool,
+    /// Emit JSON output to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ReleaseGateArgs {
+    /// Output directory for packaged Windows & Web verification artifacts.
+    #[arg(long, default_value = "target/release-gate")]
+    out: PathBuf,
+    /// Optional explicit path to `zulvox-player.exe`.
+    #[arg(long)]
+    player_bin: Option<PathBuf>,
+    /// Skip headless Chrome/Edge browser-verify.mjs step.
+    #[arg(long)]
+    skip_browser: bool,
     /// Emit JSON output to stdout.
     #[arg(long)]
     json: bool,
@@ -861,6 +924,12 @@ struct RunArgs {
     /// Maximum rollback window depth in frames (1..=60).
     #[arg(long, default_value_t = 12)]
     max_rollback: u32,
+    /// Join as a read-only spectator when using `--net-join`.
+    #[arg(long)]
+    net_spectator: bool,
+    /// Multiplayer room code for `--net-host` / `--net-join`.
+    #[arg(long, default_value = "DEFAULT")]
+    net_room: String,
 }
 
 #[derive(Subcommand)]
@@ -1208,6 +1277,8 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 local_player,
                 input_delay,
                 max_rollback,
+                net_spectator,
+                net_room,
             } = *args;
             cmd_run(
                 &path,
@@ -1249,6 +1320,8 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
                 local_player,
                 input_delay,
                 max_rollback,
+                net_spectator,
+                &net_room,
             )
             .await
         }
@@ -1330,6 +1403,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
         Commands::ExportSign(args) => cmd_export_sign(*args).map(DispatchOutcome::Exit),
         Commands::ExportMatrix(args) => cmd_export_matrix(*args).map(DispatchOutcome::Exit),
         Commands::ContractFreeze(args) => cmd_contract_freeze(*args).map(DispatchOutcome::Exit),
+        Commands::ReleaseGate(args) => cmd_release_gate(*args).map(DispatchOutcome::Exit),
         Commands::Assets { action } => match action {
             AssetsCommands::Hooks { project, json } => {
                 cmd_assets_hooks(&project, json).map(DispatchOutcome::Exit)
@@ -1355,6 +1429,7 @@ async fn dispatch(cli: Cli) -> Result<DispatchOutcome, String> {
             NetCommands::Sim(args) => cmd_net_sim(*args).map(DispatchOutcome::Exit),
             NetCommands::Loopback(args) => cmd_net_loopback(*args).map(DispatchOutcome::Exit),
             NetCommands::Relay(args) => cmd_net_relay(*args).map(DispatchOutcome::Exit),
+            NetCommands::Session(args) => cmd_net_session(*args).map(DispatchOutcome::Exit),
         },
     }
 }
@@ -1516,6 +1591,215 @@ fn cmd_net_loopback(args: NetLoopbackArgs) -> Result<ExitCode, String> {
         );
     }
     Ok(if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coordinator_session_loop(
+    world: &mut World,
+    role: &str,
+    bind_addr: &str,
+    host_addr: Option<&str>,
+    room_code: &str,
+    local_name: &str,
+    players: u8,
+    ticks: u64,
+    input_delay: u32,
+    max_rollback: u32,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = SessionCoordinatorConfig {
+        room_code: room_code.to_string(),
+        local_name: local_name.to_string(),
+        max_players: players.clamp(1, 4),
+        runtime_tier: RuntimeTier::NativeRapier,
+        input_delay_frames: input_delay,
+        max_rollback_frames: max_rollback.max(1),
+        peer_timeout_ms: timeout_ms.max(250),
+        ..SessionCoordinatorConfig::default()
+    };
+    if role.eq_ignore_ascii_case("host") {
+        cfg.local_name = format!("{local_name}-Host");
+    }
+    let mut coord = SessionCoordinator::new(cfg);
+    world.set_net_coordinator_attached(true);
+
+    let is_host = role.eq_ignore_ascii_case("host");
+    let is_spectate =
+        role.eq_ignore_ascii_case("spectate") || role.eq_ignore_ascii_case("spectator");
+    let is_join = role.eq_ignore_ascii_case("join");
+    if !is_host && !is_spectate && !is_join {
+        return Err(format!(
+            "unknown session role '{role}'; expected 'host', 'join', or 'spectate'"
+        ));
+    }
+
+    if is_host {
+        let bound = coord.host(bind_addr, world).map_err(|e| e.to_string())?;
+        let _ = coord.open_lobby();
+        coord.sync_to_world(world);
+        println!(
+            "zulvox-net-ready {}",
+            serde_json::json!({
+                "role": "host",
+                "addr": bound.to_string(),
+                "room": room_code,
+                "maxPlayers": players.clamp(1, 4),
+            })
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        let target: std::net::SocketAddr = host_addr
+            .ok_or_else(|| "--host-addr is required for join/spectate".to_string())?
+            .parse()
+            .map_err(|e| format!("invalid host addr: {e}"))?;
+        coord
+            .join(bind_addr, target, world, is_spectate)
+            .map_err(|e| e.to_string())?;
+        coord.sync_to_world(world);
+    }
+
+    let start_instant = std::time::Instant::now();
+    let mut sent_ready = false;
+    let mut match_started = false;
+    let mut target_end_tick: Option<u64> = None;
+
+    let deadline_ms = timeout_ms.max(1000) + ticks.saturating_mul(50);
+    loop {
+        let now_ms = start_instant.elapsed().as_millis() as u64;
+        if now_ms > deadline_ms {
+            break;
+        }
+        coord.poll(world, now_ms).map_err(|e| e.to_string())?;
+        coord.sync_to_world(world);
+
+        if matches!(coord.state(), CoordinatorState::Disconnected { .. }) {
+            break;
+        }
+
+        if !is_host && !sent_ready && matches!(coord.state(), CoordinatorState::Lobby { .. }) {
+            let _ = coord.set_ready(true);
+            sent_ready = true;
+        }
+
+        if is_host && !match_started {
+            let connected_players = coord.lobby().map_or(0, |l| l.players_connected());
+            if connected_players >= players.clamp(1, 4) && coord.can_start() {
+                coord.start_match(world).map_err(|e| e.to_string())?;
+                coord.sync_to_world(world);
+                match_started = true;
+                target_end_tick = Some(world.clock.tick + ticks);
+            }
+        }
+
+        if matches!(
+            coord.state(),
+            CoordinatorState::Playing | CoordinatorState::Spectating
+        ) {
+            let end_tick = *target_end_tick.get_or_insert(world.clock.tick + ticks);
+            let cur_tick = coord
+                .rollback_session()
+                .map_or(world.clock.tick, |r| r.current_tick());
+            if cur_tick < end_tick {
+                let _ = coord
+                    .step_tick(world, PlayerFrameInput::idle(), now_ms)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                coord
+                    .pump_catchup(world, now_ms)
+                    .map_err(|e| e.to_string())?;
+                let confirmed = coord
+                    .rollback_session()
+                    .map_or(world.clock.tick, |r| r.confirmed_tick());
+                if confirmed >= end_tick {
+                    break;
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let confirmed_tick = coord
+        .rollback_session()
+        .map_or(world.clock.tick, |r| r.confirmed_tick());
+    let desyncs = coord
+        .rollback_session()
+        .map_or(0, |r| r.desync_reports().len());
+    let state_label = coord.state().as_label().to_string();
+    let disconnect_reason = match coord.state() {
+        CoordinatorState::Disconnected { reason } => Some(reason.to_string()),
+        _ => None,
+    };
+    let ok = !matches!(coord.state(), CoordinatorState::Disconnected { .. })
+        && desyncs == 0
+        && target_end_tick.is_some_and(|end| confirmed_tick >= end);
+
+    Ok(serde_json::json!({
+        "ok": ok,
+        "role": role,
+        "state": state_label,
+        "localAddr": coord.local_addr().map(|a| a.to_string()),
+        "localPlayer": coord.local_player_index(),
+        "tick": world.clock.tick,
+        "confirmedTick": confirmed_tick,
+        "digest": world.digest_v2().overall,
+        "desyncs": desyncs,
+        "disconnectReason": disconnect_reason,
+        "lobby": world.net_lobby(),
+    }))
+}
+
+fn cmd_net_session(args: NetSessionArgs) -> Result<ExitCode, String> {
+    let (resolved_root, manifest, scene_path) = resolve_target(&args.path)?;
+    let raw = fs::read_to_string(&scene_path)
+        .map_err(|e| format!("failed to read {}: {e}", scene_path.display()))?;
+    let scene = parse_scene_json(&raw)
+        .map_err(|e| format!("invalid scene {}: {e}", scene_path.display()))?;
+    let mut world = World::from_scene(scene, manifest.as_ref(), args.seed);
+    if let Some(ref root) = resolved_root {
+        world.load_project_content(root)?;
+    }
+    world.set_script_engine_factory(Arc::new(QuickJsScriptEngineFactory::new(
+        ScriptConfig::default(),
+    )));
+    if world.needs_scripts() {
+        world.ensure_script_engine()?;
+    }
+    let default_bind = if args.role.eq_ignore_ascii_case("host") {
+        "127.0.0.1:7800"
+    } else {
+        "127.0.0.1:0"
+    };
+    let bind = args.bind.as_deref().unwrap_or(default_bind);
+    let report = run_coordinator_session_loop(
+        &mut world,
+        &args.role,
+        bind,
+        args.host_addr.as_deref(),
+        &args.room,
+        &args.name,
+        args.players,
+        args.ticks,
+        args.input_delay,
+        args.max_rollback,
+        args.timeout_ms,
+    )?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("net session report serializes")
+        );
+    } else {
+        println!(
+            "net session ({}): ok={}, state={}, confirmed_tick={}, digest={}",
+            args.role, report["ok"], report["state"], report["confirmedTick"], report["digest"]
+        );
+    }
+    Ok(if report["ok"].as_bool().unwrap_or(false) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -2062,7 +2346,12 @@ async fn cmd_run(
     local_player: u8,
     input_delay: u32,
     max_rollback: u32,
+    net_spectator: bool,
+    net_room: &str,
 ) -> Result<DispatchOutcome, String> {
+    if net_host_arg.is_some() && net_join_arg.is_some() {
+        return Err("--net-host and --net-join cannot be used together".to_string());
+    }
     let present_mode_override = present_mode_arg.map(parse_present_mode).transpose()?;
     let window_mode_override = window_mode_arg.map(parse_window_mode).transpose()?;
     let render_res = validate_render_resolution_pair(render_width, render_height)?;
@@ -2144,6 +2433,9 @@ async fn cmd_run(
         world
             .capture_initial_snapshot()
             .map_err(|e| e.to_string())?;
+    }
+    if net_host_arg.is_some() || net_join_arg.is_some() {
+        world.set_net_coordinator_attached(true);
     }
     if save_replay.is_some() {
         world.enable_recording(true);
@@ -2443,9 +2735,41 @@ async fn cmd_run(
         return Ok(DispatchOutcome::Exit(ExitCode::SUCCESS));
     }
 
-    // Mode 4: Batch headless (or offscreen screenshot) ticks
+    // Mode 4: Batch headless (or offscreen screenshot / live headless net coordinator) ticks
     let count = frames.unwrap_or(60);
-    world.step_n(count);
+    let net_session_report = if let Some(host_bind) = net_host_arg {
+        Some(run_coordinator_session_loop(
+            &mut world,
+            "host",
+            host_bind,
+            None,
+            net_room,
+            "Host",
+            players,
+            count,
+            input_delay,
+            max_rollback,
+            10_000,
+        )?)
+    } else if let Some(join_addr) = net_join_arg {
+        let role = if net_spectator { "spectate" } else { "join" };
+        Some(run_coordinator_session_loop(
+            &mut world,
+            role,
+            net_bind_arg,
+            Some(join_addr),
+            net_room,
+            "Client",
+            players,
+            count,
+            input_delay,
+            max_rollback,
+            10_000,
+        )?)
+    } else {
+        world.step_n(count);
+        None
+    };
     if let Some(rpath) = save_replay {
         save_replay_file(&world, &scene_name, rpath)?;
     }
@@ -2464,14 +2788,27 @@ async fn cmd_run(
             spath,
         )?;
     }
-    let summary = serde_json::json!({
-        "summary": world.summary(),
-        "digest": world.digest(),
-    });
+    let summary = if let Some(ref net_rep) = net_session_report {
+        serde_json::json!({
+            "summary": world.summary(),
+            "digest": world.digest(),
+            "netSession": net_rep,
+        })
+    } else {
+        serde_json::json!({
+            "summary": world.summary(),
+            "digest": world.digest(),
+        })
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).expect("summary serializes")
     );
+    if let Some(net_rep) = net_session_report
+        && !net_rep["ok"].as_bool().unwrap_or(false)
+    {
+        return Ok(DispatchOutcome::Exit(ExitCode::from(1)));
+    }
     Ok(DispatchOutcome::Exit(ExitCode::SUCCESS))
 }
 
@@ -3686,8 +4023,12 @@ fn cmd_export_verify(args: ExportVerifyArgs) -> Result<ExitCode, String> {
                         .get("sriValid")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                    let release_ok = val
+                        .get("releaseOk")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     println!(
-                        "EXPORT VERIFY {status}: {} (type=web, wasmValid={wasm_valid}, pakValid={pak_valid}, bundleValid={bundle_valid}, sriValid={sri_valid})",
+                        "EXPORT VERIFY {status}: {} (type=web, wasmValid={wasm_valid}, pakValid={pak_valid}, bundleValid={bundle_valid}, sriValid={sri_valid}, releaseOk={release_ok})",
                         args.target_path.display()
                     );
                 } else if let Some(btype) = val.get("type").and_then(|v| v.as_str()) {
@@ -3699,8 +4040,20 @@ fn cmd_export_verify(args: ExportVerifyArgs) -> Result<ExitCode, String> {
                         .get("checksumsValid")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let scaffold = val
+                        .get("scaffoldOnly")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let rt_status = val
+                        .get("runtimeStatus")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let release_ok = val
+                        .get("releaseOk")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     println!(
-                        "EXPORT VERIFY {status}: {} (type={btype}, pakValid={pak_valid}, checksumsValid={cs_valid})",
+                        "EXPORT VERIFY {status}: {} (type={btype}, pakValid={pak_valid}, checksumsValid={cs_valid}, scaffoldOnly={scaffold}, runtimeStatus={rt_status}, releaseOk={release_ok})",
                         args.target_path.display()
                     );
                 } else {
@@ -3928,13 +4281,14 @@ fn cmd_export_matrix(args: ExportMatrixArgs) -> Result<ExitCode, String> {
                 None => "-",
             };
             println!(
-                "  {row_status}  {:<7}  {:<20}  pkg={:<5}  embedded={:<5}  pak={:<5}  test={:<5}  runtime={:<11}  scaffold={:<5}  digest={:<8}  bytes={:<10}  ms={:<6}  {}",
+                "  {row_status}  {:<7}  {:<20}  pkg={:<5}  embedded={:<5}  pak={:<5}  test={:<5}  release={:<5}  runtime={:<11}  scaffold={:<5}  digest={:<8}  bytes={:<10}  ms={:<6}  {}",
                 res.target.as_str(),
                 res.name,
                 res.package_ok,
                 res.native_binary_embedded,
                 res.pak_valid,
                 res.test_ok,
+                res.release_ok,
                 format!("{:?}", res.runtime_status),
                 res.scaffold_only,
                 digest_state,
@@ -4055,6 +4409,100 @@ fn contract_freeze_diffs(
 }
 
 fn cmd_contract_freeze(args: ContractFreezeArgs) -> Result<ExitCode, String> {
+    if args.extended {
+        let snapshot = build_extended_contract_freeze_snapshot();
+        let canonical_json = serde_json::to_string_pretty(&snapshot)
+            .map_err(|e| format!("failed to serialize extended contract freeze snapshot: {e}"))?;
+        let expected_text = format!("{canonical_json}\n");
+
+        if let Some(ref out_path) = args.out {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create output directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            fs::write(out_path, expected_text.as_bytes()).map_err(|e| {
+                format!(
+                    "failed to write extended contract freeze snapshot {}: {e}",
+                    out_path.display()
+                )
+            })?;
+        }
+
+        if let Some(ref check_path) = args.check {
+            let raw = fs::read_to_string(check_path).map_err(|e| {
+                format!(
+                    "failed to read extended contract freeze file {}: {e}",
+                    check_path.display()
+                )
+            })?;
+            let existing: ExtendedContractFreezeSnapshot =
+                serde_json::from_str(&raw).map_err(|e| {
+                    format!(
+                        "invalid extended contract freeze JSON at {}: {e}",
+                        check_path.display()
+                    )
+                })?;
+            let normalized_raw = raw.replace("\r\n", "\n");
+            let matches = normalized_raw == expected_text
+                && existing.contract_sha256 == snapshot.contract_sha256
+                && existing.base_contract_sha256 == snapshot.base_contract_sha256;
+
+            if args.json {
+                let out = serde_json::json!({
+                    "ok": matches,
+                    "extended": true,
+                    "path": check_path.to_string_lossy(),
+                    "schemaCount": snapshot.schemas.len(),
+                    "baseContractSha256": snapshot.base_contract_sha256,
+                    "contractSha256": snapshot.contract_sha256,
+                    "fileSha256": existing.contract_sha256,
+                });
+                let text = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize extended freeze check: {e}"))?;
+                println!("{text}");
+            } else if matches {
+                println!(
+                    "EXTENDED CONTRACT FREEZE OK: {} (version={}, schemas={}, sha256={})",
+                    check_path.display(),
+                    snapshot.contract_version,
+                    snapshot.schemas.len(),
+                    snapshot.contract_sha256
+                );
+            } else {
+                println!(
+                    "EXTENDED CONTRACT FREEZE MISMATCH: {} (expected sha256={}, found sha256={})",
+                    check_path.display(),
+                    snapshot.contract_sha256,
+                    existing.contract_sha256
+                );
+            }
+            return Ok(if matches {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
+
+        if args.json {
+            println!("{canonical_json}");
+        } else {
+            println!(
+                "EXTENDED CONTRACT FREEZE: version={} schemas={} baseSha256={} sha256={}",
+                snapshot.contract_version,
+                snapshot.schemas.len(),
+                snapshot.base_contract_sha256,
+                snapshot.contract_sha256
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let snapshot = build_contract_freeze_snapshot();
     let canonical_json = serde_json::to_string_pretty(&snapshot)
         .map_err(|e| format!("failed to serialize contract freeze snapshot: {e}"))?;
@@ -4176,6 +4624,404 @@ fn cmd_contract_freeze(args: ContractFreezeArgs) -> Result<ExitCode, String> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn discover_workspace_projects(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut projects = Vec::new();
+    for group in ["games", "benchmarks"] {
+        let dir = workspace_root.join(group);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        subdirs.sort();
+        for sub in subdirs {
+            if sub.is_dir() && sub.join("zulvox.project.json").is_file() {
+                projects.push(sub);
+            }
+        }
+    }
+    projects
+}
+
+fn cmd_release_gate(args: ReleaseGateArgs) -> Result<ExitCode, String> {
+    let workspace_root = detect_workspace_root()?;
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. Base v3.4.0 contract freeze & extended contract freeze.
+    let freeze_ok = {
+        let snap = build_contract_freeze_snapshot();
+        let path = workspace_root.join("docs/contract/v3.4.0-freeze.json");
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let expected = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&snap).unwrap_or_default()
+                );
+                let ok = raw.replace("\r\n", "\n") == expected;
+                if !ok {
+                    failures.push("v3.4.0-freeze.json mismatch".to_string());
+                }
+                ok
+            }
+            Err(e) => {
+                failures.push(format!("missing docs/contract/v3.4.0-freeze.json: {e}"));
+                false
+            }
+        }
+    };
+
+    let ext_freeze_ok = {
+        let snap = build_extended_contract_freeze_snapshot();
+        let path = workspace_root.join("docs/contract/v3.4.0-extended-freeze.json");
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let expected = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&snap).unwrap_or_default()
+                );
+                let ok = raw.replace("\r\n", "\n") == expected;
+                if !ok {
+                    failures.push("v3.4.0-extended-freeze.json mismatch".to_string());
+                }
+                ok
+            }
+            Err(e) => {
+                failures.push(format!(
+                    "missing docs/contract/v3.4.0-extended-freeze.json: {e}"
+                ));
+                false
+            }
+        }
+    };
+
+    // 2. Docgen parity.
+    let docgen_ok = {
+        let expected = render_for_ai_markdown().replace("\r\n", "\n");
+        let path = workspace_root.join("docs/for-ai/zulvox-for-ai.md");
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let ok = raw.replace("\r\n", "\n") == expected;
+                if !ok {
+                    failures
+                        .push("docs/for-ai/zulvox-for-ai.md out of sync with docgen".to_string());
+                }
+                ok
+            }
+            Err(e) => {
+                failures.push(format!("missing docs/for-ai/zulvox-for-ai.md: {e}"));
+                false
+            }
+        }
+    };
+
+    // 3. Validate all projects/scenes + typecheck --require-tsc + run all selftest scenarios.
+    let projects = discover_workspace_projects(&workspace_root);
+    let mut scenes_checked = 0usize;
+    let mut builds_passed = 0usize;
+    let mut scenarios_passed = 0usize;
+    let mut scenarios_total = 0usize;
+
+    for proj in &projects {
+        let tree = validate_project_tree(proj);
+        scenes_checked += tree.scenes_checked.len();
+        if !tree.ok {
+            failures.push(format!(
+                "validate_project_tree failed for {}: {} error(s)",
+                proj.display(),
+                tree.errors
+            ));
+        }
+        let tc = typecheck_project(proj, true);
+        if tc.ok {
+            builds_passed += 1;
+        } else {
+            failures.push(format!("tsc failed for {}", proj.display()));
+        }
+
+        for sc_rel in &tree.selftests_checked {
+            scenarios_total += 1;
+            let (sc_name, scenario) = match load_scenario(sc_rel, Some(proj)) {
+                Ok(v) => v,
+                Err(e) => {
+                    failures.push(format!(
+                        "load_scenario failed ({} / {sc_rel}): {e}",
+                        proj.display()
+                    ));
+                    continue;
+                }
+            };
+            let manifest_raw = fs::read_to_string(proj.join("zulvox.project.json")).ok();
+            let manifest = manifest_raw
+                .as_deref()
+                .and_then(|s| parse_manifest_json(s).ok());
+            let scene_rel = scenario
+                .scene
+                .as_deref()
+                .or_else(|| manifest.as_ref().map(|m| m.startup_scene.as_str()))
+                .unwrap_or("scenes/main.scene.json");
+            let scene_path = proj.join(scene_rel);
+            let scene_raw = match fs::read_to_string(&scene_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    failures.push(format!("failed to read {}: {e}", scene_path.display()));
+                    continue;
+                }
+            };
+            let scene = match parse_scene_json(&scene_raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    failures.push(format!("invalid scene {}: {e}", scene_path.display()));
+                    continue;
+                }
+            };
+            let (mut world, _content_report, _storage_paths) = match build_host_world(
+                scene,
+                manifest.as_ref(),
+                Some(proj.clone()),
+                &scene_path,
+                0,
+                false,
+                false,
+                Some(&scenario),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    failures.push(format!("build_host_world failed for {sc_rel}: {e}"));
+                    continue;
+                }
+            };
+            if !world.has_initial_snapshot()
+                && let Err(e) = world.capture_initial_snapshot()
+            {
+                failures.push(format!("capture_initial_snapshot failed for {sc_rel}: {e}"));
+                continue;
+            }
+            let rep = execute_self_test(&mut world, sc_name, &scenario);
+            if rep.ok && rep.assertions_checked > 0 {
+                scenarios_passed += 1;
+            } else {
+                failures.push(format!(
+                    "scenario {} ({sc_rel}) failed: assertions={}/{}, {:?}",
+                    proj.display(),
+                    rep.assertions_passed,
+                    rep.assertions_checked,
+                    rep.failures
+                ));
+            }
+        }
+    }
+
+    // 4. Probe GPU adapter/backend/driver & player binary path.
+    let caps = WgpuRenderer::new_offscreen(None)
+        .map(|r| r.graphics_capabilities())
+        .ok();
+    let player_bin = args
+        .player_bin
+        .or_else(|| {
+            zulvox_export::resolve_player_binary(
+                ExportTarget::Windows,
+                ExportProfile::Release,
+                None,
+            )
+        })
+        .or_else(|| {
+            zulvox_export::resolve_player_binary(ExportTarget::Windows, ExportProfile::Debug, None)
+        });
+
+    // 5. Export & verify packaged Windows games (title -> solve + offscreen screenshot).
+    fs::create_dir_all(&args.out).map_err(|e| format!("create release-gate out dir: {e}"))?;
+    let mut packaged_games = Vec::new();
+    if cfg!(windows) {
+        if let Some(ref pbin) = player_bin {
+            for game_name in ["aether-observatory-3d", "verdant-spire-2d"] {
+                let proj_dir = workspace_root.join("games").join(game_name);
+                let out_dir = args.out.join("windows-games").join(game_name);
+                match export_project(&ExportConfig {
+                    project_root: proj_dir.clone(),
+                    target: ExportTarget::Windows,
+                    out_dir: out_dir.clone(),
+                    profile: ExportProfile::Release,
+                    player_bin: Some(pbin.clone()),
+                    require_tsc: true,
+                    skip_validation: false,
+                }) {
+                    Ok(exp) => {
+                        let exe = PathBuf::from(&exp.primary_artifact);
+                        let title_ok = std::process::Command::new(&exe)
+                            .args(["--scene", "scenes/title.scene.json", "--frames", "5"])
+                            .output()
+                            .is_ok_and(|o| o.status.success());
+                        let solve_ok = std::process::Command::new(&exe)
+                            .args(["--self-test", "solve"])
+                            .output()
+                            .is_ok_and(|o| o.status.success());
+                        let shot_path = out_dir.join("rendered_frame.png");
+                        let render_ok = std::process::Command::new(&exe)
+                            .args([
+                                "--offscreen",
+                                "--frames",
+                                "2",
+                                "--screenshot",
+                                &shot_path.to_string_lossy(),
+                            ])
+                            .output()
+                            .is_ok_and(|o| o.status.success() && shot_path.is_file());
+                        if !title_ok || !solve_ok || !render_ok {
+                            failures.push(format!(
+                                "packaged Windows game '{game_name}' failed (title={title_ok}, solve={solve_ok}, render={render_ok})"
+                            ));
+                        }
+                        packaged_games.push(serde_json::json!({
+                            "game": game_name,
+                            "exe": exp.primary_artifact,
+                            "titleOk": title_ok,
+                            "solveOk": solve_ok,
+                            "renderedFrameOk": render_ok,
+                        }));
+                    }
+                    Err(e) => failures.push(format!("Windows export '{game_name}' failed: {e}")),
+                }
+            }
+        } else {
+            failures.push("Windows zulvox-player.exe not found for release-gate".to_string());
+        }
+    }
+
+    // 6. Export matrix (Windows + Web).
+    let bench_cases = default_benchmark_cases(&workspace_root);
+    let matrix_targets = if cfg!(windows) {
+        vec![ExportTarget::Windows, ExportTarget::Web]
+    } else {
+        vec![ExportTarget::Web]
+    };
+    let matrix_report = run_export_matrix(
+        &bench_cases,
+        &matrix_targets,
+        ExportProfile::Release,
+        &args.out.join("matrix"),
+        true,
+        player_bin.as_deref(),
+        None,
+    );
+    if !matrix_report.ok {
+        failures.push(format!(
+            "export-matrix failed ({}/{} passed)",
+            matrix_report.passed_cases, matrix_report.total_cases
+        ));
+    }
+
+    // 7. Browser verification on exported Web bundles.
+    let mut browser_reports = Vec::new();
+    if !args.skip_browser {
+        let bv_script = workspace_root.join("tools/browser-verify.mjs");
+        for (kind, rel) in [
+            ("games", "aether-observatory-3d"),
+            ("games", "verdant-spire-2d"),
+            ("benchmarks", "key-door-3d"),
+        ] {
+            let proj_dir = workspace_root.join(kind).join(rel);
+            let web_out = args.out.join("web-browser").join(rel);
+            match export_project(&ExportConfig {
+                project_root: proj_dir,
+                target: ExportTarget::Web,
+                out_dir: web_out.clone(),
+                profile: ExportProfile::Release,
+                player_bin: None,
+                require_tsc: true,
+                skip_validation: false,
+            }) {
+                Ok(_) => {
+                    let out = std::process::Command::new("node")
+                        .arg(&bv_script)
+                        .arg(&web_out)
+                        .output();
+                    match out {
+                        Ok(o) => {
+                            let val: serde_json::Value = serde_json::from_slice(&o.stdout)
+                                .unwrap_or_else(|_| {
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "raw": String::from_utf8_lossy(&o.stdout).to_string()
+                                    })
+                                });
+                            if !o.status.success()
+                                || val.get("ok").and_then(|v| v.as_bool()) != Some(true)
+                            {
+                                failures.push(format!("browser-verify failed for {rel}: {}", val));
+                            }
+                            browser_reports.push(serde_json::json!({
+                                "project": rel,
+                                "report": val,
+                            }));
+                        }
+                        Err(e) => {
+                            failures.push(format!("failed to spawn node browser-verify: {e}"))
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("Web export '{rel}' failed: {e}")),
+            }
+        }
+    }
+
+    let ok = failures.is_empty();
+    let summary = serde_json::json!({
+        "ok": ok,
+        "freezeOk": freeze_ok,
+        "extendedFreezeOk": ext_freeze_ok,
+        "docgenOk": docgen_ok,
+        "projectsCount": projects.len(),
+        "buildsPassed": builds_passed,
+        "scenesChecked": scenes_checked,
+        "scenariosPassed": scenarios_passed,
+        "scenariosTotal": scenarios_total,
+        "playerExecutablePath": player_bin.as_ref().map(|p| p.display().to_string()),
+        "graphics": caps.as_ref().map(|c| serde_json::json!({
+            "adapter": c.adapter,
+            "backend": c.backend,
+            "vendor": c.vendor_name,
+            "driver": c.notes,
+        })),
+        "packagedGames": packaged_games,
+        "matrixPassed": matrix_report.passed_cases,
+        "matrixTotal": matrix_report.total_cases,
+        "browserReports": browser_reports,
+        "failures": failures,
+    });
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        );
+    } else {
+        let st = if ok { "PASS" } else { "FAIL" };
+        println!(
+            "RELEASE GATE {st}: projects={}/{} scenes={} scenarios={}/{} matrix={}/{} freeze={} extFreeze={} docgen={}",
+            builds_passed,
+            projects.len(),
+            scenes_checked,
+            scenarios_passed,
+            scenarios_total,
+            matrix_report.passed_cases,
+            matrix_report.total_cases,
+            freeze_ok,
+            ext_freeze_ok,
+            docgen_ok
+        );
+        for f in summary["failures"].as_array().into_iter().flatten() {
+            if let Some(s) = f.as_str() {
+                println!("  [failure] {s}");
+            }
+        }
+    }
+
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn cmd_assets_hooks(project: &Path, json: bool) -> Result<ExitCode, String> {
@@ -4765,6 +5611,8 @@ export function update(ctx: any) {
                 0,
                 0,
                 4,
+                false,
+                "DEFAULT",
             ))
             .expect("cmd_run self_test with save_replay should succeed");
         match run_outcome {
@@ -4958,6 +5806,8 @@ export function update(ctx: any) {
                 0,
                 0,
                 4,
+                false,
+                "DEFAULT",
             ))
             .expect("cmd_run --window");
         match win_outcome {
@@ -5015,6 +5865,8 @@ export function update(ctx: any) {
                 0,
                 0,
                 4,
+                false,
+                "DEFAULT",
             ))
             .expect("cmd_run --offscreen --screenshot with decoupled render res");
         match offscreen_outcome {
@@ -5173,6 +6025,8 @@ export function update(ctx: any) {
                 0,
                 0,
                 4,
+                false,
+                "DEFAULT",
             ));
             assert!(
                 res.is_err(),

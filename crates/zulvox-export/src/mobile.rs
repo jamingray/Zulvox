@@ -6,10 +6,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 use zulvox_contract::{MobileOrientation, ProjectManifest};
 
-use crate::ExportError;
 use crate::pak::{PakManifest, verify_pak_file};
 use crate::signing::verify_release_checksums;
 use crate::write_exec_script;
+use crate::{ExportError, ExportVerificationStages, StageStatus};
 
 /// Sanitizes any reverse-DNS string into a valid Java/Kotlin Android package identifier.
 pub fn sanitize_android_package(raw: &str) -> String {
@@ -312,12 +312,32 @@ pub fn verify_android_bundle(path: &Path) -> Value {
         true
     };
     let ok = errors.is_empty() && gradle_ok && manifest_ok && sign_ok && pak_ok && checksums_ok;
+    let stages = ExportVerificationStages {
+        package: if ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+        content_validation: StageStatus::Skipped,
+        native_build: StageStatus::Unsupported,
+        launch: StageStatus::Unsupported,
+        rendered_frame: StageStatus::Unsupported,
+        scenario: StageStatus::Unsupported,
+        digest_comparison: StageStatus::Unsupported,
+        signing: if checksums_ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+    };
     json!({
         "ok": ok,
         "packageOk": ok,
         "runtimeExecuted": false,
         "runtimeStatus": "unsupported",
         "scaffoldOnly": true,
+        "releaseOk": false,
+        "stages": stages,
         "type": "android",
         "path": path.to_string_lossy(),
         "gradleValid": gradle_ok,

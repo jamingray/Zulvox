@@ -70,7 +70,11 @@ pub use explain::{
     render_for_ai_markdown, search_explain,
 };
 pub use font::{BitmapFontGrid, FontDocument, FontGlyphEntry, parse_font_json};
-pub use freeze::{ContractFreezeSnapshot, build_contract_freeze_snapshot, contract_freeze_sha256};
+pub use freeze::{
+    ContractFreezeSnapshot, ExtendedContractFreezeSnapshot, build_contract_freeze_snapshot,
+    build_extended_contract_freeze_snapshot, contract_freeze_sha256,
+    extended_contract_freeze_sha256,
+};
 pub use items::{ItemDatabaseDocument, ItemDef, LootEntry, LootTableDef, parse_items_json};
 pub use manifest::{
     ApplicationMeta, BuiltinGraphicsOverlayMode, DEFAULT_TICK_RATE, DistributionConfig,

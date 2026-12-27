@@ -15,9 +15,7 @@ use rapier2d::geometry::{
     CollisionEvent, Group, InteractionGroups, InteractionTestMode, NarrowPhase, Ray, SharedShape,
 };
 use rapier2d::math::{AngVector, Pose2, Rot2, Vec2};
-use rapier2d::pipeline::{
-    ActiveEvents, CollisionPipeline, EventHandler, PhysicsPipeline, QueryFilter,
-};
+use rapier2d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilter};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     ColliderComponent, ColliderShape, ControllerComponent, JointComponent, JointKind,
@@ -74,6 +72,35 @@ impl EventHandler for CollectingEventHandler {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Clone)]
+pub struct Physics2DLocalSnapshot {
+    gravity: [f32; 2],
+    integration_parameters: IntegrationParameters,
+    islands: IslandManager,
+    broad_phase: BroadPhaseBvh,
+    narrow_phase: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
+    ccd_solver: CCDSolver,
+    entity_bodies: BTreeMap<String, RigidBodyHandle>,
+    entity_colliders: BTreeMap<String, ColliderHandle>,
+    collider_to_entity: BTreeMap<String, String>,
+    entity_joints: BTreeMap<String, (ImpulseJointHandle, JointKind)>,
+    character_ids: BTreeSet<String>,
+    last_grounded: BTreeMap<String, bool>,
+    query_pipeline_dirty: bool,
+    structural_query_dirty: bool,
+    dirty_query_colliders: Vec<ColliderHandle>,
+    handle_lookup: Vec<Option<(u32, String)>>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Physics2D {
     gravity: [f32; 2],
@@ -96,6 +123,14 @@ pub struct Physics2D {
     entity_joints: BTreeMap<String, (ImpulseJointHandle, JointKind)>,
     character_ids: BTreeSet<String>,
     last_grounded: BTreeMap<String, bool>,
+    #[serde(default = "default_true_bool")]
+    query_pipeline_dirty: bool,
+    #[serde(default = "default_true_bool")]
+    structural_query_dirty: bool,
+    #[serde(default)]
+    dirty_query_colliders: Vec<ColliderHandle>,
+    #[serde(skip)]
+    handle_lookup: Vec<Option<(u32, String)>>,
 }
 
 fn handle_key(h: ColliderHandle) -> String {
@@ -211,7 +246,56 @@ impl Physics2D {
             entity_joints: BTreeMap::new(),
             character_ids: BTreeSet::new(),
             last_grounded: BTreeMap::new(),
+            query_pipeline_dirty: false,
+            structural_query_dirty: false,
+            dirty_query_colliders: Vec::new(),
+            handle_lookup: Vec::new(),
         }
+    }
+
+    fn set_handle_lookup(&mut self, ch: ColliderHandle, id: &str) {
+        let (idx, gen_id) = ch.into_raw_parts();
+        let idx = idx as usize;
+        if idx >= self.handle_lookup.len() {
+            self.handle_lookup.resize_with(idx + 1, || None);
+        }
+        self.handle_lookup[idx] = Some((gen_id, id.to_string()));
+    }
+
+    fn clear_handle_lookup(&mut self, ch: ColliderHandle) {
+        let (idx, gen_id) = ch.into_raw_parts();
+        if let Some(Some((g, _))) = self.handle_lookup.get(idx as usize)
+            && *g == gen_id
+        {
+            self.handle_lookup[idx as usize] = None;
+        }
+    }
+
+    fn ensure_handle_lookup(&mut self) {
+        if self.handle_lookup.is_empty() && !self.entity_colliders.is_empty() {
+            for (id, &ch) in &self.entity_colliders {
+                let (idx, gen_id) = ch.into_raw_parts();
+                let idx = idx as usize;
+                if idx >= self.handle_lookup.len() {
+                    self.handle_lookup.resize_with(idx + 1, || None);
+                }
+                self.handle_lookup[idx] = Some((gen_id, id.clone()));
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_collider_entity(&self, ch: ColliderHandle) -> Option<&str> {
+        let (idx, gen_id) = ch.into_raw_parts();
+        if !self.handle_lookup.is_empty() {
+            return match self.handle_lookup.get(idx as usize) {
+                Some(Some((g, id))) if *g == gen_id => Some(id.as_str()),
+                _ => None,
+            };
+        }
+        self.collider_to_entity
+            .get(&handle_key(ch))
+            .map(String::as_str)
     }
 
     pub fn set_gravity(&mut self, gravity: [f32; 2]) {
@@ -327,14 +411,19 @@ impl Physics2D {
             self.entity_colliders.insert(id.to_string(), ch);
             self.collider_to_entity
                 .insert(handle_key(ch), id.to_string());
+            self.set_handle_lookup(ch, id);
         }
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
     }
 
     pub fn remove_entity(&mut self, id: &str) {
+        self.ensure_handle_lookup();
         self.character_ids.remove(id);
         self.last_grounded.remove(id);
         self.remove_joint(id);
         if let Some(ch) = self.entity_colliders.remove(id) {
+            self.clear_handle_lookup(ch);
             self.collider_to_entity.remove(&handle_key(ch));
             self.colliders.remove(
                 ch,
@@ -343,6 +432,8 @@ impl Physics2D {
                 &mut self.soft_bodies,
                 true,
             );
+            self.query_pipeline_dirty = true;
+            self.structural_query_dirty = true;
         }
         if let Some(bh) = self.entity_bodies.remove(id) {
             self.bodies.remove(
@@ -356,6 +447,8 @@ impl Physics2D {
             );
             self.entity_joints
                 .retain(|_, (jh, _)| self.impulse_joints.contains(*jh));
+            self.query_pipeline_dirty = true;
+            self.structural_query_dirty = true;
         }
     }
 
@@ -565,6 +658,8 @@ impl Physics2D {
             Group::from_bits_truncate(mask),
             InteractionTestMode::And,
         ));
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
         true
     }
 
@@ -600,7 +695,9 @@ impl Physics2D {
                 .map(|rel| pose * *rel)
                 .unwrap_or(pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
+        self.query_pipeline_dirty = true;
     }
 
     #[allow(dead_code)]
@@ -631,7 +728,9 @@ impl Physics2D {
                 .map(|rel| pose * *rel)
                 .unwrap_or(pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
+        self.query_pipeline_dirty = true;
         true
     }
 
@@ -643,6 +742,13 @@ impl Physics2D {
             return false;
         };
         col.set_enabled(enabled);
+        if enabled {
+            let aabb = col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+            if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                self.broad_phase
+                    .set_aabb(&self.integration_parameters, ch, aabb);
+            }
+        }
         true
     }
 
@@ -654,6 +760,8 @@ impl Physics2D {
             return false;
         };
         col.set_sensor(is_sensor);
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
         true
     }
 
@@ -702,6 +810,13 @@ impl Physics2D {
         &mut self,
         requests: &[crate::CharacterMoveRequest<'_>],
     ) -> BTreeMap<String, CharacterStepResult> {
+        if requests.is_empty() {
+            return BTreeMap::new();
+        }
+        self.ensure_handle_lookup();
+        if self.query_pipeline_dirty {
+            self.sync_query_pipeline();
+        }
         let mut planned = BTreeMap::new();
         for req in requests {
             if let Some(pm) = self.evaluate_character_move(
@@ -720,7 +835,7 @@ impl Physics2D {
         let any_impulses = planned
             .values()
             .any(|(pm, _)| pm.dt > 0.0 && !pm.collisions.is_empty());
-        if any_impulses {
+        if any_impulses && self.bodies.iter().any(|(_, b)| b.is_dynamic()) {
             let base_dyn: Vec<(RigidBodyHandle, Vec2, AngVector)> = self
                 .bodies
                 .iter()
@@ -769,9 +884,13 @@ impl Physics2D {
         }
 
         let mut results = BTreeMap::new();
+        let any_moved = !planned.is_empty();
         for (id, (pm, rot_override)) in planned {
             self.apply_character_pose(&id, &pm, rot_override);
             results.insert(id, pm.res);
+        }
+        if any_moved {
+            self.query_pipeline_dirty = true;
         }
         results
     }
@@ -830,7 +949,7 @@ impl Physics2D {
                 if c.hit.normal1.y > 0.5 {
                     let n = c.hit.normal1;
                     ground_normal = Some([n.x, n.y, 0.0]);
-                    ground_entity = self.collider_to_entity.get(&handle_key(c.handle)).cloned();
+                    ground_entity = self.lookup_collider_entity(c.handle).map(str::to_string);
                 }
                 collisions.push(c);
             });
@@ -915,12 +1034,18 @@ impl Physics2D {
                 .map(|rel| next_pose * *rel)
                 .unwrap_or(next_pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
-        self.last_grounded
-            .insert(id.to_string(), planned.res.grounded);
+        if let Some(slot) = self.last_grounded.get_mut(id) {
+            *slot = planned.res.grounded;
+        } else {
+            self.last_grounded
+                .insert(id.to_string(), planned.res.grounded);
+        }
     }
 
     pub fn step(&mut self, dt: f32) -> Vec<PhysicsContactEvent> {
+        self.ensure_handle_lookup();
         self.integration_parameters.dt = dt;
         let gravity = Vec2::new(self.gravity[0], self.gravity[1]);
         let handler = CollectingEventHandler::new();
@@ -940,6 +1065,9 @@ impl Physics2D {
             &(),
             &handler,
         );
+        self.query_pipeline_dirty = false;
+        self.structural_query_dirty = false;
+        self.dirty_query_colliders.clear();
 
         let mut out = Vec::new();
         for ev in handler.drain() {
@@ -947,16 +1075,16 @@ impl Physics2D {
                 CollisionEvent::Started(a, b, f) => (ContactEventKind::Start, a, b, f),
                 CollisionEvent::Stopped(a, b, f) => (ContactEventKind::End, a, b, f),
             };
-            let Some(ea) = self.collider_to_entity.get(&handle_key(h1)) else {
+            let Some(ea) = self.lookup_collider_entity(h1) else {
                 continue;
             };
-            let Some(eb) = self.collider_to_entity.get(&handle_key(h2)) else {
+            let Some(eb) = self.lookup_collider_entity(h2) else {
                 continue;
             };
             let (a, b) = if ea <= eb {
-                (ea.clone(), eb.clone())
+                (ea.to_string(), eb.to_string())
             } else {
-                (eb.clone(), ea.clone())
+                (eb.to_string(), ea.to_string())
             };
             out.push(PhysicsContactEvent {
                 kind,
@@ -1004,16 +1132,16 @@ impl Physics2D {
                 if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
                     continue;
                 }
-                let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
+                let Some(other_id) = self.lookup_collider_entity(other_h) else {
                     continue;
                 };
-                if id.as_str() > other_id.as_str() {
+                if id.as_str() > other_id {
                     continue;
                 }
                 out.push(PhysicsContactEvent {
                     kind: ContactEventKind::Start,
                     entity_a: id.clone(),
-                    entity_b: other_id.clone(),
+                    entity_b: other_id.to_string(),
                     is_sensor: true,
                 });
             }
@@ -1029,16 +1157,16 @@ impl Physics2D {
                 if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
                     continue;
                 }
-                let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
+                let Some(other_id) = self.lookup_collider_entity(other_h) else {
                     continue;
                 };
-                if id.as_str() > other_id.as_str() {
+                if id.as_str() > other_id {
                     continue;
                 }
                 out.push(PhysicsContactEvent {
                     kind: ContactEventKind::Start,
                     entity_a: id.clone(),
-                    entity_b: other_id.clone(),
+                    entity_b: other_id.to_string(),
                     is_sensor: false,
                 });
             }
@@ -1049,25 +1177,41 @@ impl Physics2D {
     }
 
     pub fn sync_query_pipeline(&mut self) {
-        let mut dummy_islands = IslandManager::new();
-        CollisionPipeline::new().step(
-            self.integration_parameters.prediction_distance(),
-            &mut dummy_islands,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.bodies,
-            &mut self.colliders,
-            &(),
-            &(),
-        );
-        for &bh in self.entity_bodies.values() {
-            if let Some(body) = self.bodies.get_mut(bh)
-                && !body.is_fixed()
-                && !body.is_sleeping()
-            {
-                self.islands.wake_up(&mut self.bodies, bh, false);
+        self.ensure_handle_lookup();
+        if !self.query_pipeline_dirty {
+            return;
+        }
+        if !self.structural_query_dirty {
+            for ch in self.dirty_query_colliders.drain(..) {
+                if let Some(col) = self.colliders.get(ch)
+                    && col.is_enabled()
+                {
+                    let aabb =
+                        col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+                    if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                        self.broad_phase
+                            .set_aabb(&self.integration_parameters, ch, aabb);
+                    }
+                }
+            }
+            self.query_pipeline_dirty = false;
+            return;
+        }
+        self.dirty_query_colliders.clear();
+        // Update broad-phase BVH leaves only (never run CollisionPipeline::step or wake
+        // islands here, as mutating islands/narrow_phase outside PhysicsPipeline::step
+        // corrupts island contact links when colliders are disabled or removed mid-tick).
+        for (ch, col) in self.colliders.iter() {
+            if col.is_enabled() {
+                let aabb = col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+                if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                    self.broad_phase
+                        .set_aabb(&self.integration_parameters, ch, aabb);
+                }
             }
         }
+        self.query_pipeline_dirty = false;
+        self.structural_query_dirty = false;
     }
 
     #[allow(dead_code)]
@@ -1150,7 +1294,7 @@ impl Physics2D {
             filter,
         );
         let (ch, hit) = qp.cast_ray_and_get_normal(&ray, max_dist, true)?;
-        let entity_id = self.collider_to_entity.get(&handle_key(ch))?.clone();
+        let entity_id = self.lookup_collider_entity(ch)?.to_string();
         let pt = ray.point_at(hit.time_of_impact);
         let is_sensor = self.colliders.get(ch).is_some_and(|c| c.is_sensor());
         Some(RaycastHit {
@@ -1292,6 +1436,82 @@ impl Physics2D {
         }
 
         out
+    }
+
+    pub fn capture_local_snapshot(&self) -> Physics2DLocalSnapshot {
+        Physics2DLocalSnapshot {
+            gravity: self.gravity,
+            integration_parameters: self.integration_parameters,
+            islands: self.islands.clone(),
+            broad_phase: self.broad_phase.clone(),
+            narrow_phase: self.narrow_phase.clone(),
+            bodies: self.bodies.clone(),
+            colliders: self.colliders.clone(),
+            impulse_joints: self.impulse_joints.clone(),
+            multibody_joints: self.multibody_joints.clone(),
+            soft_bodies: self.soft_bodies.clone(),
+            ccd_solver: self.ccd_solver.clone(),
+            entity_bodies: self.entity_bodies.clone(),
+            entity_colliders: self.entity_colliders.clone(),
+            collider_to_entity: self.collider_to_entity.clone(),
+            entity_joints: self.entity_joints.clone(),
+            character_ids: self.character_ids.clone(),
+            last_grounded: self.last_grounded.clone(),
+            query_pipeline_dirty: self.query_pipeline_dirty,
+            structural_query_dirty: self.structural_query_dirty,
+            dirty_query_colliders: self.dirty_query_colliders.clone(),
+            handle_lookup: self.handle_lookup.clone(),
+        }
+    }
+
+    pub fn capture_local_snapshot_into(&self, dst: &mut Physics2DLocalSnapshot) {
+        dst.gravity = self.gravity;
+        dst.integration_parameters = self.integration_parameters;
+        dst.islands.clone_from(&self.islands);
+        dst.broad_phase.clone_from(&self.broad_phase);
+        dst.narrow_phase.clone_from(&self.narrow_phase);
+        dst.bodies.clone_from(&self.bodies);
+        dst.colliders.clone_from(&self.colliders);
+        dst.impulse_joints.clone_from(&self.impulse_joints);
+        dst.multibody_joints.clone_from(&self.multibody_joints);
+        dst.soft_bodies.clone_from(&self.soft_bodies);
+        dst.ccd_solver.clone_from(&self.ccd_solver);
+        dst.entity_bodies.clone_from(&self.entity_bodies);
+        dst.entity_colliders.clone_from(&self.entity_colliders);
+        dst.collider_to_entity.clone_from(&self.collider_to_entity);
+        dst.entity_joints.clone_from(&self.entity_joints);
+        dst.character_ids.clone_from(&self.character_ids);
+        dst.last_grounded.clone_from(&self.last_grounded);
+        dst.query_pipeline_dirty = self.query_pipeline_dirty;
+        dst.structural_query_dirty = self.structural_query_dirty;
+        dst.dirty_query_colliders
+            .clone_from(&self.dirty_query_colliders);
+        dst.handle_lookup.clone_from(&self.handle_lookup);
+    }
+
+    pub fn restore_local_snapshot(&mut self, snap: &Physics2DLocalSnapshot) {
+        self.gravity = snap.gravity;
+        self.integration_parameters = snap.integration_parameters;
+        self.islands.clone_from(&snap.islands);
+        self.broad_phase.clone_from(&snap.broad_phase);
+        self.narrow_phase.clone_from(&snap.narrow_phase);
+        self.bodies.clone_from(&snap.bodies);
+        self.colliders.clone_from(&snap.colliders);
+        self.impulse_joints.clone_from(&snap.impulse_joints);
+        self.multibody_joints.clone_from(&snap.multibody_joints);
+        self.soft_bodies.clone_from(&snap.soft_bodies);
+        self.ccd_solver.clone_from(&snap.ccd_solver);
+        self.entity_bodies.clone_from(&snap.entity_bodies);
+        self.entity_colliders.clone_from(&snap.entity_colliders);
+        self.collider_to_entity.clone_from(&snap.collider_to_entity);
+        self.entity_joints.clone_from(&snap.entity_joints);
+        self.character_ids.clone_from(&snap.character_ids);
+        self.last_grounded.clone_from(&snap.last_grounded);
+        self.query_pipeline_dirty = snap.query_pipeline_dirty;
+        self.structural_query_dirty = snap.structural_query_dirty;
+        self.dirty_query_colliders
+            .clone_from(&snap.dirty_query_colliders);
+        self.handle_lookup.clone_from(&snap.handle_lookup);
     }
 }
 

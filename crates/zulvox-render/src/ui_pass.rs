@@ -10,6 +10,9 @@ use crate::asset_cache::{
     cache_id_matches_source, hash_import_options, is_safe_relative_path as is_safe_cache_rel_path,
     normalize_asset_source,
 };
+use crate::fallback_glyphs::{
+    FallbackGlyphBitmap, rasterize_cluster_fallback, rasterize_fallback_glyph,
+};
 
 use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont};
 use bytemuck::{Pod, Zeroable};
@@ -19,10 +22,13 @@ use zulvox_contract::{
     UiProgressOrientation, parse_font_json,
 };
 use zulvox_sim::World;
-use zulvox_ui::layout::glyph_advance_em;
+use zulvox_ui::text::{
+    TextDirection, TextEditState, builtin_glyph_advance_em, caret_x_in_shaped_line,
+    shape_and_measure_text, shape_and_measure_text_with_provider,
+};
 use zulvox_ui::{
-    ComputedUiNode, LINE_HEIGHT_FACTOR, UiFontMetrics, UiLayoutOptions, layout_ui_with_options,
-    measure_text_lines, parse_hex_rgba,
+    AccessibilitySettings, ComputedUiNode, UiFontMetrics, UiLayoutOptions, layout_ui_with_options,
+    parse_hex_rgba,
 };
 
 const ATLAS_COLS: u32 = 16;
@@ -582,13 +588,15 @@ impl UiFontLibrary {
             return match data {
                 CpuFontData::Ttf { font } => {
                     let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
-                    line.chars()
-                        .filter(|c| *c as u32 >= 0x20)
-                        .map(|ch| {
-                            let gid = font.glyph_id(ch);
-                            (scaled.h_advance(gid) / TTF_BAKE_PX) * fs
-                        })
-                        .sum()
+                    shape_and_measure_text_with_provider(line, fs, None, &mut |ch, cluster| {
+                        let gid = font.glyph_id(ch);
+                        if gid.0 != 0 {
+                            scaled.h_advance(gid) / TTF_BAKE_PX
+                        } else {
+                            builtin_glyph_advance_em(ch, cluster)
+                        }
+                    })
+                    .width_px
                 }
                 CpuFontData::Bitmap {
                     line_height,
@@ -603,21 +611,25 @@ impl UiFontLibrary {
                         line_height.max(1.0)
                     };
                     let scale = fs / base;
-                    line.chars()
-                        .filter(|c| *c as u32 >= 0x20)
-                        .map(|ch| {
+                    let line_h = line_height * scale;
+                    shape_and_measure_text_with_provider(
+                        line,
+                        fs,
+                        Some(line_h),
+                        &mut |ch, _cluster| {
                             let adv = glyphs
                                 .get(&ch)
                                 .map(|g| g.x_advance)
                                 .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
                                 .unwrap_or(fallback_advance);
-                            adv * scale
-                        })
-                        .sum()
+                            adv / base
+                        },
+                    )
+                    .width_px
                 }
             };
         }
-        line.chars().map(|ch| glyph_advance_em(ch) * fs).sum()
+        shape_and_measure_text(line, fs).width_px
     }
 }
 
@@ -641,23 +653,19 @@ impl UiFontMetrics for UiFontLibrary {
         } else {
             16.0
         };
-        let mut lines_count = 0usize;
-        let mut max_w = 0.0f32;
         match data {
             CpuFontData::Ttf { ref font } => {
                 let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
-                for line in text.split('\n') {
-                    lines_count += 1;
-                    let w: f32 = line
-                        .chars()
-                        .filter(|c| *c as u32 >= 0x20)
-                        .map(|ch| (scaled.h_advance(font.glyph_id(ch)) / TTF_BAKE_PX) * fs)
-                        .sum();
-                    if w > max_w {
-                        max_w = w;
-                    }
-                }
-                Some((max_w, lines_count as f32 * fs * LINE_HEIGHT_FACTOR))
+                let shaped =
+                    shape_and_measure_text_with_provider(text, fs, None, &mut |ch, cluster| {
+                        let gid = font.glyph_id(ch);
+                        if gid.0 != 0 {
+                            scaled.h_advance(gid) / TTF_BAKE_PX
+                        } else {
+                            builtin_glyph_advance_em(ch, cluster)
+                        }
+                    });
+                Some((shaped.width_px, shaped.height_px))
             }
             CpuFontData::Bitmap {
                 line_height,
@@ -673,25 +681,20 @@ impl UiFontMetrics for UiFontLibrary {
                 };
                 let scale = fs / base;
                 let line_h = line_height * scale;
-                for line in text.split('\n') {
-                    lines_count += 1;
-                    let w: f32 = line
-                        .chars()
-                        .filter(|c| *c as u32 >= 0x20)
-                        .map(|ch| {
-                            let adv = glyphs
-                                .get(&ch)
-                                .map(|g| g.x_advance)
-                                .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
-                                .unwrap_or(fallback_advance);
-                            adv * scale
-                        })
-                        .sum();
-                    if w > max_w {
-                        max_w = w;
-                    }
-                }
-                Some((max_w, lines_count as f32 * line_h))
+                let shaped = shape_and_measure_text_with_provider(
+                    text,
+                    fs,
+                    Some(line_h),
+                    &mut |ch, _cluster| {
+                        let adv = glyphs
+                            .get(&ch)
+                            .map(|g| g.x_advance)
+                            .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
+                            .unwrap_or(fallback_advance);
+                        adv / base
+                    },
+                );
+                Some((shaped.width_px, shaped.height_px))
             }
         }
     }
@@ -1017,8 +1020,10 @@ struct FontAtlasPage {
 struct DynamicGlyphAtlas {
     pages: Vec<FontAtlasPage>,
     cache: HashMap<char, (usize, GlyphMetric)>,
+    cluster_cache: HashMap<String, (usize, GlyphMetric)>,
     primary_font: Option<FontArc>,
     anti_alias: bool,
+    disable_os_fonts: bool,
     ascii_metrics: Option<[GlyphMetric; GLYPH_COUNT]>,
     fallback_fonts: Vec<FontArc>,
 }
@@ -1171,6 +1176,53 @@ fn rasterize_glyph_with<F: Font>(
     })
 }
 
+fn upload_fallback_bitmap_to_cell(
+    bm: &FallbackGlyphBitmap,
+    ox: u32,
+    oy: u32,
+    pixels: &mut [u8],
+) -> GlyphMetric {
+    let gw = bm.width.max(1) as f32;
+    let gh = bm.height.max(1) as f32;
+    let fit_scale = (54.0_f32 / gw).min(112.0_f32 / gh).min(1.0_f32);
+    let x_pad = 4.0f32;
+    let target_base_y = TTF_BASELINE_IN_CELL;
+    for gy in 0..bm.height {
+        for gx in 0..bm.width {
+            let a = bm.alpha[(gy * bm.width + gx) as usize];
+            if a == 0 {
+                continue;
+            }
+            let px_f = x_pad + gx as f32 * fit_scale;
+            let py_f = target_base_y + (bm.offset_y_px + gy as f32) * fit_scale;
+            let px = ox + (px_f.round().clamp(2.0, (CELL_W - 3) as f32) as u32);
+            let py = oy + (py_f.round().clamp(2.0, (CELL_H - 3) as f32) as u32);
+            let off = ((py * ATLAS_W + px) * 4) as usize;
+            pixels[off] = 255;
+            pixels[off + 1] = 255;
+            pixels[off + 2] = 255;
+            pixels[off + 3] = pixels[off + 3].max(a);
+        }
+    }
+    let y_top = (target_base_y + bm.offset_y_px * fit_scale).clamp(2.0, (CELL_H - 3) as f32);
+    GlyphMetric {
+        advance_em: bm.advance_em,
+        offset_x_px: bm.offset_x_px * fit_scale - 0.5,
+        offset_y_px: bm.offset_y_px * fit_scale - 0.5,
+        tight_w_px: gw * fit_scale + 1.0,
+        tight_h_px: gh * fit_scale + 1.0,
+        uv0: [
+            (ox as f32 + x_pad - 0.5) / ATLAS_W as f32,
+            (oy as f32 + y_top - 0.5) / ATLAS_H as f32,
+        ],
+        uv1: [
+            (ox as f32 + x_pad + gw * fit_scale + 0.5) / ATLAS_W as f32,
+            (oy as f32 + y_top + gh * fit_scale + 0.5) / ATLAS_H as f32,
+        ],
+        drawable: true,
+    }
+}
+
 impl DynamicGlyphAtlas {
     fn new(
         device: &wgpu::Device,
@@ -1219,8 +1271,10 @@ impl DynamicGlyphAtlas {
                 dirty: false,
             }],
             cache: HashMap::new(),
+            cluster_cache: HashMap::new(),
             primary_font: None,
             anti_alias: true,
+            disable_os_fonts: false,
             ascii_metrics: None,
             fallback_fonts: load_fallback_fonts(),
         }
@@ -1293,8 +1347,10 @@ impl DynamicGlyphAtlas {
                 dirty: false,
             }],
             cache: HashMap::new(),
+            cluster_cache: HashMap::new(),
             primary_font: Some(font),
             anti_alias,
+            disable_os_fonts: false,
             ascii_metrics: Some(metrics),
             fallback_fonts: load_fallback_fonts(),
         }
@@ -1349,6 +1405,83 @@ impl DynamicGlyphAtlas {
         idx
     }
 
+    fn set_disable_os_fonts(&mut self, disable: bool) {
+        if self.disable_os_fonts != disable {
+            self.disable_os_fonts = disable;
+            self.cache.clear();
+            self.cluster_cache.clear();
+        }
+    }
+
+    fn alloc_slot(
+        &mut self,
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> (usize, u32) {
+        let page_idx = if self
+            .pages
+            .last()
+            .is_some_and(|p| p.next_slot < ATLAS_SLOTS_PER_PAGE)
+        {
+            self.pages.len() - 1
+        } else {
+            self.alloc_page(device, bgl, sampler)
+        };
+        let slot = self.pages[page_idx].next_slot;
+        self.pages[page_idx].next_slot += 1;
+        (page_idx, slot)
+    }
+
+    fn get_or_rasterize_cluster(
+        &mut self,
+        ch: char,
+        cluster: &str,
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> (usize, GlyphMetric) {
+        let is_multi_emoji = cluster.chars().count() > 1
+            && (cluster.contains('\u{200D}')
+                || (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+                || (ch as u32) >= 0x1F000);
+        if is_multi_emoji {
+            if let Some(&hit) = self.cluster_cache.get(cluster) {
+                return hit;
+            }
+            let (page_idx, slot) = self.alloc_slot(device, bgl, sampler);
+            let ox = (slot % ATLAS_COLS) * CELL_W;
+            let oy = (slot / ATLAS_COLS) * CELL_H;
+            let anti_alias = self.anti_alias;
+            let page_pixels = &mut self.pages[page_idx].pixels;
+            let mut metric = rasterize_cluster_fallback(cluster, ch, anti_alias)
+                .map(|bm| upload_fallback_bitmap_to_cell(&bm, ox, oy, page_pixels));
+            if metric.is_none() {
+                let noto = FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR)
+                    .expect("embedded NOTO_EMOJI_REGULAR must parse");
+                metric = rasterize_glyph_with(
+                    &noto,
+                    ch,
+                    ox,
+                    oy,
+                    PxScale::from(TTF_BAKE_PX),
+                    anti_alias,
+                    page_pixels,
+                );
+            }
+            let mut final_metric =
+                metric.unwrap_or_else(|| font_atlas_data().metrics[(b'?' - 0x20) as usize]);
+            if self.primary_font.is_none() {
+                final_metric.advance_em = builtin_glyph_advance_em(ch, cluster);
+            }
+            self.pages[page_idx].dirty = true;
+            self.cluster_cache
+                .insert(cluster.to_string(), (page_idx, final_metric));
+            return (page_idx, final_metric);
+        }
+        self.get_or_rasterize(ch, device, bgl, sampler)
+    }
+
     fn get_or_rasterize(
         &mut self,
         ch: char,
@@ -1366,17 +1499,7 @@ impl DynamicGlyphAtlas {
         if let Some(&hit) = self.cache.get(&ch) {
             return hit;
         }
-        let page_idx = if self
-            .pages
-            .last()
-            .is_some_and(|p| p.next_slot < ATLAS_SLOTS_PER_PAGE)
-        {
-            self.pages.len() - 1
-        } else {
-            self.alloc_page(device, bgl, sampler)
-        };
-        let slot = self.pages[page_idx].next_slot;
-        self.pages[page_idx].next_slot += 1;
+        let (page_idx, slot) = self.alloc_slot(device, bgl, sampler);
         let ox = (slot % ATLAS_COLS) * CELL_W;
         let oy = (slot / ATLAS_COLS) * CELL_H;
         let scale = PxScale::from(TTF_BAKE_PX);
@@ -1401,6 +1524,29 @@ impl DynamicGlyphAtlas {
                 }
             }
             if metric.is_none() {
+                let hack = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR)
+                    .expect("embedded HACK_REGULAR TTF font must parse");
+                if let Some(m) =
+                    rasterize_glyph_with(&hack, ch, ox, oy, scale, anti_alias, page_pixels)
+                {
+                    metric = Some(m);
+                }
+            }
+            if metric.is_none() {
+                let noto = FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR)
+                    .expect("embedded NOTO_EMOJI_REGULAR TTF font must parse");
+                if let Some(m) =
+                    rasterize_glyph_with(&noto, ch, ox, oy, scale, anti_alias, page_pixels)
+                {
+                    metric = Some(m);
+                }
+            }
+            if metric.is_none()
+                && let Some(bm) = rasterize_fallback_glyph(ch, anti_alias)
+            {
+                metric = Some(upload_fallback_bitmap_to_cell(&bm, ox, oy, page_pixels));
+            }
+            if metric.is_none() && !self.disable_os_fonts {
                 for fb in &self.fallback_fonts {
                     if let Some(m) =
                         rasterize_glyph_with(fb, ch, ox, oy, scale, anti_alias, page_pixels)
@@ -1416,7 +1562,12 @@ impl DynamicGlyphAtlas {
             .as_ref()
             .map(|m| m[(b'?' - 0x20) as usize])
             .unwrap_or_else(|| font_atlas_data().metrics[(b'?' - 0x20) as usize]);
-        let final_metric = metric.unwrap_or(fallback_q);
+        let mut final_metric = metric.unwrap_or(fallback_q);
+        if self.primary_font.is_none() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            final_metric.advance_em = builtin_glyph_advance_em(ch, s);
+        }
         self.pages[page_idx].dirty = true;
         self.cache.insert(ch, (page_idx, final_metric));
         (page_idx, final_metric)
@@ -1579,7 +1730,15 @@ fn push_text_unified(
     let inner_y = node.y + bw;
     let inner_w = (node.width - 2.0 * bw).max(0.0);
     let inner_h = (node.height - 2.0 * bw).max(0.0);
-    let lines: Vec<&str> = text.split('\n').collect();
+    let line_start_x = |line_w: f32, dir: TextDirection| -> f32 {
+        if centered {
+            inner_x + (inner_w - line_w) * 0.5
+        } else if dir == TextDirection::Rtl {
+            inner_x + (inner_w - padding[1].max(0.0) - line_w).max(padding[3].max(0.0))
+        } else {
+            inner_x + padding[3].max(0.0)
+        }
+    };
 
     if let Some(ref mut fc) = font_ctx {
         if let Some(ref font_ref) = node.font_asset
@@ -1683,9 +1842,21 @@ fn push_text_unified(
                     };
                     let scale = fs / base;
                     let line_h = line_height * scale;
-                    let total_h = lines.len() as f32 * line_h;
+                    let shaped = shape_and_measure_text_with_provider(
+                        text,
+                        fs,
+                        Some(line_h),
+                        &mut |ch, _cluster| {
+                            let adv = glyphs
+                                .get(&ch)
+                                .map(|g| g.x_advance)
+                                .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
+                                .unwrap_or(fallback_advance);
+                            adv / base
+                        },
+                    );
                     let start_y = if centered {
-                        inner_y + (inner_h - total_h) * 0.5
+                        inner_y + (inner_h - shaped.height_px) * 0.5
                     } else {
                         inner_y + padding[0].max(0.0)
                     };
@@ -1695,58 +1866,32 @@ fn push_text_unified(
                         key: resolved_key,
                         anti_alias: eff_aa,
                     };
-                    for (li, line) in lines.iter().enumerate() {
-                        let line_w: f32 = line
-                            .chars()
-                            .filter(|c| *c as u32 >= 0x20)
-                            .map(|ch| {
-                                glyphs
-                                    .get(&ch)
-                                    .map(|g| g.x_advance)
-                                    .or_else(|| glyphs.get(&' ').map(|g| g.x_advance))
-                                    .unwrap_or(fallback_advance)
-                                    * scale
-                            })
-                            .sum();
-                        let start_x = if centered {
-                            inner_x + (inner_w - line_w) * 0.5
-                        } else {
-                            inner_x + padding[3].max(0.0)
-                        };
-                        let line_top = start_y + li as f32 * line_h;
-                        let mut cx = start_x;
-                        for ch in line.chars() {
-                            if (ch as u32) < 0x20 {
-                                continue;
-                            }
-                            if let Some(g) = glyphs.get(&ch) {
-                                if g.width > 0 && g.height > 0 {
-                                    let q = QuadSpec {
-                                        x: cx + g.x_offset * scale,
-                                        y: line_top + g.y_offset * scale,
-                                        w: g.width as f32 * scale,
-                                        h: g.height as f32 * scale,
-                                        uv0: [g.x as f32 / tw, g.y as f32 / th],
-                                        uv1: [
-                                            (g.x + g.width) as f32 / tw,
-                                            (g.y + g.height) as f32 / th,
-                                        ],
-                                        color,
-                                        border_color: [0.0; 4],
-                                        border_width: 0.0,
-                                        border_radius: 0.0,
-                                        mode: 2.0,
-                                        aa_width: 0.0,
-                                    };
-                                    push_batch_quad(draws, bind.clone(), q);
-                                }
-                                cx += g.x_advance * scale;
-                            } else {
-                                let adv = glyphs
-                                    .get(&' ')
-                                    .map(|g| g.x_advance)
-                                    .unwrap_or(fallback_advance);
-                                cx += adv * scale;
+                    for (li, line) in shaped.lines.iter().enumerate() {
+                        let start_x = line_start_x(line.width_px, line.base_direction);
+                        let line_top = start_y + li as f32 * line.height_px;
+                        for sg in &line.glyphs {
+                            if let Some(g) = glyphs.get(&sg.glyph_char)
+                                && g.width > 0
+                                && g.height > 0
+                            {
+                                let q = QuadSpec {
+                                    x: start_x + sg.x_px + g.x_offset * scale,
+                                    y: line_top + g.y_offset * scale,
+                                    w: g.width as f32 * scale,
+                                    h: g.height as f32 * scale,
+                                    uv0: [g.x as f32 / tw, g.y as f32 / th],
+                                    uv1: [
+                                        (g.x + g.width) as f32 / tw,
+                                        (g.y + g.height) as f32 / th,
+                                    ],
+                                    color,
+                                    border_color: [0.0; 4],
+                                    border_width: 0.0,
+                                    border_radius: 0.0,
+                                    mode: 2.0,
+                                    aa_width: 0.0,
+                                };
+                                push_batch_quad(draws, bind.clone(), q);
                             }
                         }
                     }
@@ -1764,17 +1909,21 @@ fn push_text_unified(
                         fc.nearest_sampler
                     };
                     let mut newly_created = false;
+                    let disable_os = fc.default_atlas.disable_os_fonts;
                     let atlas_dyn = fc.custom_ttf.entry(cache_key).or_insert_with(|| {
                         newly_created = true;
-                        DynamicGlyphAtlas::from_font(
+                        let mut a = DynamicGlyphAtlas::from_font(
                             font.clone(),
                             eff_aa,
                             fc.device,
                             fc.queue,
                             fc.bgl,
                             sampler,
-                        )
+                        );
+                        a.disable_os_fonts = disable_os;
+                        a
                     });
+                    atlas_dyn.set_disable_os_fonts(disable_os);
                     if newly_created {
                         fc.residency.mark_resident(
                             typed_key.clone(),
@@ -1785,39 +1934,41 @@ fn push_text_unified(
                     } else {
                         fc.residency.touch(&typed_key, fc.frame);
                     }
-                    let line_h = fs * LINE_HEIGHT_FACTOR;
-                    let total_h = lines.len() as f32 * line_h;
+                    let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
+                    let shaped =
+                        shape_and_measure_text_with_provider(text, fs, None, &mut |ch, cluster| {
+                            let gid = font.glyph_id(ch);
+                            if gid.0 != 0 {
+                                scaled.h_advance(gid) / TTF_BAKE_PX
+                            } else {
+                                builtin_glyph_advance_em(ch, cluster)
+                            }
+                        });
                     let start_y = if centered {
-                        inner_y + (inner_h - total_h) * 0.5
+                        inner_y + (inner_h - shaped.height_px) * 0.5
                     } else {
                         inner_y + padding[0].max(0.0)
                     };
                     let bake_s = fs / TTF_BAKE_PX;
-                    let scaled = font.as_scaled(PxScale::from(TTF_BAKE_PX));
-                    for (li, line) in lines.iter().enumerate() {
-                        let line_w: f32 = line
-                            .chars()
-                            .filter(|c| *c as u32 >= 0x20)
-                            .map(|ch| (scaled.h_advance(font.glyph_id(ch)) / TTF_BAKE_PX) * fs)
-                            .sum();
-                        let start_x = if centered {
-                            inner_x + (inner_w - line_w) * 0.5
-                        } else {
-                            inner_x + padding[3].max(0.0)
-                        };
-                        let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+                    for (li, line) in shaped.lines.iter().enumerate() {
+                        let start_x = line_start_x(line.width_px, line.base_direction);
+                        let cy = start_y + li as f32 * line.height_px + (line.height_px - fs) * 0.5;
                         let baseline_y = cy + fs * 0.80;
-                        let mut cx = start_x;
-                        for ch in line.chars() {
-                            let code = ch as u32;
+                        for sg in &line.glyphs {
+                            let code = sg.glyph_char as u32;
                             if code < 0x20 {
                                 continue;
                             }
-                            let (page_idx, metric) =
-                                atlas_dyn.get_or_rasterize(ch, fc.device, fc.bgl, sampler);
+                            let (page_idx, metric) = atlas_dyn.get_or_rasterize_cluster(
+                                sg.glyph_char,
+                                &sg.cluster,
+                                fc.device,
+                                fc.bgl,
+                                sampler,
+                            );
                             if metric.drawable && code != 0x20 {
                                 let q = QuadSpec {
-                                    x: cx + metric.offset_x_px * bake_s,
+                                    x: start_x + sg.x_px + metric.offset_x_px * bake_s,
                                     y: baseline_y + metric.offset_y_px * bake_s,
                                     w: metric.tight_w_px * bake_s,
                                     h: metric.tight_h_px * bake_s,
@@ -1840,7 +1991,37 @@ fn push_text_unified(
                                     q,
                                 );
                             }
-                            cx += metric.advance_em * fs;
+                            for &mk in &sg.combining_marks {
+                                let (mk_page, mk_metric) =
+                                    atlas_dyn.get_or_rasterize(mk, fc.device, fc.bgl, sampler);
+                                if mk_metric.drawable {
+                                    let mk_w = mk_metric.tight_w_px * bake_s;
+                                    let mk_x = start_x + sg.x_px + (sg.advance_px - mk_w) * 0.5;
+                                    let q = QuadSpec {
+                                        x: mk_x,
+                                        y: baseline_y + mk_metric.offset_y_px * bake_s,
+                                        w: mk_w,
+                                        h: mk_metric.tight_h_px * bake_s,
+                                        uv0: mk_metric.uv0,
+                                        uv1: mk_metric.uv1,
+                                        color,
+                                        border_color: [0.0; 4],
+                                        border_width: 0.0,
+                                        border_radius: 0.0,
+                                        mode: 1.0,
+                                        aa_width: 0.75,
+                                    };
+                                    push_batch_quad(
+                                        draws,
+                                        UiBindTarget::CustomTtf {
+                                            key: resolved_key.clone(),
+                                            anti_alias: eff_aa,
+                                            page: mk_page,
+                                        },
+                                        q,
+                                    );
+                                }
+                            }
                         }
                     }
                     return;
@@ -1848,12 +2029,11 @@ fn push_text_unified(
             }
         }
 
-        // Default embedded UBUNTU_LIGHT path (anti-aliased or 1-bit pixel threshold when fontAntiAlias=false).
+        // Default embedded UBUNTU_LIGHT + bundled fallback stack via shared shaping pipeline.
+        let shaped = shape_and_measure_text(text, fs);
         let eff_aa = node.font_anti_alias.unwrap_or(true);
-        let line_h = fs * LINE_HEIGHT_FACTOR;
-        let total_h = lines.len() as f32 * line_h;
         let start_y = if centered {
-            inner_y + (inner_h - total_h) * 0.5
+            inner_y + (inner_h - shaped.height_px) * 0.5
         } else {
             inner_y + padding[0].max(0.0)
         };
@@ -1861,31 +2041,36 @@ fn push_text_unified(
         if !eff_aa {
             let cache_key = ("__default_ubuntu__".to_string(), false);
             let sampler = fc.nearest_sampler;
+            let disable_os = fc.default_atlas.disable_os_fonts;
             let atlas_dyn = fc.custom_ttf.entry(cache_key).or_insert_with(|| {
                 let embedded = FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
                     .expect("embedded UBUNTU_LIGHT TTF font must parse");
-                DynamicGlyphAtlas::from_font(embedded, false, fc.device, fc.queue, fc.bgl, sampler)
+                let mut a = DynamicGlyphAtlas::from_font(
+                    embedded, false, fc.device, fc.queue, fc.bgl, sampler,
+                );
+                a.disable_os_fonts = disable_os;
+                a
             });
-            for (li, line) in lines.iter().enumerate() {
-                let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
-                let start_x = if centered {
-                    inner_x + (inner_w - line_w) * 0.5
-                } else {
-                    inner_x + padding[3].max(0.0)
-                };
-                let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+            atlas_dyn.set_disable_os_fonts(disable_os);
+            for (li, line) in shaped.lines.iter().enumerate() {
+                let start_x = line_start_x(line.width_px, line.base_direction);
+                let cy = start_y + li as f32 * line.height_px + (line.height_px - fs) * 0.5;
                 let baseline_y = cy + fs * 0.80;
-                let mut cx = start_x;
-                for ch in line.chars() {
-                    let code = ch as u32;
+                for sg in &line.glyphs {
+                    let code = sg.glyph_char as u32;
                     if code < 0x20 {
                         continue;
                     }
-                    let (page_idx, metric) =
-                        atlas_dyn.get_or_rasterize(ch, fc.device, fc.bgl, sampler);
+                    let (page_idx, metric) = atlas_dyn.get_or_rasterize_cluster(
+                        sg.glyph_char,
+                        &sg.cluster,
+                        fc.device,
+                        fc.bgl,
+                        sampler,
+                    );
                     if metric.drawable && code != 0x20 {
                         let q = QuadSpec {
-                            x: cx + metric.offset_x_px * bake_s,
+                            x: start_x + sg.x_px + metric.offset_x_px * bake_s,
                             y: baseline_y + metric.offset_y_px * bake_s,
                             w: metric.tight_w_px * bake_s,
                             h: metric.tight_h_px * bake_s,
@@ -1908,33 +2093,61 @@ fn push_text_unified(
                             q,
                         );
                     }
-                    cx += metric.advance_em * fs;
+                    for &mk in &sg.combining_marks {
+                        let (mk_page, mk_metric) =
+                            atlas_dyn.get_or_rasterize(mk, fc.device, fc.bgl, sampler);
+                        if mk_metric.drawable {
+                            let mk_w = mk_metric.tight_w_px * bake_s;
+                            let mk_x = start_x + sg.x_px + (sg.advance_px - mk_w) * 0.5;
+                            let q = QuadSpec {
+                                x: mk_x,
+                                y: baseline_y + mk_metric.offset_y_px * bake_s,
+                                w: mk_w,
+                                h: mk_metric.tight_h_px * bake_s,
+                                uv0: mk_metric.uv0,
+                                uv1: mk_metric.uv1,
+                                color,
+                                border_color: [0.0; 4],
+                                border_width: 0.0,
+                                border_radius: 0.0,
+                                mode: 1.0,
+                                aa_width: 0.75,
+                            };
+                            push_batch_quad(
+                                draws,
+                                UiBindTarget::CustomTtf {
+                                    key: "__default_ubuntu__".to_string(),
+                                    anti_alias: false,
+                                    page: mk_page,
+                                },
+                                q,
+                            );
+                        }
+                    }
                 }
             }
             return;
         }
 
-        for (li, line) in lines.iter().enumerate() {
-            let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
-            let start_x = if centered {
-                inner_x + (inner_w - line_w) * 0.5
-            } else {
-                inner_x + padding[3].max(0.0)
-            };
-            let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+        for (li, line) in shaped.lines.iter().enumerate() {
+            let start_x = line_start_x(line.width_px, line.base_direction);
+            let cy = start_y + li as f32 * line.height_px + (line.height_px - fs) * 0.5;
             let baseline_y = cy + fs * 0.80;
-            let mut cx = start_x;
-            for ch in line.chars() {
-                let code = ch as u32;
+            for sg in &line.glyphs {
+                let code = sg.glyph_char as u32;
                 if code < 0x20 {
                     continue;
                 }
-                let (page_idx, metric) =
-                    fc.default_atlas
-                        .get_or_rasterize(ch, fc.device, fc.bgl, fc.linear_sampler);
+                let (page_idx, metric) = fc.default_atlas.get_or_rasterize_cluster(
+                    sg.glyph_char,
+                    &sg.cluster,
+                    fc.device,
+                    fc.bgl,
+                    fc.linear_sampler,
+                );
                 if metric.drawable && code != 0x20 {
                     let q = QuadSpec {
-                        x: cx + metric.offset_x_px * bake_s,
+                        x: start_x + sg.x_px + metric.offset_x_px * bake_s,
                         y: baseline_y + metric.offset_y_px * bake_s,
                         w: metric.tight_w_px * bake_s,
                         h: metric.tight_h_px * bake_s,
@@ -1956,7 +2169,37 @@ fn push_text_unified(
                         q,
                     );
                 }
-                cx += metric.advance_em * fs;
+                for &mk in &sg.combining_marks {
+                    let (mk_page, mk_metric) =
+                        fc.default_atlas
+                            .get_or_rasterize(mk, fc.device, fc.bgl, fc.linear_sampler);
+                    if mk_metric.drawable {
+                        let mk_w = mk_metric.tight_w_px * bake_s;
+                        let mk_x = start_x + sg.x_px + (sg.advance_px - mk_w) * 0.5;
+                        let q = QuadSpec {
+                            x: mk_x,
+                            y: baseline_y + mk_metric.offset_y_px * bake_s,
+                            w: mk_w,
+                            h: mk_metric.tight_h_px * bake_s,
+                            uv0: mk_metric.uv0,
+                            uv1: mk_metric.uv1,
+                            color,
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 0.0,
+                            mode: 1.0,
+                            aa_width: 0.75,
+                        };
+                        push_batch_quad(
+                            draws,
+                            UiBindTarget::DefaultFont {
+                                page: mk_page,
+                                anti_alias: true,
+                            },
+                            q,
+                        );
+                    }
+                }
             }
         }
         return;
@@ -1964,26 +2207,19 @@ fn push_text_unified(
 
     // Headless unit-test fallback (no GPU device).
     let atlas = font_atlas_data();
-    let line_h = fs * LINE_HEIGHT_FACTOR;
-    let total_h = lines.len() as f32 * line_h;
+    let shaped = shape_and_measure_text(text, fs);
     let start_y = if centered {
-        inner_y + (inner_h - total_h) * 0.5
+        inner_y + (inner_h - shaped.height_px) * 0.5
     } else {
         inner_y + padding[0].max(0.0)
     };
     let bake_s = fs / TTF_BAKE_PX;
-    for (li, line) in lines.iter().enumerate() {
-        let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
-        let start_x = if centered {
-            inner_x + (inner_w - line_w) * 0.5
-        } else {
-            inner_x + padding[3].max(0.0)
-        };
-        let cy = start_y + li as f32 * line_h + (line_h - fs) * 0.5;
+    for (li, line) in shaped.lines.iter().enumerate() {
+        let start_x = line_start_x(line.width_px, line.base_direction);
+        let cy = start_y + li as f32 * line.height_px + (line.height_px - fs) * 0.5;
         let baseline_y = cy + fs * 0.80;
-        let mut cx = start_x;
-        for ch in line.chars() {
-            let code = ch as u32;
+        for sg in &line.glyphs {
+            let code = sg.glyph_char as u32;
             if code < 0x20 {
                 continue;
             }
@@ -1995,7 +2231,7 @@ fn push_text_unified(
             let metric = atlas.metrics[glyph_idx];
             if metric.drawable && code != 0x20 {
                 let q = QuadSpec {
-                    x: cx + metric.offset_x_px * bake_s,
+                    x: start_x + sg.x_px + metric.offset_x_px * bake_s,
                     y: baseline_y + metric.offset_y_px * bake_s,
                     w: metric.tight_w_px * bake_s,
                     h: metric.tight_h_px * bake_s,
@@ -2017,7 +2253,6 @@ fn push_text_unified(
                     q,
                 );
             }
-            cx += metric.advance_em * fs;
         }
     }
 }
@@ -2308,6 +2543,7 @@ fn ensure_ui_image(ctx: &mut UiImageCtx<'_>, raw_ref: &str) -> Option<(String, u
     Some((cache_id, w, h))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_ui_geometry(
     doc: &UiDocument,
@@ -2324,8 +2560,51 @@ fn build_ui_geometry(
     active_text_input_id: Option<&str>,
     transitions: Option<&mut HashMap<String, NodeTransitionState>>,
     render_dt_s: f32,
+    font_ctx: Option<&mut UiFontRenderCtx<'_>>,
+    img_ctx: Option<&mut UiImageCtx<'_>>,
+) -> Vec<UiDrawBatch> {
+    build_ui_geometry_with_options(
+        doc,
+        logical_width,
+        logical_height,
+        ui_scale,
+        strings,
+        bindings,
+        default_font_asset,
+        hovered_id,
+        pressed_id,
+        focused_id,
+        open_dropdown_id,
+        active_text_input_id,
+        transitions,
+        render_dt_s,
+        font_ctx,
+        img_ctx,
+        &AccessibilitySettings::default(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ui_geometry_with_options(
+    doc: &UiDocument,
+    logical_width: f32,
+    logical_height: f32,
+    ui_scale: f32,
+    strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    default_font_asset: Option<&str>,
+    hovered_id: Option<&str>,
+    pressed_id: Option<&str>,
+    focused_id: Option<&str>,
+    open_dropdown_id: Option<&str>,
+    active_text_input_id: Option<&str>,
+    transitions: Option<&mut HashMap<String, NodeTransitionState>>,
+    render_dt_s: f32,
     mut font_ctx: Option<&mut UiFontRenderCtx<'_>>,
     mut img_ctx: Option<&mut UiImageCtx<'_>>,
+    accessibility: &AccessibilitySettings,
+    text_inputs: Option<&BTreeMap<String, TextEditState>>,
 ) -> Vec<UiDrawBatch> {
     let layout_opts = UiLayoutOptions {
         default_font_asset,
@@ -2345,6 +2624,23 @@ fn build_ui_geometry(
     };
     let aa_width = 0.75 / ui_scale.max(0.5);
     let dt_ms = (render_dt_s.clamp(0.0, 0.25)) * 1000.0;
+    let hc = accessibility.high_contrast;
+    let hc_bg = |alpha: f32| -> [f32; 4] { [0.0, 0.0, 0.0, alpha.clamp(0.88, 1.0)] };
+    let hc_fg = |opacity: f32| -> [f32; 4] { [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)] };
+    let hc_accent = |opacity: f32| -> [f32; 4] { [1.0, 1.0, 0.0, opacity.clamp(0.0, 1.0)] };
+    let hc_border = |opacity: f32| -> [f32; 4] { [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)] };
+    let focus_ring_color = |opacity: f32| -> [f32; 4] {
+        if hc {
+            [1.0, 1.0, 0.0, opacity.clamp(0.0, 1.0)]
+        } else {
+            [
+                srgb_to_linear(0.22),
+                srgb_to_linear(0.74),
+                srgb_to_linear(0.97),
+                opacity.clamp(0.0, 1.0),
+            ]
+        }
+    };
 
     let mut paddings = Vec::with_capacity(layout.nodes.len());
     collect_paddings(&doc.root, &mut paddings);
@@ -2371,21 +2667,41 @@ fn build_ui_geometry(
                         bg_srgb: target_bg,
                         fg_srgb: target_fg,
                     });
-                let ao = transition_alpha(&node.transitions, "opacity", dt_ms);
+                let ao = if accessibility.reduced_motion {
+                    1.0
+                } else {
+                    transition_alpha(&node.transitions, "opacity", dt_ms)
+                };
                 st.opacity = lerp_f32(st.opacity, target_opacity, ao);
-                let ax = transition_alpha(&node.transitions, "offset-x", dt_ms);
+                let ax = if accessibility.reduced_motion {
+                    1.0
+                } else {
+                    transition_alpha(&node.transitions, "offset-x", dt_ms)
+                };
                 st.offset_x = lerp_f32(st.offset_x, node.offset_x, ax);
-                let ay = transition_alpha(&node.transitions, "offset-y", dt_ms);
+                let ay = if accessibility.reduced_motion {
+                    1.0
+                } else {
+                    transition_alpha(&node.transitions, "offset-y", dt_ms)
+                };
                 st.offset_y = lerp_f32(st.offset_y, node.offset_y, ay);
                 if let Some(tbg) = target_bg {
-                    let ab = transition_alpha(&node.transitions, "background", dt_ms);
+                    let ab = if accessibility.reduced_motion {
+                        1.0
+                    } else {
+                        transition_alpha(&node.transitions, "background", dt_ms)
+                    };
                     st.bg_srgb = Some(match st.bg_srgb {
                         Some(cur) => lerp_rgba(cur, tbg, ab),
                         None => tbg,
                     });
                 }
                 if let Some(tfg) = target_fg {
-                    let ac = transition_alpha(&node.transitions, "color", dt_ms);
+                    let ac = if accessibility.reduced_motion {
+                        1.0
+                    } else {
+                        transition_alpha(&node.transitions, "color", dt_ms)
+                    };
                     st.fg_srgb = Some(match st.fg_srgb {
                         Some(cur) => lerp_rgba(cur, tfg, ac),
                         None => tfg,
@@ -2445,21 +2761,28 @@ fn build_ui_geometry(
                 } else if is_hovered {
                     bg_srgb = tint_srgb(bg_srgb, 0.14);
                 }
-                let bg = [
-                    srgb_to_linear(bg_srgb[0]),
-                    srgb_to_linear(bg_srgb[1]),
-                    srgb_to_linear(bg_srgb[2]),
-                    (bg_srgb[3] * node.opacity).clamp(0.0, 1.0),
-                ];
+                let mut bg = if hc {
+                    hc_bg(node.opacity)
+                } else {
+                    [
+                        srgb_to_linear(bg_srgb[0]),
+                        srgb_to_linear(bg_srgb[1]),
+                        srgb_to_linear(bg_srgb[2]),
+                        (bg_srgb[3] * node.opacity).clamp(0.0, 1.0),
+                    ]
+                };
+                if hc && node.kind == UiNodeKind::Button && is_hovered {
+                    bg = [0.06, 0.06, 0.06, 1.0];
+                }
 
-                let border_fallback = if is_focused {
-                    [0.220, 0.741, 0.973, 1.0] // #38bdf8
+                let border_fallback = if is_focused && accessibility.focus_ring_visible {
+                    focus_ring_color(node.opacity)
                 } else if is_hovered && node.kind == UiNodeKind::Button {
                     [0.576, 0.773, 0.992, 1.0] // #93c5fd
                 } else {
                     [0.278, 0.333, 0.412, 1.0] // #475569
                 };
-                let eff_bw = if is_focused {
+                let eff_bw = if hc || (is_focused && accessibility.focus_ring_visible) {
                     bw.max(2.0)
                 } else if bw > 0.0 {
                     bw
@@ -2468,8 +2791,16 @@ fn build_ui_geometry(
                 } else {
                     0.0
                 };
-                let border = if eff_bw > 0.0 {
-                    let b_hex = if is_focused || (is_hovered && node.kind == UiNodeKind::Button) {
+                let border = if hc {
+                    if is_focused && accessibility.focus_ring_visible {
+                        hc_accent(node.opacity)
+                    } else {
+                        hc_border(node.opacity)
+                    }
+                } else if eff_bw > 0.0 {
+                    let b_hex = if (is_focused && accessibility.focus_ring_visible)
+                        || (is_hovered && node.kind == UiNodeKind::Button)
+                    {
                         None
                     } else {
                         node.border_color.as_deref()
@@ -2605,11 +2936,15 @@ fn build_ui_geometry(
                 }
 
                 if let Some(ref text) = node.text {
-                    let fg = parse_ui_color_linear(
-                        node.color.as_deref(),
-                        [0.973, 0.980, 0.988, 1.0], // #f8fafc
-                        node.opacity,
-                    );
+                    let fg = if hc {
+                        hc_fg(node.opacity)
+                    } else {
+                        parse_ui_color_linear(
+                            node.color.as_deref(),
+                            [0.973, 0.980, 0.988, 1.0], // #f8fafc
+                            node.opacity,
+                        )
+                    };
                     let centered = matches!(node.kind, UiNodeKind::Button | UiNodeKind::Badge);
                     push_text_unified(
                         &mut draws,
@@ -2621,14 +2956,39 @@ fn build_ui_geometry(
                         font_ctx.as_deref_mut(),
                     );
                 }
+                if is_focused && accessibility.focus_ring_visible {
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: node.x - 3.0,
+                            y: node.y - 3.0,
+                            w: node.width + 6.0,
+                            h: node.height + 6.0,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.0; 4],
+                            border_color: focus_ring_color(node.opacity),
+                            border_width: 2.5,
+                            border_radius: br + 3.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
             }
             UiNodeKind::ProgressBar => {
-                let track_bg = parse_ui_color_linear(
-                    node.background.as_deref(),
-                    [0.118, 0.161, 0.231, 0.95], // #1e293b
-                    node.opacity,
-                );
-                let border = if bw > 0.0 {
+                let track_bg = if hc {
+                    hc_bg(node.opacity)
+                } else {
+                    parse_ui_color_linear(
+                        node.background.as_deref(),
+                        [0.118, 0.161, 0.231, 0.95], // #1e293b
+                        node.opacity,
+                    )
+                };
+                let border = if hc {
+                    hc_border(node.opacity)
+                } else if bw > 0.0 {
                     parse_ui_color_linear(
                         node.border_color.as_deref(),
                         [0.278, 0.333, 0.412, 1.0],
@@ -2763,41 +3123,59 @@ fn build_ui_geometry(
                 }
             }
             UiNodeKind::Text => {
-                if node.background.is_some() || (bw > 0.0 && node.border_color.is_some()) {
-                    let bg = parse_ui_color_linear(
-                        node.background.as_deref(),
-                        [0.0, 0.0, 0.0, 0.0],
-                        node.opacity,
-                    );
-                    let border = parse_ui_color_linear(
-                        node.border_color.as_deref(),
-                        [0.278, 0.333, 0.412, 1.0],
-                        node.opacity,
-                    );
-                    push_flat_quad(
-                        &mut draws,
-                        QuadSpec {
-                            x: node.x,
-                            y: node.y,
-                            w: node.width,
-                            h: node.height,
-                            uv0: [0.0, 0.0],
-                            uv1: [1.0, 1.0],
-                            color: bg,
-                            border_color: border,
-                            border_width: bw,
-                            border_radius: br,
-                            mode: 0.0,
-                            aa_width,
-                        },
-                    );
+                if hc || node.background.is_some() || (bw > 0.0 && node.border_color.is_some()) {
+                    let bg = if hc {
+                        if node.background.is_some() {
+                            hc_bg(node.opacity)
+                        } else {
+                            [0.0; 4]
+                        }
+                    } else {
+                        parse_ui_color_linear(
+                            node.background.as_deref(),
+                            [0.0, 0.0, 0.0, 0.0],
+                            node.opacity,
+                        )
+                    };
+                    let border = if hc && bw > 0.0 {
+                        hc_border(node.opacity)
+                    } else {
+                        parse_ui_color_linear(
+                            node.border_color.as_deref(),
+                            [0.278, 0.333, 0.412, 1.0],
+                            node.opacity,
+                        )
+                    };
+                    if bg[3] > 0.0 || (bw > 0.0 && border[3] > 0.0) {
+                        push_flat_quad(
+                            &mut draws,
+                            QuadSpec {
+                                x: node.x,
+                                y: node.y,
+                                w: node.width,
+                                h: node.height,
+                                uv0: [0.0, 0.0],
+                                uv1: [1.0, 1.0],
+                                color: bg,
+                                border_color: border,
+                                border_width: bw,
+                                border_radius: br,
+                                mode: 0.0,
+                                aa_width,
+                            },
+                        );
+                    }
                 }
                 if let Some(ref text) = node.text {
-                    let fg = parse_ui_color_linear(
-                        node.color.as_deref(),
-                        [0.973, 0.980, 0.988, 1.0],
-                        node.opacity,
-                    );
+                    let fg = if hc {
+                        hc_fg(node.opacity)
+                    } else {
+                        parse_ui_color_linear(
+                            node.color.as_deref(),
+                            [0.973, 0.980, 0.988, 1.0],
+                            node.opacity,
+                        )
+                    };
                     push_text_unified(
                         &mut draws,
                         text,
@@ -2820,34 +3198,28 @@ fn build_ui_geometry(
                 };
                 let track_h = 6.0_f32.min(node.height * 0.4);
                 let track_y = node.y + (node.height - track_h) * 0.5;
-                let track_bg = parse_ui_color_linear(
-                    node.background.as_deref(),
-                    [0.118, 0.161, 0.231, 0.95],
-                    node.opacity,
-                );
-                let focus_col = if is_focused {
-                    [
-                        srgb_to_linear(0.22),
-                        srgb_to_linear(0.74),
-                        srgb_to_linear(0.97),
-                        node.opacity,
-                    ]
+                let track_bg = if hc {
+                    hc_bg(node.opacity)
                 } else {
-                    [0.0; 4]
+                    parse_ui_color_linear(
+                        node.background.as_deref(),
+                        [0.118, 0.161, 0.231, 0.95],
+                        node.opacity,
+                    )
                 };
-                if is_focused {
+                if is_focused && accessibility.focus_ring_visible {
                     push_flat_quad(
                         &mut draws,
                         QuadSpec {
-                            x: node.x - 2.0,
-                            y: node.y - 2.0,
-                            w: node.width + 4.0,
-                            h: node.height + 4.0,
+                            x: node.x - 3.0,
+                            y: node.y - 3.0,
+                            w: node.width + 6.0,
+                            h: node.height + 6.0,
                             uv0: [0.0, 0.0],
                             uv1: [1.0, 1.0],
                             color: [0.0; 4],
-                            border_color: focus_col,
-                            border_width: 1.5,
+                            border_color: focus_ring_color(node.opacity),
+                            border_width: 2.5,
                             border_radius: 6.0,
                             mode: 0.0,
                             aa_width,
@@ -2937,19 +3309,24 @@ fn build_ui_geometry(
                 } else {
                     [0.200, 0.255, 0.333, 1.0] // #334155
                 };
-                let bg = [
-                    srgb_to_linear(bg_srgb[0]),
-                    srgb_to_linear(bg_srgb[1]),
-                    srgb_to_linear(bg_srgb[2]),
-                    node.opacity,
-                ];
-                let border = if is_focused {
+                let bg = if hc {
+                    hc_bg(node.opacity)
+                } else {
                     [
-                        srgb_to_linear(0.22),
-                        srgb_to_linear(0.74),
-                        srgb_to_linear(0.97),
+                        srgb_to_linear(bg_srgb[0]),
+                        srgb_to_linear(bg_srgb[1]),
+                        srgb_to_linear(bg_srgb[2]),
                         node.opacity,
                     ]
+                };
+                let border = if hc {
+                    if is_focused && accessibility.focus_ring_visible {
+                        hc_accent(node.opacity)
+                    } else {
+                        hc_border(node.opacity)
+                    }
+                } else if is_focused && accessibility.focus_ring_visible {
+                    focus_ring_color(node.opacity)
                 } else if is_hovered {
                     [
                         srgb_to_linear(0.58),
@@ -2971,12 +3348,35 @@ fn build_ui_geometry(
                         uv1: [1.0, 1.0],
                         color: bg,
                         border_color: border,
-                        border_width: if is_focused { 2.0 } else { 1.0 },
+                        border_width: if (is_focused && accessibility.focus_ring_visible) || hc {
+                            2.0
+                        } else {
+                            1.0
+                        },
                         border_radius: pill_h * 0.5,
                         mode: 0.0,
                         aa_width,
                     },
                 );
+                if is_focused && accessibility.focus_ring_visible {
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: node.x - 3.0,
+                            y: node.y - 3.0,
+                            w: node.width + 6.0,
+                            h: node.height + 6.0,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.0; 4],
+                            border_color: focus_ring_color(node.opacity),
+                            border_width: 2.5,
+                            border_radius: 6.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
                 let knob_s = (pill_h - 4.0).max(6.0);
                 let knob_x = if checked {
                     node.x + pill_w - knob_s - 2.0
@@ -3001,11 +3401,15 @@ fn build_ui_geometry(
                     },
                 );
                 if let Some(ref text) = node.text {
-                    let fg = parse_ui_color_linear(
-                        eff_fg_opt.and(node.color.as_deref()),
-                        [0.95, 0.96, 0.98, 1.0],
-                        node.opacity,
-                    );
+                    let fg = if hc {
+                        hc_fg(node.opacity)
+                    } else {
+                        parse_ui_color_linear(
+                            eff_fg_opt.and(node.color.as_deref()),
+                            [0.95, 0.96, 0.98, 1.0],
+                            node.opacity,
+                        )
+                    };
                     let mut lbl_node = node.clone();
                     lbl_node.x = node.x + pill_w + 8.0;
                     lbl_node.width = (node.width - pill_w - 8.0).max(0.0);
@@ -3021,18 +3425,25 @@ fn build_ui_geometry(
                 }
             }
             UiNodeKind::Dropdown => {
-                let bg = parse_ui_color_linear(
-                    node.background.as_deref(),
-                    [0.094, 0.133, 0.204, 0.96],
-                    node.opacity,
-                );
-                let border = if is_focused || open_dropdown_id == Some(node.id.as_str()) {
-                    [
-                        srgb_to_linear(0.22),
-                        srgb_to_linear(0.74),
-                        srgb_to_linear(0.97),
+                let bg = if hc {
+                    hc_bg(node.opacity)
+                } else {
+                    parse_ui_color_linear(
+                        node.background.as_deref(),
+                        [0.094, 0.133, 0.204, 0.96],
                         node.opacity,
-                    ]
+                    )
+                };
+                let border = if hc {
+                    if is_focused && accessibility.focus_ring_visible {
+                        hc_accent(node.opacity)
+                    } else {
+                        hc_border(node.opacity)
+                    }
+                } else if (is_focused && accessibility.focus_ring_visible)
+                    || open_dropdown_id == Some(node.id.as_str())
+                {
+                    focus_ring_color(node.opacity)
                 } else {
                     parse_ui_color_linear(
                         node.border_color.as_deref(),
@@ -3051,12 +3462,35 @@ fn build_ui_geometry(
                         uv1: [1.0, 1.0],
                         color: bg,
                         border_color: border,
-                        border_width: if is_focused { 2.0 } else { bw.max(1.0) },
+                        border_width: if (is_focused && accessibility.focus_ring_visible) || hc {
+                            2.0
+                        } else {
+                            bw.max(1.0)
+                        },
                         border_radius: br.max(4.0),
                         mode: 0.0,
                         aa_width,
                     },
                 );
+                if is_focused && accessibility.focus_ring_visible {
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: node.x - 3.0,
+                            y: node.y - 3.0,
+                            w: node.width + 6.0,
+                            h: node.height + 6.0,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.0; 4],
+                            border_color: focus_ring_color(node.opacity),
+                            border_width: 2.5,
+                            border_radius: br.max(4.0) + 3.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
                 let cur_label = node
                     .selected_index
                     .and_then(|i| node.options.get(i))
@@ -3064,11 +3498,15 @@ fn build_ui_geometry(
                     .map(String::as_str)
                     .or(node.text.as_deref())
                     .unwrap_or("...");
-                let fg = parse_ui_color_linear(
-                    node.color.as_deref(),
-                    [0.95, 0.96, 0.98, 1.0],
-                    node.opacity,
-                );
+                let fg = if hc {
+                    hc_fg(node.opacity)
+                } else {
+                    parse_ui_color_linear(
+                        node.color.as_deref(),
+                        [0.95, 0.96, 0.98, 1.0],
+                        node.opacity,
+                    )
+                };
                 push_text_unified(
                     &mut draws,
                     cur_label,
@@ -3101,18 +3539,23 @@ fn build_ui_geometry(
             }
             UiNodeKind::TextInput => {
                 let is_typing = active_text_input_id == Some(node.id.as_str());
-                let bg = parse_ui_color_linear(
-                    node.background.as_deref(),
-                    [0.059, 0.086, 0.145, 0.96],
-                    node.opacity,
-                );
-                let border = if is_typing || is_focused {
-                    [
-                        srgb_to_linear(0.22),
-                        srgb_to_linear(0.74),
-                        srgb_to_linear(0.97),
+                let bg = if hc {
+                    hc_bg(node.opacity)
+                } else {
+                    parse_ui_color_linear(
+                        node.background.as_deref(),
+                        [0.059, 0.086, 0.145, 0.96],
                         node.opacity,
-                    ]
+                    )
+                };
+                let border = if hc {
+                    if is_typing || (is_focused && accessibility.focus_ring_visible) {
+                        hc_accent(node.opacity)
+                    } else {
+                        hc_border(node.opacity)
+                    }
+                } else if is_typing || (is_focused && accessibility.focus_ring_visible) {
+                    focus_ring_color(node.opacity)
                 } else {
                     parse_ui_color_linear(
                         node.border_color.as_deref(),
@@ -3131,7 +3574,10 @@ fn build_ui_geometry(
                         uv1: [1.0, 1.0],
                         color: bg,
                         border_color: border,
-                        border_width: if is_typing || is_focused {
+                        border_width: if is_typing
+                            || (is_focused && accessibility.focus_ring_visible)
+                            || hc
+                        {
                             2.0
                         } else {
                             bw.max(1.0)
@@ -3141,27 +3587,104 @@ fn build_ui_geometry(
                         aa_width,
                     },
                 );
+                if is_focused && accessibility.focus_ring_visible {
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: node.x - 3.0,
+                            y: node.y - 3.0,
+                            w: node.width + 6.0,
+                            h: node.height + 6.0,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: [0.0; 4],
+                            border_color: focus_ring_color(node.opacity),
+                            border_width: 2.5,
+                            border_radius: br.max(4.0) + 3.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
+
                 let raw_txt = node.text.as_deref().unwrap_or("");
-                let (shown, fg) = if !raw_txt.is_empty() {
-                    (
-                        raw_txt,
+                let edit_state = text_inputs.and_then(|m| m.get(&node.id));
+                let (composed_txt, preedit_span, caret_byte) = if let Some(st) = edit_state {
+                    st.composed_display()
+                } else {
+                    (raw_txt.to_string(), None, raw_txt.len())
+                };
+                let (shown_owned, fg) = if !composed_txt.is_empty() {
+                    let fg_col = if hc {
+                        hc_fg(node.opacity)
+                    } else {
                         parse_ui_color_linear(
                             node.color.as_deref(),
                             [0.96, 0.97, 0.99, 1.0],
                             node.opacity,
-                        ),
-                    )
+                        )
+                    };
+                    (composed_txt.clone(), fg_col)
                 } else {
                     (
-                        node.placeholder.as_deref().unwrap_or(""),
-                        [0.32, 0.38, 0.46, node.opacity],
+                        node.placeholder.as_deref().unwrap_or("").to_string(),
+                        if hc {
+                            [0.85, 0.85, 0.85, node.opacity]
+                        } else {
+                            [0.32, 0.38, 0.46, node.opacity]
+                        },
                     )
                 };
                 let pad_l = padding[3].max(8.0);
-                if !shown.is_empty() {
+                let shaped_composed = shape_and_measure_text(&composed_txt, node.font_size);
+                let line0 = shaped_composed.lines.first();
+                let line_start_x = if let Some(l0) = line0 {
+                    if l0.base_direction == TextDirection::Rtl {
+                        let inner_w = (node.width - 2.0 * bw).max(0.0);
+                        node.x + bw + (inner_w - 4.0 - l0.width_px).max(pad_l)
+                    } else {
+                        node.x + bw + pad_l
+                    }
+                } else {
+                    node.x + bw + pad_l
+                };
+
+                if is_typing
+                    && let Some(st) = edit_state
+                    && let Some((sel_s, sel_e)) = st.selection_range()
+                    && let Some(l0) = line0
+                {
+                    let sx0 = line_start_x + caret_x_in_shaped_line(l0, 0, sel_s);
+                    let sx1 = line_start_x + caret_x_in_shaped_line(l0, 0, sel_e);
+                    let (lx, rx) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+                    let sel_h = (node.font_size * 1.15).min(node.height - 6.0).max(8.0);
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: lx,
+                            y: node.y + (node.height - sel_h) * 0.5,
+                            w: (rx - lx).max(2.0),
+                            h: sel_h,
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: if hc {
+                                [0.25, 0.25, 0.0, 0.85 * node.opacity]
+                            } else {
+                                [0.18, 0.45, 0.85, 0.45 * node.opacity]
+                            },
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 2.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
+
+                if !shown_owned.is_empty() {
                     push_text_unified(
                         &mut draws,
-                        shown,
+                        &shown_owned,
                         node,
                         [0.0, 4.0, 0.0, pad_l],
                         fg,
@@ -3169,17 +3692,44 @@ fn build_ui_geometry(
                         font_ctx.as_deref_mut(),
                     );
                 }
-                if is_typing {
-                    let tw = if let Some(ref fc) = font_ctx {
-                        fc.font_library.measure_line_width(
-                            raw_txt,
-                            node.font_size,
-                            node.font_asset.as_deref(),
-                        )
+
+                if let Some((pre_s, pre_e)) = preedit_span
+                    && pre_e > pre_s
+                    && let Some(l0) = line0
+                {
+                    let px0 = line_start_x + caret_x_in_shaped_line(l0, 0, pre_s);
+                    let px1 = line_start_x + caret_x_in_shaped_line(l0, 0, pre_e);
+                    let (ux, uw) = if px0 <= px1 {
+                        (px0, (px1 - px0).max(4.0))
                     } else {
-                        measure_text_lines(raw_txt, node.font_size).0
+                        (px1, (px0 - px1).max(4.0))
                     };
-                    let cx = (node.x + pad_l + tw + 1.0).min(node.x + node.width - 4.0);
+                    let uy = (node.y + node.height * 0.5 + node.font_size * 0.52)
+                        .min(node.y + node.height - 3.0);
+                    push_flat_quad(
+                        &mut draws,
+                        QuadSpec {
+                            x: ux,
+                            y: uy,
+                            w: uw,
+                            h: (node.font_size * 0.12).max(2.0),
+                            uv0: [0.0, 0.0],
+                            uv1: [1.0, 1.0],
+                            color: focus_ring_color(node.opacity),
+                            border_color: [0.0; 4],
+                            border_width: 0.0,
+                            border_radius: 0.0,
+                            mode: 0.0,
+                            aa_width,
+                        },
+                    );
+                }
+
+                if is_typing {
+                    let caret_rel = line0
+                        .map(|l0| caret_x_in_shaped_line(l0, 0, caret_byte))
+                        .unwrap_or(0.0);
+                    let cx = (line_start_x + caret_rel + 1.0).min(node.x + node.width - 4.0);
                     let ch = (node.font_size * 1.15).min(node.height - 6.0).max(8.0);
                     push_flat_quad(
                         &mut draws,
@@ -3190,12 +3740,7 @@ fn build_ui_geometry(
                             h: ch,
                             uv0: [0.0, 0.0],
                             uv1: [1.0, 1.0],
-                            color: [
-                                srgb_to_linear(0.22),
-                                srgb_to_linear(0.74),
-                                srgb_to_linear(0.97),
-                                node.opacity,
-                            ],
+                            color: focus_ring_color(node.opacity),
                             border_color: [0.0; 4],
                             border_width: 0.0,
                             border_radius: 0.0,
@@ -3332,17 +3877,25 @@ fn build_ui_geometry(
                 let draw_bg = !drawn_image && node.background.is_some();
                 let draw_border = !drawn_image && bw > 0.0 && node.border_color.is_some();
                 if draw_bg || draw_border {
-                    let bg = parse_ui_color_linear(
-                        node.background.as_deref(),
-                        [0.0, 0.0, 0.0, 0.0],
-                        node.opacity,
-                    );
-                    let border = if draw_border {
+                    let bg = if hc && draw_bg {
+                        hc_bg(node.opacity)
+                    } else {
                         parse_ui_color_linear(
-                            node.border_color.as_deref(),
-                            [0.278, 0.333, 0.412, 1.0],
+                            node.background.as_deref(),
+                            [0.0, 0.0, 0.0, 0.0],
                             node.opacity,
                         )
+                    };
+                    let border = if draw_border {
+                        if hc {
+                            hc_border(node.opacity)
+                        } else {
+                            parse_ui_color_linear(
+                                node.border_color.as_deref(),
+                                [0.278, 0.333, 0.412, 1.0],
+                                node.opacity,
+                            )
+                        }
                     } else {
                         [0.0; 4]
                     };
@@ -3385,19 +3938,27 @@ fn build_ui_geometry(
                 h: popup_h,
                 uv0: [0.0, 0.0],
                 uv1: [1.0, 1.0],
-                color: [
-                    srgb_to_linear(0.06),
-                    srgb_to_linear(0.09),
-                    srgb_to_linear(0.16),
-                    0.98,
-                ],
-                border_color: [
-                    srgb_to_linear(0.22),
-                    srgb_to_linear(0.74),
-                    srgb_to_linear(0.97),
-                    1.0,
-                ],
-                border_width: 1.5,
+                color: if hc {
+                    hc_bg(1.0)
+                } else {
+                    [
+                        srgb_to_linear(0.06),
+                        srgb_to_linear(0.09),
+                        srgb_to_linear(0.16),
+                        0.98,
+                    ]
+                },
+                border_color: if hc {
+                    hc_accent(1.0)
+                } else {
+                    [
+                        srgb_to_linear(0.22),
+                        srgb_to_linear(0.74),
+                        srgb_to_linear(0.97),
+                        1.0,
+                    ]
+                },
+                border_width: if hc { 2.0 } else { 1.5 },
                 border_radius: 4.0,
                 mode: 0.0,
                 aa_width,
@@ -3551,6 +4112,9 @@ pub struct UiPass {
     pub open_dropdown_id: Option<String>,
     pub active_text_input_id: Option<String>,
     pub render_dt_s: f32,
+    pub accessibility: AccessibilitySettings,
+    pub disable_os_fonts: bool,
+    pub text_inputs: BTreeMap<String, TextEditState>,
     transitions: HashMap<String, NodeTransitionState>,
 }
 
@@ -3649,7 +4213,44 @@ impl UiPass {
             open_dropdown_id: None,
             active_text_input_id: None,
             render_dt_s: 1.0 / 60.0,
+            accessibility: AccessibilitySettings::default(),
+            disable_os_fonts: false,
+            text_inputs: BTreeMap::new(),
             transitions: HashMap::new(),
+        }
+    }
+
+    /// Applies [`AccessibilitySettings`] (`ui_scale_override`, `high_contrast`, `reduced_motion`,
+    /// `focus_ring_visible`) for subsequent UI render passes.
+    pub fn set_accessibility(&mut self, settings: AccessibilitySettings) {
+        self.accessibility = settings.normalized();
+    }
+
+    /// Enables or disables optional OS font fallback (`C:\Windows\Fonts`, etc.), forcing strictly
+    /// bundled + pure-Rust fallback glyphs when `true` for clean-machine parity testing.
+    pub fn set_disable_os_fonts(&mut self, disable: bool) {
+        self.disable_os_fonts = disable;
+        self.glyph_atlas.set_disable_os_fonts(disable);
+        for atlas in self.custom_ttf_atlases.values_mut() {
+            atlas.set_disable_os_fonts(disable);
+        }
+    }
+
+    /// Sets or clears the grapheme-aware [`TextEditState`] (including IME preedit composition and
+    /// selection) for a `TextInput` node ID.
+    pub fn set_text_edit_state(
+        &mut self,
+        node_id: impl Into<String>,
+        state: Option<TextEditState>,
+    ) {
+        let id = node_id.into();
+        match state {
+            Some(st) => {
+                self.text_inputs.insert(id, st);
+            }
+            None => {
+                self.text_inputs.remove(&id);
+            }
         }
     }
 
@@ -3863,8 +4464,13 @@ impl UiPass {
         slot: usize,
         assets: Option<&BTreeMap<String, zulvox_contract::AssetDecl>>,
     ) -> bool {
-        let eff_scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-            ui_scale.clamp(0.5, 4.0)
+        let requested_scale = self
+            .accessibility
+            .ui_scale_override
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(ui_scale);
+        let eff_scale = if requested_scale.is_finite() && requested_scale > 0.0 {
+            requested_scale.clamp(0.5, 4.0)
         } else {
             1.0
         };
@@ -3909,7 +4515,7 @@ impl UiPass {
             linear_sampler: &self.font_sampler,
             nearest_sampler: &self.nearest_sampler,
         };
-        let draws = build_ui_geometry(
+        let draws = build_ui_geometry_with_options(
             doc,
             logical_w,
             logical_h,
@@ -3926,6 +4532,8 @@ impl UiPass {
             self.render_dt_s,
             Some(&mut font_ctx),
             Some(&mut img_ctx),
+            &self.accessibility,
+            Some(&self.text_inputs),
         );
         self.glyph_atlas.flush_dirty(queue);
         for atlas in self.custom_ttf_atlases.values_mut() {
@@ -4089,6 +4697,7 @@ impl UiPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zulvox_ui::layout::glyph_advance_em;
 
     #[test]
     fn proportional_glyph_metrics_match_zulvox_ui_and_span() {

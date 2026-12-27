@@ -19,6 +19,35 @@ const SUBSYSTEM_NAMES: [&str; 7] = [
     "physics", "nav", "anim", "vfx", "events", "scripts", "render",
 ];
 
+/// Explicit timing state distinguishing an unmeasured GPU pass duration from `0 us`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MeasurementState {
+    Measured(u64),
+    #[default]
+    Unmeasured,
+}
+
+impl MeasurementState {
+    pub fn is_measured(self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+
+    pub fn measured_us(self) -> Option<u64> {
+        match self {
+            Self::Measured(us) => Some(us),
+            Self::Unmeasured => None,
+        }
+    }
+
+    pub fn unwrap_or(self, default: u64) -> u64 {
+        match self {
+            Self::Measured(us) => us,
+            Self::Unmeasured => default,
+        }
+    }
+}
+
 /// Per-tick subsystem timing and count sample recorded by [`FlightRecorder`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -34,11 +63,23 @@ pub struct TickSample {
     #[serde(default)]
     pub vfx_us: u64,
     #[serde(default)]
+    pub combat_us: u64,
+    #[serde(default)]
+    pub camera_us: u64,
+    #[serde(default)]
     pub events_us: u64,
     #[serde(default)]
     pub scripts_us: u64,
     #[serde(default)]
     pub render_us: u64,
+    #[serde(default)]
+    pub state_revision: u64,
+    #[serde(default)]
+    pub content_revision: String,
+    #[serde(default)]
+    pub rollback_depth: u32,
+    #[serde(default)]
+    pub wait_us: u64,
     #[serde(default)]
     pub entity_count: u32,
     #[serde(default)]
@@ -58,6 +99,8 @@ impl TickSample {
             "nav" => self.nav_us,
             "anim" => self.anim_us,
             "vfx" => self.vfx_us,
+            "combat" => self.combat_us,
+            "camera" => self.camera_us,
             "events" => self.events_us,
             "scripts" => self.scripts_us,
             "render" => self.render_us,
@@ -70,10 +113,47 @@ impl TickSample {
             .saturating_add(self.nav_us)
             .saturating_add(self.anim_us)
             .saturating_add(self.vfx_us)
+            .saturating_add(self.combat_us)
+            .saturating_add(self.camera_us)
             .saturating_add(self.events_us)
             .saturating_add(self.scripts_us)
             .saturating_add(self.render_us)
     }
+}
+
+/// Per-frame / per-view presentation timing, residency, and capture sample recorded by [`FlightRecorder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameSample {
+    pub frame_id: u64,
+    #[serde(default)]
+    pub view_id: u32,
+    #[serde(default)]
+    pub captured_tick: u64,
+    #[serde(default)]
+    pub state_revision: u64,
+    #[serde(default)]
+    pub content_revision: String,
+    #[serde(default)]
+    pub cpu_extract_us: u64,
+    #[serde(default)]
+    pub cpu_submit_us: u64,
+    #[serde(default)]
+    pub gpu_pass_us: MeasurementState,
+    #[serde(default)]
+    pub readback_us: u64,
+    #[serde(default)]
+    pub png_encode_us: u64,
+    #[serde(default)]
+    pub draw_count: u32,
+    #[serde(default)]
+    pub resident_cpu_bytes: u64,
+    #[serde(default)]
+    pub resident_gpu_bytes: u64,
+    #[serde(default)]
+    pub audio_underruns: u64,
+    #[serde(default)]
+    pub queue_latency_us: u64,
 }
 
 /// Summary statistics for a single simulation or render subsystem.
@@ -176,12 +256,13 @@ pub struct ProfileDiffReport {
     pub subsystems: Vec<SubsystemDiff>,
 }
 
-/// Fixed-capacity ring buffer storing recent [`TickSample`] entries.
+/// Fixed-capacity ring buffer storing recent [`TickSample`] and [`FrameSample`] entries.
 #[derive(Debug, Clone)]
 pub struct FlightRecorder {
     capacity: usize,
     budget_ms: f64,
     ring: VecDeque<TickSample>,
+    frame_ring: VecDeque<FrameSample>,
 }
 
 impl Default for FlightRecorder {
@@ -198,6 +279,7 @@ impl FlightRecorder {
             capacity: cap,
             budget_ms: DEFAULT_BUDGET_MS,
             ring: VecDeque::with_capacity(cap),
+            frame_ring: VecDeque::with_capacity(cap),
         }
     }
 
@@ -218,19 +300,25 @@ impl FlightRecorder {
         self.capacity
     }
 
-    /// Returns the number of currently stored samples.
+    /// Returns the number of currently stored tick samples.
     pub fn len(&self) -> usize {
         self.ring.len()
     }
 
-    /// Returns `true` if no samples are stored.
+    /// Returns `true` if no tick samples are stored.
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
 
-    /// Removes all stored samples while retaining capacity and budget configuration.
+    /// Removes all stored tick and frame samples while retaining capacity and budget configuration.
     pub fn clear(&mut self) {
         self.ring.clear();
+        self.frame_ring.clear();
+    }
+
+    /// Removes all stored frame samples.
+    pub fn clear_frames(&mut self) {
+        self.frame_ring.clear();
     }
 
     /// Appends a tick sample, evicting the oldest sample when the ring buffer is full.
@@ -239,6 +327,29 @@ impl FlightRecorder {
             self.ring.pop_front();
         }
         self.ring.push_back(sample);
+    }
+
+    /// Appends a frame/render sample, evicting the oldest sample when the frame ring is full.
+    pub fn record_frame_sample(&mut self, sample: FrameSample) {
+        if self.frame_ring.len() >= self.capacity {
+            self.frame_ring.pop_front();
+        }
+        self.frame_ring.push_back(sample);
+    }
+
+    /// Returns the number of currently stored frame samples.
+    pub fn frame_len(&self) -> usize {
+        self.frame_ring.len()
+    }
+
+    /// Returns a chronological snapshot of all recorded frame samples.
+    pub fn frame_samples(&self) -> Vec<FrameSample> {
+        self.frame_ring.iter().cloned().collect()
+    }
+
+    /// Returns the most recently recorded frame sample, if any.
+    pub fn latest_frame_sample(&self) -> Option<&FrameSample> {
+        self.frame_ring.back()
     }
 
     /// Updates render timing and draw-call count on the latest recorded sample, if any.
@@ -835,6 +946,30 @@ fn build_advice(
             ),
             "Reduce emitter spawn rate, burst count, or maxParticles, shorten particle lifetimes, and stop inactive emitters.".to_string(),
         ),
+        "combat" => (
+            format!(
+                "combat avg {:.3} ms, max {:.3} ms ({:.1}% share){}; entities avg {:.1} / max {}.",
+                stat.avg_ms,
+                stat.max_ms,
+                stat.share_pct,
+                spike_clause,
+                avg_entities,
+                max_entities
+            ),
+            "Keep hitbox/hurtbox shapes disabled outside active attack frames and limit overlapping destructible volumes.".to_string(),
+        ),
+        "camera" => (
+            format!(
+                "camera avg {:.3} ms, max {:.3} ms ({:.1}% share){}; entities avg {:.1} / max {}.",
+                stat.avg_ms,
+                stat.max_ms,
+                stat.share_pct,
+                spike_clause,
+                avg_entities,
+                max_entities
+            ),
+            "Limit active virtual cameras and avoid expensive per-tick camera raycasts on distant rigs.".to_string(),
+        ),
         "events" => (
             format!(
                 "events avg {:.3} ms, max {:.3} ms ({:.1}% share){}; contacts avg {:.1} / max {}.",
@@ -925,9 +1060,15 @@ mod tests {
                 nav_us: t * 100,
                 anim_us: 0,
                 vfx_us: t * 100,
+                combat_us: 0,
+                camera_us: 0,
                 events_us: t * 100,
                 scripts_us: t * 100,
                 render_us: 0,
+                state_revision: t,
+                content_revision: String::new(),
+                rollback_depth: 0,
+                wait_us: 0,
                 entity_count: 20,
                 contact_count: 6,
                 particle_count: 40,
@@ -1035,9 +1176,15 @@ mod tests {
             nav_us: 500,
             anim_us: 200,
             vfx_us: 300,
+            combat_us: 0,
+            camera_us: 0,
             events_us: 400,
             scripts_us: 1_000,
             render_us: 600,
+            state_revision: 1,
+            content_revision: String::new(),
+            rollback_depth: 0,
+            wait_us: 0,
             entity_count: 12,
             contact_count: 5,
             particle_count: 64,
@@ -1061,7 +1208,7 @@ mod tests {
         );
 
         let x_events: Vec<&Value> = events.iter().filter(|e| e["ph"] == "X").collect();
-        assert_eq!(x_events.len(), 14);
+        assert_eq!(x_events.len(), 2 * SUBSYSTEM_NAMES.len());
         assert_eq!(x_events[0]["pid"], 1);
         assert_eq!(x_events[0]["tid"], 1);
         assert_eq!(x_events[0]["name"], "physics");
@@ -1070,19 +1217,19 @@ mod tests {
         assert_eq!(x_events[0]["args"]["contactCount"], 5);
 
         // Tick 2 starts at cumulative ts = tick 1 total_us (5000).
-        let tick2_physics = &x_events[7];
+        let tick2_physics = &x_events[SUBSYSTEM_NAMES.len()];
         assert_eq!(tick2_physics["name"], "physics");
         assert_eq!(tick2_physics["ts"], 5_000);
         assert_eq!(tick2_physics["dur"], 1_500);
         assert_eq!(tick2_physics["args"]["tick"], 2);
 
-        // Distinct tids for all 7 subsystems.
+        // Distinct tids for all subsystems.
         let tids: BTreeSet<u64> = x_events
             .iter()
-            .take(7)
+            .take(SUBSYSTEM_NAMES.len())
             .map(|e| e["tid"].as_u64().unwrap())
             .collect();
-        assert_eq!(tids, (1..=7).collect());
+        assert_eq!(tids, (1..=(SUBSYSTEM_NAMES.len() as u64)).collect());
     }
 
     #[test]

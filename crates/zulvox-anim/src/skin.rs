@@ -4,7 +4,7 @@ use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::AnimatorComponent;
 
-use crate::loader::{AnimChannel, ChannelPath, SkinnedAsset};
+use crate::loader::{AnimChannel, ChannelInterpolation, ChannelPath, SkinnedAsset};
 
 /// Local TRS pose for one skeleton joint.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,28 +57,79 @@ pub fn rest_pose(asset: &SkinnedAsset) -> SkinPose {
     SkinPose { locals }
 }
 
-fn sample_channel(ch: &AnimChannel, t_sample: f32) -> ([f32; 4], [f32; 4], f32, bool) {
+enum SampledValue {
+    Exact([f32; 4]),
+    Linear {
+        v0: [f32; 4],
+        v1: [f32; 4],
+        alpha: f32,
+    },
+    Cubic {
+        interp: [f32; 4],
+    },
+}
+
+#[inline]
+fn hermite_cubic(
+    v0: [f32; 4],
+    b0: [f32; 4],
+    v1: [f32; 4],
+    a1: [f32; 4],
+    s: f32,
+    dt: f32,
+) -> [f32; 4] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = s3 - 2.0 * s2 + s;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = s3 - s2;
+    [
+        h00 * v0[0] + dt * h10 * b0[0] + h01 * v1[0] + dt * h11 * a1[0],
+        h00 * v0[1] + dt * h10 * b0[1] + h01 * v1[1] + dt * h11 * a1[1],
+        h00 * v0[2] + dt * h10 * b0[2] + h01 * v1[2] + dt * h11 * a1[2],
+        h00 * v0[3] + dt * h10 * b0[3] + h01 * v1[3] + dt * h11 * a1[3],
+    ]
+}
+
+fn sample_channel(ch: &AnimChannel, t_sample: f32) -> SampledValue {
     let len = ch.times.len();
     if len == 1 || t_sample <= ch.times[0] {
-        return (ch.values[0], ch.values[0], 0.0, true);
+        return SampledValue::Exact(ch.values[0]);
     }
     if t_sample >= ch.times[len - 1] {
-        let last = ch.values[len - 1];
-        return (last, last, 0.0, true);
+        return SampledValue::Exact(ch.values[len - 1]);
     }
     let idx = ch.times.partition_point(|&tk| tk <= t_sample);
     let i1 = idx.clamp(1, len - 1);
     let i0 = i1 - 1;
-    if ch.step {
-        return (ch.values[i0], ch.values[i0], 0.0, true);
+    if ch.step || ch.interpolation == ChannelInterpolation::Step {
+        return SampledValue::Exact(ch.values[i0]);
     }
     let dt = ch.times[i1] - ch.times[i0];
-    let alpha = if dt > 1e-8 {
-        ((t_sample - ch.times[i0]) / dt).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (ch.values[i0], ch.values[i1], alpha, false)
+    if dt <= 1e-8 {
+        return SampledValue::Exact(ch.values[i0]);
+    }
+    let alpha = ((t_sample - ch.times[i0]) / dt).clamp(0.0, 1.0);
+    if ch.interpolation == ChannelInterpolation::CubicSpline
+        && ch.in_tangents.len() == len
+        && ch.out_tangents.len() == len
+    {
+        let interp = hermite_cubic(
+            ch.values[i0],
+            ch.out_tangents[i0],
+            ch.values[i1],
+            ch.in_tangents[i1],
+            alpha,
+            dt,
+        );
+        return SampledValue::Cubic { interp };
+    }
+    SampledValue::Linear {
+        v0: ch.values[i0],
+        v1: ch.values[i1],
+        alpha,
+    }
 }
 
 /// Evaluates `clip_name` at `time_s`, falling back cleanly to the rest pose if missing.
@@ -104,33 +155,44 @@ pub fn evaluate_clip(asset: &SkinnedAsset, clip_name: &str, time_s: f32, looped:
         {
             continue;
         }
-        let (v0, v1, alpha, exact) = sample_channel(ch, t_sample);
+        let sampled = sample_channel(ch, t_sample);
         let jp = &mut pose.locals[ch.joint_idx];
         match ch.path {
-            ChannelPath::Translation => {
-                let a = Vec3::new(v0[0], v0[1], v0[2]);
-                jp.t = if exact {
-                    a
-                } else {
-                    a.lerp(Vec3::new(v1[0], v1[1], v1[2]), alpha)
-                };
-            }
-            ChannelPath::Rotation => {
-                let a = normalize_quat_safe(Quat::from_xyzw(v0[0], v0[1], v0[2], v0[3]));
-                jp.r = if exact {
-                    a
-                } else {
-                    shortest_arc_slerp(a, Quat::from_xyzw(v1[0], v1[1], v1[2], v1[3]), alpha)
-                };
-            }
-            ChannelPath::Scale => {
-                let a = Vec3::new(v0[0], v0[1], v0[2]);
-                jp.s = if exact {
-                    a
-                } else {
-                    a.lerp(Vec3::new(v1[0], v1[1], v1[2]), alpha)
-                };
-            }
+            ChannelPath::Translation => match sampled {
+                SampledValue::Exact(v0) => jp.t = Vec3::new(v0[0], v0[1], v0[2]),
+                SampledValue::Linear { v0, v1, alpha } => {
+                    jp.t =
+                        Vec3::new(v0[0], v0[1], v0[2]).lerp(Vec3::new(v1[0], v1[1], v1[2]), alpha);
+                }
+                SampledValue::Cubic { interp } => {
+                    jp.t = Vec3::new(interp[0], interp[1], interp[2]);
+                }
+            },
+            ChannelPath::Rotation => match sampled {
+                SampledValue::Exact(v0) => {
+                    jp.r = normalize_quat_safe(Quat::from_xyzw(v0[0], v0[1], v0[2], v0[3]));
+                }
+                SampledValue::Linear { v0, v1, alpha } => {
+                    let a = normalize_quat_safe(Quat::from_xyzw(v0[0], v0[1], v0[2], v0[3]));
+                    jp.r =
+                        shortest_arc_slerp(a, Quat::from_xyzw(v1[0], v1[1], v1[2], v1[3]), alpha);
+                }
+                SampledValue::Cubic { interp } => {
+                    jp.r = normalize_quat_safe(Quat::from_xyzw(
+                        interp[0], interp[1], interp[2], interp[3],
+                    ));
+                }
+            },
+            ChannelPath::Scale => match sampled {
+                SampledValue::Exact(v0) => jp.s = Vec3::new(v0[0], v0[1], v0[2]),
+                SampledValue::Linear { v0, v1, alpha } => {
+                    jp.s =
+                        Vec3::new(v0[0], v0[1], v0[2]).lerp(Vec3::new(v1[0], v1[1], v1[2]), alpha);
+                }
+                SampledValue::Cubic { interp } => {
+                    jp.s = Vec3::new(interp[0], interp[1], interp[2]);
+                }
+            },
         }
     }
 

@@ -9,14 +9,17 @@ pub mod combat;
 pub mod dialogue;
 pub mod digest;
 pub mod effects;
+pub mod frame_extract;
 pub mod inventory;
 pub mod lifecycle;
+pub mod nav_cache;
 pub mod replay;
 pub mod rng;
 pub mod script_api;
 pub mod sequence;
 pub mod snapshot_envelope;
 pub mod spritesheet;
+pub mod terrain_sync;
 pub mod vehicle_destructible;
 pub mod world;
 
@@ -32,6 +35,7 @@ pub use digest::{
     compute_digest_with_dialogue, compute_digest_with_vfx,
 };
 pub use effects::{ConfirmedAchievement, EffectConfirmationMode, EffectKey, IrreversibleEffect};
+pub use frame_extract::{ExtractedFrameData, extracted_entity_world_transform_at};
 pub use inventory::{InventoryRuntimeState, roll_loot_table};
 pub use lifecycle::{
     ComponentPersistencePolicy, LiveEditClassification, LivePatchOutcome, RestartReason,
@@ -71,8 +75,9 @@ pub use world::{
 pub use zulvox_anim::{
     AnimGraphState, AnimParamValue, FiredAnimEvent, HitReactionState, IkTargetOverride,
 };
+pub use zulvox_profiler as profiler;
 pub use zulvox_profiler::{
     DEFAULT_BUDGET_MS, DEFAULT_REGRESSION_THRESHOLD_PCT, DEFAULT_RING_CAPACITY, FlightRecorder,
-    MetricDiff, ProfileDiffReport, ProfileSummary, ProfileWhyReport, SubsystemDiff, SubsystemStat,
-    TickSample, WhyCause, diff_profiles,
+    FrameSample, MeasurementState, MetricDiff, ProfileDiffReport, ProfileSummary, ProfileWhyReport,
+    SubsystemDiff, SubsystemStat, TickSample, WhyCause, diff_profiles,
 };

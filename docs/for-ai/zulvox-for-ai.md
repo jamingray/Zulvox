@@ -128,7 +128,7 @@ Entities may carry an `animator` component (`clip`, `playing`, `loop`, `speed`, 
 
 ## Navigation & Steering (`navAgent` / `zulvox-nav`)
 
-Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` builds grid/terrain-aware navigation paths and computes deterministic steering velocities.
+Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` provides **layered grid pathfinding** in 3D (multi-layer 2.5D walkable height spans supporting stacked bridges, ramps, and underpasses—not a volumetric 3D navmesh) and 8-neighbor grid pathfinding in 2D, with off-mesh jump/drop/portal links (`navLink`), weighted `<1.0`/`>1.0` cost zones (`navCostZone`), dynamic carving obstacles (`navObstacle`), Dijkstra-validated optimality, and deterministic steering velocities.
 
 ## Procedural Terrain (`terrain` / `zulvox-terrain`)
 
@@ -629,7 +629,7 @@ Example:
 
 ### `navAgent` (3d|2d)
 
-Autonomous pathfinding and steering agent (`zulvox-nav`).
+Autonomous layered-grid pathfinding and steering agent (`zulvox-nav`).
 
 - `mode*`: `patrol|chase|flee|wander|idle` (default `—`) — Steering behavior mode.
 - `speed`: `number` (default `3.5`) — Maximum movement speed (m/s).

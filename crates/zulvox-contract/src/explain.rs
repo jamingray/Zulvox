@@ -988,7 +988,7 @@ static COMPONENTS: &[ComponentMeta] = &[
     ComponentMeta {
         name: "navAgent",
         space: "3d|2d",
-        summary: "Autonomous pathfinding and steering agent (`zulvox-nav`).",
+        summary: "Autonomous layered-grid pathfinding and steering agent (`zulvox-nav`).",
         fields: &[
             ComponentFieldMeta {
                 name: "mode",
@@ -4083,7 +4083,7 @@ typechecked against `@zulvox/api` (`zulvox://docs/api.d.ts`), transpiled with Ox
 
     out.push_str("## Navigation & Steering (`navAgent` / `zulvox-nav`)\n\n");
     out.push_str(
-        "Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` builds grid/terrain-aware navigation paths and computes deterministic steering velocities.\n\n",
+        "Autonomous actors use `navAgent` (`mode`: `patrol|chase|flee|wander|idle`, `speed`, `radius`, `target`, `waypoints`, `aggroRange`, `stopDistance`, `loopPatrol`). `zulvox-nav` provides **layered grid pathfinding** in 3D (multi-layer 2.5D walkable height spans supporting stacked bridges, ramps, and underpasses—not a volumetric 3D navmesh) and 8-neighbor grid pathfinding in 2D, with off-mesh jump/drop/portal links (`navLink`), weighted `<1.0`/`>1.0` cost zones (`navCostZone`), dynamic carving obstacles (`navObstacle`), Dijkstra-validated optimality, and deterministic steering velocities.\n\n",
     );
 
     out.push_str("## Procedural Terrain (`terrain` / `zulvox-terrain`)\n\n");

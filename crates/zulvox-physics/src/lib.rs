@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zulvox_contract::{
-    ColliderComponent, ControllerComponent, JointComponent, RigidBodyComponent, SceneDocument,
-    SceneSpace, TerrainComponent, TransformDoc,
+    ColliderComponent, ControllerComponent, EntityDoc, JointComponent, RigidBodyComponent,
+    SceneDocument, SceneSpace, TerrainComponent, TransformDoc,
 };
 
 #[derive(Debug, Error)]
@@ -85,6 +85,27 @@ pub struct PhysicsSnapshot {
     pub payload_json: String,
 }
 
+#[derive(Clone)]
+enum LocalPhysicsInner {
+    Dim3(Box<dim3::Physics3DLocalSnapshot>),
+    Dim2(Box<dim2::Physics2DLocalSnapshot>),
+}
+
+/// Typed in-memory physics snapshot for local rollback rings without JSON serialization (`R2.4`).
+#[derive(Clone)]
+pub struct LocalPhysicsSnapshot {
+    inner: LocalPhysicsInner,
+}
+
+impl LocalPhysicsSnapshot {
+    pub fn space(&self) -> SceneSpace {
+        match self.inner {
+            LocalPhysicsInner::Dim3(_) => SceneSpace::ThreeD,
+            LocalPhysicsInner::Dim2(_) => SceneSpace::TwoD,
+        }
+    }
+}
+
 enum PhysicsInner {
     Dim3(Box<dim3::Physics3D>),
     Dim2(Box<dim2::Physics2D>),
@@ -141,42 +162,69 @@ impl PhysicsWorld {
     /// Populates physics bodies and colliders from a `SceneDocument` in deterministic sorted ID order.
     pub fn build_from_scene(scene: &SceneDocument, gravity: [f32; 3]) -> Self {
         let mut world = Self::new(scene.meta.space, gravity);
-        let mut ids: Vec<&str> = scene.entities.iter().map(|e| e.id.as_str()).collect();
-        ids.sort_unstable();
-        for &id in &ids {
-            if let Some(ent) = scene.entity(id) {
-                let rb = ent.components.get("rigidbody").and_then(|c| match c {
-                    zulvox_contract::Component::RigidBody(r) => Some(r),
-                    _ => None,
-                });
-                let col = ent.components.get("collider").and_then(|c| match c {
-                    zulvox_contract::Component::Collider(c) => Some(c),
-                    _ => None,
-                });
-                let ctrl = ent.components.get("controller").and_then(|c| match c {
-                    zulvox_contract::Component::Controller(c) => Some(c),
-                    _ => None,
-                });
-                let terrain = ent.components.get("terrain").and_then(|c| match c {
-                    zulvox_contract::Component::Terrain(t) => Some(t),
-                    _ => None,
-                });
-                if let Some(t) = terrain
-                    && scene.meta.space == SceneSpace::ThreeD
-                {
-                    world.add_terrain_entity(id, &ent.transform, t);
-                } else {
-                    world.upsert_entity(id, &ent.transform, rb, col, ctrl);
+        // Build a single O(N log N) sorted ID -> EntityDoc index (preserving first-match
+        // `SceneDocument::entity` semantics) instead of scanning `scene.entities` linearly twice
+        // per entity.
+        let mut by_id: BTreeMap<&str, &EntityDoc> = BTreeMap::new();
+        for ent in &scene.entities {
+            by_id.entry(ent.id.as_str()).or_insert(ent);
+        }
+
+        let mut insert_entity = |id: &str, ent: &EntityDoc| {
+            let rb = ent.components.get("rigidbody").and_then(|c| match c {
+                zulvox_contract::Component::RigidBody(r) => Some(r),
+                _ => None,
+            });
+            let col = ent.components.get("collider").and_then(|c| match c {
+                zulvox_contract::Component::Collider(c) => Some(c),
+                _ => None,
+            });
+            let ctrl = ent.components.get("controller").and_then(|c| match c {
+                zulvox_contract::Component::Controller(c) => Some(c),
+                _ => None,
+            });
+            let terrain = ent.components.get("terrain").and_then(|c| match c {
+                zulvox_contract::Component::Terrain(t) => Some(t),
+                _ => None,
+            });
+            if let Some(t) = terrain
+                && scene.meta.space == SceneSpace::ThreeD
+            {
+                world.add_terrain_entity(id, &ent.transform, t);
+            } else {
+                world.upsert_entity(id, &ent.transform, rb, col, ctrl);
+            }
+        };
+
+        let mut joints: Vec<(&str, &JointComponent)> = Vec::new();
+        if by_id.len() == scene.entities.len() {
+            // Fast path: all entity IDs are unique, so `by_id` iteration is already in exact
+            // `ids.sort_unstable()` order without extra allocations or lookups.
+            for (&id, &ent) in &by_id {
+                insert_entity(id, ent);
+                if let Some(zulvox_contract::Component::Joint(j)) = ent.components.get("joint") {
+                    joints.push((id, j));
+                }
+            }
+        } else {
+            // Fallback for synthetic scenes with duplicate entity IDs: preserve exact sorted-ID
+            // iteration count and first-match lookup semantics.
+            let mut ids: Vec<&str> = scene.entities.iter().map(|e| e.id.as_str()).collect();
+            ids.sort_unstable();
+            for &id in &ids {
+                if let Some(&ent) = by_id.get(id) {
+                    insert_entity(id, ent);
+                    if let Some(zulvox_contract::Component::Joint(j)) = ent.components.get("joint")
+                    {
+                        joints.push((id, j));
+                    }
                 }
             }
         }
+
         // Second pass: insert deterministic impulse joints after all bodies exist.
-        for id in ids {
-            if let Some(ent) = scene.entity(id)
-                && let Some(zulvox_contract::Component::Joint(j)) = ent.components.get("joint")
-            {
-                world.upsert_joint(id, j);
-            }
+        for (id, j) in joints {
+            world.upsert_joint(id, j);
         }
         world.sync_query_pipeline();
         world
@@ -213,6 +261,32 @@ impl PhysicsWorld {
     ) {
         if let PhysicsInner::Dim3(p) = &mut self.inner {
             p.add_terrain_entity(id, transform, terrain);
+        }
+    }
+
+    /// Adds or replaces a static terrain heightfield entity in 3D worlds from a pre-evaluated
+    /// [`zulvox_terrain::HeightfieldGrid`] without re-evaluating terrain noise (no-op in 2D).
+    pub fn add_heightfield_entity(
+        &mut self,
+        id: &str,
+        transform: &TransformDoc,
+        grid: &zulvox_terrain::HeightfieldGrid,
+    ) {
+        if let PhysicsInner::Dim3(p) = &mut self.inner {
+            p.add_heightfield_entity(id, transform, grid);
+        }
+    }
+
+    /// Adds or replaces a static terrain heightfield entity in 3D worlds from a shared
+    /// [`zulvox_terrain::PreparedTerrain`] (extracting world pose & scale from `world_matrix`;
+    /// no-op in 2D).
+    pub fn add_prepared_terrain_entity(
+        &mut self,
+        id: &str,
+        prepared: &zulvox_terrain::PreparedTerrain,
+    ) {
+        if let PhysicsInner::Dim3(p) = &mut self.inner {
+            p.add_prepared_terrain_entity(id, prepared);
         }
     }
 
@@ -547,5 +621,536 @@ impl PhysicsWorld {
                 "physics snapshot space does not match world space".to_string(),
             )),
         }
+    }
+
+    pub fn capture_local_snapshot(&self) -> LocalPhysicsSnapshot {
+        match &self.inner {
+            PhysicsInner::Dim3(p) => LocalPhysicsSnapshot {
+                inner: LocalPhysicsInner::Dim3(Box::new(p.capture_local_snapshot())),
+            },
+            PhysicsInner::Dim2(p) => LocalPhysicsSnapshot {
+                inner: LocalPhysicsInner::Dim2(Box::new(p.capture_local_snapshot())),
+            },
+        }
+    }
+
+    pub fn capture_local_snapshot_into(&self, dst: &mut LocalPhysicsSnapshot) {
+        match (&self.inner, &mut dst.inner) {
+            (PhysicsInner::Dim3(p), LocalPhysicsInner::Dim3(d)) => {
+                p.capture_local_snapshot_into(d);
+            }
+            (PhysicsInner::Dim2(p), LocalPhysicsInner::Dim2(d)) => {
+                p.capture_local_snapshot_into(d);
+            }
+            _ => {
+                *dst = self.capture_local_snapshot();
+            }
+        }
+    }
+
+    pub fn restore_local_snapshot(
+        &mut self,
+        snap: &LocalPhysicsSnapshot,
+    ) -> Result<(), PhysicsError> {
+        match (&mut self.inner, &snap.inner) {
+            (PhysicsInner::Dim3(p), LocalPhysicsInner::Dim3(s)) => {
+                p.restore_local_snapshot(s);
+                Ok(())
+            }
+            (PhysicsInner::Dim2(p), LocalPhysicsInner::Dim2(s)) => {
+                p.restore_local_snapshot(s);
+                Ok(())
+            }
+            _ => Err(PhysicsError::DimensionMismatch(
+                "local physics snapshot space does not match world space".to_string(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zulvox_contract::{
+        ColliderShape, Component, JointKind, RigidBodyKind, SceneKind, SceneMeta,
+    };
+
+    fn reference_build_from_scene_linear(scene: &SceneDocument, gravity: [f32; 3]) -> PhysicsWorld {
+        let mut world = PhysicsWorld::new(scene.meta.space, gravity);
+        let mut ids: Vec<&str> = scene.entities.iter().map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        for &id in &ids {
+            if let Some(ent) = scene.entity(id) {
+                let rb = ent.components.get("rigidbody").and_then(|c| match c {
+                    Component::RigidBody(r) => Some(r),
+                    _ => None,
+                });
+                let col = ent.components.get("collider").and_then(|c| match c {
+                    Component::Collider(c) => Some(c),
+                    _ => None,
+                });
+                let ctrl = ent.components.get("controller").and_then(|c| match c {
+                    Component::Controller(c) => Some(c),
+                    _ => None,
+                });
+                let terrain = ent.components.get("terrain").and_then(|c| match c {
+                    Component::Terrain(t) => Some(t),
+                    _ => None,
+                });
+                if let Some(t) = terrain
+                    && scene.meta.space == SceneSpace::ThreeD
+                {
+                    world.add_terrain_entity(id, &ent.transform, t);
+                } else {
+                    world.upsert_entity(id, &ent.transform, rb, col, ctrl);
+                }
+            }
+        }
+        for id in ids {
+            if let Some(ent) = scene.entity(id)
+                && let Some(Component::Joint(j)) = ent.components.get("joint")
+            {
+                world.upsert_joint(id, j);
+            }
+        }
+        world.sync_query_pipeline();
+        world
+    }
+
+    fn dyn_box(id: &str, pos: [f32; 3]) -> EntityDoc {
+        EntityDoc::new(id, id)
+            .with_position(pos)
+            .with_component(Component::RigidBody(RigidBodyComponent {
+                kind: RigidBodyKind::Dynamic,
+                mass: Some(2.0),
+                friction: Some(0.6),
+                restitution: Some(0.1),
+                ccd: false,
+                lock_axes: None,
+                gravity_scale: 1.0,
+            }))
+            .with_component(Component::Collider(ColliderComponent {
+                shape: ColliderShape::Box,
+                size: Some([1.0, 1.0, 1.0]),
+                radius: None,
+                height: None,
+                center: [0.0; 3],
+                is_trigger: false,
+                friction: Some(0.6),
+                restitution: Some(0.1),
+                collision_layer: 1,
+                collision_mask: u32::MAX,
+            }))
+    }
+
+    fn assert_worlds_identical(a: &mut PhysicsWorld, b: &mut PhysicsWorld, joint_ids: &[&str]) {
+        assert_eq!(a.authoritative_bytes(), b.authoritative_bytes());
+        assert_eq!(a.authoritative_hash(), b.authoritative_hash());
+        assert_eq!(a.read_all_poses(), b.read_all_poses());
+        for &jid in joint_ids {
+            assert_eq!(a.has_joint(jid), b.has_joint(jid));
+        }
+        let snap_a = a.snapshot().expect("snapshot a");
+        let snap_b = b.snapshot().expect("snapshot b");
+        assert_eq!(snap_a.space, snap_b.space);
+        assert_eq!(snap_a.payload_json, snap_b.payload_json);
+
+        for _ in 0..10 {
+            let ev_a = a.step(1.0 / 60.0);
+            let ev_b = b.step(1.0 / 60.0);
+            assert_eq!(ev_a, ev_b);
+        }
+        assert_eq!(a.authoritative_bytes(), b.authoritative_bytes());
+        assert_eq!(a.read_all_poses(), b.read_all_poses());
+    }
+
+    #[test]
+    fn r2_1_build_from_scene_preserves_exact_order_handles_and_bytes_3d_and_2d() {
+        let mut scene_3d = SceneDocument {
+            schema_version: 1,
+            meta: SceneMeta {
+                name: "R2_1_3D".to_string(),
+                space: SceneSpace::ThreeD,
+                scene_kind: SceneKind::Gameplay,
+                tick_rate: Some(60),
+                bounds: None,
+                gravity: Some([0.0, -9.81, 0.0]),
+                environment: None,
+                strings: BTreeMap::new(),
+                input: None,
+                budgets: None,
+                multiplayer: None,
+            },
+            assets: BTreeMap::new(),
+            entities: vec![
+                dyn_box("z_box", [2.0, 3.0, 0.0]).with_component(Component::Joint(
+                    JointComponent {
+                        kind: JointKind::Hinge,
+                        target_entity: "a_anchor".to_string(),
+                        local_anchor_a: [0.0, 0.5, 0.0],
+                        local_anchor_b: [0.0, -0.5, 0.0],
+                        axis: Some([0.0, 0.0, 1.0]),
+                        limits: Some([-1.0, 1.0]),
+                        motor_target_velocity: None,
+                        motor_target_position: None,
+                        motor_stiffness: None,
+                        motor_damping: None,
+                        motor_max_force: None,
+                        rest_length: None,
+                        stiffness: None,
+                        damping: None,
+                        contacts_enabled: false,
+                        enabled: true,
+                    },
+                )),
+                EntityDoc::new("m_empty", "Empty").with_position([5.0, 0.0, 0.0]),
+                EntityDoc::new("t_terrain", "Terrain").with_component(Component::Terrain(
+                    TerrainComponent {
+                        width: 5,
+                        depth: 5,
+                        size: [10.0, 10.0],
+                        ..TerrainComponent::default()
+                    },
+                )),
+                EntityDoc::new("a_anchor", "Anchor")
+                    .with_position([0.0, 4.0, 0.0])
+                    .with_component(Component::RigidBody(RigidBodyComponent {
+                        kind: RigidBodyKind::Static,
+                        mass: None,
+                        friction: Some(0.5),
+                        restitution: Some(0.0),
+                        ccd: false,
+                        lock_axes: None,
+                        gravity_scale: 1.0,
+                    }))
+                    .with_component(Component::Collider(ColliderComponent {
+                        shape: ColliderShape::Box,
+                        size: Some([1.0, 1.0, 1.0]),
+                        radius: None,
+                        height: None,
+                        center: [0.0; 3],
+                        is_trigger: false,
+                        friction: Some(0.5),
+                        restitution: Some(0.0),
+                        collision_layer: 1,
+                        collision_mask: u32::MAX,
+                    })),
+                dyn_box("b_mid", [0.0, 2.0, 0.0]).with_component(Component::Joint(
+                    JointComponent {
+                        kind: JointKind::Fixed,
+                        target_entity: "z_box".to_string(),
+                        local_anchor_a: [0.5, 0.0, 0.0],
+                        local_anchor_b: [-0.5, 0.0, 0.0],
+                        axis: None,
+                        limits: None,
+                        motor_target_velocity: None,
+                        motor_target_position: None,
+                        motor_stiffness: None,
+                        motor_damping: None,
+                        motor_max_force: None,
+                        rest_length: None,
+                        stiffness: None,
+                        damping: None,
+                        contacts_enabled: false,
+                        enabled: true,
+                    },
+                )),
+            ],
+            ui: None,
+        };
+
+        let mut opt_3d = PhysicsWorld::build_from_scene(&scene_3d, [0.0, -9.81, 0.0]);
+        let mut ref_3d = reference_build_from_scene_linear(&scene_3d, [0.0, -9.81, 0.0]);
+        assert!(opt_3d.has_joint("z_box"));
+        assert!(opt_3d.has_joint("b_mid"));
+        assert_worlds_identical(&mut opt_3d, &mut ref_3d, &["z_box", "b_mid", "a_anchor"]);
+
+        // Duplicate-ID synthetic edge case also matches identically.
+        scene_3d.entities.push(dyn_box("b_mid", [99.0, 99.0, 99.0]));
+        let mut opt_dup = PhysicsWorld::build_from_scene(&scene_3d, [0.0, -9.81, 0.0]);
+        let mut ref_dup = reference_build_from_scene_linear(&scene_3d, [0.0, -9.81, 0.0]);
+        assert_worlds_identical(&mut opt_dup, &mut ref_dup, &["z_box", "b_mid", "a_anchor"]);
+
+        // 2D scene parity with unsorted IDs and joints.
+        let scene_2d = SceneDocument {
+            schema_version: 1,
+            meta: SceneMeta {
+                name: "R2_1_2D".to_string(),
+                space: SceneSpace::TwoD,
+                scene_kind: SceneKind::Gameplay,
+                tick_rate: Some(60),
+                bounds: None,
+                gravity: Some([0.0, -9.81, 0.0]),
+                environment: None,
+                strings: BTreeMap::new(),
+                input: None,
+                budgets: None,
+                multiplayer: None,
+            },
+            assets: BTreeMap::new(),
+            entities: vec![
+                dyn_box("z_dyn", [1.0, 3.0, 0.0]).with_component(Component::Joint(
+                    JointComponent {
+                        kind: JointKind::Hinge,
+                        target_entity: "a_floor".to_string(),
+                        local_anchor_a: [0.0, 0.5, 0.0],
+                        local_anchor_b: [0.0, 0.5, 0.0],
+                        axis: None,
+                        limits: None,
+                        motor_target_velocity: None,
+                        motor_target_position: None,
+                        motor_stiffness: None,
+                        motor_damping: None,
+                        motor_max_force: None,
+                        rest_length: None,
+                        stiffness: None,
+                        damping: None,
+                        contacts_enabled: false,
+                        enabled: true,
+                    },
+                )),
+                EntityDoc::new("a_floor", "Floor")
+                    .with_position([0.0, -1.0, 0.0])
+                    .with_component(Component::RigidBody(RigidBodyComponent {
+                        kind: RigidBodyKind::Static,
+                        mass: None,
+                        friction: Some(0.5),
+                        restitution: Some(0.0),
+                        ccd: false,
+                        lock_axes: None,
+                        gravity_scale: 1.0,
+                    }))
+                    .with_component(Component::Collider(ColliderComponent {
+                        shape: ColliderShape::Box,
+                        size: Some([10.0, 1.0, 1.0]),
+                        radius: None,
+                        height: None,
+                        center: [0.0; 3],
+                        is_trigger: false,
+                        friction: Some(0.5),
+                        restitution: Some(0.0),
+                        collision_layer: 1,
+                        collision_mask: u32::MAX,
+                    })),
+            ],
+            ui: None,
+        };
+        let mut opt_2d = PhysicsWorld::build_from_scene(&scene_2d, [0.0, -9.81, 0.0]);
+        let mut ref_2d = reference_build_from_scene_linear(&scene_2d, [0.0, -9.81, 0.0]);
+        assert!(opt_2d.has_joint("z_dyn"));
+        assert_worlds_identical(&mut opt_2d, &mut ref_2d, &["z_dyn", "a_floor"]);
+    }
+
+    #[test]
+    fn r2_1_physics_build_from_scene_scaling_probe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let counts: &[usize] = if cfg!(debug_assertions) {
+            &[100, 500]
+        } else {
+            &[100, 1_000, 5_000, 10_000]
+        };
+        let iters: usize = if cfg!(debug_assertions) { 2 } else { 5 };
+
+        println!(
+            "\n=== R2.1 PhysicsWorld::build_from_scene Before/After (release={}, iters={iters}) ===",
+            !cfg!(debug_assertions)
+        );
+        println!("| Entities | Pre-R2.1 linear (ms) | Post-R2.1 BTreeMap (ms) | Speedup |");
+        println!("|---:|---:|---:|---:|");
+
+        for &n in counts {
+            // Reverse-ordered IDs so linear scan has realistic average/worst-case behavior.
+            let mut entities = Vec::with_capacity(n);
+            for i in (0..n).rev() {
+                let id = format!("e_{i:05}");
+                entities.push(EntityDoc::new(id.clone(), id).with_position([
+                    (i % 100) as f32 * 0.5,
+                    0.0,
+                    (i / 100) as f32 * 0.5,
+                ]));
+            }
+            let scene = SceneDocument {
+                schema_version: 1,
+                meta: SceneMeta {
+                    name: format!("Scale_{n}"),
+                    space: SceneSpace::ThreeD,
+                    scene_kind: SceneKind::Gameplay,
+                    tick_rate: Some(60),
+                    bounds: None,
+                    gravity: Some([0.0, -9.81, 0.0]),
+                    environment: None,
+                    strings: BTreeMap::new(),
+                    input: None,
+                    budgets: None,
+                    multiplayer: None,
+                },
+                assets: BTreeMap::new(),
+                entities,
+                ui: None,
+            };
+
+            // Warmup once
+            black_box(reference_build_from_scene_linear(&scene, [0.0, -9.81, 0.0]));
+            black_box(PhysicsWorld::build_from_scene(&scene, [0.0, -9.81, 0.0]));
+
+            let mut before_ms = Vec::with_capacity(iters);
+            let mut after_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let w = reference_build_from_scene_linear(&scene, [0.0, -9.81, 0.0]);
+                black_box(&w);
+                drop(w);
+                before_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let w = PhysicsWorld::build_from_scene(&scene, [0.0, -9.81, 0.0]);
+                black_box(&w);
+                drop(w);
+                after_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            before_ms.sort_by(f64::total_cmp);
+            after_ms.sort_by(f64::total_cmp);
+            let b_med = before_ms[before_ms.len() / 2];
+            let a_med = after_ms[after_ms.len() / 2];
+            let speedup = if a_med > 0.0 { b_med / a_med } else { 0.0 };
+            println!("| {n} | {b_med:.3} | {a_med:.3} | {speedup:.2}x |");
+            if !cfg!(debug_assertions) && n >= 1_000 {
+                assert!(
+                    a_med < b_med,
+                    "expected R2.1 speedup at {n} entities: before={b_med:.3} ms, after={a_med:.3} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r2_4_local_physics_snapshot_parity_3d_2d_and_dimension_mismatch() {
+        for space in [SceneSpace::ThreeD, SceneSpace::TwoD] {
+            let mut scene = SceneDocument {
+                schema_version: 1,
+                meta: SceneMeta {
+                    name: "LocalPhysParity".to_string(),
+                    space,
+                    scene_kind: SceneKind::Gameplay,
+                    tick_rate: Some(60),
+                    bounds: None,
+                    gravity: Some([0.0, -9.81, 0.0]),
+                    environment: None,
+                    strings: BTreeMap::new(),
+                    input: None,
+                    budgets: None,
+                    multiplayer: None,
+                },
+                assets: BTreeMap::new(),
+                entities: vec![
+                    EntityDoc::new("anchor", "Anchor")
+                        .with_position([0.0, 4.0, 0.0])
+                        .with_component(Component::RigidBody(RigidBodyComponent {
+                            kind: RigidBodyKind::Static,
+                            mass: None,
+                            friction: Some(0.5),
+                            restitution: Some(0.0),
+                            ccd: false,
+                            lock_axes: None,
+                            gravity_scale: 1.0,
+                        }))
+                        .with_component(Component::Collider(ColliderComponent {
+                            shape: ColliderShape::Box,
+                            size: Some([1.0, 1.0, 1.0]),
+                            radius: None,
+                            height: None,
+                            center: [0.0; 3],
+                            is_trigger: false,
+                            friction: Some(0.5),
+                            restitution: Some(0.0),
+                            collision_layer: 1,
+                            collision_mask: u32::MAX,
+                        })),
+                    dyn_box("box_a", [1.5, 3.0, 0.0]).with_component(Component::Joint(
+                        JointComponent {
+                            kind: JointKind::Hinge,
+                            target_entity: "anchor".to_string(),
+                            local_anchor_a: [-1.5, 1.0, 0.0],
+                            local_anchor_b: [0.0, 0.0, 0.0],
+                            axis: Some([0.0, 0.0, 1.0]),
+                            limits: None,
+                            motor_target_velocity: None,
+                            motor_target_position: None,
+                            motor_stiffness: None,
+                            motor_damping: None,
+                            motor_max_force: None,
+                            rest_length: None,
+                            stiffness: None,
+                            damping: None,
+                            contacts_enabled: false,
+                            enabled: true,
+                        },
+                    )),
+                ],
+                ui: None,
+            };
+            if space == SceneSpace::ThreeD {
+                scene
+                    .entities
+                    .push(
+                        EntityDoc::new("terrain", "Terrain").with_component(Component::Terrain(
+                            TerrainComponent {
+                                width: 9,
+                                depth: 9,
+                                size: [16.0, 16.0],
+                                ..TerrainComponent::default()
+                            },
+                        )),
+                    );
+            }
+
+            let mut w_json = PhysicsWorld::build_from_scene(&scene, [0.0, -9.81, 0.0]);
+            let mut w_local = PhysicsWorld::build_from_scene(&scene, [0.0, -9.81, 0.0]);
+            let mut reused_slot = w_local.capture_local_snapshot();
+
+            for _ in 0..10 {
+                w_json.step(1.0 / 60.0);
+                w_local.step(1.0 / 60.0);
+            }
+            let json_10 = w_json.snapshot().expect("json snapshot");
+            let local_10 = w_local.capture_local_snapshot();
+            w_local.capture_local_snapshot_into(&mut reused_slot);
+
+            for _ in 0..15 {
+                w_json.step(1.0 / 60.0);
+                w_local.step(1.0 / 60.0);
+            }
+
+            w_json.restore(&json_10).expect("json restore");
+            w_local
+                .restore_local_snapshot(&local_10)
+                .expect("local restore");
+            assert_eq!(w_json.authoritative_bytes(), w_local.authoritative_bytes());
+            assert_eq!(w_json.read_all_poses(), w_local.read_all_poses());
+
+            for _ in 0..20 {
+                let e_j = w_json.step(1.0 / 60.0);
+                let e_l = w_local.step(1.0 / 60.0);
+                assert_eq!(e_j, e_l);
+            }
+            assert_eq!(w_json.authoritative_bytes(), w_local.authoritative_bytes());
+
+            w_local
+                .restore_local_snapshot(&reused_slot)
+                .expect("reused slot restore");
+            for _ in 0..20 {
+                w_local.step(1.0 / 60.0);
+            }
+            assert_eq!(w_json.authoritative_bytes(), w_local.authoritative_bytes());
+        }
+
+        // Dimension mismatch must return PhysicsError::DimensionMismatch cleanly.
+        let mut w3 = PhysicsWorld::new(SceneSpace::ThreeD, [0.0, -9.81, 0.0]);
+        let w2 = PhysicsWorld::new(SceneSpace::TwoD, [0.0, 0.0, 0.0]);
+        let snap2 = w2.capture_local_snapshot();
+        let err = w3.restore_local_snapshot(&snap2);
+        assert!(matches!(err, Err(PhysicsError::DimensionMismatch(_))));
     }
 }

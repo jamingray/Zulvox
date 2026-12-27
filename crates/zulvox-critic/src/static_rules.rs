@@ -2804,6 +2804,95 @@ pub fn validate_scene(
                             Some(format!("/entities/{idx}/components/terrain")),
                         );
                     }
+                    // Check terrain transform & parent chain for non-Y rotation > 1e-3,
+                    // negative/zero scale, or sheared parent-child scale+rotation.
+                    {
+                        let mut chain: Vec<&zulvox_contract::EntityDoc> = vec![ent];
+                        let mut visited = BTreeSet::new();
+                        visited.insert(ent.id.as_str());
+                        let mut cur_parent = ent.parent.as_deref();
+                        while let Some(pid) = cur_parent {
+                            if !visited.insert(pid) {
+                                break;
+                            }
+                            if let Some(p_ent) = doc.entity(pid) {
+                                chain.push(p_ent);
+                                cur_parent = p_ent.parent.as_deref();
+                            } else {
+                                break;
+                            }
+                        }
+                        // Check from root ancestor down to terrain entity.
+                        let mut descendant_has_rotation = false;
+                        for (ci, node) in chain.iter().enumerate() {
+                            let s = node.transform.scale;
+                            if s.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                                push_finding(
+                                    &mut findings,
+                                    "terrain-invalid",
+                                    format!(
+                                        "terrain entity '{eid}' (via '{}') has non-positive or non-finite scale {:?}",
+                                        node.id, s
+                                    ),
+                                    Some(eid),
+                                    Some(format!("/entities/{idx}/transform/scale")),
+                                );
+                            }
+                            let q = node.transform.rotation;
+                            let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                            if !q.iter().all(|v| v.is_finite()) || len_sq <= 1e-12 {
+                                push_finding(
+                                    &mut findings,
+                                    "terrain-invalid",
+                                    format!(
+                                        "terrain entity '{eid}' (via '{}') has invalid rotation quaternion {:?}",
+                                        node.id, q
+                                    ),
+                                    Some(eid),
+                                    Some(format!("/entities/{idx}/transform/rotation")),
+                                );
+                            } else {
+                                let inv = len_sq.sqrt().recip();
+                                let qx = q[0] * inv;
+                                let qy = q[1] * inv;
+                                let qz = q[2] * inv;
+                                if qx.abs() > 1e-3 || qz.abs() > 1e-3 {
+                                    push_finding(
+                                        &mut findings,
+                                        "terrain-invalid",
+                                        format!(
+                                            "terrain entity '{eid}' (via '{}') has non-Y rotation (|qx|={}, |qz|={})",
+                                            node.id,
+                                            qx.abs(),
+                                            qz.abs()
+                                        ),
+                                        Some(eid),
+                                        Some(format!("/entities/{idx}/transform/rotation")),
+                                    );
+                                }
+                                if ci > 0 {
+                                    let non_uniform = (s[0] - s[1]).abs() > 1e-3
+                                        || (s[0] - s[2]).abs() > 1e-3
+                                        || (s[1] - s[2]).abs() > 1e-3;
+                                    if non_uniform && descendant_has_rotation {
+                                        push_finding(
+                                            &mut findings,
+                                            "terrain-invalid",
+                                            format!(
+                                                "terrain entity '{eid}' has sheared scale from non-uniform parent '{}' above a rotated descendant",
+                                                node.id
+                                            ),
+                                            Some(eid),
+                                            Some(format!("/entities/{idx}/transform/scale")),
+                                        );
+                                    }
+                                }
+                                if qx.abs() > 1e-3 || qy.abs() > 1e-3 || qz.abs() > 1e-3 {
+                                    descendant_has_rotation = true;
+                                }
+                            }
+                        }
+                    }
                     if terrain.width < 2 || terrain.depth < 2 {
                         push_finding(
                             &mut findings,
@@ -7833,6 +7922,111 @@ mod tests {
             profile_warn.message.contains("ocean"),
             "expected ocean in warning: {}",
             profile_warn.message
+        );
+    }
+
+    #[test]
+    fn g5_terrain_invalid_catches_non_y_rotation_negative_scale_and_shear() {
+        assert_eq!(zulvox_contract::all_rules().len(), 108);
+
+        let valid_y_rot = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "T", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "t_ok",
+                    "name": "Terrain",
+                    "transform": {
+                        "position": [5.0, 1.0, -3.0],
+                        "rotation": [0.0, 0.70710677, 0.0, 0.70710677],
+                        "scale": [2.0, 1.5, 2.0]
+                    },
+                    "components": {
+                        "terrain": { "width": 8, "depth": 8, "size": [10.0, 10.0] }
+                    }
+                }
+            ]
+        }"#;
+        let doc_ok = zulvox_contract::parse_scene_json(valid_y_rot).unwrap();
+        let rep_ok = validate_scene(&doc_ok, None, None);
+        assert!(
+            !rep_ok.findings.iter().any(|f| f.code == "terrain-invalid"),
+            "valid Y-rotated terrain should not trigger terrain-invalid: {:?}",
+            rep_ok.findings
+        );
+
+        let bad_rot_and_scale = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "T", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "t_tilt",
+                    "name": "TiltedTerrain",
+                    "transform": {
+                        "position": [0.0, 0.0, 0.0],
+                        "rotation": [0.05, 0.0, 0.0, 0.9987492],
+                        "scale": [1.0, -1.0, 1.0]
+                    },
+                    "components": {
+                        "terrain": { "width": 8, "depth": 8, "size": [10.0, 10.0] }
+                    }
+                }
+            ]
+        }"#;
+        let doc_bad = zulvox_contract::parse_scene_json(bad_rot_and_scale).unwrap();
+        let rep_bad = validate_scene(&doc_bad, None, None);
+        let invalid_count = rep_bad
+            .findings
+            .iter()
+            .filter(|f| f.code == "terrain-invalid")
+            .count();
+        assert!(
+            invalid_count >= 2,
+            "expected terrain-invalid for both non-Y rotation and negative scale, got: {:?}",
+            rep_bad.findings
+        );
+
+        let sheared_parent = r#"{
+            "schemaVersion": 1,
+            "meta": { "name": "T", "space": "3d" },
+            "assets": {},
+            "entities": [
+                {
+                    "id": "parent_non_uniform",
+                    "name": "Parent",
+                    "transform": {
+                        "position": [0.0, 0.0, 0.0],
+                        "rotation": [0.0, 0.0, 0.0, 1.0],
+                        "scale": [2.0, 1.0, 1.0]
+                    },
+                    "components": {}
+                },
+                {
+                    "id": "t_child",
+                    "name": "ChildTerrain",
+                    "parent": "parent_non_uniform",
+                    "transform": {
+                        "position": [0.0, 0.0, 0.0],
+                        "rotation": [0.0, 0.38268343, 0.0, 0.9238795],
+                        "scale": [1.0, 1.0, 1.0]
+                    },
+                    "components": {
+                        "terrain": { "width": 8, "depth": 8, "size": [10.0, 10.0] }
+                    }
+                }
+            ]
+        }"#;
+        let doc_shear = zulvox_contract::parse_scene_json(sheared_parent).unwrap();
+        let rep_shear = validate_scene(&doc_shear, None, None);
+        assert!(
+            rep_shear
+                .findings
+                .iter()
+                .any(|f| f.code == "terrain-invalid" && f.message.contains("sheared")),
+            "expected terrain-invalid for sheared parent+child hierarchy, got: {:?}",
+            rep_shear.findings
         );
     }
 }

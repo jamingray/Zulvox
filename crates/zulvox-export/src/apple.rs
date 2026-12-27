@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use zulvox_contract::{MobileOrientation, ProjectManifest};
 
-use crate::ExportError;
 use crate::pak::{PakManifest, verify_pak_file};
 use crate::signing::verify_release_checksums;
 use crate::write_exec_script;
+use crate::{ExportError, ExportVerificationStages, StageStatus};
 
 /// Returns `true` when `path` begins with a 64-bit Mach-O or Universal/Fat Mach-O header magic.
 pub fn has_macho_magic(path: &Path) -> bool {
@@ -474,12 +474,24 @@ fn find_app_dir(path: &Path) -> Option<PathBuf> {
 pub fn verify_macos_bundle(path: &Path) -> Value {
     let mut errors = Vec::new();
     let Some(app_dir) = find_app_dir(path) else {
+        let stages = ExportVerificationStages {
+            package: StageStatus::Failed,
+            content_validation: StageStatus::Skipped,
+            native_build: StageStatus::Unsupported,
+            launch: StageStatus::Unsupported,
+            rendered_frame: StageStatus::Unsupported,
+            scenario: StageStatus::Unsupported,
+            digest_comparison: StageStatus::Unsupported,
+            signing: StageStatus::Skipped,
+        };
         return json!({
             "ok": false,
             "packageOk": false,
             "runtimeExecuted": false,
             "runtimeStatus": "unsupported",
             "scaffoldOnly": true,
+            "releaseOk": false,
+            "stages": stages,
             "type": "macos",
             "path": path.to_string_lossy(),
             "errors": ["missing .app bundle"]
@@ -551,13 +563,42 @@ pub fn verify_macos_bundle(path: &Path) -> Value {
     } else {
         "unsupported"
     };
+    let exec_stage = if cfg!(target_os = "macos") && native_macho {
+        StageStatus::Skipped
+    } else {
+        StageStatus::Unsupported
+    };
     let scaffold_only = !native_macho;
+    let stages = ExportVerificationStages {
+        package: if ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+        content_validation: StageStatus::Skipped,
+        native_build: if native_macho {
+            StageStatus::Passed
+        } else {
+            StageStatus::Unsupported
+        },
+        launch: exec_stage,
+        rendered_frame: exec_stage,
+        scenario: exec_stage,
+        digest_comparison: exec_stage,
+        signing: if checksums_ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+    };
     json!({
         "ok": ok,
         "packageOk": ok,
         "runtimeExecuted": false,
         "runtimeStatus": runtime_status,
         "scaffoldOnly": scaffold_only,
+        "releaseOk": false,
+        "stages": stages,
         "type": "macos",
         "path": app_dir.to_string_lossy(),
         "plistValid": plist_ok,
@@ -615,12 +656,32 @@ pub fn verify_ios_bundle(path: &Path) -> Value {
         true
     };
     let ok = errors.is_empty() && plist_ok && yml_ok && export_opts_ok && pak_ok && checksums_ok;
+    let stages = ExportVerificationStages {
+        package: if ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+        content_validation: StageStatus::Skipped,
+        native_build: StageStatus::Unsupported,
+        launch: StageStatus::Unsupported,
+        rendered_frame: StageStatus::Unsupported,
+        scenario: StageStatus::Unsupported,
+        digest_comparison: StageStatus::Unsupported,
+        signing: if checksums_ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+    };
     json!({
         "ok": ok,
         "packageOk": ok,
         "runtimeExecuted": false,
         "runtimeStatus": "unsupported",
         "scaffoldOnly": true,
+        "releaseOk": false,
+        "stages": stages,
         "type": "ios",
         "path": path.to_string_lossy(),
         "plistValid": plist_ok,

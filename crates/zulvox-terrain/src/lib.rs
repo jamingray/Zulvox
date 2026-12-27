@@ -5,7 +5,10 @@ mod mesh;
 
 use thiserror::Error;
 
-pub use heightfield::{HeightfieldGrid, evaluate_terrain};
+pub use heightfield::{
+    HeightfieldGrid, PreparedTerrain, evaluate_terrain, invert_mat4, mul_mat4, prepare_terrain,
+    transform_to_mat4,
+};
 pub use mesh::{TerrainMeshData, build_terrain_mesh, parse_hex_rgba_linear};
 
 #[derive(Debug, Error)]

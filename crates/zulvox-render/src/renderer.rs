@@ -1,44 +1,52 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use image::{ImageBuffer, ImageFormat, Rgba};
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::{Rng, SeedableRng};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use zulvox_contract::{
     AlphaMode, AntiAliasingMode, AssetKind, BUILTIN_ASSETS, ColliderShape, Component, DxrConfig,
-    GraphicsCapabilities, GraphicsQualityPreset, GraphicsSettings, IblConfig, LightKind,
-    LowLatencyMode, MaterialDocument, MeshComponent, OceanConfig, PostFxConfig, RayTracingMode,
-    RtGiConfig, SceneSpace, ShadowConfig, ShadowQuality, SplitScreenConfig, UiDocument,
-    UpscalerMode, UpscalerQuality, VirtualGeometryConfig, VolumetricCloudsConfig,
-    compose_custom_pbr_wgsl, pack_shader_params, parse_material_json,
+    FoliageAreaShape, FoliageScatterComponent, GraphicsCapabilities, GraphicsQualityPreset,
+    GraphicsSettings, IblConfig, LightKind, LowLatencyMode, MaterialDocument, MeshComponent,
+    OceanConfig, PostFxConfig, PostFxVolumeComponent, PostFxVolumeShape, RayTracingMode,
+    RtGiConfig, SceneSpace, ShadowConfig, ShadowQuality, SplitScreenConfig, TerrainComponent,
+    UiDocument, UpscalerMode, UpscalerQuality, VirtualGeometryConfig, VolumetricCloudsConfig,
+    compose_custom_pbr_wgsl, pack_shader_params, parse_material_json, sample_spline_world,
+};
+use zulvox_query::render_api::{
+    resolve_camera_basis_extracted, resolve_camera_basis_for_player_extracted,
 };
 use zulvox_query::{
     CameraOverride, FocusEntityAudit, InspectReport, InspectRequest, PixelPick, RenderBackend,
     RenderFrameRequest, RenderedFrame, ToneStats, VisibleEntityMetrics,
 };
-use zulvox_sim::World;
+use zulvox_sim::{ExtractedFrameData, FrameSample, MeasurementState, World};
+use zulvox_terrain::{HeightfieldGrid, parse_hex_rgba_linear};
 
 use crate::asset_cache::{
-    AssetCacheKind, AssetCacheStats, AssetResidencyTracker, TypedAssetKey, cache_id_matches_source,
-    hash_import_options, is_safe_relative_path as is_safe_cache_rel_path, normalize_asset_source,
+    AssetCacheKind, AssetCacheStats, AssetResidencyBudget, AssetResidencyTracker, TypedAssetKey,
+    cache_id_matches_source, hash_import_options, is_safe_relative_path as is_safe_cache_rel_path,
+    normalize_asset_source,
 };
 use crate::camera::{
-    ResolvedCamera, interpolate_transform, pixel_ray, project_point, resolve_camera,
-    resolve_camera_for_player,
+    ResolvedCamera, camera_from_basis, interpolate_transform, pixel_ray, project_point,
 };
 use crate::clouds::VolumetricCloudsPass;
 use crate::decal::{DecalDrawItem, DecalPass, GpuDecalUniform};
 use crate::deferred::{DeferredPass, G_ALBEDO_METAL_FORMAT, MAX_DEFERRED_LIGHTS};
 use crate::dxr::{DxrMeshDraw, DxrPass};
 use crate::fog_volume::{FogVolumePass, FogVolumeUniforms, GpuFogVolume, MAX_FOG_VOLUMES};
-use crate::foliage::{FoliageInstance, foliage_cache_key, generate_foliage_instances};
+use crate::foliage::{FoliageInstance, foliage_cache_key};
 use crate::geometry::{
     CpuMesh, Vertex3D, build_builtin_mesh, build_sprite_quad_uv, build_tilemap_mesh,
     collider_visual_scale, load_gltf_meshes, parse_hex_color_linear,
@@ -47,7 +55,7 @@ use crate::gpu_cull::{
     DrawIndexedIndirectArgsPod, GpuClusterInput, GpuCullInstance, GpuCullPass,
     INDIRECT_ARGS_STRIDE, RenderBatchStats,
 };
-use crate::gpu_particles::GpuParticlesPass;
+use crate::gpu_particles::{GpuParticleCameraUniforms, GpuParticlesPass};
 use crate::ibl::{IBL_MAX_PREFILTER_LOD, IblResources, SkyboxPass};
 use crate::ktx2::{
     Ktx2Format, Ktx2Image, decode_ktx2_level0_to_rgba, is_ktx2_bytes, is_ktx2_path, parse_ktx2,
@@ -57,8 +65,7 @@ use crate::light2d::{
     extract_tilemap_occluders,
 };
 use crate::lut3d::{
-    PostFx2dGradePass, ResolvedPostFxGrade, evaluate_postfx_volumes, identity_lut_3d,
-    parse_cube_lut, upload_lut_texture,
+    PostFx2dGradePass, ResolvedPostFxGrade, identity_lut_3d, parse_cube_lut, upload_lut_texture,
 };
 use crate::nvidia::{NvidiaProbeReport, probe_nvidia, resolve_capabilities_with_bridge};
 use crate::ocean::OceanPass;
@@ -251,6 +258,7 @@ struct GpuDynamicMesh {
     scratch_verts: Vec<Vertex3D>,
 }
 
+#[derive(Clone)]
 enum DrawBuffer {
     Static(String),
     Skinned {
@@ -430,6 +438,7 @@ struct InstancedCullPlan {
     batch_of_item: Vec<Option<usize>>,
 }
 
+#[derive(Clone)]
 struct DrawItem {
     uniform: DrawUniform,
     buffer: DrawBuffer,
@@ -447,6 +456,159 @@ struct DrawItem {
     sort_key: (i32, i32, String),
     world_aabb: Option<([f32; 3], [f32; 3])>,
     in_camera_frustum: bool,
+}
+
+const TERRAIN_TILE_SIZE: u32 = 16;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerrainGpuStats {
+    pub terrain_revision: u64,
+    pub rebuild_count: u64,
+    pub partial_upload_count: u64,
+    pub last_uploaded_vertex_bytes: u64,
+    pub last_uploaded_index_bytes: u64,
+    pub total_vertex_bytes: u64,
+    pub total_index_bytes: u64,
+    pub dirty_tiles: u32,
+    pub total_tiles: u32,
+}
+
+struct GpuTerrainState {
+    mesh_key: String,
+    terrain_revision: u64,
+    last_tc_snapshot: TerrainComponent,
+    last_grid_snapshot: Option<Arc<HeightfieldGrid>>,
+    last_min_max: (f32, f32),
+    width: u32,
+    depth: u32,
+    size: [f32; 2],
+    tile_revisions: Vec<u64>,
+    last_vertices: Vec<Vertex3D>,
+    last_splat_weights: Vec<[f32; 4]>,
+    total_vertex_bytes: u64,
+    total_index_bytes: u64,
+    rebuild_count: u64,
+    partial_upload_count: u64,
+    last_uploaded_vertex_bytes: u64,
+    last_uploaded_index_bytes: u64,
+    dirty_tiles: u32,
+}
+
+impl GpuTerrainState {
+    fn tc_visual_matches(&self, tc: &TerrainComponent) -> bool {
+        self.last_tc_snapshot.low_color == tc.low_color
+            && self.last_tc_snapshot.mid_color == tc.mid_color
+            && self.last_tc_snapshot.high_color == tc.high_color
+            && self.last_tc_snapshot.splat_layers == tc.splat_layers
+            && self.last_tc_snapshot.splat_ops == tc.splat_ops
+    }
+
+    fn stats(&self) -> TerrainGpuStats {
+        TerrainGpuStats {
+            terrain_revision: self.terrain_revision,
+            rebuild_count: self.rebuild_count,
+            partial_upload_count: self.partial_upload_count,
+            last_uploaded_vertex_bytes: self.last_uploaded_vertex_bytes,
+            last_uploaded_index_bytes: self.last_uploaded_index_bytes,
+            total_vertex_bytes: self.total_vertex_bytes,
+            total_index_bytes: self.total_index_bytes,
+            dirty_tiles: self.dirty_tiles,
+            total_tiles: self.tile_revisions.len() as u32,
+        }
+    }
+}
+
+struct PreparedLightEntry {
+    kind: LightKind,
+    color: [f32; 4],
+    intensity: f32,
+    pos: Vec3,
+    dir: Vec3,
+    range: f32,
+    outer_rad: f32,
+    cast_shadow: bool,
+}
+
+struct PreparedPostFxVol<'a> {
+    priority: i32,
+    id: &'a str,
+    pos: [f32; 3],
+    cfg: &'a PostFxVolumeComponent,
+}
+
+struct PreparedFogVol<'a> {
+    priority: i32,
+    id: &'a str,
+    ent: &'a zulvox_sim::EntityState,
+    cfg: &'a zulvox_contract::FogVolumeComponent,
+}
+
+struct PreparedDecal<'a> {
+    sort_order: i32,
+    id: &'a str,
+    ent: &'a zulvox_sim::EntityState,
+    cfg: &'a zulvox_contract::DecalComponent,
+    tex_key: Option<String>,
+}
+
+struct PreparedSplatTerrain<'a> {
+    eid: &'a str,
+    ent: &'a zulvox_sim::EntityState,
+    tc: &'a TerrainComponent,
+    mesh_key: String,
+    tex_keys: [String; 4],
+    has_tex: [bool; 4],
+}
+
+struct PreparedGpuParticle<'a> {
+    eid: &'a str,
+    pos: [f32; 3],
+    cfg: &'a zulvox_contract::GpuParticlesComponent,
+    tex_key: String,
+}
+
+struct DeferredParallaxSprite<'a> {
+    eid: &'a str,
+    px: &'a zulvox_contract::Parallax2dComponent,
+    sp_pos: Vec3,
+    rot: Quat,
+    scale: Vec3,
+    pid: u32,
+    base_color: [f32; 4],
+    use_tex: f32,
+    mat_key: MaterialKey,
+    mesh_key: String,
+    normal_mat: [[f32; 4]; 4],
+    map_flags: [f32; 4],
+    custom_shader_key: Option<String>,
+    custom_shader_source: Option<String>,
+    custom_params: [[f32; 4]; 4],
+    is_lit_2d: bool,
+    local_aabb: Option<([f32; 3], [f32; 3])>,
+    sort_layer: i32,
+    order: i32,
+}
+
+struct PreparedFrameScene<'a> {
+    items: Vec<DrawItem>,
+    base_items: Vec<DrawItem>,
+    id_to_entity: Vec<Option<String>>,
+    lights: Vec<PreparedLightEntry>,
+    probes: Vec<ActiveProbeInput<'a>>,
+    postfx_volumes: Vec<PreparedPostFxVol<'a>>,
+    fog_volumes: Vec<PreparedFogVol<'a>>,
+    decals: Vec<PreparedDecal<'a>>,
+    splat_terrains: Vec<PreparedSplatTerrain<'a>>,
+    gpu_particles: Vec<PreparedGpuParticle<'a>>,
+    parallax_sprites: Vec<DeferredParallaxSprite<'a>>,
+    has_vfx_billboards: bool,
+    has_translucent_3d: bool,
+    shadow_caster_indices: Vec<usize>,
+    cull_plan: Option<InstancedCullPlan>,
+    cull_instances: Vec<GpuCullInstance>,
+    batch_bases: Vec<u32>,
+    init_args: Vec<DrawIndexedIndirectArgsPod>,
+    draws_uploaded: bool,
 }
 
 fn compute_local_aabb_from_verts(vertices: &[Vertex3D]) -> Option<([f32; 3], [f32; 3])> {
@@ -822,6 +984,8 @@ pub struct WgpuRenderer {
     skybox: SkyboxPass,
     group3_cache: Option<((u64, u64, u64), wgpu::BindGroup)>,
     prev_view_proj: Option<Mat4>,
+    view_prev_view_projs: BTreeMap<u32, Mat4>,
+    terrain_states: HashMap<String, GpuTerrainState>,
     postfx: PostFxPass,
     dlss_postfx: PostFxPass,
     deferred: DeferredPass,
@@ -871,6 +1035,10 @@ pub struct WgpuRenderer {
     last_sl_cam: Option<SlCameraFrameParams>,
     last_sl_depth_state: u32,
     mvec_for_fg: bool,
+    last_frame_sample: Option<FrameSample>,
+    recent_frame_samples: VecDeque<FrameSample>,
+    last_draw_count: u32,
+    last_inspect_submit_count: u32,
 }
 
 impl WgpuRenderer {
@@ -1332,6 +1500,8 @@ impl WgpuRenderer {
             skybox,
             group3_cache: None,
             prev_view_proj: None,
+            view_prev_view_projs: BTreeMap::new(),
+            terrain_states: HashMap::new(),
             postfx,
             dlss_postfx,
             deferred,
@@ -1381,6 +1551,10 @@ impl WgpuRenderer {
             last_sl_cam: None,
             last_sl_depth_state: D3D12_STATE_NON_PIXEL_SRV,
             mvec_for_fg: false,
+            last_frame_sample: None,
+            recent_frame_samples: VecDeque::with_capacity(600),
+            last_draw_count: 0,
+            last_inspect_submit_count: 0,
         };
 
         // Upload 1x1 fallback PBR textures and all built-in primitives.
@@ -1427,57 +1601,174 @@ impl WgpuRenderer {
 
     fn effective_splitscreen(
         &self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         req_override: Option<&SplitScreenConfig>,
     ) -> Option<SplitScreenConfig> {
         let cfg = req_override
             .or(self.splitscreen_override.as_ref())
-            .or_else(|| {
-                world
-                    .scene
-                    .meta
-                    .multiplayer
-                    .as_ref()
-                    .and_then(|m| m.split_screen.as_ref())
-            })?;
+            .or(extracted.split_screen.as_ref())?;
         (cfg.enabled && cfg.players >= 2).then(|| cfg.clone())
+    }
+
+    fn record_local_frame_sample(&mut self, sample: FrameSample) {
+        self.last_draw_count = sample.draw_count;
+        self.last_frame_sample = Some(sample.clone());
+        if self.recent_frame_samples.len() >= 600 {
+            self.recent_frame_samples.pop_front();
+        }
+        self.recent_frame_samples.push_back(sample);
+    }
+
+    pub fn last_frame_sample(&self) -> Option<&FrameSample> {
+        self.last_frame_sample.as_ref()
+    }
+
+    pub fn take_last_frame_sample(&mut self) -> Option<FrameSample> {
+        self.last_frame_sample.take()
+    }
+
+    pub fn frame_samples(&self) -> Vec<FrameSample> {
+        self.recent_frame_samples.iter().cloned().collect()
+    }
+
+    pub fn last_draw_count(&self) -> u32 {
+        self.last_draw_count
+    }
+
+    pub fn last_inspect_submit_count(&self) -> u32 {
+        self.last_inspect_submit_count
+    }
+
+    fn visible_draw_count(items: &[DrawItem], batch_stats: &RenderBatchStats) -> u32 {
+        let visible_items = items.iter().filter(|i| i.in_camera_frustum).count() as u32;
+        visible_items.saturating_add(batch_stats.decals_drawn)
+    }
+
+    fn resolve_frame_color_format(
+        &self,
+        extracted: &ExtractedFrameData,
+        base_format: wgpu::TextureFormat,
+        upscaler_active: bool,
+    ) -> (wgpu::TextureFormat, bool) {
+        let env = extracted.environment.as_ref();
+        let is_3d = extracted.space == SceneSpace::ThreeD;
+        let standard_only = extracted.render_profile.as_deref() == Some("standard");
+        let allow_hd_features = is_3d && !standard_only;
+        let vg_enabled = allow_hd_features
+            && env
+                .and_then(|e| e.virtual_geometry.as_ref())
+                .is_some_and(|c| c.enabled);
+        let deferred_active = allow_hd_features
+            && env
+                .and_then(|e| e.deferred.as_ref())
+                .is_some_and(|c| c.enabled);
+        let mut gi_active =
+            allow_hd_features && env.and_then(|e| e.gi.as_ref()).is_some_and(|c| c.enabled);
+        let mut clouds_active = allow_hd_features
+            && env
+                .and_then(|e| e.clouds.as_ref())
+                .is_some_and(|c| c.enabled);
+        let mut ocean_active = allow_hd_features
+            && env
+                .and_then(|e| e.ocean.as_ref())
+                .is_some_and(|c| c.enabled);
+        let mut dxr_active = self.dxr_supported
+            && allow_hd_features
+            && env
+                .and_then(|e| e.dxr.as_ref())
+                .is_some_and(|c| c.enabled && c.mode != RayTracingMode::Off);
+        let mut postfx_override_force = false;
+        if let Some(ref gfx) = self.graphics_override {
+            if !allow_hd_features || !gfx.volumetric_clouds {
+                clouds_active = false;
+            }
+            if !allow_hd_features || !gfx.ocean {
+                ocean_active = false;
+            }
+            if matches!(
+                gfx.quality_preset,
+                GraphicsQualityPreset::Low | GraphicsQualityPreset::Medium
+            ) {
+                gi_active = false;
+            }
+            dxr_active =
+                self.dxr_supported && allow_hd_features && gfx.ray_tracing != RayTracingMode::Off;
+            postfx_override_force = allow_hd_features
+                && (gfx.ssao || gfx.ssr || gfx.bloom || gfx.dof || gfx.motion_blur);
+        }
+        let hd_any_active = deferred_active || gi_active || clouds_active || ocean_active;
+        let postfx_active = if is_3d {
+            env.and_then(|e| e.post_fx.as_ref())
+                .map(|p| p.enabled)
+                .unwrap_or(true)
+                || hd_any_active
+                || dxr_active
+                || upscaler_active
+                || postfx_override_force
+        } else {
+            env.and_then(|e| e.post_fx.as_ref())
+                .is_some_and(|p| p.enabled)
+                || upscaler_active
+        };
+        let fmt = if postfx_active {
+            HDR_COLOR_FORMAT
+        } else {
+            base_format
+        };
+        (fmt, vg_enabled)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_splitscreen_tiles(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         dst_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         alpha: f32,
         cfg: &SplitScreenConfig,
-    ) -> Vec<ViewportRect> {
+    ) -> (Vec<ViewportRect>, Vec<(u32, u32, u64)>) {
         let viewports = compute_split_viewports(width, height, cfg);
         let clear_rgba = parse_hex_color_linear(&cfg.divider_color);
-        let mut clear_enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("zulvox-split-clear-encoder"),
-            });
-        self.splitscreen_blit.clear_target(
-            &mut clear_enc,
-            dst_view,
-            [clear_rgba[0], clear_rgba[1], clear_rgba[2]],
-        );
-        self.queue.submit(std::iter::once(clear_enc.finish()));
 
-        // Temporarily disable temporal upscaler/SVGF reuse across split-screen tiles so
-        // independent player cameras never cross-contaminate motion or history buffers.
+        // Temporarily disable temporal upscaler/SVGF reuse and cross-view Hi-Z across split-screen
+        // tiles so independent player cameras never cross-contaminate visibility or history state.
         let saved_gfx = self.graphics_override.clone();
         if let Some(ref mut g) = self.graphics_override {
             g.upscaler = UpscalerMode::Off;
             g.render_scale = 1.0;
         }
-        let saved_prev_vp = self.prev_view_proj.take();
+        let saved_hiz_valid = self.gpu_cull.hiz_valid;
+        self.gpu_cull.hiz_valid = false;
 
-        for vp in &viewports {
+        let view_cams: Vec<ResolvedCamera> = viewports
+            .iter()
+            .map(|vp| {
+                resolve_camera_for_player_extracted(
+                    extracted,
+                    vp.width,
+                    vp.height,
+                    alpha,
+                    vp.player_index,
+                )
+            })
+            .collect();
+        let (color_format, vg_enabled) = self.resolve_frame_color_format(extracted, format, false);
+        self.ensure_color_pipelines(color_format);
+        let mut scene = self.prepare_frame_scene(
+            extracted,
+            alpha,
+            view_cams[0].snap_step,
+            color_format,
+            vg_enabled,
+        );
+        let mut pending_probes = Some(std::mem::take(&mut scene.probes));
+
+        let mut view_stats = Vec::with_capacity(viewports.len());
+        for (tile_idx, (vp, cam)) in viewports.iter().zip(view_cams.iter()).enumerate() {
+            let t_view_submit = Instant::now();
+            let view_id = vp.player_index as u32;
             let (tile_color_view, tile_depth_view) = {
                 let tile = self.splitscreen_blit.get_or_create_tile(
                     &self.device,
@@ -1489,77 +1780,100 @@ impl WgpuRenderer {
                 (tile.color_view.clone(), tile.depth_view.clone())
             };
 
-            let cam = resolve_camera_for_player(world, vp.width, vp.height, alpha, vp.player_index);
             let unjittered_vp = cam.view_proj;
-            let setup = self.build_frame_setup(
-                world,
-                &cam,
+            let setup = self.build_frame_setup_with_lights(
+                extracted,
+                cam,
                 unjittered_vp,
                 vp.width,
                 vp.height,
                 false,
                 false,
                 [0.0, 0.0],
+                Some(&scene.lights),
             );
             self.queue
                 .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-            let color_format = if setup.postfx_active {
-                HDR_COLOR_FORMAT
-            } else {
-                format
-            };
-            self.ensure_color_pipelines(color_format);
-            let (items, _) = self.prepare_draws(
-                world,
+            self.update_scene_for_view(
+                &mut scene,
+                extracted,
                 alpha,
-                &cam,
+                cam,
                 vp.height,
                 crate::graphics_ui::compute_effective_ui_scale(
                     vp.height,
                     self.ui_scale as f64,
-                    &world.ui_config,
-                    world.ui_scale_override,
+                    &extracted.ui_config,
+                    extracted.ui_scale_override,
                 ),
+                color_format,
             );
-            self.ensure_custom_pipelines(&items, color_format);
-            if !items.is_empty() {
-                self.ensure_draws_capacity(items.len());
-                let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-                self.queue
-                    .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-            }
+            let prev_view_proj = self.resolve_prev_view_proj_for_view(
+                view_id,
+                extracted,
+                vp.width,
+                vp.height,
+                None,
+                setup.view_proj,
+            );
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("zulvox-split-tile-encoder"),
                 });
-            self.encode_shadow_for_items(&mut encoder, &setup, &items);
-            self.prepare_ibl_and_group3(world, &setup, color_format);
-            self.encode_frame_color_passes(
+            if tile_idx == 0 {
+                self.splitscreen_blit.clear_target(
+                    &mut encoder,
+                    dst_view,
+                    [clear_rgba[0], clear_rgba[1], clear_rgba[2]],
+                );
+                self.encode_gpu_particles_update(
+                    &mut encoder,
+                    extracted,
+                    Some(&scene.gpu_particles),
+                );
+                if let Some(probes) = pending_probes.take() {
+                    self.prepare_ibl_and_probes_once(extracted, &setup, probes);
+                }
+            }
+            self.encode_shadow_for_casters(
                 &mut encoder,
-                world,
                 &setup,
-                &items,
+                &scene.items,
+                Some(&scene.shadow_caster_indices),
+            );
+            self.prepare_group3_and_skybox_for_view(&setup, color_format);
+            self.encode_frame_color_passes_with_scene(
+                &mut encoder,
+                extracted,
+                &setup,
+                &scene.items,
+                Some(&scene),
                 &tile_color_view,
                 &tile_depth_view,
                 format,
                 vp.width,
                 vp.height,
-                setup.view_proj,
+                prev_view_proj,
+                false,
                 false,
                 false,
                 false,
             );
+            let draw_count = Self::visible_draw_count(&scene.items, &self.last_batch_stats);
             self.splitscreen_blit
                 .blit_tile(&self.device, &mut encoder, dst_view, format, *vp);
             self.queue.submit(std::iter::once(encoder.finish()));
+            self.record_prev_view_proj_for_view(view_id, setup.view_proj);
+            let submit_us = t_view_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            view_stats.push((view_id, draw_count, submit_us));
         }
 
         self.graphics_override = saved_gfx;
-        self.prev_view_proj = saved_prev_vp;
+        self.gpu_cull.hiz_valid = saved_hiz_valid;
         self.streamline.set_dlss_sr_active(false);
         self.streamline.set_dlss_rr_active(false);
-        viewports
+        (viewports, view_stats)
     }
 
     pub fn streamline_bridge(&self) -> &StreamlineBridge {
@@ -1585,6 +1899,18 @@ impl WgpuRenderer {
         self.ui_pass.open_dropdown_id = open_dropdown_id;
         self.ui_pass.active_text_input_id = active_text_input_id;
         self.ui_pass.render_dt_s = render_dt_s;
+    }
+
+    pub fn set_ui_text_edit_state(
+        &mut self,
+        node_id: impl Into<String>,
+        state: Option<zulvox_ui::text::TextEditState>,
+    ) {
+        self.ui_pass.set_text_edit_state(node_id, state);
+    }
+
+    pub fn set_ui_accessibility(&mut self, settings: zulvox_ui::AccessibilitySettings) {
+        self.ui_pass.set_accessibility(settings);
     }
 
     pub fn set_frame_gen_mvec_enabled(&mut self, enabled: bool) {
@@ -1715,6 +2041,130 @@ impl WgpuRenderer {
         self.residency_tracker
             .stats()
             .combine(self.ui_pass.cache_stats())
+    }
+
+    pub fn set_residency_budget(&mut self, budget: AssetResidencyBudget) {
+        self.residency_tracker.set_budget(budget);
+    }
+
+    pub fn set_residency_budget_bytes(&mut self, max_cpu_bytes: u64, max_gpu_bytes: u64) {
+        self.residency_tracker
+            .set_budget(AssetResidencyBudget::new(max_cpu_bytes, max_gpu_bytes));
+    }
+
+    pub fn residency_budget(&self) -> AssetResidencyBudget {
+        self.residency_tracker.budget()
+    }
+
+    pub fn enforce_residency_budget(&mut self) -> usize {
+        self.enforce_residency_budget_with_protect(None)
+    }
+
+    fn enforce_residency_budget_with_protect(
+        &mut self,
+        protect_key: Option<&TypedAssetKey>,
+    ) -> usize {
+        let evicted = self.residency_tracker.enforce_budget(protect_key);
+        if evicted.is_empty() {
+            return 0;
+        }
+        let count = evicted.len();
+        let mut clear_mat_bgs = false;
+        for key in evicted {
+            let cache_id = key.to_cache_id();
+            match key.kind {
+                AssetCacheKind::Texture => {
+                    self.textures.remove(&cache_id);
+                    clear_mat_bgs = true;
+                }
+                AssetCacheKind::Mesh => {
+                    self.meshes.remove(&cache_id);
+                    let mut removed_ids = vec![cache_id.clone()];
+                    if let Some(subkeys) = self.static_multi_meshes.remove(&cache_id) {
+                        for sk in subkeys {
+                            self.meshes.remove(&sk);
+                            removed_ids.push(sk);
+                        }
+                    }
+                    for mid in removed_ids {
+                        for prefix in [
+                            "mesh-albedo:",
+                            "mesh-normal:",
+                            "mesh-mr:",
+                            "mesh-emissive:",
+                            "mesh-ao:",
+                        ] {
+                            self.textures.remove(&format!("{prefix}{mid}"));
+                        }
+                    }
+                    clear_mat_bgs = true;
+                }
+                AssetCacheKind::SkinnedMesh => {
+                    self.skinned_assets.remove(&cache_id);
+                    self.skinned_meshes.retain(|_, gm| gm.asset_key != cache_id);
+                    let prefix = format!("skin-tex:{cache_id}:");
+                    self.textures.retain(|k, _| !k.starts_with(&prefix));
+                    clear_mat_bgs = true;
+                }
+                AssetCacheKind::Material => {
+                    self.material_docs.remove(&cache_id);
+                    self.material_deps.remove(&cache_id);
+                }
+                AssetCacheKind::Shader => {
+                    self.custom_pipelines.retain(|(k, _), _| k != &cache_id);
+                    self.custom_blend_pipelines
+                        .retain(|(k, _), _| k != &cache_id);
+                }
+                AssetCacheKind::Lut3d => {
+                    self.lut_cache.remove(&cache_id);
+                    if self.last_lut_key.as_deref() == Some(cache_id.as_str()) {
+                        self.last_lut_key = None;
+                    }
+                }
+                AssetCacheKind::Font | AssetCacheKind::UiImage => {}
+            }
+        }
+        if clear_mat_bgs {
+            self.material_bgs.clear();
+        }
+        count
+    }
+
+    fn residency_telemetry_bytes(&self) -> (u64, u64) {
+        let stats = self.asset_cache_stats();
+        let mut cpu = stats.total_cpu_bytes;
+        let mut gpu = stats.total_gpu_bytes;
+        for st in self.terrain_states.values() {
+            let terrain_bytes = st.total_vertex_bytes.saturating_add(st.total_index_bytes);
+            cpu = cpu.saturating_add(terrain_bytes);
+            gpu = gpu.saturating_add(terrain_bytes);
+        }
+        for sk in self.skinned_meshes.values() {
+            let vb_bytes = (sk.vertex_count * std::mem::size_of::<Vertex3D>()) as u64;
+            let ib_bytes = (sk.indices.len() * std::mem::size_of::<u32>()) as u64;
+            cpu = cpu.saturating_add(vb_bytes).saturating_add(ib_bytes);
+            gpu = gpu.saturating_add(vb_bytes).saturating_add(ib_bytes);
+        }
+        if let Some(ref vfx) = self.vfx_mesh {
+            let vb_bytes = (vfx.vertex_capacity * std::mem::size_of::<Vertex3D>()) as u64;
+            let ib_bytes = (vfx.index_capacity * std::mem::size_of::<u32>()) as u64;
+            cpu = cpu.saturating_add(vb_bytes);
+            gpu = gpu.saturating_add(vb_bytes).saturating_add(ib_bytes);
+        }
+        (cpu, gpu)
+    }
+
+    pub fn terrain_gpu_stats(&self, entity_id: &str) -> Option<TerrainGpuStats> {
+        self.terrain_states
+            .get(entity_id)
+            .map(GpuTerrainState::stats)
+    }
+
+    pub fn all_terrain_gpu_stats(&self) -> BTreeMap<String, TerrainGpuStats> {
+        self.terrain_states
+            .iter()
+            .map(|(k, v)| (k.clone(), v.stats()))
+            .collect()
     }
 
     /// Invalidates cached assets matching `rel_path_or_key` and all dependent resources
@@ -1884,6 +2334,9 @@ impl WgpuRenderer {
     }
 
     pub fn reset_temporal_caches(&mut self) {
+        self.prev_view_proj = None;
+        self.view_prev_view_projs.clear();
+        self.gpu_cull.hiz_valid = false;
         self.dxr.reset_path_tracing();
         self.upscaler.reset_history();
     }
@@ -1907,6 +2360,7 @@ impl WgpuRenderer {
         self.static_multi_meshes.clear();
         self.skinned_assets.clear();
         self.skinned_meshes.clear();
+        self.terrain_states.clear();
         self.vfx_mesh = None;
         self.textures.retain(|k, _| {
             matches!(
@@ -1926,6 +2380,8 @@ impl WgpuRenderer {
         self.group3_cache = None;
         self.glass_bg_cache = None;
         self.prev_view_proj = None;
+        self.view_prev_view_projs.clear();
+        self.gpu_cull.hiz_valid = false;
         self.last_scene_dxr_mode = None;
         self.residency_tracker.clear_all_entries();
         self.dxr.reset_scene_caches();
@@ -2001,6 +2457,38 @@ impl WgpuRenderer {
         out_w: u32,
         out_h: u32,
     ) -> (u32, u32, bool, bool) {
+        self.resolve_render_dims_manifest(
+            world.and_then(|w| w.manifest_render_width.zip(w.manifest_render_height)),
+            req_render_res,
+            out_w,
+            out_h,
+        )
+    }
+
+    fn resolve_render_dims_extracted(
+        &self,
+        extracted: &ExtractedFrameData,
+        req_render_res: Option<(u32, u32)>,
+        out_w: u32,
+        out_h: u32,
+    ) -> (u32, u32, bool, bool) {
+        self.resolve_render_dims_manifest(
+            extracted
+                .manifest_render_width
+                .zip(extracted.manifest_render_height),
+            req_render_res,
+            out_w,
+            out_h,
+        )
+    }
+
+    fn resolve_render_dims_manifest(
+        &self,
+        manifest_render_res: Option<(u32, u32)>,
+        req_render_res: Option<(u32, u32)>,
+        out_w: u32,
+        out_h: u32,
+    ) -> (u32, u32, bool, bool) {
         let out_w = out_w.max(1);
         let out_h = out_h.max(1);
         let max_dim = self.device.limits().max_texture_dimension_2d.min(7680);
@@ -2017,7 +2505,7 @@ impl WgpuRenderer {
                 if self.ignore_manifest_render_res {
                     None
                 } else {
-                    world.and_then(|w| w.manifest_render_width.zip(w.manifest_render_height))
+                    manifest_render_res
                 }
             });
 
@@ -2848,12 +3336,12 @@ impl WgpuRenderer {
 
     fn resolve_mesh_map(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         opt_ref: Option<&str>,
         srgb: bool,
     ) -> Option<String> {
         let raw = opt_ref?;
-        let rel_path = if let Some(decl) = world.scene.assets.get(raw) {
+        let rel_path = if let Some(decl) = extracted.assets.get(raw) {
             let norm = normalize_asset_source(&decl.path);
             self.known_asset_aliases
                 .entry(raw.to_string())
@@ -2940,6 +3428,16 @@ impl WgpuRenderer {
         cpu: &CpuMesh,
         tex_override: Option<String>,
     ) -> GpuMesh {
+        self.upload_cpu_mesh_with_copy_dst(label, cpu, tex_override, false)
+    }
+
+    fn upload_cpu_mesh_with_copy_dst(
+        &mut self,
+        label: &str,
+        cpu: &CpuMesh,
+        tex_override: Option<String>,
+        copy_dst: bool,
+    ) -> GpuMesh {
         let texture_key = if let Some(tk) = tex_override {
             Some(tk)
         } else if let Some((w, h, ref rgba)) = cpu.texture_rgba {
@@ -2969,16 +3467,20 @@ impl WgpuRenderer {
             self.upload_texture_rgba(&tk, *w, *h, rgba, false);
             tk
         });
-        let vb_usage = if self.dxr_supported {
+        let mut vb_usage = if self.dxr_supported {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::BLAS_INPUT
         } else {
             wgpu::BufferUsages::VERTEX
         };
-        let ib_usage = if self.dxr_supported {
+        let mut ib_usage = if self.dxr_supported {
             wgpu::BufferUsages::INDEX | wgpu::BufferUsages::BLAS_INPUT
         } else {
             wgpu::BufferUsages::INDEX
         };
+        if copy_dst {
+            vb_usage |= wgpu::BufferUsages::COPY_DST;
+            ib_usage |= wgpu::BufferUsages::COPY_DST;
+        }
         let vb = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -3043,14 +3545,18 @@ impl WgpuRenderer {
         (total, total)
     }
 
-    fn ensure_mesh_asset(&mut self, world: &World, asset_key: &str) -> Option<MeshAssetRef> {
+    fn ensure_mesh_asset(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        asset_key: &str,
+    ) -> Option<MeshAssetRef> {
         if asset_key.starts_with("builtin:") {
             return self
                 .meshes
                 .contains_key(asset_key)
                 .then(|| MeshAssetRef::Static(asset_key.to_string()));
         }
-        let decl = world.scene.assets.get(asset_key)?;
+        let decl = extracted.assets.get(asset_key)?;
         if !Self::is_safe_relative_path(&decl.path) {
             return None;
         }
@@ -3180,7 +3686,7 @@ impl WgpuRenderer {
         asset_key: &str,
         ent: &zulvox_sim::EntityState,
         model: Mat4,
-        world: &World,
+        extracted: &ExtractedFrameData,
     ) -> Option<(f32, f32, [f32; 3], f32)> {
         let asset = self.skinned_assets.get(asset_key)?;
         if asset.vertices.is_empty() || asset.indices.is_empty() {
@@ -3188,7 +3694,7 @@ impl WgpuRenderer {
         }
         let mut pose = if let Some(Component::Animator(anim)) = ent.components.get("animator")
             && let Some(ref gkey) = anim.graph
-            && let Some(graph) = world.anim_graph(gkey)
+            && let Some(graph) = extracted.anim_graph(gkey)
             && let Some(ref gs) = ent.anim_graph_state
         {
             zulvox_anim::evaluate_anim_graph_pose(asset, graph, gs)
@@ -3425,8 +3931,12 @@ impl WgpuRenderer {
         self.glass_bg_cache.as_ref().expect("glass bg").1.clone()
     }
 
-    fn load_material_doc(&mut self, world: &World, key: &str) -> Option<MaterialDocument> {
-        let decl = world.scene.assets.get(key)?;
+    fn load_material_doc(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        key: &str,
+    ) -> Option<MaterialDocument> {
+        let decl = extracted.assets.get(key)?;
         if decl.kind != AssetKind::Material || !Self::is_safe_relative_path(&decl.path) {
             return None;
         }
@@ -3484,7 +3994,7 @@ impl WgpuRenderer {
         .flatten()
         {
             deps.insert(raw_ref.to_string());
-            if let Some(d) = world.scene.assets.get(raw_ref) {
+            if let Some(d) = extracted.assets.get(raw_ref) {
                 deps.insert(normalize_asset_source(&d.path));
             } else {
                 deps.insert(normalize_asset_source(raw_ref));
@@ -3499,13 +4009,13 @@ impl WgpuRenderer {
 
     fn resolve_effective_mesh_material<'a>(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         mesh: &'a MeshComponent,
     ) -> Cow<'a, MeshComponent> {
         let Some(ref mat_key) = mesh.material else {
             return Cow::Borrowed(mesh);
         };
-        let Some(mat) = self.load_material_doc(world, mat_key) else {
+        let Some(mat) = self.load_material_doc(extracted, mat_key) else {
             return Cow::Borrowed(mesh);
         };
         let mut eff = mesh.clone();
@@ -3575,19 +4085,20 @@ impl WgpuRenderer {
 
     fn upload_vfx_billboards(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         cam_eye: Vec3,
         cam_forward: Vec3,
         is_3d: bool,
     ) -> bool {
-        if world.vfx.total_particles() == 0 && world.vfx.total_trail_points() < 2 {
+        if extracted.vfx.total_particles() == 0 && extracted.vfx.total_trail_points() < 2 {
             return false;
         }
         let right = cam_forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(cam_forward).normalize_or(Vec3::Y);
-        let (mut bb_verts, mut bb_indices) =
-            world.vfx.build_billboards(right.to_array(), up.to_array());
-        let (tr_verts, tr_indices) = world.vfx.build_trail_quads(cam_eye.to_array(), !is_3d);
+        let (mut bb_verts, mut bb_indices) = extracted
+            .vfx
+            .build_billboards(right.to_array(), up.to_array());
+        let (tr_verts, tr_indices) = extracted.vfx.build_trail_quads(cam_eye.to_array(), !is_3d);
         if !tr_verts.is_empty() && !tr_indices.is_empty() {
             let offset = bb_verts.len() as u32;
             bb_verts.extend(tr_verts);
@@ -3642,9 +4153,9 @@ impl WgpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_frame_setup(
+    fn build_frame_setup_with_lights(
         &self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         cam: &ResolvedCamera,
         unjittered_vp: Mat4,
         render_w: u32,
@@ -3652,8 +4163,9 @@ impl WgpuRenderer {
         upscaler_active: bool,
         apply_jitter: bool,
         jitter_ndc: [f32; 2],
+        precollected_lights: Option<&[PreparedLightEntry]>,
     ) -> FrameSetup {
-        let env = world.scene.meta.environment.as_ref();
+        let env = extracted.environment.as_ref();
         let ambient_rgb = env
             .and_then(|e| e.ambient_color.as_deref())
             .map(parse_hex_color_linear)
@@ -3664,8 +4176,8 @@ impl WgpuRenderer {
             None => ([0.0, 0.0, 0.0, 1.0], 0.0),
         };
 
-        let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
-        let standard_only = world.render_profile.as_deref() == Some("standard");
+        let is_3d = extracted.space == SceneSpace::ThreeD;
+        let standard_only = extracted.render_profile.as_deref() == Some("standard");
         let allow_hd_features = is_3d && !standard_only;
         let mut shadow_cfg = env.and_then(|e| e.shadows.clone()).unwrap_or_default();
         let mut postfx_cfg = env.and_then(|e| e.post_fx.clone()).unwrap_or_default();
@@ -3888,89 +4400,118 @@ impl WgpuRenderer {
         let mut dir_shadow: Option<(usize, Vec3)> = None;
         let mut spot_candidates: Vec<(usize, Vec3, Vec3, f32, f32, f32)> = Vec::new();
         let mut point_candidate: Option<(usize, Vec3, f32, f32)> = None;
-        for ent in world.entities.values() {
-            if !ent.alive || light_count >= max_lights_limit {
-                continue;
+        let mut push_light = |kind: LightKind,
+                              col: [f32; 4],
+                              intensity: f32,
+                              pos: Vec3,
+                              dir: Vec3,
+                              range: f32,
+                              outer_rad: f32,
+                              cast_shadow: bool| {
+            if light_count >= max_lights_limit {
+                return;
             }
-            if let Some(Component::Light(l)) = ent.components.get("light") {
-                let kind_f = match l.kind {
-                    LightKind::Directional => 0.0,
-                    LightKind::Point => 1.0,
-                    LightKind::Spot => 2.0,
-                };
-                let col = parse_hex_color_linear(&l.color);
-                let q = Quat::from_xyzw(
-                    ent.world_transform.rotation[0],
-                    ent.world_transform.rotation[1],
-                    ent.world_transform.rotation[2],
-                    ent.world_transform.rotation[3],
-                );
-                let q = if q.length_squared() > 1e-6 {
-                    q.normalize()
-                } else {
-                    Quat::IDENTITY
-                };
-                // Preserve historical angled sun default / downward spot default when unrotated.
-                let dir = match l.kind {
-                    LightKind::Directional => {
-                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
-                            (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
-                        } else {
-                            default_sun_dir
-                        }
+            let kind_f = match kind {
+                LightKind::Directional => 0.0,
+                LightKind::Point => 1.0,
+                LightKind::Spot => 2.0,
+            };
+            if kind == LightKind::Directional && first_dir_light.is_none() {
+                first_dir_light = Some((dir, [col[0], col[1], col[2], intensity]));
+            }
+            if shadows_allowed && cast_shadow {
+                match kind {
+                    LightKind::Directional if dir_shadow.is_none() => {
+                        dir_shadow = Some((light_count, dir));
                     }
                     LightKind::Spot => {
-                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
-                            (q * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y)
-                        } else {
-                            Vec3::NEG_Y
+                        spot_candidates.push((light_count, pos, dir, outer_rad, range, intensity));
+                    }
+                    LightKind::Point => {
+                        let replace = point_candidate
+                            .map(|(_, _, _, best_i)| intensity > best_i)
+                            .unwrap_or(true);
+                        if replace {
+                            point_candidate = Some((light_count, pos, range, intensity));
                         }
                     }
-                    LightKind::Point => Vec3::NEG_Y,
-                };
-                if l.kind == LightKind::Directional && first_dir_light.is_none() {
-                    first_dir_light = Some((dir, [col[0], col[1], col[2], l.intensity]));
+                    _ => {}
                 }
-                let pos = Vec3::from_array(ent.world_transform.position);
-                let range = l.range.unwrap_or(25.0).max(1.0);
-                let outer_rad = l.angle_deg.unwrap_or(35.0).to_radians();
-                if shadows_allowed && l.cast_shadow {
-                    match l.kind {
-                        LightKind::Directional if dir_shadow.is_none() => {
-                            dir_shadow = Some((light_count, dir));
-                        }
-                        LightKind::Spot => {
-                            spot_candidates.push((
-                                light_count,
-                                pos,
-                                dir,
-                                outer_rad,
-                                range,
-                                l.intensity,
-                            ));
-                        }
-                        LightKind::Point => {
-                            let replace = point_candidate
-                                .map(|(_, _, _, best_i)| l.intensity > best_i)
-                                .unwrap_or(true);
-                            if replace {
-                                point_candidate = Some((light_count, pos, range, l.intensity));
+            }
+            let gpu_l = GpuLight {
+                pos_kind: [pos.x, pos.y, pos.z, kind_f],
+                dir_range: [dir.x, dir.y, dir.z, range],
+                color_intensity: [col[0], col[1], col[2], intensity],
+                spot_pad: [outer_rad.cos(), 0.0, 0.0, 0.0],
+            };
+            if light_count < MAX_LIGHTS {
+                lights[light_count] = gpu_l;
+            }
+            all_lights.push(gpu_l);
+            light_count += 1;
+        };
+        if let Some(pre) = precollected_lights {
+            for pl in pre {
+                push_light(
+                    pl.kind,
+                    pl.color,
+                    pl.intensity,
+                    pl.pos,
+                    pl.dir,
+                    pl.range,
+                    pl.outer_rad,
+                    pl.cast_shadow,
+                );
+            }
+        } else {
+            for ent in extracted.entities.values() {
+                if !ent.alive {
+                    continue;
+                }
+                if let Some(Component::Light(l)) = ent.components.get("light") {
+                    let col = parse_hex_color_linear(&l.color);
+                    let q = Quat::from_xyzw(
+                        ent.world_transform.rotation[0],
+                        ent.world_transform.rotation[1],
+                        ent.world_transform.rotation[2],
+                        ent.world_transform.rotation[3],
+                    );
+                    let q = if q.length_squared() > 1e-6 {
+                        q.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let dir = match l.kind {
+                        LightKind::Directional => {
+                            if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                                (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
+                            } else {
+                                default_sun_dir
                             }
                         }
-                        _ => {}
-                    }
+                        LightKind::Spot => {
+                            if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                                (q * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y)
+                            } else {
+                                Vec3::NEG_Y
+                            }
+                        }
+                        LightKind::Point => Vec3::NEG_Y,
+                    };
+                    let pos = Vec3::from_array(ent.world_transform.position);
+                    let range = l.range.unwrap_or(25.0).max(1.0);
+                    let outer_rad = l.angle_deg.unwrap_or(35.0).to_radians();
+                    push_light(
+                        l.kind,
+                        col,
+                        l.intensity,
+                        pos,
+                        dir,
+                        range,
+                        outer_rad,
+                        l.cast_shadow,
+                    );
                 }
-                let gpu_l = GpuLight {
-                    pos_kind: [pos.x, pos.y, pos.z, kind_f],
-                    dir_range: [dir.x, dir.y, dir.z, range],
-                    color_intensity: [col[0], col[1], col[2], l.intensity],
-                    spot_pad: [outer_rad.cos(), 0.0, 0.0, 0.0],
-                };
-                if light_count < MAX_LIGHTS {
-                    lights[light_count] = gpu_l;
-                }
-                all_lights.push(gpu_l);
-                light_count += 1;
             }
         }
         if light_count == 0 {
@@ -4087,7 +4628,7 @@ impl WgpuRenderer {
         }
 
         let _ = dir_enabled;
-        let time_s = world.clock.sim_time as f32;
+        let time_s = extracted.sim_time as f32;
         let uniforms = FrameUniforms {
             view_proj: cam.view_proj.to_cols_array_2d(),
             camera_pos: [cam.basis.eye[0], cam.basis.eye[1], cam.basis.eye[2], 1.0],
@@ -4097,8 +4638,8 @@ impl WgpuRenderer {
             light_count_pad: [fwd_light_count, 0, 0, 0],
             time_params: [
                 time_s,
-                world.clock.fixed_dt as f32,
-                world.clock.tick as f32,
+                extracted.fixed_dt,
+                extracted.captured_tick as f32,
                 0.0,
             ],
             lights,
@@ -4178,18 +4719,46 @@ impl WgpuRenderer {
 
     fn resolve_prev_view_proj(
         &self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         width: u32,
         height: u32,
         override_cam: Option<&CameraOverride>,
         curr_vp: Mat4,
     ) -> Mat4 {
-        if let Some(prev) = self.prev_view_proj
+        self.resolve_prev_view_proj_for_view(0, extracted, width, height, override_cam, curr_vp)
+    }
+
+    fn resolve_prev_view_proj_for_view(
+        &self,
+        view_id: u32,
+        extracted: &ExtractedFrameData,
+        width: u32,
+        height: u32,
+        override_cam: Option<&CameraOverride>,
+        curr_vp: Mat4,
+    ) -> Mat4 {
+        let cached = self
+            .view_prev_view_projs
+            .get(&view_id)
+            .copied()
+            .or_else(|| {
+                if view_id == 0 {
+                    self.prev_view_proj
+                } else {
+                    None
+                }
+            });
+        if let Some(prev) = cached
             && Self::matrices_differ(prev, curr_vp)
         {
             return prev;
         }
-        let sim_prev = resolve_camera(world, width, height, 0.0, override_cam).view_proj;
+        let sim_prev = if view_id == 0 || override_cam.is_some() {
+            resolve_camera_extracted(extracted, width, height, 0.0, override_cam).view_proj
+        } else {
+            resolve_camera_for_player_extracted(extracted, width, height, 0.0, view_id as u8)
+                .view_proj
+        };
         if Self::matrices_differ(sim_prev, curr_vp) {
             sim_prev
         } else {
@@ -4197,17 +4766,24 @@ impl WgpuRenderer {
         }
     }
 
-    fn prepare_ibl_and_group3(
+    fn record_prev_view_proj_for_view(&mut self, view_id: u32, vp: Mat4) {
+        self.view_prev_view_projs.insert(view_id, vp);
+        if view_id == 0 {
+            self.prev_view_proj = Some(vp);
+        }
+    }
+
+    fn prepare_ibl_and_probes_once(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
-        color_format: wgpu::TextureFormat,
+        probes: Vec<ActiveProbeInput<'_>>,
     ) {
         if let Some(ref cfg) = setup.ibl_cfg
             && cfg.enabled
         {
             if let Some(ref raw_env) = cfg.environment_map
-                && let Some(decl) = world.scene.assets.get(raw_env)
+                && let Some(decl) = extracted.assets.get(raw_env)
             {
                 self.known_asset_aliases
                     .entry(raw_env.clone())
@@ -4221,42 +4797,18 @@ impl WgpuRenderer {
                 setup.sky_color,
                 setup.sun_dir_to_sun,
                 self.project_root.as_deref(),
-                &world.scene.assets,
+                &extracted.assets,
             );
         }
-        let probe_inputs: Vec<ActiveProbeInput<'_>> =
-            if world.scene.meta.space == SceneSpace::ThreeD {
-                world
-                    .entities
-                    .iter()
-                    .filter_map(|(id, ent)| {
-                        if !ent.alive {
-                            return None;
-                        }
-                        if let Some(Component::ReflectionProbe(p)) =
-                            ent.components.get("reflectionProbe")
-                            && p.enabled
-                        {
-                            Some(ActiveProbeInput {
-                                id: id.as_str(),
-                                position: ent.world_transform.position,
-                                rotation: ent.world_transform.rotation,
-                                probe: p,
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        self.probes.update(
-            &self.queue,
-            probe_inputs,
-            setup.sky_color,
-            setup.sun_dir_to_sun,
-        );
+        self.probes
+            .update(&self.queue, probes, setup.sky_color, setup.sun_dir_to_sun);
+    }
+
+    fn prepare_group3_and_skybox_for_view(
+        &mut self,
+        setup: &FrameSetup,
+        color_format: wgpu::TextureFormat,
+    ) {
         let key = (
             self.shadow_resources.generation,
             self.ibl.generation,
@@ -4285,6 +4837,376 @@ impl WgpuRenderer {
         }
     }
 
+    #[inline]
+    fn terrain_scrub_f32(v: f32) -> f32 {
+        if v.is_finite() {
+            if v == 0.0 { 0.0 } else { v }
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn terrain_smoothstep01(t: f32) -> f32 {
+        let x = t.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
+
+    #[inline]
+    fn terrain_lerp_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+        let k = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * k,
+            a[1] + (b[1] - a[1]) * k,
+            a[2] + (b[2] - a[2]) * k,
+            a[3] + (b[3] - a[3]) * k,
+        ]
+    }
+
+    fn terrain_vertex_standard(
+        grid: &HeightfieldGrid,
+        ix: u32,
+        iz: u32,
+        min_h: f32,
+        span: f32,
+        low: [f32; 4],
+        mid: [f32; 4],
+        high: [f32; 4],
+    ) -> Vertex3D {
+        let denom_x = (grid.width - 1) as f32;
+        let denom_z = (grid.depth - 1) as f32;
+        let u = ix as f32 / denom_x;
+        let v = iz as f32 / denom_z;
+        let [x, z] = grid.vertex_xz(ix, iz);
+        let y = Self::terrain_scrub_f32(grid.height_at(ix, iz));
+        let normal = grid.sample_normal(x, z);
+        let slope = normal[1].clamp(-1.0, 1.0).acos().to_degrees();
+        let h_norm = if span > 1e-5 {
+            ((y - min_h) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let height_col = if h_norm < 0.55 {
+            let t = Self::terrain_smoothstep01((h_norm - 0.25) / 0.30);
+            Self::terrain_lerp_rgba(low, mid, t)
+        } else {
+            let t = Self::terrain_smoothstep01((h_norm - 0.55) / 0.30);
+            Self::terrain_lerp_rgba(mid, high, t)
+        };
+        let rock_t = Self::terrain_smoothstep01((slope - 22.0) / 12.0);
+        let color = Self::terrain_lerp_rgba(height_col, mid, rock_t);
+        Vertex3D {
+            pos: [Self::terrain_scrub_f32(x), y, Self::terrain_scrub_f32(z)],
+            normal,
+            uv: [u, v],
+            color,
+        }
+    }
+
+    fn ensure_terrain_mesh(
+        &mut self,
+        eid: &str,
+        tc: &TerrainComponent,
+        extracted: &ExtractedFrameData,
+    ) -> Option<String> {
+        let mesh_key = format!("terrain:{eid}");
+        let cached_grid_arc = extracted.terrain_grids.get(eid);
+
+        // Steady-frame zero-cost fast path: no heightfield hashing, no tessellation, no GPU upload.
+        if let Some(st) = self.terrain_states.get_mut(eid)
+            && self.meshes.contains_key(&st.mesh_key)
+        {
+            let steady_hit = match cached_grid_arc {
+                Some(arc_grid) => {
+                    st.last_grid_snapshot
+                        .as_ref()
+                        .is_some_and(|prev| Arc::ptr_eq(prev, arc_grid))
+                        && st.tc_visual_matches(tc)
+                }
+                None => st.last_tc_snapshot == *tc,
+            };
+            if steady_hit {
+                st.last_uploaded_vertex_bytes = 0;
+                st.last_uploaded_index_bytes = 0;
+                st.dirty_tiles = 0;
+                return Some(st.mesh_key.clone());
+            }
+        }
+
+        let new_grid: Arc<HeightfieldGrid> = match cached_grid_arc {
+            Some(g) => Arc::clone(g),
+            None => Arc::new(zulvox_terrain::evaluate_terrain(tc)),
+        };
+        let w = new_grid.width;
+        let d = new_grid.depth;
+        if w < 2 || d < 2 || new_grid.heights.len() < (w as usize) * (d as usize) {
+            return None;
+        }
+
+        // Incremental changed-range GPU upload path when topology matches existing buffer.
+        if let Some(st) = self.terrain_states.get_mut(eid)
+            && self.meshes.contains_key(&st.mesh_key)
+            && st.width == w
+            && st.depth == d
+            && st.size == new_grid.size
+            && st.last_vertices.len() == (w as usize) * (d as usize)
+            && let Some(prev_grid) = st.last_grid_snapshot.as_ref()
+            && prev_grid.heights.len() == new_grid.heights.len()
+        {
+            let tile_cols = w.div_ceil(TERRAIN_TILE_SIZE);
+            let tile_rows = d.div_ceil(TERRAIN_TILE_SIZE);
+            let mut dirty_tiles = 0u32;
+            let mut min_ix = u32::MAX;
+            let mut max_ix = 0u32;
+            let mut min_iz = u32::MAX;
+            let mut max_iz = 0u32;
+
+            for tz in 0..tile_rows {
+                let z0 = tz * TERRAIN_TILE_SIZE;
+                let z1 = (z0 + TERRAIN_TILE_SIZE).min(d);
+                for tx in 0..tile_cols {
+                    let x0 = tx * TERRAIN_TILE_SIZE;
+                    let x1 = (x0 + TERRAIN_TILE_SIZE).min(w);
+                    let mut tile_dirty = false;
+                    for iz in z0..z1 {
+                        let row_off = (iz * w) as usize;
+                        for ix in x0..x1 {
+                            let idx = row_off + ix as usize;
+                            if new_grid.heights[idx].to_bits() != prev_grid.heights[idx].to_bits() {
+                                tile_dirty = true;
+                                min_ix = min_ix.min(ix);
+                                max_ix = max_ix.max(ix);
+                                min_iz = min_iz.min(iz);
+                                max_iz = max_iz.max(iz);
+                            }
+                        }
+                    }
+                    if tile_dirty {
+                        dirty_tiles += 1;
+                        let tidx = (tz * tile_cols + tx) as usize;
+                        if let Some(rev) = st.tile_revisions.get_mut(tidx) {
+                            *rev = rev.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+
+            let visual_same = st.tc_visual_matches(tc);
+            if dirty_tiles == 0 && visual_same {
+                st.last_grid_snapshot = Some(new_grid);
+                st.last_tc_snapshot = tc.clone();
+                st.last_uploaded_vertex_bytes = 0;
+                st.last_uploaded_index_bytes = 0;
+                st.dirty_tiles = 0;
+                return Some(st.mesh_key.clone());
+            }
+
+            st.terrain_revision = st.terrain_revision.wrapping_add(1);
+            st.dirty_tiles = dirty_tiles;
+            let new_min_max = new_grid.min_max();
+            let vert_stride = std::mem::size_of::<Vertex3D>();
+            let mut uploaded_bytes = 0u64;
+
+            if tc.splat_layers.is_empty()
+                && visual_same
+                && st.last_min_max == new_min_max
+                && dirty_tiles > 0
+            {
+                // Localized dirty-rect tessellation & changed-range GPU upload.
+                let dx0 = min_ix.saturating_sub(2);
+                let dx1 = (max_ix + 2).min(w - 1);
+                let dz0 = min_iz.saturating_sub(2);
+                let dz1 = (max_iz + 2).min(d - 1);
+                let low = tc
+                    .low_color
+                    .as_deref()
+                    .and_then(parse_hex_rgba_linear)
+                    .or_else(|| parse_hex_rgba_linear("#4d7c4f"))
+                    .unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                let mid = tc
+                    .mid_color
+                    .as_deref()
+                    .and_then(parse_hex_rgba_linear)
+                    .or_else(|| parse_hex_rgba_linear("#64748b"))
+                    .unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                let high = tc
+                    .high_color
+                    .as_deref()
+                    .and_then(parse_hex_rgba_linear)
+                    .or_else(|| parse_hex_rgba_linear("#cbd5e1"))
+                    .unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                let (min_h, max_h) = new_min_max;
+                let span = max_h - min_h;
+
+                let gpu_m = self
+                    .meshes
+                    .get_mut(&st.mesh_key)
+                    .expect("terrain mesh present");
+                for iz in dz0..=dz1 {
+                    let row_start = (iz * w + dx0) as usize;
+                    let row_end = (iz * w + dx1) as usize;
+                    for ix in dx0..=dx1 {
+                        let idx = (iz * w + ix) as usize;
+                        let v = Self::terrain_vertex_standard(
+                            &new_grid, ix, iz, min_h, span, low, mid, high,
+                        );
+                        st.last_vertices[idx] = v;
+                        gpu_m.cpu_positions[idx] = v.pos;
+                        gpu_m.cpu_normals[idx] = v.normal;
+                        gpu_m.cpu_colors[idx] = v.color;
+                    }
+                    let slice = &st.last_vertices[row_start..=row_end];
+                    let byte_offset = (row_start * vert_stride) as u64;
+                    self.queue
+                        .write_buffer(&gpu_m.vb, byte_offset, bytemuck::cast_slice(slice));
+                    uploaded_bytes += (slice.len() * vert_stride) as u64;
+                }
+                gpu_m.local_aabb = compute_local_aabb_from_verts(&st.last_vertices);
+            } else {
+                // Full mesh rebuild (topology intact), uploading only changed vertex ranges.
+                let tmesh = zulvox_terrain::build_terrain_mesh(&new_grid, tc);
+                if tmesh.positions.len() != st.last_vertices.len() {
+                    return None;
+                }
+                let new_verts: Vec<Vertex3D> = (0..tmesh.positions.len())
+                    .map(|i| Vertex3D {
+                        pos: tmesh.positions[i],
+                        normal: tmesh.normals[i],
+                        uv: tmesh.uvs[i],
+                        color: tmesh.colors[i],
+                    })
+                    .collect();
+                let gpu_m = self
+                    .meshes
+                    .get_mut(&st.mesh_key)
+                    .expect("terrain mesh present");
+                let mut i = 0usize;
+                let n = new_verts.len();
+                while i < n {
+                    if bytemuck::bytes_of(&new_verts[i]) == bytemuck::bytes_of(&st.last_vertices[i])
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    let run_start = i;
+                    let mut run_end = i + 1;
+                    while run_end < n {
+                        if bytemuck::bytes_of(&new_verts[run_end])
+                            != bytemuck::bytes_of(&st.last_vertices[run_end])
+                        {
+                            run_end += 1;
+                        } else {
+                            // Coalesce tiny gaps <= 4 vertices into one write_buffer call.
+                            let gap_limit = (run_end + 4).min(n);
+                            if let Some(next_diff) = (run_end..gap_limit).find(|&j| {
+                                bytemuck::bytes_of(&new_verts[j])
+                                    != bytemuck::bytes_of(&st.last_vertices[j])
+                            }) {
+                                run_end = next_diff + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let byte_offset = (run_start * vert_stride) as u64;
+                    let slice = &new_verts[run_start..run_end];
+                    self.queue
+                        .write_buffer(&gpu_m.vb, byte_offset, bytemuck::cast_slice(slice));
+                    uploaded_bytes += (slice.len() * vert_stride) as u64;
+                    for k in run_start..run_end {
+                        let v = new_verts[k];
+                        st.last_vertices[k] = v;
+                        gpu_m.cpu_positions[k] = v.pos;
+                        gpu_m.cpu_normals[k] = v.normal;
+                        gpu_m.cpu_colors[k] = v.color;
+                    }
+                    i = run_end;
+                }
+                if !tc.splat_layers.is_empty() || tc.triplanar_enabled {
+                    st.last_splat_weights = tmesh.splat_weights;
+                } else {
+                    st.last_splat_weights.clear();
+                }
+                gpu_m.local_aabb = compute_local_aabb_from_verts(&st.last_vertices);
+            }
+
+            st.last_min_max = new_min_max;
+            st.last_grid_snapshot = Some(new_grid);
+            st.last_tc_snapshot = tc.clone();
+            st.partial_upload_count = st.partial_upload_count.saturating_add(1);
+            st.last_uploaded_vertex_bytes = uploaded_bytes;
+            st.last_uploaded_index_bytes = 0;
+            return Some(st.mesh_key.clone());
+        }
+
+        // Full terrain build & buffer creation (first load or topology change).
+        let tmesh = zulvox_terrain::build_terrain_mesh(&new_grid, tc);
+        if tmesh.positions.is_empty() || tmesh.indices.is_empty() {
+            return None;
+        }
+        let vertices: Vec<Vertex3D> = (0..tmesh.positions.len())
+            .map(|i| Vertex3D {
+                pos: tmesh.positions[i],
+                normal: tmesh.normals[i],
+                uv: tmesh.uvs[i],
+                color: tmesh.colors[i],
+            })
+            .collect();
+        let splat_weights = if !tc.splat_layers.is_empty() || tc.triplanar_enabled {
+            tmesh.splat_weights
+        } else {
+            Vec::new()
+        };
+        let total_vertex_bytes = (vertices.len() * std::mem::size_of::<Vertex3D>()) as u64;
+        let total_index_bytes = (tmesh.indices.len() * std::mem::size_of::<u32>()) as u64;
+        let cpu = CpuMesh::simple(
+            vertices.clone(),
+            tmesh.indices,
+            [1.0, 1.0, 1.0, 1.0],
+            0.05,
+            0.85,
+        );
+        let gpu_m = self.upload_cpu_mesh_with_copy_dst(&mesh_key, &cpu, None, true);
+        self.meshes.insert(mesh_key.clone(), gpu_m);
+
+        let tile_cols = w.div_ceil(TERRAIN_TILE_SIZE);
+        let tile_rows = d.div_ceil(TERRAIN_TILE_SIZE);
+        let tile_count = (tile_cols * tile_rows) as usize;
+        let (prev_rev, prev_rebuilds, prev_partial) = self
+            .terrain_states
+            .get(eid)
+            .map(|s| (s.terrain_revision, s.rebuild_count, s.partial_upload_count))
+            .unwrap_or((0, 0, 0));
+        let next_rev = prev_rev.wrapping_add(1);
+        let min_max = new_grid.min_max();
+        let grid_size = new_grid.size;
+
+        self.terrain_states.insert(
+            eid.to_string(),
+            GpuTerrainState {
+                mesh_key: mesh_key.clone(),
+                terrain_revision: next_rev,
+                last_tc_snapshot: tc.clone(),
+                last_grid_snapshot: Some(new_grid),
+                last_min_max: min_max,
+                width: w,
+                depth: d,
+                size: grid_size,
+                tile_revisions: vec![next_rev; tile_count],
+                last_vertices: vertices,
+                last_splat_weights: splat_weights,
+                total_vertex_bytes,
+                total_index_bytes,
+                rebuild_count: prev_rebuilds.saturating_add(1),
+                partial_upload_count: prev_partial,
+                last_uploaded_vertex_bytes: total_vertex_bytes,
+                last_uploaded_index_bytes: total_index_bytes,
+                dirty_tiles: tile_count as u32,
+            },
+        );
+        Some(mesh_key)
+    }
+
     pub fn sync_scene_generation(&mut self, scene_generation: u64) {
         if scene_generation != self.last_scene_generation {
             self.foliage_cache.clear();
@@ -4293,12 +5215,15 @@ impl WgpuRenderer {
                     && !k.starts_with("tilemap:")
                     && !k.starts_with("sprite:")
             });
+            self.terrain_states.clear();
             self.skinned_meshes.clear();
             self.material_bgs.clear();
             self.group3_cache = None;
             self.glass_scene_gen = 0;
             self.glass_bg_cache = None;
             self.prev_view_proj = None;
+            self.view_prev_view_projs.clear();
+            self.gpu_cull.hiz_valid = false;
             self.upscaler.reset_history();
             self.last_scene_generation = scene_generation;
         }
@@ -4306,13 +5231,13 @@ impl WgpuRenderer {
 
     fn resolve_shader_cache_ref(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         shader_key: Option<&str>,
     ) -> (Option<String>, Option<String>) {
         let Some(raw) = shader_key else {
             return (None, None);
         };
-        let Some(decl) = world.scene.assets.get(raw) else {
+        let Some(decl) = extracted.assets.get(raw) else {
             return (None, None);
         };
         if decl.kind != AssetKind::Shader || !Self::is_safe_relative_path(&decl.path) {
@@ -4335,41 +5260,86 @@ impl WgpuRenderer {
         (Some(cache_id), Some(resolved_source))
     }
 
-    fn prepare_draws(
+    fn sort_draw_items(items: &mut [DrawItem]) {
+        // Opaque 3D/tilemaps first (0), then back-to-front translucent 3D (1), then 2D sprites/VFX (2).
+        // Within bucket 0, group identical static 3D `(shader, double_sided, material, mesh)` runs
+        // contiguously so GPU-driven indirect instancing collapses duplicate draws automatically.
+        items.sort_by(|a, b| {
+            let bucket = |i: &DrawItem| -> u8 {
+                if i.is_alpha_2d {
+                    2
+                } else if i.is_translucent_3d {
+                    1
+                } else {
+                    0
+                }
+            };
+            let ba = bucket(a);
+            let bb = bucket(b);
+            ba.cmp(&bb).then_with(|| {
+                if ba == 1 {
+                    b.cam_dist_sq
+                        .partial_cmp(&a.cam_dist_sq)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.sort_key.cmp(&b.sort_key))
+                } else if ba == 0 {
+                    fn static_key(i: &DrawItem) -> (u8, &str) {
+                        match &i.buffer {
+                            DrawBuffer::Static(mk) if !i.is_unlit_2d && !i.is_lit_2d => {
+                                (0u8, mk.as_str())
+                            }
+                            _ => (1u8, ""),
+                        }
+                    }
+                    let ka = static_key(a);
+                    let kb = static_key(b);
+                    ka.0.cmp(&kb.0)
+                        .then_with(|| a.custom_shader_key.cmp(&b.custom_shader_key))
+                        .then_with(|| a.double_sided.cmp(&b.double_sided))
+                        .then_with(|| a.material_key.albedo.cmp(&b.material_key.albedo))
+                        .then_with(|| a.material_key.normal.cmp(&b.material_key.normal))
+                        .then_with(|| a.material_key.mr.cmp(&b.material_key.mr))
+                        .then_with(|| a.material_key.emissive.cmp(&b.material_key.emissive))
+                        .then_with(|| a.material_key.ao.cmp(&b.material_key.ao))
+                        .then_with(|| a.material_key.nearest.cmp(&b.material_key.nearest))
+                        .then_with(|| ka.1.cmp(kb.1))
+                        .then_with(|| a.sort_key.cmp(&b.sort_key))
+                } else {
+                    a.sort_key.cmp(&b.sort_key)
+                }
+            })
+        });
+    }
+
+    fn prepare_frame_scene<'a>(
         &mut self,
-        world: &World,
+        extracted: &'a ExtractedFrameData,
         alpha: f32,
-        cam: &ResolvedCamera,
-        viewport_h: u32,
-        ui_scale: f32,
-    ) -> (Vec<DrawItem>, Vec<Option<String>>) {
-        self.sync_scene_generation(world.scene_generation);
-        let snap_step = cam.snap_step;
-        let cam_planes = extract_frustum_planes(cam.view_proj);
+        snap_step: Option<f32>,
+        color_format: wgpu::TextureFormat,
+        vg_enabled: bool,
+    ) -> PreparedFrameScene<'a> {
+        self.sync_scene_generation(extracted.scene_generation);
         let mut id_to_entity: Vec<Option<String>> = vec![None];
         let mut items = Vec::new();
         let mut world_mat_cache: HashMap<String, Mat4> = HashMap::new();
         let mut lights_2d: Vec<GpuLight2d> = Vec::new();
         let mut occluders_2d: Vec<GpuOccluder2d> = Vec::new();
-        let sim_time = (world.clock.tick as f32 + alpha.clamp(0.0, 1.0))
-            / (world.clock.tick_rate.max(1) as f32);
-        let cam_xy = Vec2::new(cam.basis.eye[0], cam.basis.eye[1]);
-        let ortho_half_w =
-            if cam.basis.projection == "orthographic" && cam.proj.x_axis.x.abs() > 1e-6 {
-                1.0 / cam.proj.x_axis.x.abs()
-            } else {
-                16.0
-            };
-        let ortho_half_h =
-            if cam.basis.projection == "orthographic" && cam.proj.y_axis.y.abs() > 1e-6 {
-                1.0 / cam.proj.y_axis.y.abs()
-            } else {
-                9.0
-            };
+        let mut lights: Vec<PreparedLightEntry> = Vec::new();
+        let mut probes: Vec<ActiveProbeInput<'a>> = Vec::new();
+        let mut postfx_volumes: Vec<PreparedPostFxVol<'a>> = Vec::new();
+        let mut fog_volumes: Vec<PreparedFogVol<'a>> = Vec::new();
+        let mut decals: Vec<PreparedDecal<'a>> = Vec::new();
+        let mut splat_terrains: Vec<PreparedSplatTerrain<'a>> = Vec::new();
+        let mut gpu_particles: Vec<PreparedGpuParticle<'a>> = Vec::new();
+        let mut parallax_sprites: Vec<DeferredParallaxSprite<'a>> = Vec::new();
+        let mut has_translucent_3d = false;
+        let is_3d_space = extracted.space == SceneSpace::ThreeD;
+        let default_sun_dir = Vec3::new(-0.35, -0.85, -0.45).normalize();
 
         // Pre-resolve skeletal bone socket world transforms (`v3.0.0`, `GAP-G4`).
         let mut socket_transforms: BTreeMap<String, Mat4> = BTreeMap::new();
-        let socket_entries: Vec<(String, zulvox_contract::BoneSocketComponent)> = world
+        let socket_entries: Vec<(String, zulvox_contract::BoneSocketComponent)> = extracted
             .entities
             .iter()
             .filter_map(|(sid, sent)| {
@@ -4385,7 +5355,7 @@ impl WgpuRenderer {
             })
             .collect();
         for (sid, sock) in socket_entries {
-            let Some(tent) = world.entities.get(&sock.target_entity) else {
+            let Some(tent) = extracted.entities.get(&sock.target_entity) else {
                 continue;
             };
             if !tent.alive {
@@ -4393,11 +5363,11 @@ impl WgpuRenderer {
             }
             let (tp, tr, ts) = interpolate_transform(&tent.prev_transform, &tent.transform, alpha);
             let t_parent = match tent.parent.as_deref() {
-                Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                Some(pid) if !pid.is_empty() && extracted.entities.contains_key(pid) => {
                     let mut visiting = Vec::with_capacity(8);
                     visiting.push(tent.id.as_str());
                     resolve_interpolated_world_matrix(
-                        world,
+                        &extracted.entities,
                         pid,
                         alpha,
                         &mut world_mat_cache,
@@ -4410,13 +5380,13 @@ impl WgpuRenderer {
             let mut bone_mat = Mat4::IDENTITY;
             if let Some(Component::Mesh(tmesh)) = tent.components.get("mesh")
                 && let Some(MeshAssetRef::Skinned(asset_key)) =
-                    self.ensure_mesh_asset(world, &tmesh.asset)
+                    self.ensure_mesh_asset(extracted, &tmesh.asset)
                 && let Some(asset) = self.skinned_assets.get(&asset_key)
             {
                 let mut pose = if let Some(Component::Animator(anim)) =
                     tent.components.get("animator")
                     && let Some(ref gkey) = anim.graph
-                    && let Some(graph) = world.anim_graph(gkey)
+                    && let Some(graph) = extracted.anim_graph(gkey)
                     && let Some(ref gs) = tent.anim_graph_state
                 {
                     zulvox_anim::evaluate_anim_graph_pose(asset, graph, gs)
@@ -4483,20 +5453,82 @@ impl WgpuRenderer {
             socket_transforms.insert(sid, target_mat * bone_mat * local_mat);
         }
 
-        for (eid, ent) in &world.entities {
+        for (eid, ent) in &extracted.entities {
             if !ent.alive {
                 continue;
+            }
+            if let Some(Component::Light(l)) = ent.components.get("light") {
+                let col = parse_hex_color_linear(&l.color);
+                let q = Quat::from_xyzw(
+                    ent.world_transform.rotation[0],
+                    ent.world_transform.rotation[1],
+                    ent.world_transform.rotation[2],
+                    ent.world_transform.rotation[3],
+                );
+                let q = if q.length_squared() > 1e-6 {
+                    q.normalize()
+                } else {
+                    Quat::IDENTITY
+                };
+                let dir = match l.kind {
+                    LightKind::Directional => {
+                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                            (q * Vec3::NEG_Z).normalize_or(default_sun_dir)
+                        } else {
+                            default_sun_dir
+                        }
+                    }
+                    LightKind::Spot => {
+                        if q.dot(Quat::IDENTITY).abs() < 0.9999 {
+                            (q * Vec3::NEG_Z).normalize_or(Vec3::NEG_Y)
+                        } else {
+                            Vec3::NEG_Y
+                        }
+                    }
+                    LightKind::Point => Vec3::NEG_Y,
+                };
+                lights.push(PreparedLightEntry {
+                    kind: l.kind,
+                    color: col,
+                    intensity: l.intensity,
+                    pos: Vec3::from_array(ent.world_transform.position),
+                    dir,
+                    range: l.range.unwrap_or(25.0).max(1.0),
+                    outer_rad: l.angle_deg.unwrap_or(35.0).to_radians(),
+                    cast_shadow: l.cast_shadow,
+                });
+            }
+            if is_3d_space
+                && let Some(Component::ReflectionProbe(p)) = ent.components.get("reflectionProbe")
+                && p.enabled
+            {
+                probes.push(ActiveProbeInput {
+                    id: eid.as_str(),
+                    position: ent.world_transform.position,
+                    rotation: ent.world_transform.rotation,
+                    probe: p,
+                });
+            }
+            if let Some(Component::PostFxVolume(pv)) = ent.components.get("postFxVolume")
+                && pv.enabled
+            {
+                postfx_volumes.push(PreparedPostFxVol {
+                    priority: pv.priority,
+                    id: eid.as_str(),
+                    pos: ent.world_transform.position,
+                    cfg: pv,
+                });
             }
             if let Some(Component::Light2d(l2d)) = ent.components.get("light2d")
                 && lights_2d.len() < MAX_LIGHTS_2D
             {
                 let (lp, _, _) = interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
                 let lpos = match ent.parent.as_deref() {
-                    Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                    Some(pid) if !pid.is_empty() && extracted.entities.contains_key(pid) => {
                         let mut visiting = Vec::with_capacity(8);
                         visiting.push(eid.as_str());
                         let pmat = resolve_interpolated_world_matrix(
-                            world,
+                            &extracted.entities,
                             pid,
                             alpha,
                             &mut world_mat_cache,
@@ -4511,14 +5543,52 @@ impl WgpuRenderer {
             if !ent.visible {
                 continue;
             }
+            if let Some(Component::FogVolume(fv)) = ent.components.get("fogVolume")
+                && fv.enabled
+                && fv.density > 1e-5
+            {
+                fog_volumes.push(PreparedFogVol {
+                    priority: fv.priority,
+                    id: eid.as_str(),
+                    ent,
+                    cfg: fv,
+                });
+            }
+            if is_3d_space && let Some(Component::Decal(d)) = ent.components.get("decal") {
+                let tex_key = d
+                    .texture
+                    .as_deref()
+                    .and_then(|tex| self.resolve_mesh_map(extracted, Some(tex), true));
+                decals.push(PreparedDecal {
+                    sort_order: d.sort_order,
+                    id: eid.as_str(),
+                    ent,
+                    cfg: d,
+                    tex_key,
+                });
+            }
+            if let Some(Component::GpuParticles(gp)) = ent.components.get("gpuParticles")
+                && gp.enabled
+                && gp.count > 0
+            {
+                let tex_key = self
+                    .resolve_mesh_map(extracted, gp.texture.as_deref(), true)
+                    .unwrap_or_else(|| "__white".to_string());
+                gpu_particles.push(PreparedGpuParticle {
+                    eid: eid.as_str(),
+                    pos: ent.world_transform.position,
+                    cfg: gp,
+                    tex_key,
+                });
+            }
             let (local_pos, local_rot, local_scale) =
                 interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
             let parent_mat = match ent.parent.as_deref() {
-                Some(pid) if !pid.is_empty() && world.entities.contains_key(pid) => {
+                Some(pid) if !pid.is_empty() && extracted.entities.contains_key(pid) => {
                     let mut visiting = Vec::with_capacity(8);
                     visiting.push(eid.as_str());
                     resolve_interpolated_world_matrix(
-                        world,
+                        &extracted.entities,
                         pid,
                         alpha,
                         &mut world_mat_cache,
@@ -4558,9 +5628,9 @@ impl WgpuRenderer {
             };
 
             if let Some(Component::Mesh(raw_mesh)) = ent.components.get("mesh")
-                && let Some(asset_ref) = self.ensure_mesh_asset(world, &raw_mesh.asset)
+                && let Some(asset_ref) = self.ensure_mesh_asset(extracted, &raw_mesh.asset)
             {
-                let mesh = self.resolve_effective_mesh_material(world, raw_mesh);
+                let mesh = self.resolve_effective_mesh_material(extracted, raw_mesh);
                 let vis_scale = collider_visual_scale(&mesh.asset, col_comp, scale);
                 let model = if let Some(sock_mat) = socket_transforms.get(eid) {
                     if vis_scale == scale {
@@ -4578,14 +5648,13 @@ impl WgpuRenderer {
                 };
                 let normal_mat = model.inverse().transpose();
                 let (custom_shader_key, custom_shader_source) =
-                    self.resolve_shader_cache_ref(world, mesh.shader.as_deref());
+                    self.resolve_shader_cache_ref(extracted, mesh.shader.as_deref());
                 let custom_params = if custom_shader_key.is_some() {
                     pack_shader_params(&mesh.shader_params)
                 } else {
                     [[0.0; 4]; 4]
                 };
-                let cam_eye = Vec3::from_array(cam.basis.eye);
-                let cam_dist_sq = (model.w_axis.truncate() - cam_eye).length_squared();
+                let cam_dist_sq = 0.0f32;
                 let mesh_alpha_override = mesh.alpha_mode.map(|m| match m {
                     AlphaMode::Opaque => 0u8,
                     AlphaMode::Mask => 1u8,
@@ -4637,18 +5706,21 @@ impl WgpuRenderer {
                                 )
                             };
                             let ext_albedo =
-                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                                self.resolve_mesh_map(extracted, mesh.albedo_map.as_deref(), true);
                             let ext_normal =
-                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.normal_map.as_deref(), false);
                             let ext_mr = self.resolve_mesh_map(
-                                world,
+                                extracted,
                                 mesh.metallic_roughness_map.as_deref(),
                                 false,
                             );
-                            let ext_emissive =
-                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ext_emissive = self.resolve_mesh_map(
+                                extracted,
+                                mesh.emissive_map.as_deref(),
+                                true,
+                            );
                             let ext_ao =
-                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.ao_map.as_deref(), false);
 
                             let albedo_opt = ext_albedo.or(emb_albedo);
                             let normal_opt = ext_normal.or(emb_normal);
@@ -4724,11 +5796,13 @@ impl WgpuRenderer {
                                 ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
                                 nearest: false,
                             };
+                            if is_translucent_3d {
+                                has_translucent_3d = true;
+                            }
                             let pid = ensure_pick_id();
                             let world_aabb =
                                 local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
-                            let in_camera_frustum = world_aabb
-                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                            let in_camera_frustum = true;
                             items.push(DrawItem {
                                 uniform: DrawUniform {
                                     model: model.to_cols_array_2d(),
@@ -4806,18 +5880,21 @@ impl WgpuRenderer {
                                 )
                             };
                             let ext_albedo =
-                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                                self.resolve_mesh_map(extracted, mesh.albedo_map.as_deref(), true);
                             let ext_normal =
-                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.normal_map.as_deref(), false);
                             let ext_mr = self.resolve_mesh_map(
-                                world,
+                                extracted,
                                 mesh.metallic_roughness_map.as_deref(),
                                 false,
                             );
-                            let ext_emissive =
-                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ext_emissive = self.resolve_mesh_map(
+                                extracted,
+                                mesh.emissive_map.as_deref(),
+                                true,
+                            );
                             let ext_ao =
-                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.ao_map.as_deref(), false);
 
                             let albedo_opt = ext_albedo.or(emb_albedo);
                             let normal_opt = ext_normal.or(emb_normal);
@@ -4893,11 +5970,13 @@ impl WgpuRenderer {
                                 ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
                                 nearest: false,
                             };
+                            if is_translucent_3d {
+                                has_translucent_3d = true;
+                            }
                             let pid = ensure_pick_id();
                             let world_aabb =
                                 local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
-                            let in_camera_frustum = world_aabb
-                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                            let in_camera_frustum = true;
                             items.push(DrawItem {
                                 uniform: DrawUniform {
                                     model: model.to_cols_array_2d(),
@@ -4938,28 +6017,30 @@ impl WgpuRenderer {
                             fallback_roughness,
                             fallback_emissive_factor,
                             fallback_emissive_strength,
-                        )) = self.update_skinned_mesh(eid, &asset_key, ent, model, world)
+                        )) = self.update_skinned_mesh(eid, &asset_key, ent, model, extracted)
                         {
                             let skinned_world_aabb = self
                                 .skinned_meshes
                                 .get(eid)
                                 .and_then(|sk| compute_local_aabb_from_verts(&sk.scratch_verts))
                                 .map(|(mn, mx)| transform_aabb(model, mn, mx));
-                            let skinned_in_frustum = skinned_world_aabb
-                                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                            let skinned_in_frustum = true;
                             let ext_albedo =
-                                self.resolve_mesh_map(world, mesh.albedo_map.as_deref(), true);
+                                self.resolve_mesh_map(extracted, mesh.albedo_map.as_deref(), true);
                             let ext_normal =
-                                self.resolve_mesh_map(world, mesh.normal_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.normal_map.as_deref(), false);
                             let ext_mr = self.resolve_mesh_map(
-                                world,
+                                extracted,
                                 mesh.metallic_roughness_map.as_deref(),
                                 false,
                             );
-                            let ext_emissive =
-                                self.resolve_mesh_map(world, mesh.emissive_map.as_deref(), true);
+                            let ext_emissive = self.resolve_mesh_map(
+                                extracted,
+                                mesh.emissive_map.as_deref(),
+                                true,
+                            );
                             let ext_ao =
-                                self.resolve_mesh_map(world, mesh.ao_map.as_deref(), false);
+                                self.resolve_mesh_map(extracted, mesh.ao_map.as_deref(), false);
                             let submeshes: Vec<zulvox_anim::SkinnedSubMesh> = self
                                 .skinned_assets
                                 .get(&asset_key)
@@ -5086,6 +6167,9 @@ impl WgpuRenderer {
                                     ao: ao_opt.unwrap_or_else(|| "__white_linear".to_string()),
                                     nearest: false,
                                 };
+                                if is_translucent_3d {
+                                    has_translucent_3d = true;
+                                }
                                 let pid = ensure_pick_id();
                                 items.push(DrawItem {
                                     uniform: DrawUniform {
@@ -5134,94 +6218,68 @@ impl WgpuRenderer {
                 }
             }
 
-            if let Some(Component::Terrain(tc)) = ent.components.get("terrain") {
-                let mut hasher = DefaultHasher::new();
-                eid.hash(&mut hasher);
-                if let Ok(serialized) = serde_json::to_string(tc) {
-                    serialized.hash(&mut hasher);
-                }
-                let cached_grid = world.terrain_grids.get(eid);
-                if let Some(g) = cached_grid {
-                    g.width.hash(&mut hasher);
-                    g.depth.hash(&mut hasher);
-                    g.size[0].to_bits().hash(&mut hasher);
-                    g.size[1].to_bits().hash(&mut hasher);
-                    for h in &g.heights {
-                        h.to_bits().hash(&mut hasher);
-                    }
-                }
-                let mesh_key = format!("terrain:{eid}:{:016x}", hasher.finish());
-                let cached_ok = if self.meshes.contains_key(&mesh_key) {
-                    true
-                } else {
-                    let owned_grid;
-                    let grid = if let Some(g) = cached_grid {
-                        g
-                    } else {
-                        owned_grid = zulvox_terrain::evaluate_terrain(tc);
-                        &owned_grid
-                    };
-                    let tmesh = zulvox_terrain::build_terrain_mesh(grid, tc);
-                    if tmesh.positions.is_empty() || tmesh.indices.is_empty() {
-                        false
-                    } else {
-                        let vertices: Vec<Vertex3D> = (0..tmesh.positions.len())
-                            .map(|i| Vertex3D {
-                                pos: tmesh.positions[i],
-                                normal: tmesh.normals[i],
-                                uv: tmesh.uvs[i],
-                                color: tmesh.colors[i],
-                            })
-                            .collect();
-                        let cpu = CpuMesh::simple(
-                            vertices,
-                            tmesh.indices,
-                            [1.0, 1.0, 1.0, 1.0],
-                            0.05,
-                            0.85,
-                        );
-                        let gpu_m = self.upload_cpu_mesh(&mesh_key, &cpu, None);
-                        self.meshes.insert(mesh_key.clone(), gpu_m);
-                        true
-                    }
-                };
-                if cached_ok {
-                    let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
-                    let normal_mat = model.inverse().transpose();
-                    let pid = ensure_pick_id();
-                    let world_aabb = self
-                        .meshes
-                        .get(&mesh_key)
-                        .and_then(|gm| gm.local_aabb)
-                        .map(|(mn, mx)| transform_aabb(model, mn, mx));
-                    let in_camera_frustum =
-                        world_aabb.is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
-                    items.push(DrawItem {
-                        uniform: DrawUniform {
-                            model: model.to_cols_array_2d(),
-                            normal_mat: normal_mat.to_cols_array_2d(),
-                            base_color: [1.0, 1.0, 1.0, 1.0],
-                            pbr_flags: [0.05, 0.85, 0.0, 0.0],
-                            entity_id_pad: [pid, 1, 0, 0],
-                            custom_params: [[0.0; 4]; 4],
-                            emissive_factor: [0.0, 0.0, 0.0, 1.0],
-                            map_flags: [0.0; 4],
-                        },
-                        buffer: DrawBuffer::Static(mesh_key),
-                        material_key: MaterialKey::albedo_only("__white".to_string(), false),
-                        custom_shader_key: None,
-                        custom_shader_source: None,
-                        is_alpha_2d: false,
-                        is_unlit_2d: false,
-                        is_lit_2d: false,
-                        is_translucent_3d: false,
-                        double_sided: false,
-                        transmission: 0.0,
-                        cam_dist_sq: 0.0,
-                        cast_shadow: false,
-                        sort_key: (-5, 0, eid.clone()),
-                        world_aabb,
-                        in_camera_frustum,
+            if let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                && let Some(mesh_key) = self.ensure_terrain_mesh(eid, tc, extracted)
+            {
+                let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+                let normal_mat = model.inverse().transpose();
+                let pid = ensure_pick_id();
+                let world_aabb = self
+                    .meshes
+                    .get(&mesh_key)
+                    .and_then(|gm| gm.local_aabb)
+                    .map(|(mn, mx)| transform_aabb(model, mn, mx));
+                items.push(DrawItem {
+                    uniform: DrawUniform {
+                        model: model.to_cols_array_2d(),
+                        normal_mat: normal_mat.to_cols_array_2d(),
+                        base_color: [1.0, 1.0, 1.0, 1.0],
+                        pbr_flags: [0.05, 0.85, 0.0, 0.0],
+                        entity_id_pad: [pid, 1, 0, 0],
+                        custom_params: [[0.0; 4]; 4],
+                        emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                        map_flags: [0.0; 4],
+                    },
+                    buffer: DrawBuffer::Static(mesh_key),
+                    material_key: MaterialKey::albedo_only("__white".to_string(), false),
+                    custom_shader_key: None,
+                    custom_shader_source: None,
+                    is_alpha_2d: false,
+                    is_unlit_2d: false,
+                    is_lit_2d: false,
+                    is_translucent_3d: false,
+                    double_sided: false,
+                    transmission: 0.0,
+                    cam_dist_sq: 0.0,
+                    cast_shadow: false,
+                    sort_key: (-5, 0, eid.clone()),
+                    world_aabb,
+                    in_camera_frustum: true,
+                });
+                if !tc.splat_layers.is_empty() || tc.triplanar_enabled {
+                    let mut has_tex = [false; 4];
+                    let tex_keys: [String; 4] = std::array::from_fn(|i| {
+                        if let Some(layer) = tc.splat_layers.get(i)
+                            && let Some(k) =
+                                self.resolve_mesh_map(extracted, layer.albedo_map.as_deref(), true)
+                        {
+                            has_tex[i] = true;
+                            k
+                        } else {
+                            "__white".to_string()
+                        }
+                    });
+                    let rev = self
+                        .terrain_states
+                        .get(eid)
+                        .map_or(0, |s| s.terrain_revision);
+                    splat_terrains.push(PreparedSplatTerrain {
+                        eid: eid.as_str(),
+                        ent,
+                        tc,
+                        mesh_key: format!("tsplat:{eid}:r{rev}"),
+                        tex_keys,
+                        has_tex,
                     });
                 }
             }
@@ -5234,9 +6292,9 @@ impl WgpuRenderer {
                 let instances = match self.foliage_cache.get(eid) {
                     Some((k, list)) if *k == fkey => list.clone(),
                     _ => {
-                        let generated = generate_foliage_instances(
+                        let generated = generate_foliage_instances_extracted(
                             fol,
-                            world,
+                            extracted,
                             pos.to_array(),
                             rot.to_array(),
                             scale.to_array(),
@@ -5247,9 +6305,9 @@ impl WgpuRenderer {
                     }
                 };
                 if !instances.is_empty() {
-                    if world.scene.meta.space == SceneSpace::ThreeD {
+                    if extracted.space == SceneSpace::ThreeD {
                         if let Some(MeshAssetRef::Static(mesh_key)) =
-                            self.ensure_mesh_asset(world, &fol.asset)
+                            self.ensure_mesh_asset(extracted, &fol.asset)
                         {
                             let temp_mesh: MeshComponent =
                                 serde_json::from_value(serde_json::json!({
@@ -5260,7 +6318,7 @@ impl WgpuRenderer {
                                     "receiveShadow": true
                                 }))
                                 .expect("foliage temp mesh");
-                            let eff = self.resolve_effective_mesh_material(world, &temp_mesh);
+                            let eff = self.resolve_effective_mesh_material(extracted, &temp_mesh);
                             let (
                                 mbc,
                                 m_met,
@@ -5294,23 +6352,23 @@ impl WgpuRenderer {
                                 )
                             };
                             let albedo_opt = self
-                                .resolve_mesh_map(world, eff.albedo_map.as_deref(), true)
+                                .resolve_mesh_map(extracted, eff.albedo_map.as_deref(), true)
                                 .or(emb_albedo);
                             let normal_opt = self
-                                .resolve_mesh_map(world, eff.normal_map.as_deref(), false)
+                                .resolve_mesh_map(extracted, eff.normal_map.as_deref(), false)
                                 .or(emb_normal);
                             let mr_opt = self
                                 .resolve_mesh_map(
-                                    world,
+                                    extracted,
                                     eff.metallic_roughness_map.as_deref(),
                                     false,
                                 )
                                 .or(emb_mr);
                             let em_opt = self
-                                .resolve_mesh_map(world, eff.emissive_map.as_deref(), true)
+                                .resolve_mesh_map(extracted, eff.emissive_map.as_deref(), true)
                                 .or(emb_em);
                             let ao_opt = self
-                                .resolve_mesh_map(world, eff.ao_map.as_deref(), false)
+                                .resolve_mesh_map(extracted, eff.ao_map.as_deref(), false)
                                 .or(emb_ao);
                             let base_color = eff
                                 .color
@@ -5368,8 +6426,7 @@ impl WgpuRenderer {
                                 let normal_mat = model.inverse().transpose();
                                 let world_aabb =
                                     local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
-                                let in_camera_frustum = world_aabb
-                                    .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                                let in_camera_frustum = true;
                                 items.push(DrawItem {
                                     uniform: DrawUniform {
                                         model: model.to_cols_array_2d(),
@@ -5405,7 +6462,7 @@ impl WgpuRenderer {
                             }
                         }
                     } else {
-                        let tex_opt = self.resolve_mesh_map(world, Some(&fol.asset), true);
+                        let tex_opt = self.resolve_mesh_map(extracted, Some(&fol.asset), true);
                         let (tex_key, use_tex) = match tex_opt {
                             Some(tk) => (tk, 1.0),
                             None => ("__white".to_string(), 0.0),
@@ -5463,7 +6520,7 @@ impl WgpuRenderer {
                     occs.truncate(rem);
                     occluders_2d.extend(occs);
                 }
-                let tex_info = if let Some(decl) = world.scene.assets.get(&tm.tileset) {
+                let tex_info = if let Some(decl) = extracted.assets.get(&tm.tileset) {
                     let norm = normalize_asset_source(&decl.path);
                     self.known_asset_aliases
                         .entry(tm.tileset.clone())
@@ -5474,7 +6531,7 @@ impl WgpuRenderer {
                     None
                 };
                 let normal_info = tm.normal_tileset.as_deref().and_then(|k| {
-                    let decl = world.scene.assets.get(k)?;
+                    let decl = extracted.assets.get(k)?;
                     let norm = normalize_asset_source(&decl.path);
                     self.known_asset_aliases
                         .entry(k.to_string())
@@ -5519,8 +6576,7 @@ impl WgpuRenderer {
                         .get(&mesh_key)
                         .and_then(|gm| gm.local_aabb)
                         .map(|(mn, mx)| transform_aabb(model, mn, mx));
-                    let in_camera_frustum =
-                        world_aabb.is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+                    let in_camera_frustum = true;
                     items.push(DrawItem {
                         uniform: DrawUniform {
                             model: model.to_cols_array_2d(),
@@ -5559,7 +6615,7 @@ impl WgpuRenderer {
             }
 
             if let Some(Component::Sprite(sp)) = ent.components.get("sprite") {
-                let ov = world.sprite_overrides.get(eid);
+                let ov = extracted.sprite_overrides.get(eid);
                 let eff_sprite_visible = ov.and_then(|o| o.visible).unwrap_or(sp.visible);
                 if eff_sprite_visible {
                     let eff_asset_override =
@@ -5568,14 +6624,14 @@ impl WgpuRenderer {
                     let ov_sheet_key = ov.and_then(|o| o.sheet.as_deref());
                     let anim_sheet_doc = ov_sheet_key
                         .and_then(|sk| {
-                            world
+                            extracted
                                 .spritesheets
                                 .get(sk)
                                 .map(|doc| (ent.sprite_anim_state.as_ref(), doc))
                         })
                         .or_else(|| {
                             ent.sprite_anim_state.as_ref().and_then(|sa| {
-                                world
+                                extracted
                                     .spritesheets
                                     .get(&sa.sheet_id)
                                     .map(|doc| (Some(sa), doc))
@@ -5585,7 +6641,7 @@ impl WgpuRenderer {
                         anim_sheet_doc
                     {
                         let resolved = if let Some(explicit_asset) = eff_asset_override.flatten() {
-                            if let Some(d) = world.scene.assets.get(explicit_asset) {
+                            if let Some(d) = extracted.assets.get(explicit_asset) {
                                 self.known_asset_aliases
                                     .entry(explicit_asset.to_string())
                                     .or_default()
@@ -5595,7 +6651,7 @@ impl WgpuRenderer {
                                 Self::is_safe_relative_path(explicit_asset)
                                     .then_some(explicit_asset)
                             }
-                        } else if let Some(d) = world.scene.assets.get(&sheet_doc.texture) {
+                        } else if let Some(d) = extracted.assets.get(&sheet_doc.texture) {
                             self.known_asset_aliases
                                 .entry(sheet_doc.texture.clone())
                                 .or_default()
@@ -5621,7 +6677,7 @@ impl WgpuRenderer {
                         (resolved, uv_rect, sa_opt.and_then(|sa| sa.flip_x_override))
                     } else {
                         let p = eff_asset.and_then(|key| {
-                            if let Some(decl) = world.scene.assets.get(key) {
+                            if let Some(decl) = extracted.assets.get(key) {
                                 self.known_asset_aliases
                                     .entry(key.to_string())
                                     .or_default()
@@ -5641,7 +6697,7 @@ impl WgpuRenderer {
                     };
                     let tex_info = tex_path_opt.and_then(|p| self.load_image_texture(p, true));
                     let normal_info = sp.normal_map.as_deref().and_then(|key| {
-                        let decl = world.scene.assets.get(key)?;
+                        let decl = extracted.assets.get(key)?;
                         self.known_asset_aliases
                             .entry(key.to_string())
                             .or_default()
@@ -5653,7 +6709,7 @@ impl WgpuRenderer {
                         .map(|opt| opt.as_deref())
                         .unwrap_or(sp.palette_lut.as_deref());
                     let lut_info = eff_palette_lut.and_then(|key| {
-                        let p = if let Some(decl) = world.scene.assets.get(key) {
+                        let p = if let Some(decl) = extracted.assets.get(key) {
                             self.known_asset_aliases
                                 .entry(key.to_string())
                                 .or_default()
@@ -5737,65 +6793,6 @@ impl WgpuRenderer {
                             bounds: [min_x, min_y, min_x + w, min_y + h],
                         });
                     }
-                    let mut draw_positions = Vec::new();
-                    if let Some(Component::Parallax2d(px)) = ent.components.get("parallax2d") {
-                        let off = Vec2::from(px.offset.unwrap_or([0.0, 0.0]));
-                        let auto = Vec2::from(px.autoscroll.unwrap_or([0.0, 0.0]));
-                        let sc = Vec2::from(px.scroll_scale);
-                        let shifted = if let Some(anchor) = px.screen_anchor
-                            && px.scroll_scale == [0.0, 0.0]
-                            && cam.basis.projection == "orthographic"
-                        {
-                            let logical_h = (viewport_h.max(1) as f32 / ui_scale.max(0.5)).max(1.0);
-                            let world_per_px = (2.0 * ortho_half_h) / logical_h;
-                            let anchor_world = cam_xy
-                                + Vec2::new(
-                                    (anchor[0] - 0.5) * 2.0 * ortho_half_w,
-                                    (anchor[1] - 0.5) * 2.0 * ortho_half_h,
-                                );
-                            let screen_off = Vec2::from(px.screen_offset_px.unwrap_or([0.0, 0.0]))
-                                * world_per_px;
-                            anchor_world
-                                + screen_off
-                                + off
-                                + auto * sim_time
-                                + Vec2::new(sp_pos.x, sp_pos.y)
-                        } else {
-                            Vec2::new(sp_pos.x, sp_pos.y)
-                                + off
-                                + cam_xy * (Vec2::ONE - sc)
-                                + auto * sim_time
-                        };
-                        let rep = px.repeat_size.unwrap_or([0.0, 0.0]);
-                        let xs: Vec<f32> = if rep[0] > 1e-3 {
-                            let rx = rep[0];
-                            let wrapped = (shifted.x - cam_xy.x).rem_euclid(rx) + cam_xy.x;
-                            let n = ((ortho_half_w / rx).ceil() as i32 + 1).clamp(1, 7);
-                            (-n..=n).map(|k| wrapped + (k as f32) * rx).collect()
-                        } else {
-                            vec![shifted.x]
-                        };
-                        let ys: Vec<f32> = if rep[1] > 1e-3 {
-                            let ry = rep[1];
-                            let wrapped = (shifted.y - cam_xy.y).rem_euclid(ry) + cam_xy.y;
-                            let n = ((ortho_half_h / ry).ceil() as i32 + 1).clamp(1, 7);
-                            (-n..=n).map(|k| wrapped + (k as f32) * ry).collect()
-                        } else {
-                            vec![shifted.y]
-                        };
-                        for y in ys {
-                            for &x in &xs {
-                                let mut p = Vec3::new(x, y, sp_pos.z);
-                                if let Some(step) = snap_step {
-                                    p.x = (p.x / step).round() * step;
-                                    p.y = (p.y / step).round() * step;
-                                }
-                                draw_positions.push(p);
-                            }
-                        }
-                    } else {
-                        draw_positions.push(sp_pos);
-                    }
                     let pid = ensure_pick_id();
                     let mat_key = MaterialKey {
                         albedo: tex_key,
@@ -5813,7 +6810,7 @@ impl WgpuRenderer {
                         has_palette_lut,
                     ];
                     let (custom_shader_key, custom_shader_source) =
-                        self.resolve_shader_cache_ref(world, sp.shader.as_deref());
+                        self.resolve_shader_cache_ref(extracted, sp.shader.as_deref());
                     let mut custom_params = if custom_shader_key.is_some() {
                         pack_shader_params(&sp.shader_params)
                     } else {
@@ -5823,11 +6820,31 @@ impl WgpuRenderer {
                         custom_params[3][0] = lut_width;
                     }
                     let local_aabb = self.meshes.get(&mesh_key).and_then(|gm| gm.local_aabb);
-                    for dp in draw_positions {
-                        let model = Mat4::from_scale_rotation_translation(scale, rot, dp);
+                    if let Some(Component::Parallax2d(px)) = ent.components.get("parallax2d") {
+                        parallax_sprites.push(DeferredParallaxSprite {
+                            eid: eid.as_str(),
+                            px,
+                            sp_pos,
+                            rot,
+                            scale,
+                            pid,
+                            base_color,
+                            use_tex,
+                            mat_key,
+                            mesh_key,
+                            normal_mat,
+                            map_flags,
+                            custom_shader_key,
+                            custom_shader_source,
+                            custom_params,
+                            is_lit_2d,
+                            local_aabb,
+                            sort_layer: sp.sort_layer,
+                            order: sp.order,
+                        });
+                    } else {
+                        let model = Mat4::from_scale_rotation_translation(scale, rot, sp_pos);
                         let world_aabb = local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
-                        let in_camera_frustum =
-                            world_aabb.is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
                         items.push(DrawItem {
                             uniform: DrawUniform {
                                 model: model.to_cols_array_2d(),
@@ -5853,7 +6870,7 @@ impl WgpuRenderer {
                             cast_shadow: false,
                             sort_key: (sp.sort_layer, sp.order, eid.clone()),
                             world_aabb,
-                            in_camera_frustum,
+                            in_camera_frustum: true,
                         });
                     }
                 }
@@ -5863,7 +6880,7 @@ impl WgpuRenderer {
         let ambient_2d = if lights_2d.is_empty() {
             [1.0, 1.0, 1.0, 1.0]
         } else {
-            let env = world.scene.meta.environment.as_ref();
+            let env = extracted.environment.as_ref();
             let col = env
                 .and_then(|e| e.ambient_color.as_deref())
                 .map(parse_hex_color_linear)
@@ -5874,114 +6891,269 @@ impl WgpuRenderer {
         self.light2d
             .upload(&self.queue, ambient_2d, &lights_2d, &occluders_2d);
 
-        let is_3d_space = world.scene.meta.space == SceneSpace::ThreeD;
-        if self.upload_vfx_billboards(
-            world,
-            Vec3::from_array(cam.basis.eye),
-            cam.forward,
-            is_3d_space,
-        ) {
-            items.push(DrawItem {
-                uniform: DrawUniform {
-                    model: Mat4::IDENTITY.to_cols_array_2d(),
-                    normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
-                    base_color: [1.0, 1.0, 1.0, 1.0],
-                    pbr_flags: [0.0, 1.0, 1.0, 0.0],
-                    entity_id_pad: [0, 0, 0, 0],
-                    custom_params: [[0.0; 4]; 4],
-                    emissive_factor: [0.0, 0.0, 0.0, 1.0],
-                    map_flags: [0.0; 4],
-                },
-                buffer: DrawBuffer::Vfx,
-                material_key: MaterialKey::albedo_only("__white".to_string(), false),
-                custom_shader_key: None,
-                custom_shader_source: None,
-                is_alpha_2d: true,
-                is_unlit_2d: true,
-                is_lit_2d: false,
-                is_translucent_3d: false,
-                double_sided: true,
-                transmission: 0.0,
-                cam_dist_sq: 0.0,
-                cast_shadow: false,
-                sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
-                world_aabb: None,
-                in_camera_frustum: true,
-            });
+        let has_vfx_billboards =
+            extracted.vfx.total_particles() > 0 || extracted.vfx.total_trail_points() >= 2;
+        Self::sort_draw_items(&mut items);
+        for item in &items {
+            self.ensure_material_bg(&item.material_key);
+        }
+        self.ensure_custom_pipelines(&items, color_format);
+
+        let can_share_uploads =
+            parallax_sprites.is_empty() && !has_vfx_billboards && !has_translucent_3d;
+        let base_items = if can_share_uploads {
+            Vec::new()
+        } else {
+            items.clone()
+        };
+        let shadow_caster_indices: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| (item.cast_shadow && !item.is_alpha_2d).then_some(idx))
+            .collect();
+
+        let (cull_plan, cull_instances, batch_bases, init_args) =
+            if can_share_uploads && is_3d_space && !vg_enabled {
+                self.build_instanced_cull_plan(&items, None, true)
+            } else {
+                (None, Vec::new(), Vec::new(), Vec::new())
+            };
+
+        let draws_uploaded = if can_share_uploads {
+            if !items.is_empty() {
+                self.ensure_draws_capacity(items.len());
+                let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
+                self.queue
+                    .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+            }
+            true
+        } else {
+            false
+        };
+
+        PreparedFrameScene {
+            items,
+            base_items,
+            id_to_entity,
+            lights,
+            probes,
+            postfx_volumes,
+            fog_volumes,
+            decals,
+            splat_terrains,
+            gpu_particles,
+            parallax_sprites,
+            has_vfx_billboards,
+            has_translucent_3d,
+            shadow_caster_indices,
+            cull_plan,
+            cull_instances,
+            batch_bases,
+            init_args,
+            draws_uploaded,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_scene_for_view(
+        &mut self,
+        scene: &mut PreparedFrameScene<'_>,
+        extracted: &ExtractedFrameData,
+        alpha: f32,
+        cam: &ResolvedCamera,
+        viewport_h: u32,
+        ui_scale: f32,
+        color_format: wgpu::TextureFormat,
+    ) {
+        let cam_planes = extract_frustum_planes(cam.view_proj);
+        if scene.draws_uploaded {
+            for item in &mut scene.items {
+                item.in_camera_frustum = item
+                    .world_aabb
+                    .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+            }
+            return;
         }
 
-        // Preload declared decal textures so `collect_decal_draws` can borrow immutably.
-        if world.scene.meta.space == SceneSpace::ThreeD {
-            for ent in world.entities.values() {
-                if !ent.alive || !ent.visible {
-                    continue;
-                }
-                if let Some(Component::Decal(d)) = ent.components.get("decal")
-                    && let Some(ref tex) = d.texture
-                {
-                    let _ = self.resolve_mesh_map(world, Some(tex), true);
+        scene.items.clone_from(&scene.base_items);
+        let cam_eye = Vec3::from_array(cam.basis.eye);
+        if scene.has_translucent_3d {
+            for item in &mut scene.items {
+                if item.is_translucent_3d {
+                    let pos = Vec3::new(
+                        item.uniform.model[3][0],
+                        item.uniform.model[3][1],
+                        item.uniform.model[3][2],
+                    );
+                    item.cam_dist_sq = (pos - cam_eye).length_squared();
                 }
             }
         }
 
-        // Opaque 3D/tilemaps first (0), then back-to-front translucent 3D (1), then 2D sprites/VFX (2).
-        // Within bucket 0, group identical static 3D `(shader, double_sided, material, mesh)` runs
-        // contiguously so GPU-driven indirect instancing collapses duplicate draws automatically.
-        items.sort_by(|a, b| {
-            let bucket = |i: &DrawItem| -> u8 {
-                if i.is_alpha_2d {
-                    2
-                } else if i.is_translucent_3d {
-                    1
+        if !scene.parallax_sprites.is_empty() {
+            let sim_time = (extracted.captured_tick as f32 + alpha.clamp(0.0, 1.0))
+                / (extracted.tick_rate.max(1) as f32);
+            let cam_xy = Vec2::new(cam.basis.eye[0], cam.basis.eye[1]);
+            let ortho_half_w =
+                if cam.basis.projection == "orthographic" && cam.proj.x_axis.x.abs() > 1e-6 {
+                    1.0 / cam.proj.x_axis.x.abs()
                 } else {
-                    0
-                }
-            };
-            let ba = bucket(a);
-            let bb = bucket(b);
-            ba.cmp(&bb).then_with(|| {
-                if ba == 1 {
-                    b.cam_dist_sq
-                        .partial_cmp(&a.cam_dist_sq)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.sort_key.cmp(&b.sort_key))
-                } else if ba == 0 {
-                    fn static_key(i: &DrawItem) -> (u8, &str) {
-                        match &i.buffer {
-                            DrawBuffer::Static(mk) if !i.is_unlit_2d && !i.is_lit_2d => {
-                                (0u8, mk.as_str())
-                            }
-                            _ => (1u8, ""),
+                    16.0
+                };
+            let ortho_half_h =
+                if cam.basis.projection == "orthographic" && cam.proj.y_axis.y.abs() > 1e-6 {
+                    1.0 / cam.proj.y_axis.y.abs()
+                } else {
+                    9.0
+                };
+            let snap_step = cam.snap_step;
+            for ps in &scene.parallax_sprites {
+                let off = Vec2::from(ps.px.offset.unwrap_or([0.0, 0.0]));
+                let auto = Vec2::from(ps.px.autoscroll.unwrap_or([0.0, 0.0]));
+                let sc = Vec2::from(ps.px.scroll_scale);
+                let shifted = if let Some(anchor) = ps.px.screen_anchor
+                    && ps.px.scroll_scale == [0.0, 0.0]
+                    && cam.basis.projection == "orthographic"
+                {
+                    let logical_h = (viewport_h.max(1) as f32 / ui_scale.max(0.5)).max(1.0);
+                    let world_per_px = (2.0 * ortho_half_h) / logical_h;
+                    let anchor_world = cam_xy
+                        + Vec2::new(
+                            (anchor[0] - 0.5) * 2.0 * ortho_half_w,
+                            (anchor[1] - 0.5) * 2.0 * ortho_half_h,
+                        );
+                    let screen_off =
+                        Vec2::from(ps.px.screen_offset_px.unwrap_or([0.0, 0.0])) * world_per_px;
+                    anchor_world
+                        + screen_off
+                        + off
+                        + auto * sim_time
+                        + Vec2::new(ps.sp_pos.x, ps.sp_pos.y)
+                } else {
+                    Vec2::new(ps.sp_pos.x, ps.sp_pos.y)
+                        + off
+                        + cam_xy * (Vec2::ONE - sc)
+                        + auto * sim_time
+                };
+                let rep = ps.px.repeat_size.unwrap_or([0.0, 0.0]);
+                let xs: Vec<f32> = if rep[0] > 1e-3 {
+                    let rx = rep[0];
+                    let wrapped = (shifted.x - cam_xy.x).rem_euclid(rx) + cam_xy.x;
+                    let n = ((ortho_half_w / rx).ceil() as i32 + 1).clamp(1, 7);
+                    (-n..=n).map(|k| wrapped + (k as f32) * rx).collect()
+                } else {
+                    vec![shifted.x]
+                };
+                let ys: Vec<f32> = if rep[1] > 1e-3 {
+                    let ry = rep[1];
+                    let wrapped = (shifted.y - cam_xy.y).rem_euclid(ry) + cam_xy.y;
+                    let n = ((ortho_half_h / ry).ceil() as i32 + 1).clamp(1, 7);
+                    (-n..=n).map(|k| wrapped + (k as f32) * ry).collect()
+                } else {
+                    vec![shifted.y]
+                };
+                for y in ys {
+                    for &x in &xs {
+                        let mut dp = Vec3::new(x, y, ps.sp_pos.z);
+                        if let Some(step) = snap_step {
+                            dp.x = (dp.x / step).round() * step;
+                            dp.y = (dp.y / step).round() * step;
                         }
+                        let model = Mat4::from_scale_rotation_translation(ps.scale, ps.rot, dp);
+                        let world_aabb =
+                            ps.local_aabb.map(|(mn, mx)| transform_aabb(model, mn, mx));
+                        scene.items.push(DrawItem {
+                            uniform: DrawUniform {
+                                model: model.to_cols_array_2d(),
+                                normal_mat: ps.normal_mat,
+                                base_color: ps.base_color,
+                                pbr_flags: [0.0, 1.0, 1.0, ps.use_tex],
+                                entity_id_pad: [ps.pid, 0, 0, 0],
+                                custom_params: ps.custom_params,
+                                emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                                map_flags: ps.map_flags,
+                            },
+                            buffer: DrawBuffer::Static(ps.mesh_key.clone()),
+                            material_key: ps.mat_key.clone(),
+                            custom_shader_key: ps.custom_shader_key.clone(),
+                            custom_shader_source: ps.custom_shader_source.clone(),
+                            is_alpha_2d: true,
+                            is_unlit_2d: !ps.is_lit_2d,
+                            is_lit_2d: ps.is_lit_2d,
+                            is_translucent_3d: false,
+                            double_sided: true,
+                            transmission: 0.0,
+                            cam_dist_sq: 0.0,
+                            cast_shadow: false,
+                            sort_key: (ps.sort_layer, ps.order, ps.eid.to_string()),
+                            world_aabb,
+                            in_camera_frustum: true,
+                        });
                     }
-                    let ka = static_key(a);
-                    let kb = static_key(b);
-                    ka.0.cmp(&kb.0)
-                        .then_with(|| a.custom_shader_key.cmp(&b.custom_shader_key))
-                        .then_with(|| a.double_sided.cmp(&b.double_sided))
-                        .then_with(|| a.material_key.albedo.cmp(&b.material_key.albedo))
-                        .then_with(|| a.material_key.normal.cmp(&b.material_key.normal))
-                        .then_with(|| a.material_key.mr.cmp(&b.material_key.mr))
-                        .then_with(|| a.material_key.emissive.cmp(&b.material_key.emissive))
-                        .then_with(|| a.material_key.ao.cmp(&b.material_key.ao))
-                        .then_with(|| a.material_key.nearest.cmp(&b.material_key.nearest))
-                        .then_with(|| ka.1.cmp(kb.1))
-                        .then_with(|| a.sort_key.cmp(&b.sort_key))
-                } else {
-                    a.sort_key.cmp(&b.sort_key)
                 }
-            })
-        });
-        for item in &items {
+            }
+        }
+
+        if scene.has_vfx_billboards {
+            let is_3d_space = extracted.space == SceneSpace::ThreeD;
+            if self.upload_vfx_billboards(extracted, cam_eye, cam.forward, is_3d_space) {
+                scene.items.push(DrawItem {
+                    uniform: DrawUniform {
+                        model: Mat4::IDENTITY.to_cols_array_2d(),
+                        normal_mat: Mat4::IDENTITY.to_cols_array_2d(),
+                        base_color: [1.0, 1.0, 1.0, 1.0],
+                        pbr_flags: [0.0, 1.0, 1.0, 0.0],
+                        entity_id_pad: [0, 0, 0, 0],
+                        custom_params: [[0.0; 4]; 4],
+                        emissive_factor: [0.0, 0.0, 0.0, 1.0],
+                        map_flags: [0.0; 4],
+                    },
+                    buffer: DrawBuffer::Vfx,
+                    material_key: MaterialKey::albedo_only("__white".to_string(), false),
+                    custom_shader_key: None,
+                    custom_shader_source: None,
+                    is_alpha_2d: true,
+                    is_unlit_2d: true,
+                    is_lit_2d: false,
+                    is_translucent_3d: false,
+                    double_sided: true,
+                    transmission: 0.0,
+                    cam_dist_sq: 0.0,
+                    cast_shadow: false,
+                    sort_key: (i32::MAX, 0, "__vfx_particles".to_string()),
+                    world_aabb: None,
+                    in_camera_frustum: true,
+                });
+            }
+        }
+
+        for item in &mut scene.items {
+            item.in_camera_frustum = item
+                .world_aabb
+                .is_none_or(|(mn, mx)| aabb_in_frustum(mn, mx, &cam_planes));
+        }
+
+        for item in &scene.items {
             self.ensure_material_bg(&item.material_key);
         }
-        (items, id_to_entity)
+        Self::sort_draw_items(&mut scene.items);
+        self.ensure_custom_pipelines(&scene.items, color_format);
+        scene.shadow_caster_indices.clear();
+        for (idx, item) in scene.items.iter().enumerate() {
+            if item.cast_shadow && !item.is_alpha_2d {
+                scene.shadow_caster_indices.push(idx);
+            }
+        }
+        if !scene.items.is_empty() {
+            self.ensure_draws_capacity(scene.items.len());
+            let uniforms: Vec<DrawUniform> = scene.items.iter().map(|i| i.uniform).collect();
+            self.queue
+                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
+        }
     }
 
-    fn clear_color(world: &World) -> wgpu::Color {
-        let rgba = world
-            .scene
-            .meta
+    fn clear_color(extracted: &ExtractedFrameData) -> wgpu::Color {
+        let rgba = extracted
             .environment
             .as_ref()
             .and_then(|e| e.sky_color.as_deref())
@@ -7459,9 +8631,13 @@ impl WgpuRenderer {
         self.selected_entity_id = id;
     }
 
-    fn resolve_lut_key(&mut self, world: &World, lut_asset: Option<&str>) -> Option<String> {
+    fn resolve_lut_key(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        lut_asset: Option<&str>,
+    ) -> Option<String> {
         let raw = lut_asset?;
-        let rel_path = if let Some(a) = world.scene.assets.get(raw) {
+        let rel_path = if let Some(a) = extracted.assets.get(raw) {
             let norm = normalize_asset_source(&a.path);
             self.known_asset_aliases
                 .entry(raw.to_string())
@@ -7529,121 +8705,180 @@ impl WgpuRenderer {
     fn encode_splat_terrains(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         color_view: &wgpu::TextureView,
         normal_rough_view: Option<&wgpu::TextureView>,
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
+        precollected: Option<&[PreparedSplatTerrain<'_>]>,
     ) {
         self.terrain_splat
-            .clear_for_scene_gen(world.scene_generation);
+            .clear_for_scene_gen(extracted.scene_generation);
         let mut draw_specs: Vec<(String, TerrainSplatUniforms, [String; 4])> = Vec::new();
-        for (eid, ent) in &world.entities {
-            if !ent.alive || !ent.visible {
-                continue;
-            }
-            let Some(Component::Terrain(tc)) = ent.components.get("terrain") else {
-                continue;
-            };
-            if tc.splat_layers.is_empty() && !tc.triplanar_enabled {
-                continue;
-            }
-            let mut hasher = DefaultHasher::new();
-            eid.hash(&mut hasher);
-            if let Ok(serialized) = serde_json::to_string(tc) {
-                serialized.hash(&mut hasher);
-            }
-            let cached_grid = world.terrain_grids.get(eid);
-            if let Some(g) = cached_grid {
-                g.width.hash(&mut hasher);
-                g.depth.hash(&mut hasher);
-                g.size[0].to_bits().hash(&mut hasher);
-                g.size[1].to_bits().hash(&mut hasher);
-                for h in &g.heights {
-                    h.to_bits().hash(&mut hasher);
+        let sun_dir = if setup.has_sun {
+            (-setup.sun_dir_to_sun).to_array()
+        } else {
+            [-0.4, -0.8, -0.3]
+        };
+        let sun_color = [
+            setup.sun_color_intensity[0],
+            setup.sun_color_intensity[1],
+            setup.sun_color_intensity[2],
+        ];
+        let fog_color = [
+            setup.fog_color_density[0],
+            setup.fog_color_density[1],
+            setup.fog_color_density[2],
+        ];
+
+        if let Some(splats) = precollected {
+            for sp in splats {
+                if !self.terrain_splat.has_mesh(&sp.mesh_key)
+                    && let Some(tstate) = self.terrain_states.get(sp.eid)
+                    && let Some(gm) = self.meshes.get(&tstate.mesh_key)
+                    && !tstate.last_vertices.is_empty()
+                    && !gm.cpu_indices.is_empty()
+                {
+                    let verts: Vec<TerrainSplatVertex> = tstate
+                        .last_vertices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| TerrainSplatVertex {
+                            pos: v.pos,
+                            normal: v.normal,
+                            uv: v.uv,
+                            splat_weights: tstate
+                                .last_splat_weights
+                                .get(i)
+                                .copied()
+                                .unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                            color: v.color,
+                        })
+                        .collect();
+                    self.terrain_splat.insert_mesh(
+                        &self.device,
+                        sp.mesh_key.clone(),
+                        &verts,
+                        &gm.cpu_indices,
+                    );
                 }
-            }
-            let key = format!("tsplat:{eid}:{:016x}", hasher.finish());
-            if !self.terrain_splat.has_mesh(&key) {
-                let owned_grid;
-                let grid = if let Some(g) = cached_grid {
-                    g
-                } else {
-                    owned_grid = zulvox_terrain::evaluate_terrain(tc);
-                    &owned_grid
-                };
-                let tmesh = zulvox_terrain::build_terrain_mesh(grid, tc);
-                if tmesh.positions.is_empty() || tmesh.indices.is_empty() {
+                if !self.terrain_splat.has_mesh(&sp.mesh_key) {
                     continue;
                 }
-                let verts: Vec<TerrainSplatVertex> = (0..tmesh.positions.len())
-                    .map(|i| TerrainSplatVertex {
-                        pos: tmesh.positions[i],
-                        normal: tmesh.normals[i],
-                        uv: tmesh.uvs[i],
-                        splat_weights: tmesh
-                            .splat_weights
-                            .get(i)
-                            .copied()
-                            .unwrap_or([1.0, 0.0, 0.0, 0.0]),
-                        color: tmesh.colors[i],
-                    })
-                    .collect();
-                self.terrain_splat
-                    .insert_mesh(&self.device, key.clone(), &verts, &tmesh.indices);
+                let pos = Vec3::from_array(sp.ent.world_transform.position);
+                let rot = Quat::from_xyzw(
+                    sp.ent.world_transform.rotation[0],
+                    sp.ent.world_transform.rotation[1],
+                    sp.ent.world_transform.rotation[2],
+                    sp.ent.world_transform.rotation[3],
+                )
+                .normalize();
+                let scale = Vec3::from_array(sp.ent.world_transform.scale);
+                let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+                let uniforms = TerrainSplatPass::build_uniforms(
+                    setup.view_proj,
+                    model,
+                    setup.camera_pos,
+                    sun_dir,
+                    sun_color,
+                    setup.sun_color_intensity[3],
+                    setup.ambient_color,
+                    setup.ambient_intensity,
+                    fog_color,
+                    setup.fog_color_density[3],
+                    sp.tc,
+                    sp.has_tex,
+                );
+                draw_specs.push((sp.mesh_key.clone(), uniforms, sp.tex_keys.clone()));
             }
-            let mut has_tex = [false; 4];
-            let tex_keys: [String; 4] = std::array::from_fn(|i| {
-                if let Some(layer) = tc.splat_layers.get(i)
-                    && let Some(k) = self.resolve_mesh_map(world, layer.albedo_map.as_deref(), true)
-                {
-                    has_tex[i] = true;
-                    k
-                } else {
-                    "__white".to_string()
+        } else {
+            for (eid, ent) in &extracted.entities {
+                if !ent.alive || !ent.visible {
+                    continue;
                 }
-            });
-            let pos = Vec3::from_array(ent.world_transform.position);
-            let rot = Quat::from_xyzw(
-                ent.world_transform.rotation[0],
-                ent.world_transform.rotation[1],
-                ent.world_transform.rotation[2],
-                ent.world_transform.rotation[3],
-            )
-            .normalize();
-            let scale = Vec3::from_array(ent.world_transform.scale);
-            let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
-            let sun_dir = if setup.has_sun {
-                (-setup.sun_dir_to_sun).to_array()
-            } else {
-                [-0.4, -0.8, -0.3]
-            };
-            let sun_color = [
-                setup.sun_color_intensity[0],
-                setup.sun_color_intensity[1],
-                setup.sun_color_intensity[2],
-            ];
-            let fog_color = [
-                setup.fog_color_density[0],
-                setup.fog_color_density[1],
-                setup.fog_color_density[2],
-            ];
-            let uniforms = TerrainSplatPass::build_uniforms(
-                setup.view_proj,
-                model,
-                setup.camera_pos,
-                sun_dir,
-                sun_color,
-                setup.sun_color_intensity[3],
-                setup.ambient_color,
-                setup.ambient_intensity,
-                fog_color,
-                setup.fog_color_density[3],
-                tc,
-                has_tex,
-            );
-            draw_specs.push((key, uniforms, tex_keys));
+                let Some(Component::Terrain(tc)) = ent.components.get("terrain") else {
+                    continue;
+                };
+                if tc.splat_layers.is_empty() && !tc.triplanar_enabled {
+                    continue;
+                }
+                let _ = self.ensure_terrain_mesh(eid, tc, extracted);
+                let rev = self
+                    .terrain_states
+                    .get(eid)
+                    .map_or(0, |s| s.terrain_revision);
+                let key = format!("tsplat:{eid}:r{rev}");
+                if !self.terrain_splat.has_mesh(&key)
+                    && let Some(tstate) = self.terrain_states.get(eid)
+                    && let Some(gm) = self.meshes.get(&tstate.mesh_key)
+                    && !tstate.last_vertices.is_empty()
+                    && !gm.cpu_indices.is_empty()
+                {
+                    let verts: Vec<TerrainSplatVertex> = tstate
+                        .last_vertices
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| TerrainSplatVertex {
+                            pos: v.pos,
+                            normal: v.normal,
+                            uv: v.uv,
+                            splat_weights: tstate
+                                .last_splat_weights
+                                .get(i)
+                                .copied()
+                                .unwrap_or([1.0, 0.0, 0.0, 0.0]),
+                            color: v.color,
+                        })
+                        .collect();
+                    self.terrain_splat.insert_mesh(
+                        &self.device,
+                        key.clone(),
+                        &verts,
+                        &gm.cpu_indices,
+                    );
+                }
+                if !self.terrain_splat.has_mesh(&key) {
+                    continue;
+                }
+                let mut has_tex = [false; 4];
+                let tex_keys: [String; 4] = std::array::from_fn(|i| {
+                    if let Some(layer) = tc.splat_layers.get(i)
+                        && let Some(k) =
+                            self.resolve_mesh_map(extracted, layer.albedo_map.as_deref(), true)
+                    {
+                        has_tex[i] = true;
+                        k
+                    } else {
+                        "__white".to_string()
+                    }
+                });
+                let pos = Vec3::from_array(ent.world_transform.position);
+                let rot = Quat::from_xyzw(
+                    ent.world_transform.rotation[0],
+                    ent.world_transform.rotation[1],
+                    ent.world_transform.rotation[2],
+                    ent.world_transform.rotation[3],
+                )
+                .normalize();
+                let scale = Vec3::from_array(ent.world_transform.scale);
+                let model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+                let uniforms = TerrainSplatPass::build_uniforms(
+                    setup.view_proj,
+                    model,
+                    setup.camera_pos,
+                    sun_dir,
+                    sun_color,
+                    setup.sun_color_intensity[3],
+                    setup.ambient_color,
+                    setup.ambient_intensity,
+                    fog_color,
+                    setup.fog_color_density[3],
+                    tc,
+                    has_tex,
+                );
+                draw_specs.push((key, uniforms, tex_keys));
+            }
         }
         if draw_specs.is_empty() {
             return;
@@ -7672,77 +8907,138 @@ impl WgpuRenderer {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_gpu_particles(
+    pub fn gpu_particles(&self) -> &GpuParticlesPass {
+        &self.gpu_particles
+    }
+
+    pub fn readback_gpu_particle_bytes(&self, emitter_id: &str) -> Option<Vec<u8>> {
+        self.gpu_particles
+            .readback_emitter_bytes(&self.device, &self.queue, emitter_id)
+    }
+
+    fn encode_gpu_particles_update(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        world: &World,
+        extracted: &ExtractedFrameData,
+        precollected: Option<&[PreparedGpuParticle<'_>]>,
+    ) {
+        let items: Vec<(&str, [f32; 3], &zulvox_contract::GpuParticlesComponent)> =
+            if let Some(pre) = precollected {
+                pre.iter().map(|p| (p.eid, p.pos, p.cfg)).collect()
+            } else {
+                let mut out = Vec::new();
+                for (eid, ent) in &extracted.entities {
+                    if !ent.alive || !ent.visible {
+                        continue;
+                    }
+                    if let Some(Component::GpuParticles(gp)) = ent.components.get("gpuParticles")
+                        && gp.enabled
+                        && gp.count > 0
+                    {
+                        out.push((eid.as_str(), ent.world_transform.position, gp));
+                    }
+                }
+                out
+            };
+        self.gpu_particles.prepare_and_update(
+            &self.device,
+            &self.queue,
+            encoder,
+            &items,
+            extracted.sim_time as f32,
+            extracted.scene_generation,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gpu_particles_draw(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        precollected: Option<&[PreparedGpuParticle<'_>]>,
     ) {
-        self.gpu_particles
-            .clear_for_scene_gen(world.scene_generation);
-        let mut specs: Vec<(
-            String,
-            [f32; 3],
-            zulvox_contract::GpuParticlesComponent,
-            String,
-        )> = Vec::new();
-        for (eid, ent) in &world.entities {
-            if !ent.alive || !ent.visible {
-                continue;
-            }
-            if let Some(Component::GpuParticles(gp)) = ent.components.get("gpuParticles")
-                && gp.enabled
-                && gp.count > 0
-            {
-                let tk = self
-                    .resolve_mesh_map(world, gp.texture.as_deref(), true)
-                    .unwrap_or_else(|| "__white".to_string());
-                specs.push((eid.clone(), ent.world_transform.position, gp.clone(), tk));
-            }
-        }
-        if specs.is_empty() {
-            return;
-        }
         let fallback_view = &self.textures["__white"].view;
         let items: Vec<(
-            String,
+            &str,
             [f32; 3],
-            zulvox_contract::GpuParticlesComponent,
+            &zulvox_contract::GpuParticlesComponent,
             &wgpu::TextureView,
-        )> = specs
-            .into_iter()
-            .map(|(eid, pos, cfg, tk)| {
-                let tv = self
-                    .textures
-                    .get(&tk)
-                    .map(|t| &t.view)
-                    .unwrap_or(fallback_view);
-                (eid, pos, cfg, tv)
-            })
-            .collect();
-        self.gpu_particles.encode_all(
+        )> = if let Some(pre) = precollected {
+            if pre.is_empty() {
+                return;
+            }
+            pre.iter()
+                .map(|p| {
+                    let tv = self
+                        .textures
+                        .get(&p.tex_key)
+                        .map(|t| &t.view)
+                        .unwrap_or(fallback_view);
+                    (p.eid, p.pos, p.cfg, tv)
+                })
+                .collect()
+        } else {
+            let mut specs: Vec<(
+                &str,
+                [f32; 3],
+                &zulvox_contract::GpuParticlesComponent,
+                String,
+            )> = Vec::new();
+            for (eid, ent) in &extracted.entities {
+                if !ent.alive || !ent.visible {
+                    continue;
+                }
+                if let Some(Component::GpuParticles(gp)) = ent.components.get("gpuParticles")
+                    && gp.enabled
+                    && gp.count > 0
+                {
+                    let tk = self
+                        .resolve_mesh_map(extracted, gp.texture.as_deref(), true)
+                        .unwrap_or_else(|| "__white".to_string());
+                    specs.push((eid.as_str(), ent.world_transform.position, gp, tk));
+                }
+            }
+            if specs.is_empty() {
+                return;
+            }
+            let fallback_view = &self.textures["__white"].view;
+            specs
+                .into_iter()
+                .map(|(eid, pos, cfg, tk)| {
+                    let tv = self
+                        .textures
+                        .get(&tk)
+                        .map(|t| &t.view)
+                        .unwrap_or(fallback_view);
+                    (eid, pos, cfg, tv)
+                })
+                .collect()
+        };
+        let cam_u = GpuParticleCameraUniforms {
+            view_proj: setup.view_proj,
+            cam_right: setup.camera_right,
+            cam_up: setup.camera_up,
+            width,
+            height,
+            near: setup.camera_near,
+            far: setup.camera_far,
+            camera_ortho: setup.camera_ortho,
+        };
+        self.gpu_particles.draw_for_camera(
             &self.device,
             &self.queue,
             encoder,
+            &items,
+            &cam_u,
             color_view,
             depth_view,
             format,
-            width,
-            height,
-            setup.view_proj,
-            setup.camera_right,
-            setup.camera_up,
-            setup.camera_near,
-            setup.camera_far,
-            setup.camera_ortho,
-            setup.time_s,
-            &items,
         );
     }
 
@@ -7750,7 +9046,7 @@ impl WgpuRenderer {
     fn encode_outlines(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         items: &[DrawItem],
         color_view: &wgpu::TextureView,
@@ -7761,7 +9057,7 @@ impl WgpuRenderer {
         let mut specs: Vec<(OutlineDrawUniform, String, String)> = Vec::new();
         for item in items {
             let eid = &item.sort_key.2;
-            let Some(ent) = world.entities.get(eid) else {
+            let Some(ent) = extracted.entities.get(eid) else {
                 continue;
             };
             if !ent.alive || !ent.visible {
@@ -7847,35 +9143,46 @@ impl WgpuRenderer {
 
     fn collect_fog_volumes(
         &self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         width: u32,
         height: u32,
         apply_tonemap: bool,
+        precollected: Option<&[PreparedFogVol<'_>]>,
     ) -> Option<FogVolumeUniforms> {
         let mut entries: Vec<(
             i32,
             &str,
             &zulvox_sim::EntityState,
             &zulvox_contract::FogVolumeComponent,
-        )> = Vec::new();
-        for (eid, ent) in &world.entities {
-            if !ent.alive || !ent.visible {
-                continue;
+        )> = if let Some(pre) = precollected {
+            if pre.is_empty() {
+                return None;
             }
-            if let Some(Component::FogVolume(fv)) = ent.components.get("fogVolume")
-                && fv.enabled
-                && fv.density > 1e-5
-            {
-                entries.push((fv.priority, eid.as_str(), ent, fv));
+            pre.iter()
+                .map(|v| (v.priority, v.id, v.ent, v.cfg))
+                .collect()
+        } else {
+            let mut out = Vec::new();
+            for (eid, ent) in &extracted.entities {
+                if !ent.alive || !ent.visible {
+                    continue;
+                }
+                if let Some(Component::FogVolume(fv)) = ent.components.get("fogVolume")
+                    && fv.enabled
+                    && fv.density > 1e-5
+                {
+                    out.push((fv.priority, eid.as_str(), ent, fv));
+                }
             }
-        }
+            out
+        };
         if entries.is_empty() {
             return None;
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
         entries.truncate(MAX_FOG_VOLUMES);
-        let is_2d = world.scene.meta.space == SceneSpace::TwoD;
+        let is_2d = extracted.space == SceneSpace::TwoD;
         let mut uniforms = FogVolumeUniforms {
             inv_view_proj: setup.view_proj.inverse().to_cols_array_2d(),
             camera_pos: [
@@ -7901,11 +9208,12 @@ impl WgpuRenderer {
 
     fn collect_decal_draws(
         &self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         target_format: wgpu::TextureFormat,
+        precollected: Option<&[PreparedDecal<'_>]>,
     ) -> Vec<DecalDrawItem<'_>> {
-        if world.scene.meta.space != SceneSpace::ThreeD {
+        if extracted.space != SceneSpace::ThreeD {
             return Vec::new();
         }
         let mut entries: Vec<(
@@ -7913,15 +9221,26 @@ impl WgpuRenderer {
             &str,
             &zulvox_sim::EntityState,
             &zulvox_contract::DecalComponent,
-        )> = Vec::new();
-        for (eid, ent) in &world.entities {
-            if !ent.alive || !ent.visible {
-                continue;
+            Option<&str>,
+        )> = if let Some(pre) = precollected {
+            if pre.is_empty() {
+                return Vec::new();
             }
-            if let Some(Component::Decal(d)) = ent.components.get("decal") {
-                entries.push((d.sort_order, eid.as_str(), ent, d));
+            pre.iter()
+                .map(|d| (d.sort_order, d.id, d.ent, d.cfg, d.tex_key.as_deref()))
+                .collect()
+        } else {
+            let mut out = Vec::new();
+            for (eid, ent) in &extracted.entities {
+                if !ent.alive || !ent.visible {
+                    continue;
+                }
+                if let Some(Component::Decal(d)) = ent.components.get("decal") {
+                    out.push((d.sort_order, eid.as_str(), ent, d, None));
+                }
             }
-        }
+            out
+        };
         if entries.is_empty() {
             return Vec::new();
         }
@@ -7935,7 +9254,7 @@ impl WgpuRenderer {
             1.0
         };
         let mut out = Vec::with_capacity(entries.len());
-        for (_, _, ent, d) in entries {
+        for (_, _, ent, d, pre_tex_key) in entries {
             let wt = &ent.world_transform;
             let model = Mat4::from_scale_rotation_translation(
                 Vec3::from_array(wt.scale),
@@ -7949,19 +9268,23 @@ impl WgpuRenderer {
                 Vec3::from_array(wt.position),
             );
             let inv_model = model.inverse();
-            let tex_key = d.texture.as_deref().and_then(|raw| {
-                let rel = world
-                    .scene
-                    .assets
-                    .get(raw)
-                    .map(|a| a.path.as_str())
-                    .unwrap_or(raw);
-                let k = self.texture_typed_key(rel, true).to_cache_id();
-                self.textures.contains_key(&k).then_some(k)
-            });
-            let (use_tex, albedo_view) = match tex_key.as_deref() {
-                Some(k) => (1.0, &self.textures[k].view),
-                None => (0.0, &self.textures["__white"].view),
+            let owned_tex_key = if pre_tex_key.is_some() {
+                None
+            } else {
+                d.texture.as_deref().and_then(|raw| {
+                    let rel = extracted
+                        .assets
+                        .get(raw)
+                        .map(|a| a.path.as_str())
+                        .unwrap_or(raw);
+                    let k = self.texture_typed_key(rel, true).to_cache_id();
+                    self.textures.contains_key(&k).then_some(k)
+                })
+            };
+            let tex_key = pre_tex_key.or(owned_tex_key.as_deref());
+            let (use_tex, albedo_view) = match tex_key {
+                Some(k) if self.textures.contains_key(k) => (1.0, &self.textures[k].view),
+                _ => (0.0, &self.textures["__white"].view),
             };
             let color = parse_hex_color_linear(&d.color);
             out.push(DecalDrawItem {
@@ -8010,12 +9333,13 @@ impl WgpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_frame_color_passes(
+    fn encode_frame_color_passes_with_scene(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        world: &World,
+        extracted: &ExtractedFrameData,
         setup: &FrameSetup,
         items: &[DrawItem],
+        scene: Option<&PreparedFrameScene<'_>>,
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
@@ -8025,16 +9349,46 @@ impl WgpuRenderer {
         defer_postfx: bool,
         pack_dlss_rr: bool,
         compute_dlss_mvec: bool,
+        allow_hiz: bool,
     ) {
         let width = setup.render_w;
         let height = setup.render_h;
         let cluster_selections = self.build_cluster_selections(items, setup, height);
-        let is_3d = world.scene.meta.space == SceneSpace::ThreeD;
+        let is_3d = extracted.space == SceneSpace::ThreeD;
         let gpu_cull_enabled = is_3d && setup.vg_cfg.as_ref().is_none_or(|c| c.gpu_cull);
-        let hi_z_enabled = is_3d && setup.vg_cfg.as_ref().is_none_or(|c| c.hi_z_occlusion);
+        let hi_z_enabled =
+            allow_hiz && is_3d && setup.vg_cfg.as_ref().is_none_or(|c| c.hi_z_occlusion);
         let frustum_cull = setup.vg_cfg.as_ref().is_none_or(|c| c.frustum_cull);
-        let (cull_plan, cull_instances, batch_bases, init_args) =
-            self.build_instanced_cull_plan(items, cluster_selections.as_deref(), gpu_cull_enabled);
+        let owned_cull;
+        let (cull_plan, cull_instances, batch_bases, init_args): (
+            Option<&InstancedCullPlan>,
+            &[GpuCullInstance],
+            &[u32],
+            &[DrawIndexedIndirectArgsPod],
+        ) = if let Some(sc) = scene
+            && cluster_selections.is_none()
+            && gpu_cull_enabled
+            && sc.draws_uploaded
+        {
+            (
+                sc.cull_plan.as_ref(),
+                &sc.cull_instances,
+                &sc.batch_bases,
+                &sc.init_args,
+            )
+        } else {
+            owned_cull = self.build_instanced_cull_plan(
+                items,
+                cluster_selections.as_deref(),
+                gpu_cull_enabled,
+            );
+            (
+                owned_cull.0.as_ref(),
+                &owned_cull.1,
+                &owned_cull.2,
+                &owned_cull.3,
+            )
+        };
         let (cluster_inputs, cluster_indirect) = self.build_cluster_indirect_inputs(
             items,
             cluster_selections.as_deref(),
@@ -8062,9 +9416,9 @@ impl WgpuRenderer {
                 prev_view_proj,
                 frustum_cull,
                 hi_z_enabled,
-                &cull_instances,
-                &batch_bases,
-                &init_args,
+                cull_instances,
+                batch_bases,
+                init_args,
             );
         }
         if !cluster_inputs.is_empty() {
@@ -8099,15 +9453,23 @@ impl WgpuRenderer {
             || setup.gi_cfg.is_some()
             || setup.clouds_cfg.is_some()
             || setup.ocean_cfg.is_some();
-        let clear = Self::clear_color(world);
-        let grade = evaluate_postfx_volumes(world, setup.camera_pos);
+        let clear = Self::clear_color(extracted);
+        let grade = evaluate_postfx_volumes_with_precollected(
+            extracted,
+            setup.camera_pos,
+            scene.map(|s| s.postfx_volumes.as_slice()),
+        );
         let lut_key = if grade.active {
-            self.resolve_lut_key(world, grade.lut_asset.as_deref())
+            self.resolve_lut_key(extracted, grade.lut_asset.as_deref())
         } else {
             None
         };
         self.last_postfx_grade = grade.clone();
         self.last_lut_key = lut_key.clone();
+        let pre_splat = scene.map(|s| s.splat_terrains.as_slice());
+        let pre_decals = scene.map(|s| s.decals.as_slice());
+        let pre_fog = scene.map(|s| s.fog_volumes.as_slice());
+        let pre_particles = scene.map(|s| s.gpu_particles.as_slice());
 
         if !setup.postfx_active {
             let sdr_target = if grade.active {
@@ -8127,32 +9489,35 @@ impl WgpuRenderer {
                 setup.draw_skybox,
                 items,
                 cluster_selections.as_deref(),
-                cull_plan.as_ref(),
+                cull_plan,
                 cluster_ind_opt,
                 &mut batch_stats,
             );
             if is_3d {
                 self.encode_splat_terrains(
                     encoder,
-                    world,
+                    extracted,
                     setup,
                     &sdr_target,
                     None,
                     depth_view,
                     format,
+                    pre_splat,
                 );
-                self.decal.ensure_forward_pipeline(&self.device, format);
-                let decals = self.collect_decal_draws(world, setup, format);
-                batch_stats.decals_drawn = decals.len() as u32;
-                self.decal.encode_forward(
-                    &self.device,
-                    &self.queue,
-                    encoder,
-                    &sdr_target,
-                    depth_view,
-                    format,
-                    &decals,
-                );
+                if pre_decals.is_none_or(|d| !d.is_empty()) {
+                    self.decal.ensure_forward_pipeline(&self.device, format);
+                    let decals = self.collect_decal_draws(extracted, setup, format, pre_decals);
+                    batch_stats.decals_drawn = decals.len() as u32;
+                    self.decal.encode_forward(
+                        &self.device,
+                        &self.queue,
+                        encoder,
+                        &sdr_target,
+                        depth_view,
+                        format,
+                        &decals,
+                    );
+                }
                 if hi_z_enabled {
                     self.gpu_cull.encode_hiz_build(
                         &self.device,
@@ -8163,7 +9528,9 @@ impl WgpuRenderer {
                     );
                 }
             }
-            if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+            if let Some(fog_u) =
+                self.collect_fog_volumes(extracted, setup, width, height, false, pre_fog)
+            {
                 self.fog_volume.ensure_pipeline(&self.device, format);
                 self.fog_volume.encode(
                     &self.device,
@@ -8175,15 +9542,16 @@ impl WgpuRenderer {
                     &fog_u,
                 );
             }
-            self.encode_gpu_particles(
+            self.encode_gpu_particles_draw(
                 encoder,
-                world,
+                extracted,
                 setup,
                 &sdr_target,
                 depth_view,
                 format,
                 width,
                 height,
+                pre_particles,
             );
             if grade.active {
                 let (lut_view, lut_size) = lut_key
@@ -8203,7 +9571,7 @@ impl WgpuRenderer {
                 );
             }
             self.encode_outlines(
-                encoder, world, setup, items, color_view, format, width, height,
+                encoder, extracted, setup, items, color_view, format, width, height,
             );
             self.last_batch_stats = batch_stats;
             return;
@@ -8242,33 +9610,41 @@ impl WgpuRenderer {
                     setup.draw_skybox,
                     items,
                     cluster_selections.as_deref(),
-                    cull_plan.as_ref(),
+                    cull_plan,
                     cluster_ind_opt,
                     &mut batch_stats,
                 );
                 if is_3d {
                     self.encode_splat_terrains(
                         encoder,
-                        world,
+                        extracted,
                         setup,
                         &hdr_color_view,
                         Some(&g_normal_rough_view),
                         &hdr_depth_view,
                         HDR_COLOR_FORMAT,
+                        pre_splat,
                     );
-                    self.decal
-                        .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
-                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
-                    batch_stats.decals_drawn = decals.len() as u32;
-                    self.decal.encode_forward(
-                        &self.device,
-                        &self.queue,
-                        encoder,
-                        &hdr_color_view,
-                        &hdr_depth_view,
-                        HDR_COLOR_FORMAT,
-                        &decals,
-                    );
+                    if pre_decals.is_none_or(|d| !d.is_empty()) {
+                        self.decal
+                            .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
+                        let decals = self.collect_decal_draws(
+                            extracted,
+                            setup,
+                            HDR_COLOR_FORMAT,
+                            pre_decals,
+                        );
+                        batch_stats.decals_drawn = decals.len() as u32;
+                        self.decal.encode_forward(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            &hdr_color_view,
+                            &hdr_depth_view,
+                            HDR_COLOR_FORMAT,
+                            &decals,
+                        );
+                    }
                     if hi_z_enabled {
                         self.gpu_cull.encode_hiz_build(
                             &self.device,
@@ -8279,7 +9655,9 @@ impl WgpuRenderer {
                         );
                     }
                 }
-                if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+                if let Some(fog_u) =
+                    self.collect_fog_volumes(extracted, setup, width, height, false, pre_fog)
+                {
                     self.fog_volume
                         .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
                     self.fog_volume.encode(
@@ -8292,15 +9670,16 @@ impl WgpuRenderer {
                         &fog_u,
                     );
                 }
-                self.encode_gpu_particles(
+                self.encode_gpu_particles_draw(
                     encoder,
-                    world,
+                    extracted,
                     setup,
                     &hdr_color_view,
                     &hdr_depth_view,
                     HDR_COLOR_FORMAT,
                     width,
                     height,
+                    pre_particles,
                 );
             }
             self.last_batch_stats = batch_stats;
@@ -8382,7 +9761,7 @@ impl WgpuRenderer {
                 );
             }
             self.encode_outlines(
-                encoder, world, setup, items, color_view, format, width, height,
+                encoder, extracted, setup, items, color_view, format, width, height,
             );
             return;
         }
@@ -8401,7 +9780,7 @@ impl WgpuRenderer {
                     &pfx_t.hdr_depth_view,
                     items,
                     cluster_selections.as_deref(),
-                    cull_plan.as_ref(),
+                    cull_plan,
                     cluster_ind_opt,
                     &mut batch_stats,
                 );
@@ -8412,8 +9791,13 @@ impl WgpuRenderer {
                         && i.custom_shader_key.is_some()
                 });
                 if is_3d {
-                    if !has_fwd_custom_shader {
-                        let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                    if !has_fwd_custom_shader && pre_decals.is_none_or(|d| !d.is_empty()) {
+                        let decals = self.collect_decal_draws(
+                            extracted,
+                            setup,
+                            HDR_COLOR_FORMAT,
+                            pre_decals,
+                        );
                         batch_stats.decals_drawn = decals.len() as u32;
                         let gbuf = self.deferred.targets();
                         self.decal.encode_deferred(
@@ -8503,11 +9887,12 @@ impl WgpuRenderer {
                     None,
                 );
             }
-            if is_3d && has_fwd_custom_shader {
+            if is_3d && has_fwd_custom_shader && pre_decals.is_none_or(|d| !d.is_empty()) {
                 self.decal
                     .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
                 let drawn = {
-                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
+                    let decals =
+                        self.collect_decal_draws(extracted, setup, HDR_COLOR_FORMAT, pre_decals);
                     let pfx_t = self.postfx.targets();
                     self.decal.encode_forward(
                         &self.device,
@@ -8546,19 +9931,26 @@ impl WgpuRenderer {
                     cluster_selections.as_deref(),
                 );
                 if is_3d {
-                    self.decal
-                        .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
-                    let decals = self.collect_decal_draws(world, setup, HDR_COLOR_FORMAT);
-                    batch_stats.decals_drawn = decals.len() as u32;
-                    self.decal.encode_forward(
-                        &self.device,
-                        &self.queue,
-                        encoder,
-                        &pfx_t.hdr_color_view,
-                        &pfx_t.hdr_depth_view,
-                        HDR_COLOR_FORMAT,
-                        &decals,
-                    );
+                    if pre_decals.is_none_or(|d| !d.is_empty()) {
+                        self.decal
+                            .ensure_forward_pipeline(&self.device, HDR_COLOR_FORMAT);
+                        let decals = self.collect_decal_draws(
+                            extracted,
+                            setup,
+                            HDR_COLOR_FORMAT,
+                            pre_decals,
+                        );
+                        batch_stats.decals_drawn = decals.len() as u32;
+                        self.decal.encode_forward(
+                            &self.device,
+                            &self.queue,
+                            encoder,
+                            &pfx_t.hdr_color_view,
+                            &pfx_t.hdr_depth_view,
+                            HDR_COLOR_FORMAT,
+                            &decals,
+                        );
+                    }
                     if hi_z_enabled {
                         self.gpu_cull.encode_hiz_build(
                             &self.device,
@@ -8873,15 +10265,18 @@ impl WgpuRenderer {
             if is_3d {
                 self.encode_splat_terrains(
                     encoder,
-                    world,
+                    extracted,
                     setup,
                     &hdr_color_view,
                     Some(&g_normal_rough_view),
                     &hdr_depth_view,
                     HDR_COLOR_FORMAT,
+                    pre_splat,
                 );
             }
-            if let Some(fog_u) = self.collect_fog_volumes(world, setup, width, height, false) {
+            if let Some(fog_u) =
+                self.collect_fog_volumes(extracted, setup, width, height, false, pre_fog)
+            {
                 self.fog_volume
                     .ensure_pipeline(&self.device, HDR_COLOR_FORMAT);
                 self.fog_volume.encode(
@@ -8894,15 +10289,16 @@ impl WgpuRenderer {
                     &fog_u,
                 );
             }
-            self.encode_gpu_particles(
+            self.encode_gpu_particles_draw(
                 encoder,
-                world,
+                extracted,
                 setup,
                 &hdr_color_view,
                 &hdr_depth_view,
                 HDR_COLOR_FORMAT,
                 width,
                 height,
+                pre_particles,
             );
         }
 
@@ -8971,7 +10367,7 @@ impl WgpuRenderer {
             );
         }
         self.encode_outlines(
-            encoder, world, setup, items, color_view, format, width, height,
+            encoder, extracted, setup, items, color_view, format, width, height,
         );
     }
 
@@ -9302,8 +10698,32 @@ impl WgpuRenderer {
         height: u32,
         alpha: f32,
     ) {
-        self.render_to_view_with_camera(
-            world,
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.render_to_surface_extracted(
+            &extracted,
+            surface_view,
+            depth_view,
+            format,
+            width,
+            height,
+            alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_surface_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        surface_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) {
+        self.render_to_view_with_camera_extracted(
+            extracted,
             surface_view,
             depth_view,
             format,
@@ -9314,11 +10734,12 @@ impl WgpuRenderer {
         );
     }
 
-    fn encode_shadow_for_items(
+    fn encode_shadow_for_casters(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         setup: &FrameSetup,
         items: &[DrawItem],
+        caster_indices: Option<&[usize]>,
     ) {
         self.shadow_resources
             .upload_uniforms(&self.queue, &setup.shadow_uniforms);
@@ -9327,38 +10748,46 @@ impl WgpuRenderer {
                 .ensure_resolution(&self.device, setup.shadow_cfg.resolution);
             let meshes = &self.meshes;
             let skinned_meshes = &self.skinned_meshes;
-            let casters: Vec<ShadowDraw<'_>> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| {
-                    if !item.cast_shadow || item.is_alpha_2d {
-                        return None;
+            let make_shadow_draw = |idx: usize, item: &DrawItem| -> Option<ShadowDraw<'_>> {
+                if !item.cast_shadow || item.is_alpha_2d {
+                    return None;
+                }
+                let (vb, ib, first_index, index_count) = match &item.buffer {
+                    DrawBuffer::Static(mesh_key) => {
+                        let gm = meshes.get(mesh_key)?;
+                        (&gm.vb, &gm.ib, 0, gm.index_count)
                     }
-                    let (vb, ib, first_index, index_count) = match &item.buffer {
-                        DrawBuffer::Static(mesh_key) => {
-                            let gm = meshes.get(mesh_key)?;
-                            (&gm.vb, &gm.ib, 0, gm.index_count)
-                        }
-                        DrawBuffer::Skinned {
-                            entity_id: eid,
-                            first_index,
-                            index_count,
-                        } => {
-                            let gs = skinned_meshes.get(eid)?;
-                            (&gs.vb, &gs.ib, *first_index, *index_count)
-                        }
-                        DrawBuffer::Vfx => return None,
-                    };
-                    Some(ShadowDraw {
-                        draw_idx: idx as u32,
-                        vb,
-                        ib,
+                    DrawBuffer::Skinned {
+                        entity_id: eid,
                         first_index,
                         index_count,
-                        world_aabb: item.world_aabb,
-                    })
+                    } => {
+                        let gs = skinned_meshes.get(eid)?;
+                        (&gs.vb, &gs.ib, *first_index, *index_count)
+                    }
+                    DrawBuffer::Vfx => return None,
+                };
+                Some(ShadowDraw {
+                    draw_idx: idx as u32,
+                    vb,
+                    ib,
+                    first_index,
+                    index_count,
+                    world_aabb: item.world_aabb,
                 })
-                .collect();
+            };
+            let casters: Vec<ShadowDraw<'_>> = if let Some(indices) = caster_indices {
+                indices
+                    .iter()
+                    .filter_map(|&idx| items.get(idx).and_then(|item| make_shadow_draw(idx, item)))
+                    .collect()
+            } else {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| make_shadow_draw(idx, item))
+                    .collect()
+            };
             self.shadow_resources.encode_shadow_passes(
                 &self.queue,
                 encoder,
@@ -9373,6 +10802,39 @@ impl WgpuRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn encode_scene_ui_extracted(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        extracted: &ExtractedFrameData,
+        color_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        ui_scale: f32,
+    ) -> bool {
+        let Some(ref ui_doc) = extracted.ui_doc else {
+            return false;
+        };
+        self.ui_pass.encode_document_slot_scaled_with_assets(
+            &self.device,
+            &self.queue,
+            encoder,
+            color_view,
+            format,
+            width,
+            height,
+            ui_scale,
+            ui_doc,
+            &extracted.strings,
+            &extracted.ui_bindings,
+            self.hovered_ui.as_deref(),
+            self.pressed_ui.as_deref(),
+            0,
+            Some(&extracted.assets),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_view_with_camera(
         &mut self,
         world: &World,
@@ -9384,19 +10846,49 @@ impl WgpuRenderer {
         alpha: f32,
         override_cam: Option<&CameraOverride>,
     ) {
-        self.last_scene_dxr_mode = world
-            .scene
-            .meta
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.render_to_view_with_camera_extracted(
+            &extracted,
+            color_view,
+            depth_view,
+            format,
+            width,
+            height,
+            alpha,
+            override_cam,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view_with_camera_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+        override_cam: Option<&CameraOverride>,
+    ) {
+        let t_submit = Instant::now();
+        let frame_id = if extracted.frame_id != 0 {
+            extracted.frame_id
+        } else {
+            self.external_frame_id.unwrap_or(self.frame_counter)
+        };
+        self.last_scene_dxr_mode = extracted
             .environment
             .as_ref()
             .and_then(|e| e.dxr.as_ref())
             .filter(|c| c.enabled)
             .map(|c| c.mode);
         if override_cam.is_none()
-            && let Some(split_cfg) = self.effective_splitscreen(world, None)
+            && let Some(split_cfg) = self.effective_splitscreen(extracted, None)
         {
-            let vps = self.render_splitscreen_tiles(
-                world, color_view, format, width, height, alpha, &split_cfg,
+            let (vps, view_stats) = self.render_splitscreen_tiles(
+                extracted, color_view, format, width, height, alpha, &split_cfg,
             );
             let mut encoder = self
                 .device
@@ -9408,18 +10900,14 @@ impl WgpuRenderer {
                 .as_ref()
                 .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
             if !suppress_scene_ui {
-                self.ui_pass.encode_scaled(
-                    &self.device,
-                    &self.queue,
+                self.encode_scene_ui_extracted(
                     &mut encoder,
+                    extracted,
                     color_view,
                     format,
                     width,
                     height,
                     self.ui_scale,
-                    world,
-                    self.hovered_ui.as_deref(),
-                    self.pressed_ui.as_deref(),
                 );
             }
             if split_cfg.show_player_badges && !suppress_scene_ui {
@@ -9462,17 +10950,45 @@ impl WgpuRenderer {
                 );
             }
             self.queue.submit(std::iter::once(encoder.finish()));
+            self.enforce_residency_budget();
+            let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+            let total_draws: u32 = view_stats.iter().map(|(_, d, _)| *d).sum();
+            for (view_id, draw_count, view_submit_us) in view_stats {
+                self.record_local_frame_sample(FrameSample {
+                    frame_id,
+                    view_id,
+                    captured_tick: extracted.captured_tick,
+                    state_revision: extracted.state_revision,
+                    content_revision: extracted.content_revision.clone(),
+                    cpu_extract_us: extracted.cpu_extract_us,
+                    cpu_submit_us: view_submit_us,
+                    gpu_pass_us: MeasurementState::Unmeasured,
+                    readback_us: 0,
+                    png_encode_us: 0,
+                    draw_count,
+                    resident_cpu_bytes,
+                    resident_gpu_bytes,
+                    audio_underruns: 0,
+                    queue_latency_us: 0,
+                });
+            }
+            self.last_draw_count = total_draws;
             self.frame_counter = self.frame_counter.wrapping_add(1);
             return;
         }
         self.last_output_dims = (width.max(1), height.max(1));
         let (render_w, render_h, upscaler_active, apply_jitter) =
-            self.resolve_render_dims(Some(world), None, width, height);
-        let mut cam = resolve_camera(world, render_w, render_h, alpha, override_cam);
+            self.resolve_render_dims_extracted(extracted, None, width, height);
+        let mut cam = resolve_camera_extracted(extracted, render_w, render_h, alpha, override_cam);
         let unjittered_vp = cam.view_proj;
         let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
-        let setup = self.build_frame_setup(
-            world,
+        let (color_format, vg_enabled) =
+            self.resolve_frame_color_format(extracted, format, upscaler_active);
+        self.ensure_color_pipelines(color_format);
+        let mut scene =
+            self.prepare_frame_scene(extracted, alpha, cam.snap_step, color_format, vg_enabled);
+        let setup = self.build_frame_setup_with_lights(
+            extracted,
             &cam,
             unjittered_vp,
             render_w,
@@ -9480,44 +10996,38 @@ impl WgpuRenderer {
             upscaler_active,
             apply_jitter,
             jitter_ndc,
+            Some(&scene.lights),
         );
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
 
-        let color_format = if setup.postfx_active {
-            HDR_COLOR_FORMAT
-        } else {
-            format
-        };
-        self.ensure_color_pipelines(color_format);
-
-        let (items, _) = self.prepare_draws(
-            world,
+        self.update_scene_for_view(
+            &mut scene,
+            extracted,
             alpha,
             &cam,
             height,
             crate::graphics_ui::compute_effective_ui_scale(
                 height,
                 self.ui_scale as f64,
-                &world.ui_config,
-                world.ui_scale_override,
+                &extracted.ui_config,
+                extracted.ui_scale_override,
             ),
+            color_format,
         );
-        self.ensure_custom_pipelines(&items, color_format);
-        if !items.is_empty() {
-            self.ensure_draws_capacity(items.len());
-            let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-            self.queue
-                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-        }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("zulvox-surface-encoder"),
             });
-        let prev_view_proj =
-            self.resolve_prev_view_proj(world, render_w, render_h, override_cam, setup.view_proj);
+        let prev_view_proj = self.resolve_prev_view_proj(
+            extracted,
+            render_w,
+            render_h,
+            override_cam,
+            setup.view_proj,
+        );
         let req_dlss = self
             .graphics_override
             .as_ref()
@@ -9541,8 +11051,16 @@ impl WgpuRenderer {
         let try_dlss = want_rr || want_sr;
         let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
-        self.encode_shadow_for_items(&mut encoder, &setup, &items);
-        self.prepare_ibl_and_group3(world, &setup, color_format);
+        self.encode_shadow_for_casters(
+            &mut encoder,
+            &setup,
+            &scene.items,
+            Some(&scene.shadow_caster_indices),
+        );
+        let probes = std::mem::take(&mut scene.probes);
+        self.prepare_ibl_and_probes_once(extracted, &setup, probes);
+        self.prepare_group3_and_skybox_for_view(&setup, color_format);
+        self.encode_gpu_particles_update(&mut encoder, extracted, Some(&scene.gpu_particles));
         let needs_resample_blit =
             !setup.upscaler_active && (setup.render_w != width || setup.render_h != height);
         if needs_resample_blit {
@@ -9552,11 +11070,12 @@ impl WgpuRenderer {
                 setup.render_h,
                 format,
             );
-            self.encode_frame_color_passes(
+            self.encode_frame_color_passes_with_scene(
                 &mut encoder,
-                world,
+                extracted,
                 &setup,
-                &items,
+                &scene.items,
+                Some(&scene),
                 &res_color,
                 &res_depth,
                 format,
@@ -9566,15 +11085,17 @@ impl WgpuRenderer {
                 false,
                 false,
                 compute_mvec,
+                true,
             );
             self.resample_blit
                 .encode_blit(&self.device, &mut encoder, color_view, format);
         } else {
-            self.encode_frame_color_passes(
+            self.encode_frame_color_passes_with_scene(
                 &mut encoder,
-                world,
+                extracted,
                 &setup,
-                &items,
+                &scene.items,
+                Some(&scene),
                 color_view,
                 depth_view,
                 format,
@@ -9584,8 +11105,10 @@ impl WgpuRenderer {
                 try_dlss,
                 want_rr,
                 compute_mvec,
+                true,
             );
         }
+        let draw_count = Self::visible_draw_count(&scene.items, &self.last_batch_stats);
         if try_dlss {
             self.ensure_dlss_out_initialized(&mut encoder);
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -9621,18 +11144,14 @@ impl WgpuRenderer {
             .as_ref()
             .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
         if !suppress_scene_ui {
-            self.ui_pass.encode_scaled(
-                &self.device,
-                &self.queue,
+            self.encode_scene_ui_extracted(
                 &mut encoder,
+                extracted,
                 color_view,
                 format,
                 width,
                 height,
                 self.ui_scale,
-                world,
-                self.hovered_ui.as_deref(),
-                self.pressed_ui.as_deref(),
             );
         }
         if let Some(ref overlay_doc) = self.overlay_doc {
@@ -9655,7 +11174,27 @@ impl WgpuRenderer {
             );
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.prev_view_proj = Some(setup.view_proj);
+        self.enforce_residency_budget();
+        let cpu_submit_us = t_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+        self.record_local_frame_sample(FrameSample {
+            frame_id,
+            view_id: 0,
+            captured_tick: extracted.captured_tick,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
+            cpu_extract_us: extracted.cpu_extract_us,
+            cpu_submit_us,
+            gpu_pass_us: MeasurementState::Unmeasured,
+            readback_us: 0,
+            png_encode_us: 0,
+            draw_count,
+            resident_cpu_bytes,
+            resident_gpu_bytes,
+            audio_underruns: 0,
+            queue_latency_us: 0,
+        });
+        self.record_prev_view_proj_for_view(0, setup.view_proj);
         self.frame_counter = self.frame_counter.wrapping_add(1);
     }
 
@@ -9672,17 +11211,49 @@ impl WgpuRenderer {
         height: u32,
         alpha: f32,
     ) -> u32 {
-        self.last_scene_dxr_mode = world
-            .scene
-            .meta
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.render_to_hudless_and_final_extracted(
+            &extracted,
+            final_tex,
+            final_view,
+            hudless_tex,
+            depth_view,
+            format,
+            width,
+            height,
+            alpha,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_hudless_and_final_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        final_tex: &wgpu::Texture,
+        final_view: &wgpu::TextureView,
+        hudless_tex: &wgpu::Texture,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) -> u32 {
+        let t_submit = Instant::now();
+        let frame_id = if extracted.frame_id != 0 {
+            extracted.frame_id
+        } else {
+            self.external_frame_id.unwrap_or(self.frame_counter)
+        };
+        self.last_scene_dxr_mode = extracted
             .environment
             .as_ref()
             .and_then(|e| e.dxr.as_ref())
             .filter(|c| c.enabled)
             .map(|c| c.mode);
-        if let Some(split_cfg) = self.effective_splitscreen(world, None) {
-            let vps = self.render_splitscreen_tiles(
-                world, final_view, format, width, height, alpha, &split_cfg,
+        if let Some(split_cfg) = self.effective_splitscreen(extracted, None) {
+            let (vps, view_stats) = self.render_splitscreen_tiles(
+                extracted, final_view, format, width, height, alpha, &split_cfg,
             );
             let mut encoder = self
                 .device
@@ -9715,18 +11286,14 @@ impl WgpuRenderer {
             let mut final_drawn_ui = if suppress_scene_ui {
                 false
             } else {
-                self.ui_pass.encode_scaled(
-                    &self.device,
-                    &self.queue,
+                self.encode_scene_ui_extracted(
                     &mut encoder,
+                    extracted,
                     final_view,
                     format,
                     width,
                     height,
                     self.ui_scale,
-                    world,
-                    self.hovered_ui.as_deref(),
-                    self.pressed_ui.as_deref(),
                 )
             };
             if split_cfg.show_player_badges && !suppress_scene_ui {
@@ -9769,6 +11336,29 @@ impl WgpuRenderer {
                 );
             }
             self.queue.submit(std::iter::once(encoder.finish()));
+            self.enforce_residency_budget();
+            let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+            let total_draws: u32 = view_stats.iter().map(|(_, d, _)| *d).sum();
+            for (view_id, draw_count, view_submit_us) in view_stats {
+                self.record_local_frame_sample(FrameSample {
+                    frame_id,
+                    view_id,
+                    captured_tick: extracted.captured_tick,
+                    state_revision: extracted.state_revision,
+                    content_revision: extracted.content_revision.clone(),
+                    cpu_extract_us: extracted.cpu_extract_us,
+                    cpu_submit_us: view_submit_us,
+                    gpu_pass_us: MeasurementState::Unmeasured,
+                    readback_us: 0,
+                    png_encode_us: 0,
+                    draw_count,
+                    resident_cpu_bytes,
+                    resident_gpu_bytes,
+                    audio_underruns: 0,
+                    queue_latency_us: 0,
+                });
+            }
+            self.last_draw_count = total_draws;
             self.frame_counter = self.frame_counter.wrapping_add(1);
             return if final_drawn_ui {
                 D3D12_STATE_RENDER_TARGET
@@ -9778,12 +11368,17 @@ impl WgpuRenderer {
         }
         self.last_output_dims = (width.max(1), height.max(1));
         let (render_w, render_h, upscaler_active, apply_jitter) =
-            self.resolve_render_dims(Some(world), None, width, height);
-        let mut cam = resolve_camera(world, render_w, render_h, alpha, None);
+            self.resolve_render_dims_extracted(extracted, None, width, height);
+        let mut cam = resolve_camera_extracted(extracted, render_w, render_h, alpha, None);
         let unjittered_vp = cam.view_proj;
         let jitter_ndc = self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
-        let setup = self.build_frame_setup(
-            world,
+        let (color_format, vg_enabled) =
+            self.resolve_frame_color_format(extracted, format, upscaler_active);
+        self.ensure_color_pipelines(color_format);
+        let mut scene =
+            self.prepare_frame_scene(extracted, alpha, cam.snap_step, color_format, vg_enabled);
+        let setup = self.build_frame_setup_with_lights(
+            extracted,
             &cam,
             unjittered_vp,
             render_w,
@@ -9791,34 +11386,24 @@ impl WgpuRenderer {
             upscaler_active,
             apply_jitter,
             jitter_ndc,
+            Some(&scene.lights),
         );
         self.queue
             .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-        let color_format = if setup.postfx_active {
-            HDR_COLOR_FORMAT
-        } else {
-            format
-        };
-        self.ensure_color_pipelines(color_format);
-        let (items, _) = self.prepare_draws(
-            world,
+        self.update_scene_for_view(
+            &mut scene,
+            extracted,
             alpha,
             &cam,
             height,
             crate::graphics_ui::compute_effective_ui_scale(
                 height,
                 self.ui_scale as f64,
-                &world.ui_config,
-                world.ui_scale_override,
+                &extracted.ui_config,
+                extracted.ui_scale_override,
             ),
+            color_format,
         );
-        self.ensure_custom_pipelines(&items, color_format);
-        if !items.is_empty() {
-            self.ensure_draws_capacity(items.len());
-            let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-            self.queue
-                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-        }
 
         let mut encoder = self
             .device
@@ -9826,7 +11411,7 @@ impl WgpuRenderer {
                 label: Some("zulvox-sl-swapchain-encoder"),
             });
         let prev_view_proj =
-            self.resolve_prev_view_proj(world, render_w, render_h, None, setup.view_proj);
+            self.resolve_prev_view_proj(extracted, render_w, render_h, None, setup.view_proj);
         let req_dlss = self
             .graphics_override
             .as_ref()
@@ -9850,8 +11435,16 @@ impl WgpuRenderer {
         let try_dlss = want_rr || want_sr;
         let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
-        self.encode_shadow_for_items(&mut encoder, &setup, &items);
-        self.prepare_ibl_and_group3(world, &setup, color_format);
+        self.encode_shadow_for_casters(
+            &mut encoder,
+            &setup,
+            &scene.items,
+            Some(&scene.shadow_caster_indices),
+        );
+        let probes = std::mem::take(&mut scene.probes);
+        self.prepare_ibl_and_probes_once(extracted, &setup, probes);
+        self.prepare_group3_and_skybox_for_view(&setup, color_format);
+        self.encode_gpu_particles_update(&mut encoder, extracted, Some(&scene.gpu_particles));
         let needs_resample_blit =
             !setup.upscaler_active && (setup.render_w != width || setup.render_h != height);
         if needs_resample_blit {
@@ -9861,11 +11454,12 @@ impl WgpuRenderer {
                 setup.render_h,
                 format,
             );
-            self.encode_frame_color_passes(
+            self.encode_frame_color_passes_with_scene(
                 &mut encoder,
-                world,
+                extracted,
                 &setup,
-                &items,
+                &scene.items,
+                Some(&scene),
                 &res_color,
                 &res_depth,
                 format,
@@ -9875,15 +11469,17 @@ impl WgpuRenderer {
                 false,
                 false,
                 compute_mvec,
+                true,
             );
             self.resample_blit
                 .encode_blit(&self.device, &mut encoder, final_view, format);
         } else {
-            self.encode_frame_color_passes(
+            self.encode_frame_color_passes_with_scene(
                 &mut encoder,
-                world,
+                extracted,
                 &setup,
-                &items,
+                &scene.items,
+                Some(&scene),
                 final_view,
                 depth_view,
                 format,
@@ -9893,8 +11489,10 @@ impl WgpuRenderer {
                 try_dlss,
                 want_rr,
                 compute_mvec,
+                true,
             );
         }
+        let draw_count = Self::visible_draw_count(&scene.items, &self.last_batch_stats);
         if try_dlss {
             self.ensure_dlss_out_initialized(&mut encoder);
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -9951,18 +11549,14 @@ impl WgpuRenderer {
         let mut final_drawn_ui = if suppress_scene_ui {
             false
         } else {
-            self.ui_pass.encode_scaled(
-                &self.device,
-                &self.queue,
+            self.encode_scene_ui_extracted(
                 &mut encoder,
+                extracted,
                 final_view,
                 format,
                 width,
                 height,
                 self.ui_scale,
-                world,
-                self.hovered_ui.as_deref(),
-                self.pressed_ui.as_deref(),
             )
         };
         if let Some(ref overlay_doc) = self.overlay_doc {
@@ -9985,7 +11579,27 @@ impl WgpuRenderer {
             );
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.prev_view_proj = Some(setup.view_proj);
+        self.enforce_residency_budget();
+        let cpu_submit_us = t_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+        self.record_local_frame_sample(FrameSample {
+            frame_id,
+            view_id: 0,
+            captured_tick: extracted.captured_tick,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
+            cpu_extract_us: extracted.cpu_extract_us,
+            cpu_submit_us,
+            gpu_pass_us: MeasurementState::Unmeasured,
+            readback_us: 0,
+            png_encode_us: 0,
+            draw_count,
+            resident_cpu_bytes,
+            resident_gpu_bytes,
+            audio_underruns: 0,
+            queue_latency_us: 0,
+        });
+        self.record_prev_view_proj_for_view(0, setup.view_proj);
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if final_drawn_ui {
             D3D12_STATE_RENDER_TARGET
@@ -10017,6 +11631,67 @@ impl WgpuRenderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
+    }
+
+    fn readback_bytes_three(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        bufs: [&wgpu::Buffer; 3],
+        w: u32,
+        h: u32,
+        bytes_per_px: u32,
+    ) -> Result<[Vec<u8>; 3], RenderError> {
+        let [buf_a, buf_b, buf_c] = bufs;
+        let padded_bpr = align_up(w * bytes_per_px, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice_a = buf_a.slice(..);
+        let slice_b = buf_b.slice(..);
+        let slice_c = buf_c.slice(..);
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let (tx_c, rx_c) = std::sync::mpsc::channel();
+        slice_a.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_a.send(res);
+        });
+        slice_b.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_b.send(res);
+        });
+        slice_c.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx_c.send(res);
+        });
+
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx_a.recv()
+            .map_err(|e| RenderError::Map(e.to_string()))?
+            .map_err(|e| RenderError::Map(e.to_string()))?;
+        rx_b.recv()
+            .map_err(|e| RenderError::Map(e.to_string()))?
+            .map_err(|e| RenderError::Map(e.to_string()))?;
+        rx_c.recv()
+            .map_err(|e| RenderError::Map(e.to_string()))?
+            .map_err(|e| RenderError::Map(e.to_string()))?;
+
+        let extract =
+            |slice: wgpu::BufferSlice<'_>, buf: &wgpu::Buffer| -> Result<Vec<u8>, RenderError> {
+                let data = slice
+                    .get_mapped_range()
+                    .map_err(|e| RenderError::Map(e.to_string()))?;
+                let unpadded = (w * bytes_per_px) as usize;
+                let mut out = Vec::with_capacity(unpadded * h as usize);
+                for row in 0..h as usize {
+                    let start = row * padded_bpr as usize;
+                    out.extend_from_slice(&data[start..start + unpadded]);
+                }
+                drop(data);
+                buf.unmap();
+                Ok(out)
+            };
+
+        let a = extract(slice_a, buf_a)?;
+        let b = extract(slice_b, buf_b)?;
+        let c = extract(slice_c, buf_c)?;
+        Ok([a, b, c])
     }
 
     fn readback_bytes(
@@ -10098,7 +11773,18 @@ impl WgpuRenderer {
         world: &World,
         req: &RenderFrameRequest,
     ) -> Result<RenderedFrame, RenderError> {
-        self.render_png_internal(world, req, 1)
+        let alpha = req.alpha.unwrap_or(1.0);
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.render_png_extracted(&extracted, req)
+    }
+
+    pub fn render_png_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        req: &RenderFrameRequest,
+    ) -> Result<RenderedFrame, RenderError> {
+        self.render_png_internal(extracted, req, 1)
     }
 
     /// Renders `pt_frames.clamp(1, 64)` progressive frames (e.g., for DXR path tracing + SVGF
@@ -10109,17 +11795,35 @@ impl WgpuRenderer {
         req: &RenderFrameRequest,
         pt_frames: u32,
     ) -> Result<RenderedFrame, String> {
-        self.render_png_internal(world, req, pt_frames.clamp(1, 64))
+        let alpha = req.alpha.unwrap_or(1.0);
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.render_png_accumulated_extracted(&extracted, req, pt_frames)
+    }
+
+    pub fn render_png_accumulated_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        req: &RenderFrameRequest,
+        pt_frames: u32,
+    ) -> Result<RenderedFrame, String> {
+        self.render_png_internal(extracted, req, pt_frames.clamp(1, 64))
             .map_err(|e| e.to_string())
     }
 
     fn render_png_internal(
         &mut self,
-        world: &World,
+        extracted: &ExtractedFrameData,
         req: &RenderFrameRequest,
         frame_count: u32,
     ) -> Result<RenderedFrame, RenderError> {
-        self.sync_scene_generation(world.scene_generation);
+        let t_submit = Instant::now();
+        let frame_id = if extracted.frame_id != 0 {
+            extracted.frame_id
+        } else {
+            self.external_frame_id.unwrap_or(self.frame_counter)
+        };
+        self.sync_scene_generation(extracted.scene_generation);
         self.drain_streaming_sync();
         let req_render_res = match (req.render_width, req.render_height) {
             (Some(rw), Some(rh)) => Some((rw, rh)),
@@ -10140,14 +11844,14 @@ impl WgpuRenderer {
             && s > 0.0
         {
             s.clamp(0.5, 4.0)
-        } else if world.ui_scale_override.is_some()
-            || world.ui_config.scale_mode == zulvox_contract::UiScaleMode::ReferenceHeight
+        } else if extracted.ui_scale_override.is_some()
+            || extracted.ui_config.scale_mode == zulvox_contract::UiScaleMode::ReferenceHeight
         {
             crate::graphics_ui::compute_effective_ui_scale(
                 h,
                 self.ui_scale as f64,
-                &world.ui_config,
-                world.ui_scale_override,
+                &extracted.ui_config,
+                extracted.ui_scale_override,
             )
         } else {
             self.ui_scale
@@ -10171,22 +11875,24 @@ impl WgpuRenderer {
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut final_rgba = Vec::new();
+        let mut draw_count = 0u32;
+        let mut split_view_stats: Vec<(u32, u32, u64)> = Vec::new();
+        let mut readback_us = 0u64;
+        let mut cpu_submit_us = 0u64;
         let split_opt = if req.camera.is_none() {
-            self.effective_splitscreen(world, req.split_screen.as_ref())
+            self.effective_splitscreen(extracted, req.split_screen.as_ref())
         } else {
             None
         };
         if let Some(split_cfg) = split_opt {
-            self.last_scene_dxr_mode = world
-                .scene
-                .meta
+            self.last_scene_dxr_mode = extracted
                 .environment
                 .as_ref()
                 .and_then(|e| e.dxr.as_ref())
                 .filter(|c| c.enabled)
                 .map(|c| c.mode);
-            let vps = self.render_splitscreen_tiles(
-                world,
+            let (vps, view_stats) = self.render_splitscreen_tiles(
+                extracted,
                 &color_view,
                 OFFSCREEN_COLOR_FORMAT,
                 w,
@@ -10194,6 +11900,8 @@ impl WgpuRenderer {
                 alpha,
                 &split_cfg,
             );
+            draw_count = view_stats.iter().map(|(_, d, _)| *d).sum();
+            split_view_stats = view_stats;
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -10204,18 +11912,14 @@ impl WgpuRenderer {
                 .as_ref()
                 .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
             if !suppress_scene_ui {
-                self.ui_pass.encode_scaled(
-                    &self.device,
-                    &self.queue,
+                self.encode_scene_ui_extracted(
                     &mut encoder,
+                    extracted,
                     &color_view,
                     OFFSCREEN_COLOR_FORMAT,
                     w,
                     h,
                     frame_ui_scale,
-                    world,
-                    self.hovered_ui.as_deref(),
-                    self.pressed_ui.as_deref(),
                 );
             }
             if split_cfg.show_player_badges && !suppress_scene_ui {
@@ -10258,27 +11962,48 @@ impl WgpuRenderer {
                 );
             }
             let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
+            cpu_submit_us = t_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let t_rb = Instant::now();
             final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+            readback_us = t_rb.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.frame_counter = self.frame_counter.wrapping_add(1);
         } else {
             for frame_i in 0..total_frames {
                 let is_last = frame_i + 1 == total_frames;
-                self.last_scene_dxr_mode = world
-                    .scene
-                    .meta
+                self.last_scene_dxr_mode = extracted
                     .environment
                     .as_ref()
                     .and_then(|e| e.dxr.as_ref())
                     .filter(|c| c.enabled)
                     .map(|c| c.mode);
                 let (render_w, render_h, upscaler_active, apply_jitter) =
-                    self.resolve_render_dims(Some(world), req_render_res, w, h);
-                let mut cam = resolve_camera(world, render_w, render_h, alpha, req.camera.as_ref());
+                    self.resolve_render_dims_extracted(extracted, req_render_res, w, h);
+                let mut cam = resolve_camera_extracted(
+                    extracted,
+                    render_w,
+                    render_h,
+                    alpha,
+                    req.camera.as_ref(),
+                );
                 let unjittered_vp = cam.view_proj;
                 let jitter_ndc =
                     self.apply_jitter_to_cam(&mut cam, render_w, render_h, apply_jitter);
-                let setup = self.build_frame_setup(
-                    world,
+                let (color_format, vg_enabled) = self.resolve_frame_color_format(
+                    extracted,
+                    OFFSCREEN_COLOR_FORMAT,
+                    upscaler_active,
+                );
+                self.ensure_color_pipelines(color_format);
+
+                let mut scene = self.prepare_frame_scene(
+                    extracted,
+                    alpha,
+                    cam.snap_step,
+                    color_format,
+                    vg_enabled,
+                );
+                let setup = self.build_frame_setup_with_lights(
+                    extracted,
                     &cam,
                     unjittered_vp,
                     render_w,
@@ -10286,25 +12011,19 @@ impl WgpuRenderer {
                     upscaler_active,
                     apply_jitter,
                     jitter_ndc,
+                    Some(&scene.lights),
                 );
                 self.queue
                     .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-
-                let color_format = if setup.postfx_active {
-                    HDR_COLOR_FORMAT
-                } else {
-                    OFFSCREEN_COLOR_FORMAT
-                };
-                self.ensure_color_pipelines(color_format);
-
-                let (items, _) = self.prepare_draws(world, alpha, &cam, h, frame_ui_scale);
-                self.ensure_custom_pipelines(&items, color_format);
-                if !items.is_empty() {
-                    self.ensure_draws_capacity(items.len());
-                    let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-                    self.queue
-                        .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-                }
+                self.update_scene_for_view(
+                    &mut scene,
+                    extracted,
+                    alpha,
+                    &cam,
+                    h,
+                    frame_ui_scale,
+                    color_format,
+                );
 
                 let mut encoder =
                     self.device
@@ -10312,7 +12031,7 @@ impl WgpuRenderer {
                             label: Some("zulvox-offscreen-encoder"),
                         });
                 let prev_view_proj = self.resolve_prev_view_proj(
-                    world,
+                    extracted,
                     render_w,
                     render_h,
                     req.camera.as_ref(),
@@ -10341,8 +12060,20 @@ impl WgpuRenderer {
                 let try_dlss = want_rr || want_sr;
                 let compute_mvec = setup.postfx_active && (want_sr || self.mvec_for_fg);
 
-                self.encode_shadow_for_items(&mut encoder, &setup, &items);
-                self.prepare_ibl_and_group3(world, &setup, color_format);
+                self.encode_shadow_for_casters(
+                    &mut encoder,
+                    &setup,
+                    &scene.items,
+                    Some(&scene.shadow_caster_indices),
+                );
+                let probes = std::mem::take(&mut scene.probes);
+                self.prepare_ibl_and_probes_once(extracted, &setup, probes);
+                self.prepare_group3_and_skybox_for_view(&setup, color_format);
+                self.encode_gpu_particles_update(
+                    &mut encoder,
+                    extracted,
+                    Some(&scene.gpu_particles),
+                );
                 let needs_resample_blit =
                     !setup.upscaler_active && (setup.render_w != w || setup.render_h != h);
                 if needs_resample_blit {
@@ -10352,11 +12083,12 @@ impl WgpuRenderer {
                         setup.render_h,
                         OFFSCREEN_COLOR_FORMAT,
                     );
-                    self.encode_frame_color_passes(
+                    self.encode_frame_color_passes_with_scene(
                         &mut encoder,
-                        world,
+                        extracted,
                         &setup,
-                        &items,
+                        &scene.items,
+                        Some(&scene),
                         &res_color,
                         &res_depth,
                         OFFSCREEN_COLOR_FORMAT,
@@ -10366,6 +12098,7 @@ impl WgpuRenderer {
                         false,
                         false,
                         compute_mvec,
+                        true,
                     );
                     self.resample_blit.encode_blit(
                         &self.device,
@@ -10374,11 +12107,12 @@ impl WgpuRenderer {
                         OFFSCREEN_COLOR_FORMAT,
                     );
                 } else {
-                    self.encode_frame_color_passes(
+                    self.encode_frame_color_passes_with_scene(
                         &mut encoder,
-                        world,
+                        extracted,
                         &setup,
-                        &items,
+                        &scene.items,
+                        Some(&scene),
                         &color_view,
                         &depth_view,
                         OFFSCREEN_COLOR_FORMAT,
@@ -10388,8 +12122,10 @@ impl WgpuRenderer {
                         try_dlss,
                         want_rr,
                         compute_mvec,
+                        true,
                     );
                 }
+                draw_count = Self::visible_draw_count(&scene.items, &self.last_batch_stats);
                 if try_dlss {
                     self.ensure_dlss_out_initialized(&mut encoder);
                     self.queue.submit(std::iter::once(encoder.finish()));
@@ -10421,18 +12157,14 @@ impl WgpuRenderer {
                         .as_ref()
                         .is_some_and(|d| self.overlay_is_modal || d.id == "gfx-overlay-modal");
                     if !suppress_scene_ui {
-                        self.ui_pass.encode_scaled(
-                            &self.device,
-                            &self.queue,
+                        self.encode_scene_ui_extracted(
                             &mut encoder,
+                            extracted,
                             &color_view,
                             OFFSCREEN_COLOR_FORMAT,
                             w,
                             h,
                             frame_ui_scale,
-                            world,
-                            self.hovered_ui.as_deref(),
-                            self.pressed_ui.as_deref(),
                         );
                     }
                     if let Some(ref overlay_doc) = self.overlay_doc {
@@ -10455,7 +12187,10 @@ impl WgpuRenderer {
                         );
                     }
                     let read_buf = self.schedule_copy(&mut encoder, &color_tex, w, h, 4);
+                    cpu_submit_us = t_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    let t_rb = Instant::now();
                     final_rgba = self.readback_bytes(encoder, &read_buf, w, h, 4)?;
+                    readback_us = t_rb.elapsed().as_micros().min(u64::MAX as u128) as u64;
                 } else {
                     self.queue.submit(std::iter::once(encoder.finish()));
                     if total_frames > 1 {
@@ -10465,25 +12200,83 @@ impl WgpuRenderer {
                 if try_dlss {
                     let _ = self.streamline.notify_common_present(None);
                 }
-                self.prev_view_proj = Some(setup.view_proj);
+                self.record_prev_view_proj_for_view(0, setup.view_proj);
                 self.frame_counter = self.frame_counter.wrapping_add(1);
             }
         }
 
+        self.enforce_residency_budget();
+        let t_png = Instant::now();
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, final_rgba)
             .ok_or_else(|| RenderError::Png("invalid RGBA buffer dimensions".to_string()))?;
         let mut png_bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .map_err(|e| RenderError::Png(e.to_string()))?;
+        let png_encode_us = t_png.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+        let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+        let mut primary_sample = FrameSample {
+            frame_id,
+            view_id: 0,
+            captured_tick: extracted.captured_tick,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
+            cpu_extract_us: extracted.cpu_extract_us,
+            cpu_submit_us,
+            gpu_pass_us: MeasurementState::Unmeasured,
+            readback_us,
+            png_encode_us,
+            draw_count,
+            resident_cpu_bytes,
+            resident_gpu_bytes,
+            audio_underruns: 0,
+            queue_latency_us: 0,
+        };
+        if split_view_stats.is_empty() {
+            self.record_local_frame_sample(primary_sample.clone());
+        } else {
+            let n_views = split_view_stats.len();
+            for (idx, (view_id, view_draws, view_submit_us)) in
+                split_view_stats.into_iter().enumerate()
+            {
+                let is_last_v = idx + 1 == n_views;
+                let s = FrameSample {
+                    frame_id,
+                    view_id,
+                    captured_tick: extracted.captured_tick,
+                    state_revision: extracted.state_revision,
+                    content_revision: extracted.content_revision.clone(),
+                    cpu_extract_us: extracted.cpu_extract_us,
+                    cpu_submit_us: view_submit_us,
+                    gpu_pass_us: MeasurementState::Unmeasured,
+                    readback_us: if is_last_v { readback_us } else { 0 },
+                    png_encode_us: if is_last_v { png_encode_us } else { 0 },
+                    draw_count: view_draws,
+                    resident_cpu_bytes,
+                    resident_gpu_bytes,
+                    audio_underruns: 0,
+                    queue_latency_us: 0,
+                };
+                if idx == 0 {
+                    primary_sample = s.clone();
+                }
+                self.record_local_frame_sample(s);
+            }
+            self.last_draw_count = draw_count;
+        }
 
         Ok(RenderedFrame {
             png_bytes,
             width: w,
             height: h,
-            tick: world.clock.tick,
-            stamp: world.stamp(),
+            tick: extracted.captured_tick,
+            stamp: extracted.stamp.clone(),
             adapter: self.adapter_name.clone(),
             backend: self.backend_name.clone(),
+            frame_id,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
+            frame_sample: Some(primary_sample),
         })
     }
 
@@ -10492,41 +12285,60 @@ impl WgpuRenderer {
         world: &World,
         req: &InspectRequest,
     ) -> Result<InspectReport, RenderError> {
+        let alpha = req.alpha.unwrap_or(1.0);
+        let frame_id = self.external_frame_id.unwrap_or(self.frame_counter);
+        let extracted = world.extract_frame_data_with_alpha(alpha, frame_id);
+        self.inspect_extracted(&extracted, req)
+    }
+
+    pub fn inspect_extracted(
+        &mut self,
+        extracted: &ExtractedFrameData,
+        req: &InspectRequest,
+    ) -> Result<InspectReport, RenderError> {
+        let t_submit = Instant::now();
+        let frame_id = if extracted.frame_id != 0 {
+            extracted.frame_id
+        } else {
+            self.external_frame_id.unwrap_or(self.frame_counter)
+        };
         let w = req.width.unwrap_or(320).clamp(16, 1920);
         let h = req.height.unwrap_or(180).clamp(16, 1080);
         let alpha = req.alpha.unwrap_or(1.0);
-        let cam = resolve_camera(world, w, h, alpha, req.camera.as_ref());
-        let setup =
-            self.build_frame_setup(world, &cam, cam.view_proj, w, h, false, false, [0.0, 0.0]);
-        self.queue
-            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
-
-        let color_format = if setup.postfx_active {
-            HDR_COLOR_FORMAT
-        } else {
-            OFFSCREEN_COLOR_FORMAT
-        };
+        let cam = resolve_camera_extracted(extracted, w, h, alpha, req.camera.as_ref());
+        let (color_format, vg_enabled) =
+            self.resolve_frame_color_format(extracted, OFFSCREEN_COLOR_FORMAT, false);
         self.ensure_color_pipelines(color_format);
 
-        let (items, id_to_entity) = self.prepare_draws(
-            world,
+        let mut scene =
+            self.prepare_frame_scene(extracted, alpha, cam.snap_step, color_format, vg_enabled);
+        let setup = self.build_frame_setup_with_lights(
+            extracted,
+            &cam,
+            cam.view_proj,
+            w,
+            h,
+            false,
+            false,
+            [0.0, 0.0],
+            Some(&scene.lights),
+        );
+        self.queue
+            .write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&setup.uniforms));
+        self.update_scene_for_view(
+            &mut scene,
+            extracted,
             alpha,
             &cam,
             h,
             crate::graphics_ui::compute_effective_ui_scale(
                 h,
                 self.ui_scale as f64,
-                &world.ui_config,
-                world.ui_scale_override,
+                &extracted.ui_config,
+                extracted.ui_scale_override,
             ),
+            color_format,
         );
-        self.ensure_custom_pipelines(&items, color_format);
-        if !items.is_empty() {
-            self.ensure_draws_capacity(items.len());
-            let uniforms: Vec<DrawUniform> = items.iter().map(|i| i.uniform).collect();
-            self.queue
-                .write_buffer(&self.draws_buf, 0, bytemuck::cast_slice(&uniforms));
-        }
 
         let color_tex = self.create_tex(
             "inspect-color",
@@ -10561,20 +12373,31 @@ impl WgpuRenderer {
         let depth_m_view = depth_m_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut enc_c = self
+        // Coalesce color pass, ID+depth pass, and all three readback copies into ONE command encoder
+        // submission, mapping all three staging buffers before a single poll (`R1`).
+        let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("inspect-color-enc"),
+                label: Some("inspect-coalesced-enc"),
             });
         let prev_view_proj =
-            self.resolve_prev_view_proj(world, w, h, req.camera.as_ref(), setup.view_proj);
-        self.encode_shadow_for_items(&mut enc_c, &setup, &items);
-        self.prepare_ibl_and_group3(world, &setup, color_format);
-        self.encode_frame_color_passes(
-            &mut enc_c,
-            world,
+            self.resolve_prev_view_proj(extracted, w, h, req.camera.as_ref(), setup.view_proj);
+        self.encode_shadow_for_casters(
+            &mut enc,
             &setup,
-            &items,
+            &scene.items,
+            Some(&scene.shadow_caster_indices),
+        );
+        let probes = std::mem::take(&mut scene.probes);
+        self.prepare_ibl_and_probes_once(extracted, &setup, probes);
+        self.prepare_group3_and_skybox_for_view(&setup, color_format);
+        self.encode_gpu_particles_update(&mut enc, extracted, Some(&scene.gpu_particles));
+        self.encode_frame_color_passes_with_scene(
+            &mut enc,
+            extracted,
+            &setup,
+            &scene.items,
+            Some(&scene),
             &color_view,
             &depth_view,
             OFFSCREEN_COLOR_FORMAT,
@@ -10584,26 +12407,40 @@ impl WgpuRenderer {
             false,
             false,
             false,
+            true,
         );
-        let buf_c = self.schedule_copy(&mut enc_c, &color_tex, w, h, 4);
-        let rgba = self.readback_bytes(enc_c, &buf_c, w, h, 4)?;
-
-        let mut enc_id = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("inspect-id-enc"),
-            });
-        self.encode_id_depth_pass(&mut enc_id, &id_view, &depth_m_view, &depth_view, &items);
-        let buf_id = self.schedule_copy(&mut enc_id, &id_tex, w, h, 4);
-        let id_bytes = self.readback_bytes(enc_id, &buf_id, w, h, 4)?;
-
-        let mut enc_d = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("inspect-depth-enc"),
-            });
-        let buf_d = self.schedule_copy(&mut enc_d, &depth_m_tex, w, h, 4);
-        let depth_bytes = self.readback_bytes(enc_d, &buf_d, w, h, 4)?;
+        let draw_count = Self::visible_draw_count(&scene.items, &self.last_batch_stats);
+        let buf_c = self.schedule_copy(&mut enc, &color_tex, w, h, 4);
+        self.encode_id_depth_pass(&mut enc, &id_view, &depth_m_view, &depth_view, &scene.items);
+        let buf_id = self.schedule_copy(&mut enc, &id_tex, w, h, 4);
+        let buf_d = self.schedule_copy(&mut enc, &depth_m_tex, w, h, 4);
+        let cpu_submit_us = t_submit.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let t_rb = Instant::now();
+        let [rgba, id_bytes, depth_bytes] =
+            self.readback_bytes_three(enc, [&buf_c, &buf_id, &buf_d], w, h, 4)?;
+        let readback_us = t_rb.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.last_inspect_submit_count = 1;
+        self.enforce_residency_budget();
+        let (resident_cpu_bytes, resident_gpu_bytes) = self.residency_telemetry_bytes();
+        self.record_local_frame_sample(FrameSample {
+            frame_id,
+            view_id: 0,
+            captured_tick: extracted.captured_tick,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
+            cpu_extract_us: extracted.cpu_extract_us,
+            cpu_submit_us,
+            gpu_pass_us: MeasurementState::Unmeasured,
+            readback_us,
+            png_encode_us: 0,
+            draw_count,
+            resident_cpu_bytes,
+            resident_gpu_bytes,
+            audio_underruns: 0,
+            queue_latency_us: 0,
+        });
+        let id_to_entity = scene.id_to_entity;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let ids: Vec<u32> = id_bytes
             .as_chunks::<4>()
@@ -10726,7 +12563,7 @@ impl WgpuRenderer {
 
         // Focus entity audit (occlusion + ground gap)
         let focus_ids: Vec<String> = if req.focus.is_empty() {
-            world
+            extracted
                 .entities
                 .values()
                 .filter(|e| {
@@ -10747,7 +12584,7 @@ impl WgpuRenderer {
         let mut focus = Vec::new();
         let mut warnings = Vec::new();
         for fid in focus_ids {
-            let Some(ent) = world.entities.get(&fid) else {
+            let Some(ent) = extracted.entities.get(&fid) else {
                 focus.push(FocusEntityAudit {
                     id: fid,
                     present: false,
@@ -10818,14 +12655,10 @@ impl WgpuRenderer {
                     },
                     _ => 0.0,
                 };
-                world
-                    .raycast_solid(
-                        ent.world_transform.position,
-                        [0.0, -1.0, 0.0],
-                        40.0,
-                        Some(&fid),
-                    )
-                    .map(|hit| (hit.distance - bottom_offset.max(0.0)).max(0.0))
+                extracted
+                    .controller_ground_hits
+                    .get(&fid)
+                    .map(|dist| (dist - bottom_offset.max(0.0)).max(0.0))
             } else {
                 None
             };
@@ -10916,7 +12749,10 @@ impl WgpuRenderer {
         Ok(InspectReport {
             width: w,
             height: h,
-            tick: world.clock.tick,
+            tick: extracted.captured_tick,
+            frame_id,
+            state_revision: extracted.state_revision,
+            content_revision: extracted.content_revision.clone(),
             camera_eye: cam.basis.eye,
             camera_target: cam.basis.target,
             projection: cam.basis.projection,
@@ -10929,6 +12765,297 @@ impl WgpuRenderer {
             warnings,
         })
     }
+}
+
+fn resolve_camera_extracted(
+    extracted: &ExtractedFrameData,
+    width: u32,
+    height: u32,
+    alpha: f32,
+    override_cam: Option<&CameraOverride>,
+) -> ResolvedCamera {
+    camera_from_basis(
+        resolve_camera_basis_extracted(extracted, alpha, override_cam),
+        width,
+        height,
+    )
+}
+
+fn resolve_camera_for_player_extracted(
+    extracted: &ExtractedFrameData,
+    width: u32,
+    height: u32,
+    alpha: f32,
+    player_index: u8,
+) -> ResolvedCamera {
+    camera_from_basis(
+        resolve_camera_basis_for_player_extracted(extracted, alpha, player_index),
+        width,
+        height,
+    )
+}
+
+fn postfx_volume_weight(cam: [f32; 3], pos: [f32; 3], cfg: &PostFxVolumeComponent) -> f32 {
+    if cfg.global {
+        return 1.0;
+    }
+    let dx = cam[0] - pos[0];
+    let dy = cam[1] - pos[1];
+    let dz = cam[2] - pos[2];
+    let dist_out = match cfg.shape {
+        PostFxVolumeShape::Box => {
+            let qx = (dx.abs() - cfg.extents[0]).max(0.0);
+            let qy = (dy.abs() - cfg.extents[1]).max(0.0);
+            let qz = (dz.abs() - cfg.extents[2]).max(0.0);
+            (qx * qx + qy * qy + qz * qz).sqrt()
+        }
+        PostFxVolumeShape::Sphere => ((dx * dx + dy * dy + dz * dz).sqrt() - cfg.radius).max(0.0),
+    };
+    if dist_out <= 0.0 {
+        1.0
+    } else if cfg.blend_distance > 1e-4 && dist_out < cfg.blend_distance {
+        1.0 - dist_out / cfg.blend_distance
+    } else {
+        0.0
+    }
+}
+
+fn evaluate_postfx_volumes_with_precollected(
+    extracted: &ExtractedFrameData,
+    camera_pos: [f32; 3],
+    precollected: Option<&[PreparedPostFxVol<'_>]>,
+) -> ResolvedPostFxGrade {
+    let mut vols: Vec<(i32, &str, [f32; 3], &PostFxVolumeComponent)> =
+        if let Some(pre) = precollected {
+            if pre.is_empty() {
+                return ResolvedPostFxGrade::default();
+            }
+            pre.iter()
+                .map(|v| (v.priority, v.id, v.pos, v.cfg))
+                .collect()
+        } else {
+            let mut out = Vec::new();
+            for (id, ent) in &extracted.entities {
+                if !ent.alive {
+                    continue;
+                }
+                if let Some(Component::PostFxVolume(pv)) = ent.components.get("postFxVolume")
+                    && pv.enabled
+                {
+                    out.push((pv.priority, id.as_str(), ent.world_transform.position, pv));
+                }
+            }
+            out
+        };
+    vols.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut out = ResolvedPostFxGrade::default();
+    for (_, _, pos, pv) in vols {
+        let w = postfx_volume_weight(camera_pos, pos, pv);
+        if w <= 1e-4 {
+            continue;
+        }
+        out.active = true;
+        if let Some(v) = pv.exposure {
+            let base = out.exposure.unwrap_or(1.0);
+            out.exposure = Some(base + (v - base) * w);
+        }
+        if let Some(v) = pv.bloom_intensity {
+            let base = out.bloom_intensity.unwrap_or(0.35);
+            out.bloom_intensity = Some(base + (v - base) * w);
+        }
+        if let Some(v) = pv.vignette {
+            let base = out.vignette.unwrap_or(0.2);
+            out.vignette = Some(base + (v - base) * w);
+        }
+        if let Some(v) = pv.saturation {
+            let base = out.saturation.unwrap_or(1.0);
+            out.saturation = Some(base + (v - base) * w);
+        }
+        if let Some(v) = pv.contrast {
+            let base = out.contrast.unwrap_or(1.0);
+            out.contrast = Some(base + (v - base) * w);
+        }
+        if let Some(v) = pv.temperature {
+            out.temperature += (v - out.temperature) * w;
+        }
+        if let Some(v) = pv.tint {
+            out.tint += (v - out.tint) * w;
+        }
+        if let Some(ref lut) = pv.lut_asset {
+            out.lut_asset = Some(lut.clone());
+            out.lut_intensity = (pv.lut_intensity * w).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+fn generate_foliage_instances_extracted(
+    comp: &FoliageScatterComponent,
+    extracted: &ExtractedFrameData,
+    entity_pos: [f32; 3],
+    _entity_rot: [f32; 4],
+    _entity_scale: [f32; 3],
+) -> Vec<FoliageInstance> {
+    if !comp.enabled || comp.count == 0 {
+        return Vec::new();
+    }
+    let target = (comp.count as usize).min(4096);
+    let mut key = [0u8; 32];
+    key[0..8].copy_from_slice(&comp.seed.to_le_bytes());
+    key[8..16].copy_from_slice(b"ZLVX_FOL");
+    let mut rng = ChaCha8Rng::from_seed(key);
+    let next_f32 =
+        |r: &mut ChaCha8Rng| -> f32 { ((r.next_u32() >> 8) as f32) / ((1u32 << 24) as f32) };
+    let min_spacing = comp.min_spacing.max(0.0);
+    let min_sp_sq = min_spacing * min_spacing;
+    let s_lo = comp.scale_range[0].max(0.01);
+    let s_hi = comp.scale_range[1].max(s_lo);
+    let is_2d = extracted.space == SceneSpace::TwoD;
+
+    let cell = min_spacing.max(0.25);
+    let mut buckets: HashMap<(i32, i32), Vec<[f32; 3]>> = HashMap::new();
+    let too_close = |p: [f32; 3], buckets: &HashMap<(i32, i32), Vec<[f32; 3]>>| {
+        if min_sp_sq <= 1e-6 {
+            return false;
+        }
+        let cx = (p[0] / cell).floor() as i32;
+        let cz = (if is_2d { p[1] } else { p[2] } / cell).floor() as i32;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = buckets.get(&(cx + dx, cz + dz)) {
+                    for q in list {
+                        let a = p[0] - q[0];
+                        let b = if is_2d { p[1] - q[1] } else { p[2] - q[2] };
+                        if a * a + b * b < min_sp_sq {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let spline_ref = comp.spline_entity.as_deref().and_then(|sid| {
+        let ent = extracted.entities.get(sid)?;
+        let Some(Component::Spline(sp)) = ent.components.get("spline") else {
+            return None;
+        };
+        Some((sp, ent.world_transform))
+    });
+    let terrain_ref = comp.terrain_entity.as_deref().and_then(|tid| {
+        let grid = extracted.terrain_grids.get(tid)?;
+        let ent = extracted.entities.get(tid)?;
+        Some((grid.as_ref(), ent.world_transform))
+    });
+
+    let mut out = Vec::with_capacity(target);
+    let max_attempts = target.saturating_mul(10).max(32);
+    for _ in 0..max_attempts {
+        if out.len() >= target {
+            break;
+        }
+        let cand: Option<[f32; 3]> = match comp.area_shape {
+            FoliageAreaShape::Box => {
+                let u = (next_f32(&mut rng) * 2.0 - 1.0) * comp.extents[0].abs();
+                let v = (next_f32(&mut rng) * 2.0 - 1.0) * comp.extents[1].abs();
+                if is_2d {
+                    Some([entity_pos[0] + u, entity_pos[1] + v, entity_pos[2]])
+                } else {
+                    Some([entity_pos[0] + u, entity_pos[1], entity_pos[2] + v])
+                }
+            }
+            FoliageAreaShape::Disc => {
+                let ang = next_f32(&mut rng) * std::f32::consts::TAU;
+                let r = next_f32(&mut rng).sqrt() * comp.radius.abs();
+                if is_2d {
+                    Some([
+                        entity_pos[0] + ang.cos() * r,
+                        entity_pos[1] + ang.sin() * r,
+                        entity_pos[2],
+                    ])
+                } else {
+                    Some([
+                        entity_pos[0] + ang.cos() * r,
+                        entity_pos[1],
+                        entity_pos[2] + ang.sin() * r,
+                    ])
+                }
+            }
+            FoliageAreaShape::Spline => {
+                let Some((sp, wt)) = spline_ref else {
+                    break;
+                };
+                let t = next_f32(&mut rng);
+                let Some(sample) = sample_spline_world(sp, wt.position, wt.rotation, wt.scale, t)
+                else {
+                    break;
+                };
+                let side_off = (next_f32(&mut rng) * 2.0 - 1.0) * comp.spline_width.abs();
+                if is_2d {
+                    let nx = -sample.tangent[1];
+                    let ny = sample.tangent[0];
+                    Some([
+                        sample.position[0] + nx * side_off,
+                        sample.position[1] + ny * side_off,
+                        entity_pos[2],
+                    ])
+                } else {
+                    let nx = -sample.tangent[2];
+                    let nz = sample.tangent[0];
+                    let len = (nx * nx + nz * nz).sqrt().max(1e-4);
+                    Some([
+                        sample.position[0] + (nx / len) * side_off,
+                        sample.position[1],
+                        sample.position[2] + (nz / len) * side_off,
+                    ])
+                }
+            }
+            FoliageAreaShape::Terrain => {
+                let Some((grid, wt)) = terrain_ref else {
+                    break;
+                };
+                let sx = wt.scale[0].abs().max(1e-3);
+                let sy = wt.scale[1].abs().max(1e-3);
+                let sz = wt.scale[2].abs().max(1e-3);
+                let lx = (next_f32(&mut rng) - 0.5) * grid.size[0];
+                let lz = (next_f32(&mut rng) - 0.5) * grid.size[1];
+                let slope = grid.slope_deg(lx, lz);
+                if slope < comp.slope_range_deg[0] || slope > comp.slope_range_deg[1] {
+                    continue;
+                }
+                let wy = wt.position[1] + grid.sample_height(lx, lz) * sy;
+                if let Some([hmin, hmax]) = comp.height_range
+                    && (wy < hmin || wy > hmax)
+                {
+                    continue;
+                }
+                Some([wt.position[0] + lx * sx, wy, wt.position[2] + lz * sz])
+            }
+        };
+        let Some(pos) = cand else {
+            continue;
+        };
+        if too_close(pos, &buckets) {
+            continue;
+        }
+        let cx = (pos[0] / cell).floor() as i32;
+        let cz = (if is_2d { pos[1] } else { pos[2] } / cell).floor() as i32;
+        buckets.entry((cx, cz)).or_default().push(pos);
+        let scale = s_lo + (s_hi - s_lo) * next_f32(&mut rng);
+        let yaw_rad = if comp.random_yaw && !is_2d {
+            next_f32(&mut rng) * std::f32::consts::TAU
+        } else {
+            0.0
+        };
+        out.push(FoliageInstance {
+            position: pos,
+            yaw_rad,
+            scale,
+        });
+    }
+    out
 }
 
 fn resolve_anim_clip_name<'a>(asset: &'a zulvox_anim::SkinnedAsset, requested: &'a str) -> &'a str {
@@ -10944,7 +13071,7 @@ fn resolve_anim_clip_name<'a>(asset: &'a zulvox_anim::SkinnedAsset, requested: &
 }
 
 fn resolve_interpolated_world_matrix<'a>(
-    world: &'a World,
+    entities: &'a BTreeMap<String, zulvox_sim::EntityState>,
     id: &'a str,
     alpha: f32,
     cache: &mut HashMap<String, Mat4>,
@@ -10953,17 +13080,15 @@ fn resolve_interpolated_world_matrix<'a>(
     if let Some(mat) = cache.get(id) {
         return *mat;
     }
-    let Some(ent) = world.entities.get(id) else {
+    let Some(ent) = entities.get(id) else {
         return Mat4::IDENTITY;
     };
     let (lp, lr, ls) = interpolate_transform(&ent.prev_transform, &ent.transform, alpha);
     let local = Mat4::from_scale_rotation_translation(ls, lr, lp);
     let parent_mat = match ent.parent.as_deref() {
-        Some(pid)
-            if !pid.is_empty() && world.entities.contains_key(pid) && !visiting.contains(&pid) =>
-        {
+        Some(pid) if !pid.is_empty() && entities.contains_key(pid) && !visiting.contains(&pid) => {
             visiting.push(id);
-            let pm = resolve_interpolated_world_matrix(world, pid, alpha, cache, visiting);
+            let pm = resolve_interpolated_world_matrix(entities, pid, alpha, cache, visiting);
             visiting.pop();
             pm
         }
@@ -11011,6 +13136,10 @@ impl SharedWgpuRenderer {
 }
 
 impl RenderBackend for SharedWgpuRenderer {
+    fn supports_extracted_rendering(&self) -> bool {
+        true
+    }
+
     fn render_png(&self, world: &World, req: &RenderFrameRequest) -> Result<RenderedFrame, String> {
         let mut r = self
             .0
@@ -11019,12 +13148,45 @@ impl RenderBackend for SharedWgpuRenderer {
         r.render_png(world, req).map_err(|e| e.to_string())
     }
 
+    fn render_png_extracted(
+        &self,
+        extracted: Arc<ExtractedFrameData>,
+        req: &RenderFrameRequest,
+    ) -> Result<RenderedFrame, String> {
+        let mut r = self
+            .0
+            .lock()
+            .map_err(|_| "renderer mutex poisoned".to_string())?;
+        r.render_png_extracted(&extracted, req)
+            .map_err(|e| e.to_string())
+    }
+
     fn inspect(&self, world: &World, req: &InspectRequest) -> Result<InspectReport, String> {
         let mut r = self
             .0
             .lock()
             .map_err(|_| "renderer mutex poisoned".to_string())?;
         r.inspect(world, req).map_err(|e| e.to_string())
+    }
+
+    fn inspect_extracted(
+        &self,
+        extracted: Arc<ExtractedFrameData>,
+        req: &InspectRequest,
+    ) -> Result<InspectReport, String> {
+        let mut r = self
+            .0
+            .lock()
+            .map_err(|_| "renderer mutex poisoned".to_string())?;
+        r.inspect_extracted(&extracted, req)
+            .map_err(|e| e.to_string())
+    }
+
+    fn take_last_frame_sample(&self) -> Option<FrameSample> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut r| r.take_last_frame_sample())
     }
 
     fn adapter_info(&self) -> (String, String) {

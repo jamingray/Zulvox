@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,16 +25,20 @@ use zulvox_nav::agent::compute_agent_steering_with_id;
 use zulvox_nav::{
     NavAgentState, NavGrid, NavObstacle, NavPathResult, NavSpan, NavSurface, find_path,
 };
-use zulvox_physics::{ContactEventKind, PhysicsSnapshot, PhysicsWorld, RaycastHit};
-use zulvox_profiler::{
-    DEFAULT_RING_CAPACITY, FlightRecorder, ProfileSummary, ProfileWhyReport, TickSample,
+use zulvox_physics::{
+    ContactEventKind, LocalPhysicsSnapshot, PhysicsSnapshot, PhysicsWorld, RaycastHit,
 };
-use zulvox_terrain::HeightfieldGrid;
+use zulvox_profiler::{
+    DEFAULT_RING_CAPACITY, FlightRecorder, FrameSample, ProfileSummary, ProfileWhyReport,
+    TickSample,
+};
+use zulvox_terrain::{HeightfieldGrid, PreparedTerrain};
 use zulvox_vfx::{VfxSummary, VfxSystem};
 
 use crate::digest::{DigestVersion, StateDigest, compute_digest_v2, compute_digest_with_dialogue};
 use crate::effects::{ConfirmedAchievement, EffectConfirmationMode, EffectKey, IrreversibleEffect};
 use crate::lifecycle::{self, LiveEditClassification, LivePatchOutcome, RestartReason};
+use crate::nav_cache::{NavCache, quantize_clearance_mm};
 use crate::replay::{DigestCheckpoint, ReplayCommandEvent, ReplayFile, ReplayInputEvent};
 use crate::rng::DeterministicRng;
 use crate::script_api::{
@@ -500,6 +505,220 @@ pub struct UiClickOutcome {
     pub paused: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PreloadedProjectAssets {
+    pub(crate) anim_graphs: BTreeMap<String, zulvox_contract::AnimGraphDocument>,
+    pub(crate) anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
+    pub(crate) sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
+    pub(crate) behavior_trees: BTreeMap<String, zulvox_contract::BehaviorTreeDocument>,
+    pub(crate) dialogues: BTreeMap<String, zulvox_contract::DialogueDocument>,
+    pub(crate) spritesheets: BTreeMap<String, zulvox_contract::SpriteSheetDocument>,
+    pub(crate) item_databases: BTreeMap<String, zulvox_contract::ItemDatabaseDocument>,
+    pub(crate) script_sources: BTreeMap<String, String>,
+}
+
+fn normalize_preloaded_script_rel(raw: &str) -> String {
+    let base = raw.split('#').next().unwrap_or(raw).trim();
+    let clean = base.replace('\\', "/");
+    clean.strip_prefix("./").unwrap_or(&clean).to_string()
+}
+
+fn resolve_preloaded_script_import(base: &str, rel: &str) -> Option<String> {
+    let base_clean = normalize_preloaded_script_rel(base);
+    let mut parts: Vec<&str> = base_clean.split('/').collect();
+    if !parts.is_empty() {
+        parts.pop();
+    }
+    let rel_norm = rel.replace('\\', "/");
+    for seg in rel_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if joined.is_empty() || joined.contains("..") || Path::new(&joined).is_absolute() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn extract_relative_import_specifiers(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with("import") || trimmed.starts_with("export")) {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find(['"', '\'']) {
+            let quote = rest.as_bytes()[idx] as char;
+            let after = &rest[idx + 1..];
+            if let Some(end) = after.find(quote) {
+                let spec = &after[..end];
+                if spec.starts_with("./") || spec.starts_with("../") {
+                    out.push(spec.to_string());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn preload_script_source_with_imports(
+    root: &Path,
+    cache: &mut BTreeMap<String, String>,
+    raw_module: &str,
+    visited: &mut BTreeSet<String>,
+) {
+    let rel = normalize_preloaded_script_rel(raw_module);
+    if rel.is_empty() || rel.contains("..") || Path::new(&rel).is_absolute() {
+        return;
+    }
+    if !visited.insert(rel.clone()) {
+        return;
+    }
+    let src = if let Some(existing) = cache.get(&rel) {
+        existing.clone()
+    } else {
+        let full = root.join(&rel);
+        let Ok(text) = fs::read_to_string(&full) else {
+            return;
+        };
+        cache.insert(rel.clone(), text.clone());
+        text
+    };
+    for spec in extract_relative_import_specifiers(&src) {
+        if let Some(resolved) = resolve_preloaded_script_import(&rel, &spec) {
+            for candidate in [
+                resolved.clone(),
+                format!("{resolved}.ts"),
+                format!("{resolved}.js"),
+            ] {
+                if cache.contains_key(&candidate) || root.join(&candidate).is_file() {
+                    preload_script_source_with_imports(root, cache, &candidate, visited);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn preload_scene_assets_best_effort(
+    root: &Path,
+    scene: &SceneDocument,
+    preloaded: &mut PreloadedProjectAssets,
+    visited_scripts: &mut BTreeSet<String>,
+) {
+    for decl in scene.assets.values() {
+        let rel = lifecycle::normalize_asset_path(&decl.path);
+        if crate::snapshot_envelope::is_builtin_or_virtual_asset_path(&rel)
+            || rel.is_empty()
+            || rel.contains("..")
+            || Path::new(&rel).is_absolute()
+        {
+            continue;
+        }
+        let full = root.join(&rel);
+        match decl.kind {
+            AssetKind::AnimGraph => {
+                if !preloaded.anim_graphs.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+                {
+                    preloaded.anim_graphs.insert(rel, doc);
+                }
+            }
+            AssetKind::Mesh => {
+                if !preloaded.anim_clip_durations.contains_key(&rel)
+                    && full.is_file()
+                    && zulvox_anim::is_skinned_gltf(&full)
+                    && let Ok(asset) = zulvox_anim::load_skinned_gltf(&full)
+                {
+                    let durs: BTreeMap<String, f32> = asset
+                        .clips
+                        .iter()
+                        .map(|(k, c)| (k.clone(), c.duration_s))
+                        .collect();
+                    preloaded.anim_clip_durations.insert(rel, durs);
+                }
+            }
+            AssetKind::Sequence => {
+                if !preloaded.sequences.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_sequence_json(&text)
+                {
+                    preloaded.sequences.insert(rel, doc);
+                }
+            }
+            AssetKind::Behavior => {
+                if !preloaded.behavior_trees.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_behavior_tree_json(&text)
+                {
+                    preloaded.behavior_trees.insert(rel, doc);
+                }
+            }
+            AssetKind::Dialogue => {
+                if !preloaded.dialogues.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_dialogue_json(&text)
+                {
+                    preloaded.dialogues.insert(rel, doc);
+                }
+            }
+            AssetKind::SpriteSheet => {
+                if !preloaded.spritesheets.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_spritesheet_json(&text)
+                {
+                    preloaded.spritesheets.insert(rel, doc);
+                }
+            }
+            AssetKind::Items => {
+                if !preloaded.item_databases.contains_key(&rel)
+                    && let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_items_json(&text)
+                {
+                    preloaded.item_databases.insert(rel, doc);
+                }
+            }
+            _ => {}
+        }
+    }
+    for ent in &scene.entities {
+        if let Some(Component::Animator(a)) = ent.components.get("animator")
+            && let Some(ref gpath) = a.graph
+        {
+            let rel = lifecycle::normalize_asset_path(gpath);
+            if !rel.is_empty()
+                && !rel.contains("..")
+                && !Path::new(&rel).is_absolute()
+                && !preloaded.anim_graphs.contains_key(&rel)
+                && let Ok(text) = fs::read_to_string(root.join(&rel))
+                && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+            {
+                preloaded.anim_graphs.insert(rel, doc);
+            }
+        }
+        if let Some(Component::Script(sc)) = ent.components.get("script") {
+            preload_script_source_with_imports(
+                root,
+                &mut preloaded.script_sources,
+                &sc.module,
+                visited_scripts,
+            );
+        }
+    }
+}
+
 /// Summary returned by [`World::load_project_content`] (`S2`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -722,6 +941,18 @@ pub struct NetLobbyState {
     pub spectators: u8,
     pub players: Vec<NetLobbyPeer>,
     pub allow_late_join: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disconnect_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_slot_id: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_player_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_players: Option<u8>,
 }
 
 impl Default for NetLobbyState {
@@ -734,8 +965,57 @@ impl Default for NetLobbyState {
             spectators: 0,
             players: Vec::new(),
             allow_late_join: true,
+            session_state: None,
+            disconnect_reason: None,
+            local_slot_id: None,
+            local_player_index: None,
+            runtime_tier: None,
+            max_players: None,
         }
     }
+}
+
+/// Pure data session command emitted by `ui-net-*` actions for consumption by `SessionCoordinator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum NetSessionCommand {
+    Host {
+        room_code: Option<String>,
+        bind_addr: Option<String>,
+    },
+    Join {
+        addr: String,
+        spectator: bool,
+    },
+    SetReady {
+        ready: Option<bool>,
+    },
+    Leave,
+    StartMatch,
+}
+
+/// Quantized per-player held-input state carried inside [`NetInputWindowSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetHeldInputFrame {
+    pub move_x_q: i16,
+    pub move_y_q: i16,
+    pub buttons: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_buttons: Vec<String>,
+}
+
+/// Pure data delayed-input and prior held-button window transferred across late-join snapshots
+/// (strictly outside `StateDigest`, preserves `zulvox-net -> zulvox-sim` crate DAG).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetInputWindowSnapshot {
+    pub base_tick: u64,
+    pub input_delay_frames: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prev_player_inputs: BTreeMap<u8, NetHeldInputFrame>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delayed_input_window: BTreeMap<u64, BTreeMap<u8, NetHeldInputFrame>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -789,6 +1069,10 @@ pub struct WorldSnapshot {
     pub vfx: Option<VfxSystem>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nav_agent_states: BTreeMap<String, NavAgentState>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub nav_revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nav_agent_revisions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub camera_orbit: BTreeMap<String, [f32; 2]>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -827,6 +1111,8 @@ pub struct WorldSnapshot {
     pub unlocked_achievements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub speculative_deleted_saves: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_input_window: Option<NetInputWindowSnapshot>,
     pub physics: PhysicsSnapshot,
 }
 
@@ -859,6 +1145,658 @@ struct RestoredCatalogs {
     item_databases: BTreeMap<String, zulvox_contract::ItemDatabaseDocument>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LocalWorldCatalogs {
+    anim_graphs: BTreeMap<String, zulvox_contract::AnimGraphDocument>,
+    anim_clip_durations: BTreeMap<String, BTreeMap<String, f32>>,
+    sequences: BTreeMap<String, zulvox_contract::SequenceDocument>,
+    behavior_trees: BTreeMap<String, zulvox_contract::BehaviorTreeDocument>,
+    dialogues: BTreeMap<String, zulvox_contract::DialogueDocument>,
+    spritesheets: BTreeMap<String, zulvox_contract::SpriteSheetDocument>,
+    item_databases: BTreeMap<String, zulvox_contract::ItemDatabaseDocument>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocalSubsceneMeta {
+    subscene_owned_asset_keys: BTreeMap<String, Vec<String>>,
+    resource_refcounts: BTreeMap<(&'static str, String), BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedNavGridsSnapshot {
+    rev: u64,
+    len: usize,
+    grids: Arc<BTreeMap<u32, crate::nav_cache::CachedNavGrid>>,
+}
+
+/// Typed in-memory local rollback state avoiding `serde_json` physics serialization and
+/// immutable asset/scene re-hashing (`R2.4`).
+#[derive(Clone)]
+pub struct LocalRollbackState {
+    cached_envelope: Arc<CachedSnapshotEnvelope>,
+    envelope_dirty: bool,
+    dirty_scene: Option<Arc<SceneDocument>>,
+    dirty_subscene_instances: Option<BTreeMap<String, SubsceneSnapshotRecord>>,
+    catalogs: Arc<LocalWorldCatalogs>,
+    subscene_meta: Arc<LocalSubsceneMeta>,
+    in_memory_saves: BTreeMap<String, SaveSlotDocument>,
+    seed: u64,
+    rng: DeterministicRng,
+    pub clock: SimClock,
+    entities: Vec<EntityState>,
+    physics: LocalPhysicsSnapshot,
+    vfx: Option<VfxSystem>,
+    prepared_terrains: BTreeMap<String, PreparedTerrain>,
+    nav_revision: u64,
+    nav_grids: Arc<BTreeMap<u32, crate::nav_cache::CachedNavGrid>>,
+    nav_agent_revisions: BTreeMap<String, u64>,
+    nav_agent_states: BTreeMap<String, NavAgentState>,
+    prev_nav_obstacle_pos: BTreeMap<String, [f32; 3]>,
+    input: InputState,
+    player_inputs: BTreeMap<u8, InputState>,
+    goals_reached: BTreeSet<String>,
+    fired_triggers: BTreeSet<String>,
+    player_vertical_vel: BTreeMap<String, f32>,
+    player_fell_out: BTreeSet<String>,
+    next_event_seq: u64,
+    last_script_event_seq: u64,
+    events: Vec<SimEvent>,
+    state_revision: u64,
+    nonfinite_scrubbed: u64,
+    active_sensor_pairs: BTreeSet<(String, String)>,
+    script_initialized: BTreeSet<String>,
+    script_disabled_modules: BTreeSet<String>,
+    script_rng_draws: BTreeMap<String, u64>,
+    next_spawn_seq: u64,
+    camera_orbit: BTreeMap<String, [f32; 2]>,
+    script_rotated_entities: BTreeSet<String>,
+    prev_kinematic_pos: BTreeMap<String, [f32; 3]>,
+    dialogue_state: crate::dialogue::DialogueRuntimeState,
+    active_scene_path: Option<String>,
+    scene_generation: u64,
+    loaded_sub_scenes: BTreeMap<String, String>,
+    pending_scene_transition: Option<PendingSceneTransition>,
+    input_hold_ticks: BTreeMap<u8, BTreeMap<String, u32>>,
+    input_last_press_tick: BTreeMap<u8, BTreeMap<String, u64>>,
+    input_triggered: BTreeSet<(u8, String)>,
+    input_just_triggered: BTreeSet<(u8, String)>,
+    input_context_stack: Vec<String>,
+    paused_ticks: u64,
+    dead_tombstones: BTreeMap<String, DeadEntityTombstone>,
+    tombstone_retention_ticks: u64,
+    next_effect_seq: u64,
+    unlocked_achievements: BTreeSet<String>,
+    speculative_deleted_saves: BTreeSet<String>,
+    active_indices: ActiveComponentIndices,
+    transform_topology_epoch: u64,
+    transform_topology_dirty: bool,
+    all_transforms_dirty: bool,
+    dirty_transforms: BTreeSet<String>,
+    dirty_prev_transforms: BTreeSet<String>,
+    prev_sync_dirty: BTreeSet<String>,
+    all_prev_sync_dirty: bool,
+}
+
+impl LocalRollbackState {
+    pub fn tick(&self) -> u64 {
+        self.clock.tick
+    }
+}
+
+fn copy_entity_state_into(dst: &mut EntityState, src: &EntityState) {
+    let EntityState {
+        id,
+        name,
+        parent,
+        tags,
+        alive,
+        visible,
+        collider_enabled,
+        prev_transform,
+        transform,
+        prev_world_transform,
+        world_transform,
+        linear_velocity,
+        grounded,
+        components,
+        script_state,
+        anim_clip,
+        anim_time,
+        anim_playing,
+        anim_prev_clip,
+        anim_prev_time,
+        anim_blend_elapsed,
+        anim_blend_duration,
+        anim_loop_override,
+        anim_auto_override,
+        anim_speed_override,
+        joint_enabled,
+        joint_motor_target,
+        anim_graph_state,
+        ik_overrides,
+        ground_entity,
+        sequence_state,
+        behavior_state,
+        hit_reaction,
+        persistent,
+        sprite_anim_state,
+        coyote_timer_s,
+        jump_buffer_timer_s,
+        stats_state,
+        combat_state,
+        inventory_state,
+        vehicle_state,
+        destructible_state,
+        shard_ttl_s,
+    } = dst;
+
+    id.clone_from(&src.id);
+    name.clone_from(&src.name);
+    parent.clone_from(&src.parent);
+    if !tags.is_empty() || !src.tags.is_empty() {
+        tags.clone_from(&src.tags);
+    }
+    *alive = src.alive;
+    *visible = src.visible;
+    *collider_enabled = src.collider_enabled;
+    *prev_transform = src.prev_transform;
+    *transform = src.transform;
+    *prev_world_transform = src.prev_world_transform;
+    *world_transform = src.world_transform;
+    *linear_velocity = src.linear_velocity;
+    *grounded = src.grounded;
+    if !components.is_empty() || !src.components.is_empty() {
+        components.clone_from(&src.components);
+    }
+    if !script_state.is_empty() || !src.script_state.is_empty() {
+        script_state.clone_from(&src.script_state);
+    }
+    anim_clip.clone_from(&src.anim_clip);
+    *anim_time = src.anim_time;
+    *anim_playing = src.anim_playing;
+    anim_prev_clip.clone_from(&src.anim_prev_clip);
+    *anim_prev_time = src.anim_prev_time;
+    *anim_blend_elapsed = src.anim_blend_elapsed;
+    *anim_blend_duration = src.anim_blend_duration;
+    *anim_loop_override = src.anim_loop_override;
+    *anim_auto_override = src.anim_auto_override;
+    *anim_speed_override = src.anim_speed_override;
+    *joint_enabled = src.joint_enabled;
+    *joint_motor_target = src.joint_motor_target;
+    anim_graph_state.clone_from(&src.anim_graph_state);
+    if !ik_overrides.is_empty() || !src.ik_overrides.is_empty() {
+        ik_overrides.clone_from(&src.ik_overrides);
+    }
+    ground_entity.clone_from(&src.ground_entity);
+    sequence_state.clone_from(&src.sequence_state);
+    behavior_state.clone_from(&src.behavior_state);
+    hit_reaction.clone_from(&src.hit_reaction);
+    *persistent = src.persistent;
+    sprite_anim_state.clone_from(&src.sprite_anim_state);
+    *coyote_timer_s = src.coyote_timer_s;
+    *jump_buffer_timer_s = src.jump_buffer_timer_s;
+    stats_state.clone_from(&src.stats_state);
+    combat_state.clone_from(&src.combat_state);
+    inventory_state.clone_from(&src.inventory_state);
+    vehicle_state.clone_from(&src.vehicle_state);
+    destructible_state.clone_from(&src.destructible_state);
+    *shard_ttl_s = src.shard_ttl_s;
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActiveComponentIndices {
+    pub(crate) controllers: BTreeSet<String>,
+    pub(crate) nav_agents: BTreeSet<String>,
+    pub(crate) player_spawns: BTreeSet<String>,
+    pub(crate) player_tagged_or_ctrl: BTreeSet<String>,
+    pub(crate) kinematic_bodies: BTreeSet<String>,
+    pub(crate) dynamic_bodies: BTreeSet<String>,
+    pub(crate) hitboxes: BTreeSet<String>,
+    pub(crate) hurtboxes: BTreeSet<String>,
+    pub(crate) destructibles: BTreeSet<String>,
+    pub(crate) stats_entities: BTreeSet<String>,
+    pub(crate) combat_entities: BTreeSet<String>,
+    pub(crate) shards: BTreeSet<String>,
+    pub(crate) hit_reactions: BTreeSet<String>,
+    pub(crate) scripts: BTreeSet<String>,
+    pub(crate) behaviors: BTreeSet<String>,
+    pub(crate) sequences: BTreeSet<String>,
+    pub(crate) animators: BTreeSet<String>,
+    pub(crate) sprite_animators: BTreeSet<String>,
+    pub(crate) carving_nav_obstacles: BTreeSet<String>,
+    pub(crate) force_volumes: BTreeSet<String>,
+    pub(crate) vehicles: BTreeSet<String>,
+    pub(crate) cameras: BTreeSet<String>,
+    pub(crate) virtual_cameras: BTreeSet<String>,
+    pub(crate) stream_volumes: BTreeSet<String>,
+    pub(crate) vfx_emitters: BTreeSet<String>,
+    pub(crate) trails: BTreeSet<String>,
+    pub(crate) audio_zones: BTreeSet<String>,
+    pub(crate) pending_dead: BTreeSet<String>,
+}
+
+impl ActiveComponentIndices {
+    #[inline]
+    fn sync_set(set: &mut BTreeSet<String>, active: bool, id: &str) {
+        if active {
+            if !set.contains(id) {
+                set.insert(id.to_string());
+            }
+        } else if !set.is_empty() {
+            set.remove(id);
+        }
+    }
+
+    pub(crate) fn remove_active(&mut self, id: &str) {
+        macro_rules! rm {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    if !self.$field.is_empty() {
+                        self.$field.remove(id);
+                    }
+                )*
+            };
+        }
+        rm!(
+            controllers,
+            nav_agents,
+            player_spawns,
+            player_tagged_or_ctrl,
+            kinematic_bodies,
+            dynamic_bodies,
+            hitboxes,
+            hurtboxes,
+            destructibles,
+            stats_entities,
+            combat_entities,
+            shards,
+            hit_reactions,
+            scripts,
+            behaviors,
+            sequences,
+            animators,
+            sprite_animators,
+            carving_nav_obstacles,
+            force_volumes,
+            vehicles,
+            cameras,
+            virtual_cameras,
+            stream_volumes,
+            vfx_emitters,
+            trails,
+            audio_zones,
+        );
+    }
+
+    pub(crate) fn remove_all(&mut self, id: &str) {
+        self.remove_active(id);
+        if !self.pending_dead.is_empty() {
+            self.pending_dead.remove(id);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn sync_entity(&mut self, id: &str, ent: &EntityState) {
+        if !ent.alive {
+            self.remove_active(id);
+            Self::sync_set(&mut self.pending_dead, true, id);
+            return;
+        }
+        if !self.pending_dead.is_empty() {
+            self.pending_dead.remove(id);
+        }
+        if ent.components.is_empty()
+            && ent.tags.is_empty()
+            && ent.stats_state.is_none()
+            && ent.combat_state.is_none()
+            && ent.shard_ttl_s.is_none()
+            && ent.hit_reaction.is_none()
+            && ent.behavior_state.is_none()
+            && ent.sequence_state.is_none()
+            && ent.destructible_state.is_none()
+        {
+            self.remove_active(id);
+            return;
+        }
+
+        let has_ctrl = ent.components.contains_key("controller");
+        Self::sync_set(&mut self.controllers, has_ctrl, id);
+        Self::sync_set(
+            &mut self.nav_agents,
+            ent.components.contains_key("navAgent"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.player_spawns,
+            matches!(
+                ent.components.get("spawn"),
+                Some(Component::Spawn(sp)) if sp.for_kind == "player"
+            ),
+            id,
+        );
+        Self::sync_set(
+            &mut self.player_tagged_or_ctrl,
+            has_ctrl || ent.tags.iter().any(|t| t == "player"),
+            id,
+        );
+        let rb_kind = match ent.components.get("rigidbody") {
+            Some(Component::RigidBody(rb)) => Some(rb.kind),
+            _ => None,
+        };
+        Self::sync_set(
+            &mut self.kinematic_bodies,
+            rb_kind == Some(RigidBodyKind::Kinematic),
+            id,
+        );
+        Self::sync_set(
+            &mut self.dynamic_bodies,
+            rb_kind == Some(RigidBodyKind::Dynamic),
+            id,
+        );
+        Self::sync_set(
+            &mut self.hitboxes,
+            ent.components.contains_key("hitbox"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.hurtboxes,
+            ent.components.contains_key("hurtbox"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.destructibles,
+            ent.destructible_state.is_some(),
+            id,
+        );
+        Self::sync_set(&mut self.stats_entities, ent.stats_state.is_some(), id);
+        Self::sync_set(&mut self.combat_entities, ent.combat_state.is_some(), id);
+        Self::sync_set(&mut self.shards, ent.shard_ttl_s.is_some(), id);
+        Self::sync_set(&mut self.hit_reactions, ent.hit_reaction.is_some(), id);
+        Self::sync_set(&mut self.scripts, ent.components.contains_key("script"), id);
+        Self::sync_set(&mut self.behaviors, ent.behavior_state.is_some(), id);
+        Self::sync_set(&mut self.sequences, ent.sequence_state.is_some(), id);
+        Self::sync_set(
+            &mut self.animators,
+            ent.components.contains_key("animator"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.sprite_animators,
+            ent.components.contains_key("spriteAnimator"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.carving_nav_obstacles,
+            matches!(
+                ent.components.get("navObstacle"),
+                Some(Component::NavObstacle(no)) if no.enabled && no.carve
+            ),
+            id,
+        );
+        Self::sync_set(
+            &mut self.force_volumes,
+            ent.components.contains_key("forceVolume"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.vehicles,
+            ent.components.contains_key("vehicle"),
+            id,
+        );
+        Self::sync_set(&mut self.cameras, ent.components.contains_key("camera"), id);
+        Self::sync_set(
+            &mut self.virtual_cameras,
+            ent.components.contains_key("virtualCamera"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.stream_volumes,
+            ent.components.contains_key("streamVolume"),
+            id,
+        );
+        Self::sync_set(
+            &mut self.vfx_emitters,
+            ent.components.contains_key("vfx"),
+            id,
+        );
+        Self::sync_set(&mut self.trails, ent.components.contains_key("trail"), id);
+        Self::sync_set(
+            &mut self.audio_zones,
+            ent.components.contains_key("audioZone"),
+            id,
+        );
+    }
+
+    pub(crate) fn rebuild(&mut self, entities: &BTreeMap<String, EntityState>) {
+        self.clear();
+        for (id, ent) in entities {
+            self.sync_entity(id, ent);
+        }
+    }
+
+    pub(crate) fn summary(&self) -> BTreeMap<&'static str, usize> {
+        let mut out = BTreeMap::new();
+        out.insert("controllers", self.controllers.len());
+        out.insert("nav_agents", self.nav_agents.len());
+        out.insert("player_spawns", self.player_spawns.len());
+        out.insert("player_tagged_or_ctrl", self.player_tagged_or_ctrl.len());
+        out.insert("kinematic_bodies", self.kinematic_bodies.len());
+        out.insert("dynamic_bodies", self.dynamic_bodies.len());
+        out.insert("hitboxes", self.hitboxes.len());
+        out.insert("hurtboxes", self.hurtboxes.len());
+        out.insert("destructibles", self.destructibles.len());
+        out.insert("stats_entities", self.stats_entities.len());
+        out.insert("combat_entities", self.combat_entities.len());
+        out.insert("shards", self.shards.len());
+        out.insert("hit_reactions", self.hit_reactions.len());
+        out.insert("scripts", self.scripts.len());
+        out.insert("behaviors", self.behaviors.len());
+        out.insert("sequences", self.sequences.len());
+        out.insert("animators", self.animators.len());
+        out.insert("sprite_animators", self.sprite_animators.len());
+        out.insert("carving_nav_obstacles", self.carving_nav_obstacles.len());
+        out.insert("force_volumes", self.force_volumes.len());
+        out.insert("vehicles", self.vehicles.len());
+        out.insert("cameras", self.cameras.len());
+        out.insert("virtual_cameras", self.virtual_cameras.len());
+        out.insert("stream_volumes", self.stream_volumes.len());
+        out.insert("vfx_emitters", self.vfx_emitters.len());
+        out.insert("trails", self.trails.len());
+        out.insert("audio_zones", self.audio_zones.len());
+        out.insert("pending_dead", self.pending_dead.len());
+        out
+    }
+}
+
+#[derive(Default, Clone)]
+struct DeterministicCellHasher(u64);
+
+impl std::hash::Hasher for DeterministicCellHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i as u32)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+const COMBAT_GRID_MAX_CELLS_PER_VOLUME: i64 = 64;
+const COMBAT_GRID_CELL_PAD: f32 = 1.0e-3;
+const COMBAT_GRID_COORD_LIMIT: f32 = 1_000_000.0;
+
+#[inline]
+fn combat_volume_aabb(
+    pos: [f32; 3],
+    shape: zulvox_contract::CombatBoxShape,
+    extents: [f32; 3],
+    radius: f32,
+    offset: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    if !radius.is_finite() || radius < 0.0 {
+        return None;
+    }
+    let mut min = [0.0f32; 3];
+    let mut max = [0.0f32; 3];
+    for i in 0..3 {
+        if !pos[i].is_finite()
+            || !offset[i].is_finite()
+            || !extents[i].is_finite()
+            || extents[i] < 0.0
+        {
+            return None;
+        }
+        let c = pos[i] + offset[i];
+        let h = match shape {
+            zulvox_contract::CombatBoxShape::Box => extents[i],
+            zulvox_contract::CombatBoxShape::Sphere => radius,
+        };
+        let lo = c - h;
+        let hi = c + h;
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        min[i] = lo;
+        max[i] = hi;
+    }
+    Some((min, max))
+}
+
+#[inline]
+fn aabb_cell_span(min: [f32; 3], max: [f32; 3], inv_cell: f32) -> Option<([i32; 3], [i32; 3])> {
+    let mut c0 = [0i32; 3];
+    let mut c1 = [0i32; 3];
+    let mut total_cells: i64 = 1;
+    for i in 0..3 {
+        let lo = (min[i] - COMBAT_GRID_CELL_PAD) * inv_cell;
+        let hi = (max[i] + COMBAT_GRID_CELL_PAD) * inv_cell;
+        if !lo.is_finite()
+            || !hi.is_finite()
+            || lo < -COMBAT_GRID_COORD_LIMIT
+            || hi > COMBAT_GRID_COORD_LIMIT
+        {
+            return None;
+        }
+        let i0 = lo.floor() as i32;
+        let i1 = hi.floor() as i32;
+        c0[i] = i0;
+        c1[i] = i1;
+        let span = i64::from(i1) - i64::from(i0) + 1;
+        if span <= 0 {
+            return None;
+        }
+        total_cells = total_cells.saturating_mul(span);
+        if total_cells > COMBAT_GRID_MAX_CELLS_PER_VOLUME {
+            return None;
+        }
+    }
+    Some((c0, c1))
+}
+
+struct SpatialAabbGrid {
+    inv_cell: f32,
+    cells: HashMap<(i32, i32, i32), Vec<usize>, BuildHasherDefault<DeterministicCellHasher>>,
+    always_check: Vec<usize>,
+}
+
+impl SpatialAabbGrid {
+    fn build(aabbs: &[Option<([f32; 3], [f32; 3])>]) -> Self {
+        let mut diam_sum = 0.0f64;
+        let mut diam_count = 0usize;
+        for aabb in aabbs.iter().flatten() {
+            let dx = (aabb.1[0] - aabb.0[0]).abs();
+            let dy = (aabb.1[1] - aabb.0[1]).abs();
+            let dz = (aabb.1[2] - aabb.0[2]).abs();
+            let d = dx.max(dy).max(dz);
+            if d.is_finite() && d > 0.0 {
+                diam_sum += f64::from(d);
+                diam_count += 1;
+            }
+        }
+        let cell_size = if diam_count > 0 {
+            ((diam_sum / diam_count as f64) as f32).clamp(1.0, 32.0)
+        } else {
+            4.0
+        };
+        let inv_cell = 1.0 / cell_size;
+        let mut cells: HashMap<
+            (i32, i32, i32),
+            Vec<usize>,
+            BuildHasherDefault<DeterministicCellHasher>,
+        > = HashMap::with_capacity_and_hasher(
+            aabbs.len().saturating_mul(2),
+            BuildHasherDefault::default(),
+        );
+        let mut always_check = Vec::new();
+        for (idx, aabb_opt) in aabbs.iter().enumerate() {
+            let Some((min, max)) = *aabb_opt else {
+                always_check.push(idx);
+                continue;
+            };
+            let Some((c0, c1)) = aabb_cell_span(min, max, inv_cell) else {
+                always_check.push(idx);
+                continue;
+            };
+            for ix in c0[0]..=c1[0] {
+                for iy in c0[1]..=c1[1] {
+                    for iz in c0[2]..=c1[2] {
+                        cells.entry((ix, iy, iz)).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            inv_cell,
+            cells,
+            always_check,
+        }
+    }
+
+    fn query(
+        &self,
+        aabb: Option<([f32; 3], [f32; 3])>,
+        total_targets: usize,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let Some((min, max)) = aabb else {
+            out.extend(0..total_targets);
+            return;
+        };
+        let Some((c0, c1)) = aabb_cell_span(min, max, self.inv_cell) else {
+            out.extend(0..total_targets);
+            return;
+        };
+        out.extend_from_slice(&self.always_check);
+        for ix in c0[0]..=c1[0] {
+            for iy in c0[1]..=c1[1] {
+                for iz in c0[2]..=c1[2] {
+                    if let Some(bucket) = self.cells.get(&(ix, iy, iz)) {
+                        out.extend_from_slice(bucket);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
 pub struct World {
     pub scene: SceneDocument,
     /// Render profile declared by `zulvox.project.json` (e.g. `"standard"`, `"pbr"`, `"hd"`).
@@ -870,7 +1808,9 @@ pub struct World {
     pub physics: PhysicsWorld,
     pub vfx: VfxSystem,
     pub terrain_grids: BTreeMap<String, HeightfieldGrid>,
+    pub prepared_terrains: BTreeMap<String, PreparedTerrain>,
     pub nav_grid: Option<NavGrid>,
+    pub nav_cache: NavCache,
     pub(crate) nav_agent_states: BTreeMap<String, NavAgentState>,
     pub(crate) camera_orbit: BTreeMap<String, [f32; 2]>,
     pub(crate) script_rotated_entities: BTreeSet<String>,
@@ -929,6 +1869,12 @@ pub struct World {
     net_status: Option<NetUiStatus>,
     /// Non-digested multiplayer lobby state (strictly excluded from `WorldSnapshot` and `StateDigest`, `v3.4.0`).
     net_lobby: NetLobbyState,
+    /// When true, `ui-net-*` actions emit commands for `SessionCoordinator` without optimistic local mutation.
+    net_coordinator_attached: bool,
+    /// Pending session commands emitted by `ui-net-*` actions awaiting coordinator processing.
+    pending_net_session_commands: Vec<NetSessionCommand>,
+    /// Non-digested held-input and delayed-input window preserved across late-join `WorldSnapshot`s.
+    net_input_window: Option<NetInputWindowSnapshot>,
     /// In-memory gameplay save slots written via script `ctx.save` (excluded from `StateDigest`).
     pub in_memory_saves: BTreeMap<String, SaveSlotDocument>,
     /// Optional project root directory for syncing `ctx.save` slots to `.zulvox/saves/`.
@@ -1024,6 +1970,10 @@ pub struct World {
     pub tombstone_retention_ticks: u64,
     cached_envelope: Arc<CachedSnapshotEnvelope>,
     envelope_dirty: bool,
+    cached_local_catalogs: Arc<LocalWorldCatalogs>,
+    cached_subscene_meta: Arc<LocalSubsceneMeta>,
+    cached_nav_grids: Option<CachedNavGridsSnapshot>,
+    cached_empty_nav_grids: Arc<BTreeMap<u32, crate::nav_cache::CachedNavGrid>>,
     effect_confirmation_mode: EffectConfirmationMode,
     pending_effects: BTreeMap<EffectKey, IrreversibleEffect>,
     confirmed_effect_keys: BTreeSet<EffectKey>,
@@ -1032,6 +1982,24 @@ pub struct World {
     speculative_deleted_saves: BTreeSet<String>,
     next_effect_seq: u64,
     next_achievement_seq: u64,
+    pub(crate) transform_topology_dirty: bool,
+    pub(crate) transform_topology_epoch: u64,
+    pub(crate) all_transforms_dirty: bool,
+    pub(crate) transform_topo_entity_count: usize,
+    pub(crate) transform_topo_order: Vec<String>,
+    pub(crate) transform_topo_cycles: Vec<String>,
+    pub(crate) transform_topo_parent: Vec<Option<usize>>,
+    pub(crate) transform_topo_children: Vec<Vec<usize>>,
+    pub(crate) transform_sorted_indices: Vec<usize>,
+    pub(crate) transform_dangling_parents: BTreeSet<String>,
+    pub(crate) dirty_transforms: BTreeSet<String>,
+    pub(crate) dirty_prev_transforms: BTreeSet<String>,
+    pub(crate) scratch_world_transforms: Vec<TransformDoc>,
+    pub(crate) scratch_prev_world_transforms: Vec<TransformDoc>,
+    pub(crate) active_indices: ActiveComponentIndices,
+    pub(crate) prev_sync_dirty: BTreeSet<String>,
+    pub(crate) all_prev_sync_dirty: bool,
+    pub(crate) preloaded_assets: Arc<PreloadedProjectAssets>,
 }
 
 impl World {
@@ -1045,6 +2013,7 @@ impl World {
         let physics = PhysicsWorld::new(space, gravity);
         let entities = BTreeMap::new();
         let terrain_grids = BTreeMap::new();
+        let prepared_terrains = BTreeMap::new();
         let vfx = VfxSystem::new();
         let camera_orbit = BTreeMap::new();
 
@@ -1118,6 +2087,12 @@ impl World {
             content_revision: initial_content_rev,
         });
 
+        let cached_subscene_meta = Arc::new(LocalSubsceneMeta {
+            subscene_owned_asset_keys: BTreeMap::new(),
+            resource_refcounts: resource_refcounts.clone(),
+        });
+        let cached_local_catalogs = Arc::new(LocalWorldCatalogs::default());
+
         let mut world = Self {
             ui_config,
             scene,
@@ -1137,7 +2112,9 @@ impl World {
             physics,
             vfx,
             terrain_grids,
+            prepared_terrains,
             nav_grid: None,
+            nav_cache: NavCache::new(),
             nav_agent_states: BTreeMap::new(),
             camera_orbit,
             script_rotated_entities: BTreeSet::new(),
@@ -1177,6 +2154,9 @@ impl World {
             profiler,
             net_status: None,
             net_lobby: initial_net_lobby,
+            net_coordinator_attached: false,
+            pending_net_session_commands: Vec::new(),
+            net_input_window: None,
             in_memory_saves: BTreeMap::new(),
             project_root: None,
             save_disk_enabled: false,
@@ -1235,6 +2215,10 @@ impl World {
             tombstone_retention_ticks: DEFAULT_TOMBSTONE_RETENTION_TICKS,
             cached_envelope,
             envelope_dirty: false,
+            cached_local_catalogs,
+            cached_subscene_meta,
+            cached_nav_grids: None,
+            cached_empty_nav_grids: Arc::new(BTreeMap::new()),
             effect_confirmation_mode: EffectConfirmationMode::Immediate,
             pending_effects: BTreeMap::new(),
             confirmed_effect_keys: BTreeSet::new(),
@@ -1243,41 +2227,45 @@ impl World {
             speculative_deleted_saves: BTreeSet::new(),
             next_effect_seq: 1,
             next_achievement_seq: 1,
+            transform_topology_dirty: true,
+            transform_topology_epoch: 1,
+            all_transforms_dirty: true,
+            transform_topo_entity_count: 0,
+            transform_topo_order: Vec::new(),
+            transform_topo_cycles: Vec::new(),
+            transform_topo_parent: Vec::new(),
+            transform_topo_children: Vec::new(),
+            transform_sorted_indices: Vec::new(),
+            transform_dangling_parents: BTreeSet::new(),
+            dirty_transforms: BTreeSet::new(),
+            dirty_prev_transforms: BTreeSet::new(),
+            scratch_world_transforms: Vec::new(),
+            scratch_prev_world_transforms: Vec::new(),
+            active_indices: ActiveComponentIndices::default(),
+            prev_sync_dirty: BTreeSet::new(),
+            all_prev_sync_dirty: false,
+            preloaded_assets: Arc::new(PreloadedProjectAssets::default()),
         };
 
         // Shared two-pass entity construction in deterministic sorted entity ID order.
         let mut sorted_docs: Vec<EntityDoc> = world.scene.entities.clone();
         sorted_docs.sort_by(|a, b| a.id.cmp(&b.id));
         let mut sorted_ids = Vec::with_capacity(sorted_docs.len());
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
+        let mut nav_radii_mm: Vec<u32> = Vec::new();
         for doc in &sorted_docs {
             if let Some(Component::NavAgent(nav)) = doc.components.get("navAgent") {
-                has_nav_agent = true;
-                let r = if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                };
-                max_nav_radius = max_nav_radius.max(r);
+                nav_radii_mm.push(quantize_clearance_mm(nav.radius));
             }
             let st = lifecycle::construct_entity_pass1(&mut world, doc, space);
             sorted_ids.push(doc.id.clone());
+            world.active_indices.sync_entity(&doc.id, &st);
             world.entities.insert(doc.id.clone(), st);
         }
         lifecycle::resolve_entity_links_pass2(&mut world, &sorted_ids, true, false);
-        if has_nav_agent {
-            let radius = if max_nav_radius > 0.0 {
-                max_nav_radius
-            } else {
-                0.45
-            };
-            world.nav_grid = Some(build_nav_grid(
-                &world.scene,
-                &world.entities,
-                &world.terrain_grids,
-                radius,
-            ));
+        nav_radii_mm.sort_unstable();
+        nav_radii_mm.dedup();
+        for mm in nav_radii_mm {
+            let _ = world.ensure_nav_grid((mm as f32) * 0.001);
         }
         world
     }
@@ -1287,6 +2275,13 @@ impl World {
         &mut self,
         mut engine: Box<dyn ScriptEngine>,
     ) -> Result<(), String> {
+        if !self.preloaded_assets.script_sources.is_empty() {
+            engine.seed_preloaded_sources(&self.preloaded_assets.script_sources);
+        }
+        if !self.scene_catalog.is_empty() {
+            let catalog_refs: Vec<&SceneDocument> = self.scene_catalog.values().collect();
+            let _ = engine.preload_scene_scripts(&catalog_refs);
+        }
         self.in_script_step = true;
         let res = engine.init_world(self);
         self.in_script_step = false;
@@ -1304,9 +2299,16 @@ impl World {
 
     /// Returns `true` if any alive entity in this world currently carries a `script` component.
     pub fn needs_scripts(&self) -> bool {
-        self.entities
-            .values()
-            .any(|e| e.alive && e.components.contains_key("script"))
+        !self.active_indices.scripts.is_empty()
+    }
+
+    pub(crate) fn rebuild_active_indices(&mut self) {
+        self.active_indices.rebuild(&self.entities);
+    }
+
+    /// Returns counts of tracked entities per active component index (for diagnostics and tests).
+    pub fn active_index_summary(&self) -> BTreeMap<&'static str, usize> {
+        self.active_indices.summary()
     }
 
     /// Ensures a `ScriptEngine` is attached using the configured `ScriptEngineFactory` (`S1`).
@@ -1357,11 +2359,7 @@ impl World {
     pub fn script_stats(&self) -> Option<ScriptStats> {
         let mut s = self.script_engine.as_ref()?.stats();
         s.disabled_modules = self.script_disabled_modules.iter().cloned().collect();
-        s.active_instances = self
-            .entities
-            .values()
-            .filter(|e| e.alive && e.components.contains_key("script"))
-            .count();
+        s.active_instances = self.active_indices.scripts.len();
         Some(s)
     }
 
@@ -1389,62 +2387,487 @@ impl World {
         self.rng.next_f64(stream_id, self.clock.tick, idx)
     }
 
-    /// Recomputes `world_transform` for every entity using cycle-safe parent-child composition
-    /// and pushes world poses to physics for non-dynamic, non-controller parented colliders.
+    /// Marks an entity's local transform as dirty so the next transform refresh updates its subtree.
+    pub fn mark_transform_dirty(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.dirty_transforms.insert(id.to_string());
+        }
+    }
+
+    /// Marks every entity's world transform as dirty for the next refresh.
+    pub fn mark_all_transforms_dirty(&mut self) {
+        self.all_transforms_dirty = true;
+        self.all_prev_sync_dirty = true;
+    }
+
+    /// Marks the cached parent-child transform topology (and all world transforms) as dirty.
+    pub fn mark_transform_topology_dirty(&mut self) {
+        self.transform_topology_dirty = true;
+        self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
+        self.all_transforms_dirty = true;
+        self.all_prev_sync_dirty = true;
+    }
+
+    pub(crate) fn mark_children_dirty_before_removal(&mut self, id: &str) {
+        if self.transform_topology_dirty {
+            self.all_transforms_dirty = true;
+            return;
+        }
+        if let Some(tidx) = self.lookup_topo_index(id) {
+            for &ctidx in &self.transform_topo_children[tidx] {
+                self.dirty_transforms
+                    .insert(self.transform_topo_order[ctidx].clone());
+            }
+        } else if !self.transform_topo_cycles.is_empty()
+            && self.transform_topo_cycles.iter().any(|c| c == id)
+        {
+            for cid in &self.transform_topo_cycles {
+                if cid != id {
+                    self.dirty_transforms.insert(cid.clone());
+                }
+            }
+        }
+    }
+
+    fn lookup_topo_index(&self, id: &str) -> Option<usize> {
+        self.transform_sorted_indices
+            .binary_search_by(|&tidx| self.transform_topo_order[tidx].as_str().cmp(id))
+            .ok()
+            .map(|pos| self.transform_sorted_indices[pos])
+    }
+
+    fn rebuild_transform_topology(&mut self) {
+        let prev_dangling = std::mem::take(&mut self.transform_dangling_parents);
+        self.transform_topo_order.clear();
+        self.transform_topo_cycles.clear();
+        self.transform_topo_parent.clear();
+        self.transform_topo_children.clear();
+        self.transform_sorted_indices.clear();
+
+        let n = self.entities.len();
+        self.transform_topo_entity_count = n;
+        self.transform_topology_dirty = false;
+        self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
+        if n == 0 {
+            return;
+        }
+
+        let mut dense_ids: Vec<String> = self.entities.keys().cloned().collect();
+        let mut parent_of: Vec<Option<usize>> = Vec::with_capacity(n);
+        let mut in_deg: Vec<u8> = vec![0; n];
+        let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        for (i, (_id, ent)) in self.entities.iter().enumerate() {
+            let p_dense = match ent.parent.as_deref() {
+                Some(pid) if !pid.is_empty() => {
+                    if let Ok(pidx) = dense_ids.binary_search_by(|k| k.as_str().cmp(pid)) {
+                        Some(pidx)
+                    } else {
+                        self.transform_dangling_parents.insert(dense_ids[i].clone());
+                        None
+                    }
+                }
+                _ => None,
+            };
+            parent_of.push(p_dense);
+            if let Some(pidx) = p_dense {
+                in_deg[i] = 1;
+                children_of[pidx].push(i);
+            }
+        }
+
+        let mut queue: Vec<usize> = Vec::with_capacity(n);
+        for (i, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                queue.push(i);
+            }
+        }
+        let mut dense_to_topo: Vec<usize> = vec![usize::MAX; n];
+        let mut topo_dense_order: Vec<usize> = Vec::with_capacity(n);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let tidx = topo_dense_order.len();
+            dense_to_topo[u] = tidx;
+            topo_dense_order.push(u);
+            for &v in &children_of[u] {
+                in_deg[v] -= 1;
+                if in_deg[v] == 0 {
+                    queue.push(v);
+                }
+            }
+        }
+
+        let topo_len = topo_dense_order.len();
+        self.transform_topo_order.reserve(topo_len);
+        self.transform_topo_parent.reserve(topo_len);
+        self.transform_topo_children.resize_with(topo_len, Vec::new);
+        for (tidx, &u) in topo_dense_order.iter().enumerate() {
+            self.transform_topo_order
+                .push(std::mem::take(&mut dense_ids[u]));
+            let p_topo = parent_of[u].map(|pu| dense_to_topo[pu]);
+            self.transform_topo_parent.push(p_topo);
+            if let Some(pt) = p_topo {
+                self.transform_topo_children[pt].push(tidx);
+            }
+        }
+        for (i, &deg) in in_deg.iter().enumerate() {
+            if deg != 0 {
+                self.transform_topo_cycles
+                    .push(std::mem::take(&mut dense_ids[i]));
+            }
+        }
+        self.transform_sorted_indices.reserve(topo_len);
+        for &tidx in &dense_to_topo {
+            if tidx != usize::MAX {
+                self.transform_sorted_indices.push(tidx);
+            }
+        }
+
+        if !self.all_transforms_dirty && !prev_dangling.is_empty() {
+            let sync_prev_dangling = !self.dirty_prev_transforms.is_empty();
+            for eid in prev_dangling {
+                if self.entities.contains_key(&eid)
+                    && !self.transform_dangling_parents.contains(&eid)
+                {
+                    if sync_prev_dangling {
+                        self.dirty_prev_transforms.insert(eid.clone());
+                    }
+                    self.dirty_transforms.insert(eid);
+                }
+            }
+        }
+    }
+
+    /// Recomputes `world_transform` for dirty entity subtrees using cached topological
+    /// parent-before-child order and pushes world poses to physics/terrain only for affected entities.
     pub fn refresh_world_transforms(&mut self) {
         self.refresh_world_transforms_inner(false);
     }
 
     pub(crate) fn refresh_world_transforms_inner(&mut self, sync_prev: bool) {
-        let computed: BTreeMap<String, TransformDoc> = self
-            .entities
-            .keys()
-            .map(|id| {
-                (
-                    id.clone(),
-                    resolve_world_transform_in_map(&self.entities, id, false),
-                )
-            })
-            .collect();
-        let computed_prev: Option<BTreeMap<String, TransformDoc>> = if sync_prev {
-            Some(
-                self.entities
-                    .keys()
-                    .map(|id| {
-                        (
-                            id.clone(),
-                            resolve_world_transform_in_map(&self.entities, id, true),
-                        )
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+        if !self.transform_topology_dirty && self.entities.len() != self.transform_topo_entity_count
+        {
+            self.transform_topology_dirty = true;
+            self.all_transforms_dirty = true;
+        }
+        if !sync_prev
+            && !self.transform_topology_dirty
+            && !self.all_transforms_dirty
+            && self.dirty_transforms.is_empty()
+            && self.dirty_prev_transforms.is_empty()
+        {
+            return;
+        }
+
+        if self.transform_topology_dirty {
+            self.rebuild_transform_topology();
+        }
+
         let mut any_pushed = false;
-        for (id, wt) in computed {
-            if let Some(ent) = self.entities.get_mut(&id) {
-                ent.world_transform = wt;
-                if let Some(ref prev_map) = computed_prev
-                    && let Some(&pwt) = prev_map.get(&id)
-                {
-                    ent.prev_world_transform = pwt;
+        let mut terrain_syncs: Vec<(String, TransformDoc, zulvox_contract::TerrainComponent)> =
+            Vec::new();
+        let space = self.scene.meta.space;
+
+        if sync_prev || self.all_transforms_dirty {
+            let was_all_dirty = self.all_transforms_dirty;
+            self.all_transforms_dirty = false;
+            self.dirty_transforms.clear();
+            if sync_prev {
+                self.dirty_prev_transforms.clear();
+                self.all_prev_sync_dirty = false;
+            } else if was_all_dirty {
+                self.all_prev_sync_dirty = true;
+            }
+
+            let topo_len = self.transform_topo_order.len();
+            self.scratch_world_transforms
+                .resize(topo_len, IDENTITY_TRANSFORM);
+            if sync_prev {
+                self.scratch_prev_world_transforms
+                    .resize(topo_len, IDENTITY_TRANSFORM);
+            }
+
+            for tidx in 0..topo_len {
+                let parent_wt = self.transform_topo_parent[tidx]
+                    .map_or(IDENTITY_TRANSFORM, |p| self.scratch_world_transforms[p]);
+                let parent_pwt = if sync_prev {
+                    self.transform_topo_parent[tidx].map_or(IDENTITY_TRANSFORM, |p| {
+                        self.scratch_prev_world_transforms[p]
+                    })
+                } else {
+                    IDENTITY_TRANSFORM
+                };
+                let id = &self.transform_topo_order[tidx];
+                if let Some(ent) = self.entities.get_mut(id) {
+                    let wt = compose_world_transform(parent_wt, ent.transform);
+                    ent.world_transform = wt;
+                    self.prev_sync_dirty.insert(id.clone());
+                    self.scratch_world_transforms[tidx] = wt;
+                    if sync_prev {
+                        let pwt = compose_world_transform(parent_pwt, ent.prev_transform);
+                        ent.prev_world_transform = pwt;
+                        self.scratch_prev_world_transforms[tidx] = pwt;
+                    }
+                    let is_dynamic = matches!(
+                        ent.components.get("rigidbody"),
+                        Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+                    );
+                    let is_controller = ent.components.contains_key("controller");
+                    let has_phys = ent.components.contains_key("collider")
+                        || ent.components.contains_key("rigidbody");
+                    if ent.alive
+                        && space == SceneSpace::ThreeD
+                        && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                    {
+                        let target_mat = zulvox_terrain::transform_to_mat4(&wt);
+                        if self
+                            .prepared_terrains
+                            .get(id)
+                            .is_none_or(|p| p.world_matrix != target_mat)
+                        {
+                            terrain_syncs.push((id.clone(), wt, tc.clone()));
+                        }
+                    } else if ent.parent.is_some() && has_phys && !is_dynamic && !is_controller {
+                        self.physics.set_pose(id, wt.position, wt.rotation);
+                        any_pushed = true;
+                    }
                 }
-                let is_dynamic = matches!(
-                    ent.components.get("rigidbody"),
-                    Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
-                );
-                let is_controller = ent.components.contains_key("controller");
-                let has_phys = ent.components.contains_key("collider")
-                    || ent.components.contains_key("rigidbody");
-                if ent.parent.is_some() && has_phys && !is_dynamic && !is_controller {
-                    self.physics.set_pose(&id, wt.position, wt.rotation);
-                    any_pushed = true;
+            }
+
+            if !self.transform_topo_cycles.is_empty() {
+                let cycle_results: Vec<(String, TransformDoc, Option<TransformDoc>)> = self
+                    .transform_topo_cycles
+                    .iter()
+                    .map(|id| {
+                        let wt = resolve_world_transform_in_map(&self.entities, id, false);
+                        let pwt = sync_prev
+                            .then(|| resolve_world_transform_in_map(&self.entities, id, true));
+                        (id.clone(), wt, pwt)
+                    })
+                    .collect();
+                for (id, wt, pwt_opt) in cycle_results {
+                    if let Some(ent) = self.entities.get_mut(&id) {
+                        ent.world_transform = wt;
+                        if let Some(pwt) = pwt_opt {
+                            ent.prev_world_transform = pwt;
+                        }
+                        let is_dynamic = matches!(
+                            ent.components.get("rigidbody"),
+                            Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+                        );
+                        let is_controller = ent.components.contains_key("controller");
+                        let has_phys = ent.components.contains_key("collider")
+                            || ent.components.contains_key("rigidbody");
+                        if ent.alive
+                            && space == SceneSpace::ThreeD
+                            && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                        {
+                            let target_mat = zulvox_terrain::transform_to_mat4(&wt);
+                            if self
+                                .prepared_terrains
+                                .get(&id)
+                                .is_none_or(|p| p.world_matrix != target_mat)
+                            {
+                                terrain_syncs.push((id, wt, tc.clone()));
+                            }
+                        } else if ent.parent.is_some() && has_phys && !is_dynamic && !is_controller
+                        {
+                            self.physics.set_pose(&id, wt.position, wt.rotation);
+                            any_pushed = true;
+                        }
+                    }
+                }
+            }
+
+            if !sync_prev && !self.dirty_prev_transforms.is_empty() {
+                let pending_prev_dirty = std::mem::take(&mut self.dirty_prev_transforms);
+                let mut dirty_prev_topo: BTreeSet<usize> = BTreeSet::new();
+                let mut cycles_prev_dirty = false;
+                let has_cycles = !self.transform_topo_cycles.is_empty();
+                for id in &pending_prev_dirty {
+                    if let Some(tidx) = self.lookup_topo_index(id) {
+                        dirty_prev_topo.insert(tidx);
+                    } else if has_cycles && self.transform_topo_cycles.iter().any(|c| c == id) {
+                        cycles_prev_dirty = true;
+                    }
+                }
+                while let Some(tidx) = dirty_prev_topo.pop_first() {
+                    let parent_pwt =
+                        self.transform_topo_parent[tidx].map_or(IDENTITY_TRANSFORM, |pidx| {
+                            self.entities
+                                .get(&self.transform_topo_order[pidx])
+                                .map_or(IDENTITY_TRANSFORM, |e| e.prev_world_transform)
+                        });
+                    let id = &self.transform_topo_order[tidx];
+                    if let Some(ent) = self.entities.get_mut(id) {
+                        ent.prev_world_transform =
+                            compose_world_transform(parent_pwt, ent.prev_transform);
+                    }
+                    for &ctidx in &self.transform_topo_children[tidx] {
+                        dirty_prev_topo.insert(ctidx);
+                    }
+                }
+                if cycles_prev_dirty {
+                    let cycle_prevs: Vec<(String, TransformDoc)> = self
+                        .transform_topo_cycles
+                        .iter()
+                        .map(|id| {
+                            (
+                                id.clone(),
+                                resolve_world_transform_in_map(&self.entities, id, true),
+                            )
+                        })
+                        .collect();
+                    for (id, pwt) in cycle_prevs {
+                        if let Some(ent) = self.entities.get_mut(&id) {
+                            ent.prev_world_transform = pwt;
+                        }
+                    }
+                }
+            }
+        } else {
+            let pending_dirty = std::mem::take(&mut self.dirty_transforms);
+            let pending_prev_dirty = std::mem::take(&mut self.dirty_prev_transforms);
+
+            let mut dirty_topo: BTreeSet<usize> = BTreeSet::new();
+            let mut cycles_dirty = false;
+            let has_cycles = !self.transform_topo_cycles.is_empty();
+            for id in &pending_dirty {
+                if let Some(tidx) = self.lookup_topo_index(id) {
+                    dirty_topo.insert(tidx);
+                } else if has_cycles && self.transform_topo_cycles.iter().any(|c| c == id) {
+                    cycles_dirty = true;
+                }
+            }
+
+            let mut dirty_prev_topo: BTreeSet<usize> = BTreeSet::new();
+            let mut cycles_prev_dirty = false;
+            for id in &pending_prev_dirty {
+                if let Some(tidx) = self.lookup_topo_index(id) {
+                    dirty_prev_topo.insert(tidx);
+                } else if has_cycles && self.transform_topo_cycles.iter().any(|c| c == id) {
+                    cycles_prev_dirty = true;
+                }
+            }
+
+            while let Some(tidx) = dirty_topo.pop_first() {
+                let parent_wt =
+                    self.transform_topo_parent[tidx].map_or(IDENTITY_TRANSFORM, |pidx| {
+                        self.entities
+                            .get(&self.transform_topo_order[pidx])
+                            .map_or(IDENTITY_TRANSFORM, |e| e.world_transform)
+                    });
+                let id = &self.transform_topo_order[tidx];
+                if let Some(ent) = self.entities.get_mut(id) {
+                    let wt = compose_world_transform(parent_wt, ent.transform);
+                    ent.world_transform = wt;
+                    self.prev_sync_dirty.insert(id.clone());
+                    let is_dynamic = matches!(
+                        ent.components.get("rigidbody"),
+                        Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+                    );
+                    let is_controller = ent.components.contains_key("controller");
+                    let has_phys = ent.components.contains_key("collider")
+                        || ent.components.contains_key("rigidbody");
+                    if ent.alive
+                        && space == SceneSpace::ThreeD
+                        && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                    {
+                        let target_mat = zulvox_terrain::transform_to_mat4(&wt);
+                        if self
+                            .prepared_terrains
+                            .get(id)
+                            .is_none_or(|p| p.world_matrix != target_mat)
+                        {
+                            terrain_syncs.push((id.clone(), wt, tc.clone()));
+                        }
+                    } else if ent.parent.is_some() && has_phys && !is_dynamic && !is_controller {
+                        self.physics.set_pose(id, wt.position, wt.rotation);
+                        any_pushed = true;
+                    }
+                }
+                for &ctidx in &self.transform_topo_children[tidx] {
+                    dirty_topo.insert(ctidx);
+                }
+            }
+
+            while let Some(tidx) = dirty_prev_topo.pop_first() {
+                let parent_pwt =
+                    self.transform_topo_parent[tidx].map_or(IDENTITY_TRANSFORM, |pidx| {
+                        self.entities
+                            .get(&self.transform_topo_order[pidx])
+                            .map_or(IDENTITY_TRANSFORM, |e| e.prev_world_transform)
+                    });
+                let id = &self.transform_topo_order[tidx];
+                if let Some(ent) = self.entities.get_mut(id) {
+                    ent.prev_world_transform =
+                        compose_world_transform(parent_pwt, ent.prev_transform);
+                }
+                for &ctidx in &self.transform_topo_children[tidx] {
+                    dirty_prev_topo.insert(ctidx);
+                }
+            }
+
+            if cycles_dirty || cycles_prev_dirty {
+                let cycle_results: Vec<(String, Option<TransformDoc>, Option<TransformDoc>)> = self
+                    .transform_topo_cycles
+                    .iter()
+                    .map(|id| {
+                        let wt = cycles_dirty
+                            .then(|| resolve_world_transform_in_map(&self.entities, id, false));
+                        let pwt = cycles_prev_dirty
+                            .then(|| resolve_world_transform_in_map(&self.entities, id, true));
+                        (id.clone(), wt, pwt)
+                    })
+                    .collect();
+                for (id, wt_opt, pwt_opt) in cycle_results {
+                    if let Some(ent) = self.entities.get_mut(&id) {
+                        if let Some(wt) = wt_opt {
+                            ent.world_transform = wt;
+                            self.prev_sync_dirty.insert(id.clone());
+                            let is_dynamic = matches!(
+                                ent.components.get("rigidbody"),
+                                Some(Component::RigidBody(rb)) if rb.kind == RigidBodyKind::Dynamic
+                            );
+                            let is_controller = ent.components.contains_key("controller");
+                            let has_phys = ent.components.contains_key("collider")
+                                || ent.components.contains_key("rigidbody");
+                            if ent.alive
+                                && space == SceneSpace::ThreeD
+                                && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
+                            {
+                                let target_mat = zulvox_terrain::transform_to_mat4(&wt);
+                                if self
+                                    .prepared_terrains
+                                    .get(&id)
+                                    .is_none_or(|p| p.world_matrix != target_mat)
+                                {
+                                    terrain_syncs.push((id.clone(), wt, tc.clone()));
+                                }
+                            } else if ent.parent.is_some()
+                                && has_phys
+                                && !is_dynamic
+                                && !is_controller
+                            {
+                                self.physics.set_pose(&id, wt.position, wt.rotation);
+                                any_pushed = true;
+                            }
+                        }
+                        if let Some(pwt) = pwt_opt {
+                            ent.prev_world_transform = pwt;
+                        }
+                    }
                 }
             }
         }
+
         if any_pushed {
             self.physics.sync_query_pipeline();
+        }
+        for (tid, wt, tc) in terrain_syncs {
+            let _ = crate::terrain_sync::sync_terrain_entity_transform(self, &tid, &wt, &tc);
         }
     }
 
@@ -1494,7 +2917,7 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_anim_graphs.push((key.clone(), doc));
+                    new_anim_graphs.push((key.clone(), lifecycle::normalize_asset_path(&rel), doc));
                 }
                 zulvox_contract::AssetKind::Mesh => {
                     if full.is_file() && zulvox_anim::is_skinned_gltf(&full) {
@@ -1509,7 +2932,11 @@ impl World {
                             .iter()
                             .map(|(k, c)| (k.clone(), c.duration_s))
                             .collect();
-                        new_clip_durations.push((key.clone(), durs));
+                        new_clip_durations.push((
+                            key.clone(),
+                            lifecycle::normalize_asset_path(&rel),
+                            durs,
+                        ));
                     }
                 }
                 zulvox_contract::AssetKind::Sequence => {
@@ -1525,7 +2952,7 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_sequences.push((key.clone(), doc));
+                    new_sequences.push((key.clone(), lifecycle::normalize_asset_path(&rel), doc));
                 }
                 zulvox_contract::AssetKind::Behavior => {
                     let text = fs::read_to_string(&full).map_err(|e| {
@@ -1540,7 +2967,11 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_behavior_trees.push((key.clone(), doc));
+                    new_behavior_trees.push((
+                        key.clone(),
+                        lifecycle::normalize_asset_path(&rel),
+                        doc,
+                    ));
                 }
                 zulvox_contract::AssetKind::Dialogue => {
                     let text = fs::read_to_string(&full).map_err(|e| {
@@ -1555,7 +2986,7 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_dialogues.push((key.clone(), doc));
+                    new_dialogues.push((key.clone(), lifecycle::normalize_asset_path(&rel), doc));
                 }
                 zulvox_contract::AssetKind::SpriteSheet => {
                     let text = fs::read_to_string(&full).map_err(|e| {
@@ -1570,7 +3001,11 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_spritesheets.push((key.clone(), doc));
+                    new_spritesheets.push((
+                        key.clone(),
+                        lifecycle::normalize_asset_path(&rel),
+                        doc,
+                    ));
                 }
                 zulvox_contract::AssetKind::Items => {
                     let text = fs::read_to_string(&full).map_err(|e| {
@@ -1582,7 +3017,11 @@ impl World {
                             decl.path
                         )
                     })?;
-                    new_item_databases.push((key.clone(), doc));
+                    new_item_databases.push((
+                        key.clone(),
+                        lifecycle::normalize_asset_path(&rel),
+                        doc,
+                    ));
                 }
                 _ => {}
             }
@@ -1593,7 +3032,7 @@ impl World {
             if let Some(Component::Animator(a)) = ent.components.get("animator")
                 && let Some(ref gpath) = a.graph
                 && !self.anim_graphs.contains_key(gpath)
-                && !new_anim_graphs.iter().any(|(k, _)| k == gpath)
+                && !new_anim_graphs.iter().any(|(k, _, _)| k == gpath)
                 && seen_extra_graphs.insert(gpath.clone())
             {
                 let rel = gpath.replace('\\', "/");
@@ -1609,7 +3048,7 @@ impl World {
                 let doc = zulvox_contract::parse_anim_graph_json(&text).map_err(|e| {
                     format!("failed to parse animator.graph '{gpath}' on entity '{eid}': {e}")
                 })?;
-                new_anim_graphs.push((gpath.clone(), doc));
+                new_anim_graphs.push((gpath.clone(), lifecycle::normalize_asset_path(&rel), doc));
             }
         }
 
@@ -1624,23 +3063,43 @@ impl World {
             new_scenes.push((rel, doc));
         }
 
-        for (k, d) in new_anim_graphs {
+        for (k, rel, d) in new_anim_graphs {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .anim_graphs
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.anim_graphs.insert(k, d);
             report.anim_graphs_loaded += 1;
         }
-        for (k, d) in new_clip_durations {
+        for (k, rel, d) in new_clip_durations {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .anim_clip_durations
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.anim_clip_durations.insert(k, d);
             report.anim_clip_durations_loaded += 1;
         }
-        for (k, d) in new_sequences {
+        for (k, rel, d) in new_sequences {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .sequences
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.sequences.insert(k, d);
             report.sequences_loaded += 1;
         }
-        for (k, d) in new_behavior_trees {
+        for (k, rel, d) in new_behavior_trees {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .behavior_trees
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.behavior_trees.insert(k, d);
             report.behavior_trees_loaded += 1;
         }
-        for (k, d) in new_dialogues {
+        for (k, rel, d) in new_dialogues {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .dialogues
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.dialogues.insert(k, d);
             report.dialogues_loaded += 1;
         }
@@ -1658,17 +3117,49 @@ impl World {
                 self.dialogue_start(&gid);
             }
         }
-        for (k, d) in new_spritesheets {
+        for (k, rel, d) in new_spritesheets {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .spritesheets
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.register_spritesheet(k, d);
             report.spritesheets_loaded += 1;
         }
-        for (k, d) in new_item_databases {
+        for (k, rel, d) in new_item_databases {
+            Arc::make_mut(&mut self.preloaded_assets)
+                .item_databases
+                .entry(rel)
+                .or_insert_with(|| d.clone());
             self.register_item_database(k, d);
             report.item_databases_loaded += 1;
+        }
+        {
+            let mut visited_scripts = BTreeSet::new();
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for ent in self.entities.values() {
+                if let Some(Component::Script(sc)) = ent.components.get("script") {
+                    preload_script_source_with_imports(
+                        root,
+                        &mut preloaded.script_sources,
+                        &sc.module,
+                        &mut visited_scripts,
+                    );
+                }
+            }
+            for (_, doc) in &new_scenes {
+                preload_scene_assets_best_effort(root, doc, preloaded, &mut visited_scripts);
+            }
         }
         for (rel, doc) in new_scenes {
             self.scene_catalog.insert(rel, doc);
             report.scenes_loaded += 1;
+        }
+        if let Some(ref mut engine) = self.script_engine {
+            engine.seed_preloaded_sources(&self.preloaded_assets.script_sources);
+            if !self.scene_catalog.is_empty() {
+                let refs: Vec<&SceneDocument> = self.scene_catalog.values().collect();
+                let _ = engine.preload_scene_scripts(&refs);
+            }
         }
         self.refresh_snapshot_envelope_cache();
 
@@ -1707,8 +3198,21 @@ impl World {
     }
 
     pub fn register_scene(&mut self, rel_path: impl Into<String>, doc: SceneDocument) {
-        self.scene_catalog
-            .insert(normalize_scene_path(&rel_path.into()), doc);
+        let norm = normalize_scene_path(&rel_path.into());
+        if !self.in_script_step {
+            if let Some(ref root) = self.project_root {
+                let mut visited = BTreeSet::new();
+                let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+                preload_scene_assets_best_effort(root, &doc, preloaded, &mut visited);
+            }
+            if let Some(ref mut engine) = self.script_engine {
+                if !self.preloaded_assets.script_sources.is_empty() {
+                    engine.seed_preloaded_sources(&self.preloaded_assets.script_sources);
+                }
+                let _ = engine.preload_scene_scripts(&[&doc]);
+            }
+        }
+        self.scene_catalog.insert(norm, doc);
     }
 
     pub fn register_spritesheet(&mut self, key: String, doc: zulvox_contract::SpriteSheetDocument) {
@@ -1726,19 +3230,33 @@ impl World {
     /// Loads `spritesheet` (`*.spritesheet.json`) assets declared in `scene.assets` from `root`.
     pub fn load_spritesheets_from_root(&mut self, root: &std::path::Path) {
         let mut loaded = Vec::new();
+        let mut newly_cached = Vec::new();
         for (key, decl) in &self.scene.assets {
             if decl.kind == zulvox_contract::AssetKind::SpriteSheet {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_spritesheet_json(&text)
-                {
-                    loaded.push((key.clone(), doc));
+                let rel = lifecycle::normalize_asset_path(&decl.path);
+                if let Some(doc) = self.preloaded_assets.spritesheets.get(&rel) {
+                    loaded.push((key.clone(), doc.clone()));
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_spritesheet_json(&text)
+                    {
+                        newly_cached.push((rel, doc.clone()));
+                        loaded.push((key.clone(), doc));
+                    }
                 }
+            }
+        }
+        if !newly_cached.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached {
+                preloaded.spritesheets.insert(rel, doc);
             }
         }
         for (k, d) in loaded {
             self.register_spritesheet(k, d);
         }
+        self.refresh_local_catalogs_cache();
     }
 
     /// Registers an [`ItemDatabaseDocument`](zulvox_contract::ItemDatabaseDocument) and syncs
@@ -1770,19 +3288,33 @@ impl World {
             }
             self.sync_equipment_sockets(&eid);
         }
+        self.refresh_local_catalogs_cache();
     }
 
     /// Loads `items` (`*.items.json`) assets declared in `scene.assets` from `root`.
     pub fn load_item_databases_from_root(&mut self, root: &std::path::Path) {
         let mut loaded = Vec::new();
+        let mut newly_cached = Vec::new();
         for (key, decl) in &self.scene.assets {
             if decl.kind == zulvox_contract::AssetKind::Items {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_items_json(&text)
-                {
-                    loaded.push((key.clone(), doc));
+                let rel = lifecycle::normalize_asset_path(&decl.path);
+                if let Some(doc) = self.preloaded_assets.item_databases.get(&rel) {
+                    loaded.push((key.clone(), doc.clone()));
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_items_json(&text)
+                    {
+                        newly_cached.push((rel, doc.clone()));
+                        loaded.push((key.clone(), doc));
+                    }
                 }
+            }
+        }
+        if !newly_cached.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached {
+                preloaded.item_databases.insert(rel, doc);
             }
         }
         for (k, d) in loaded {
@@ -1811,9 +3343,7 @@ impl World {
         {
             return Some("player".to_string());
         }
-        self.entities
-            .iter()
-            .find_map(|(id, e)| (e.alive && e.stats_state.is_some()).then_some(id.clone()))
+        self.active_indices.stats_entities.iter().next().cloned()
     }
 
     fn inventory_item_counts_map(&self, owner: &str) -> BTreeMap<String, u32> {
@@ -1927,6 +3457,7 @@ impl World {
                 ent.alive = true;
                 ent.visible = true;
                 ent.components = doc.components.0;
+                self.active_indices.sync_entity(&eq_id, ent);
             } else {
                 let _ = self.spawn_entity(doc);
             }
@@ -1957,9 +3488,26 @@ impl World {
         hit_id: Option<&str>,
         effect: Option<&zulvox_contract::StatusEffectSpec>,
     ) -> bool {
+        self.combat_apply_damage_from(None, id, amount, knockback, hit_id, effect)
+    }
+
+    pub fn combat_apply_damage_from(
+        &mut self,
+        attacker_id: Option<&str>,
+        id: &str,
+        amount: f32,
+        knockback: Option<[f32; 3]>,
+        hit_id: Option<&str>,
+        effect: Option<&zulvox_contract::StatusEffectSpec>,
+    ) -> bool {
         if !amount.is_finite() || amount < 0.0 {
             return false;
         }
+        let attack_instance = attacker_id
+            .and_then(|aid| self.entities.get(aid))
+            .and_then(|e| e.combat_state.as_ref())
+            .map(|c| c.attack_instance)
+            .unwrap_or(0);
         let Some((dmg_mult, i_frames_s, hr_str, shake_str, died, applied_dmg)) = (|| {
             let ent = self.entities.get_mut(id)?;
             if !ent.alive {
@@ -1976,7 +3524,11 @@ impl World {
             if cb.i_frame_timer_s > 0.0 {
                 return None;
             }
-            if let Some(hid) = hit_id
+            if let Some(aid) = attacker_id {
+                if !cb.record_scoped_hit(aid, attack_instance, hit_id) {
+                    return None;
+                }
+            } else if let Some(hid) = hit_id
                 && !hid.is_empty()
                 && !cb.record_hit(hid)
             {
@@ -2003,6 +3555,9 @@ impl World {
             return false;
         };
         let _ = (dmg_mult, i_frames_s);
+        if !self.active_indices.combat_entities.contains(id) {
+            self.active_indices.combat_entities.insert(id.to_string());
+        }
         if let Some(kb) = knockback {
             let clean_kb = scrub_vec3(kb).0;
             if self
@@ -2097,11 +3652,38 @@ impl World {
             return false;
         };
         if let Some(Component::Hitbox(hb)) = ent.components.get_mut("hitbox") {
+            let was_active = hb.active;
             hb.active = active;
+            if !was_active && active {
+                let cb = ent
+                    .combat_state
+                    .get_or_insert_with(crate::combat::CombatRuntimeState::default);
+                cb.begin_attack();
+                if ent.alive && !self.active_indices.combat_entities.contains(id) {
+                    self.active_indices.combat_entities.insert(id.to_string());
+                }
+            }
             self.state_revision += 1;
             return true;
         }
         false
+    }
+
+    /// Explicitly starts a new attack swing on `id`, incrementing its `attack_instance`.
+    pub fn combat_begin_attack(&mut self, id: &str) -> Option<u64> {
+        let ent = self.entities.get_mut(id)?;
+        if !ent.alive {
+            return None;
+        }
+        let cb = ent
+            .combat_state
+            .get_or_insert_with(crate::combat::CombatRuntimeState::default);
+        let inst = cb.begin_attack();
+        if !self.active_indices.combat_entities.contains(id) {
+            self.active_indices.combat_entities.insert(id.to_string());
+        }
+        self.state_revision += 1;
+        Some(inst)
     }
 
     pub fn force_volume_set_enabled(&mut self, id: &str, enabled: bool) -> bool {
@@ -2147,14 +3729,25 @@ impl World {
     }
 
     pub fn inventory_remove(&mut self, id: &str, item_id: &str, count: u32) -> u32 {
-        let removed = match self
+        let (removed, unequipped) = match self
             .entities
             .get_mut(id)
             .and_then(|e| e.inventory_state.as_mut())
         {
-            Some(inv) => inv.remove(item_id, count),
+            Some(inv) => inv.remove_and_cleanup(item_id, count),
             None => return 0,
         };
+        if !unequipped.is_empty() {
+            self.sync_equipment_sockets(id);
+            for (slot, eq_item) in unequipped {
+                self.emit_event(
+                    "inventory-unequipped",
+                    None,
+                    Some(id.to_string()),
+                    serde_json::json!({ "slot": slot, "item": eq_item }),
+                );
+            }
+        }
         if removed > 0 {
             self.emit_event(
                 "inventory-removed",
@@ -2176,19 +3769,42 @@ impl World {
     }
 
     pub fn inventory_equip(&mut self, id: &str, slot: &str, item_id: &str) -> bool {
-        if slot.trim().is_empty() || item_id.trim().is_empty() {
+        let db_key = match self
+            .entities
+            .get(id)
+            .and_then(|e| e.inventory_state.as_ref())
+        {
+            Some(inv) => inv.database.clone(),
+            None => return false,
+        };
+        let db = self.item_databases.get(&db_key).cloned();
+        let ok = match self
+            .entities
+            .get_mut(id)
+            .and_then(|e| e.inventory_state.as_mut())
+        {
+            Some(inv) => inv.equip(slot, item_id, db.as_ref()),
+            None => return false,
+        };
+        if !ok {
             return false;
         }
-        let Some(ent) = self.entities.get_mut(id) else {
-            return false;
-        };
-        let Some(ref mut inv) = ent.inventory_state else {
-            return false;
-        };
-        inv.equipped.insert(slot.to_string(), item_id.to_string());
         self.sync_equipment_sockets(id);
         self.state_revision += 1;
         true
+    }
+
+    /// Grants `count.max(1)` units of `item_id` (subject to inventory capacity) and then
+    /// attempts to equip it into `slot`.
+    pub fn inventory_grant_and_equip(
+        &mut self,
+        id: &str,
+        slot: &str,
+        item_id: &str,
+        count: u32,
+    ) -> bool {
+        let _ = self.inventory_add(id, item_id, count.max(1));
+        self.inventory_equip(id, slot, item_id)
     }
 
     pub fn inventory_unequip(&mut self, id: &str, slot: &str) -> bool {
@@ -2427,6 +4043,7 @@ impl World {
                     },
                 ];
                 se.shard_ttl_s = Some(comp.shard_lifetime_s.max(0.25));
+                self.active_indices.shards.insert(shard_id);
             }
         }
         let mut drops = Vec::new();
@@ -2461,10 +4078,15 @@ impl World {
     }
 
     fn step_force_volumes(&mut self, dt: f32) {
+        if self.active_indices.force_volumes.is_empty() {
+            return;
+        }
         let volumes: Vec<(String, [f32; 3], zulvox_contract::ForceVolumeComponent)> = self
-            .entities
+            .active_indices
+            .force_volumes
             .iter()
-            .filter_map(|(id, e)| {
+            .filter_map(|id| {
+                let e = self.entities.get(id)?;
                 if !e.alive {
                     return None;
                 }
@@ -2479,24 +4101,34 @@ impl World {
         if volumes.is_empty() {
             return;
         }
-        let targets: Vec<(String, [f32; 3], [f32; 3], bool)> = self
-            .entities
+        let mut targets: Vec<(String, [f32; 3], [f32; 3], bool)> = Vec::new();
+        for id in self
+            .active_indices
+            .controllers
             .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive || e.components.contains_key("forceVolume") {
-                    return None;
-                }
-                let is_ctrl = e.components.contains_key("controller");
-                let is_dyn = matches!(
-                    e.components.get("rigidbody"),
-                    Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Dynamic
-                );
-                if !is_ctrl && !is_dyn {
-                    return None;
-                }
-                Some((id.clone(), e.world_transform.position, e.linear_velocity, is_ctrl))
-            })
-            .collect();
+            .chain(self.active_indices.dynamic_bodies.iter())
+        {
+            if self.active_indices.force_volumes.contains(id) {
+                continue;
+            }
+            let Some(e) = self.entities.get(id) else {
+                continue;
+            };
+            if !e.alive {
+                continue;
+            }
+            let is_ctrl = e.components.contains_key("controller");
+            if is_ctrl || !self.active_indices.controllers.contains(id) {
+                targets.push((
+                    id.clone(),
+                    e.world_transform.position,
+                    e.linear_velocity,
+                    is_ctrl,
+                ));
+            }
+        }
+        targets.sort_by(|a, b| a.0.cmp(&b.0));
+        targets.dedup_by(|a, b| a.0 == b.0);
         let mut jump_events = Vec::new();
         for (vid, vpos, fv) in &volumes {
             for (tid, tpos, tvel, is_ctrl) in &targets {
@@ -2513,9 +4145,13 @@ impl World {
                         ent.linear_velocity[0] += dv[0];
                         ent.linear_velocity[1] += dv[1];
                         ent.linear_velocity[2] += dv[2];
-                        ent.transform.position[0] += dv[0] * dt;
-                        ent.transform.position[1] += dv[1] * dt;
-                        ent.transform.position[2] += dv[2] * dt;
+                        if dv[0] != 0.0 || dv[1] != 0.0 || dv[2] != 0.0 {
+                            ent.transform.position[0] += dv[0] * dt;
+                            ent.transform.position[1] += dv[1] * dt;
+                            ent.transform.position[2] += dv[2] * dt;
+                            self.dirty_transforms.insert(tid.clone());
+                            self.prev_sync_dirty.insert(tid.clone());
+                        }
                     }
                     let vy = self.player_vertical_vel.get(tid).copied().unwrap_or(0.0);
                     self.player_vertical_vel.insert(tid.clone(), vy + dv[1]);
@@ -2542,10 +4178,15 @@ impl World {
     }
 
     fn step_vehicles(&mut self, dt: f32) {
+        if self.active_indices.vehicles.is_empty() {
+            return;
+        }
         let veh_ids: Vec<(String, zulvox_contract::VehicleComponent)> = self
-            .entities
+            .active_indices
+            .vehicles
             .iter()
-            .filter_map(|(id, e)| {
+            .filter_map(|id| {
+                let e = self.entities.get(id)?;
                 if !e.alive {
                     return None;
                 }
@@ -2622,6 +4263,11 @@ impl World {
             let next_rot = crate::vehicle_destructible::yaw_to_quat(yaw);
             self.physics.set_pose(&vid, pos, next_rot);
             if let Some(ent) = self.entities.get_mut(&vid) {
+                if !vec3_bits_eq(ent.transform.position, pos)
+                    || !quat_bits_eq(ent.transform.rotation, next_rot)
+                {
+                    self.dirty_transforms.insert(vid.clone());
+                }
                 ent.transform.position = pos;
                 ent.transform.rotation = next_rot;
                 ent.linear_velocity = vel;
@@ -2639,151 +4285,329 @@ impl World {
     }
 
     fn step_combat_and_destructibles(&mut self, dt: f32) {
-        let mut died_ids = Vec::new();
-        let mut expired_shard_ids = Vec::new();
-        let all_ids: Vec<String> = self.entities.keys().cloned().collect();
-        for id in &all_ids {
-            let Some(ent) = self.entities.get_mut(id) else {
-                continue;
-            };
-            if !ent.alive {
-                continue;
-            }
-            if let Some(ref mut ttl) = ent.shard_ttl_s {
-                ent.linear_velocity[1] -= 9.81 * dt;
-                ent.transform.position[0] += ent.linear_velocity[0] * dt;
-                ent.transform.position[1] += ent.linear_velocity[1] * dt;
-                ent.transform.position[2] += ent.linear_velocity[2] * dt;
-                *ttl -= dt;
-                if *ttl <= 0.0 {
-                    expired_shard_ids.push(id.clone());
+        if !self.active_indices.shards.is_empty() {
+            let shard_ids: Vec<String> = self.active_indices.shards.iter().cloned().collect();
+            let mut expired_shard_ids = Vec::new();
+            for id in &shard_ids {
+                let Some(ent) = self.entities.get_mut(id) else {
+                    continue;
+                };
+                if !ent.alive {
+                    continue;
                 }
-                continue;
+                if let Some(ref mut ttl) = ent.shard_ttl_s {
+                    ent.linear_velocity[1] -= 9.81 * dt;
+                    ent.transform.position[0] += ent.linear_velocity[0] * dt;
+                    ent.transform.position[1] += ent.linear_velocity[1] * dt;
+                    ent.transform.position[2] += ent.linear_velocity[2] * dt;
+                    self.dirty_transforms.insert(id.clone());
+                    self.prev_sync_dirty.insert(id.clone());
+                    *ttl -= dt;
+                    if *ttl <= 0.0 {
+                        expired_shard_ids.push(id.clone());
+                    }
+                }
             }
-            if let Some(ref mut cb) = ent.combat_state
+            for sid in expired_shard_ids {
+                let _ = self.despawn_entity(&sid);
+            }
+        }
+
+        for id in &self.active_indices.combat_entities {
+            if let Some(ent) = self.entities.get_mut(id)
+                && ent.alive
+                && ent.shard_ttl_s.is_none()
+                && let Some(ref mut cb) = ent.combat_state
                 && cb.i_frame_timer_s > 0.0
             {
                 cb.i_frame_timer_s = (cb.i_frame_timer_s - dt).max(0.0);
             }
-            if let Some(ref mut st) = ent.stats_state
-                && !st.active_effects.is_empty()
-            {
-                let (_, died) = st.step_effects(dt);
-                if died && st.destroy_on_zero_hp {
-                    died_ids.push(id.clone());
-                }
-            }
-        }
-        for sid in expired_shard_ids {
-            let _ = self.despawn_entity(&sid);
-        }
-        for did in died_ids {
-            self.emit_event(
-                "entity-died",
-                None,
-                Some(did.clone()),
-                serde_json::json!({ "entityId": did }),
-            );
-            let _ = self.despawn_entity(&did);
         }
 
-        let hitboxes: Vec<(String, [f32; 3], zulvox_contract::HitboxComponent)> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive {
-                    return None;
+        if !self.active_indices.stats_entities.is_empty() {
+            let mut died_ids = Vec::new();
+            for id in &self.active_indices.stats_entities {
+                let Some(ent) = self.entities.get_mut(id) else {
+                    continue;
+                };
+                if !ent.alive || ent.shard_ttl_s.is_some() {
+                    continue;
                 }
-                match e.components.get("hitbox") {
-                    Some(Component::Hitbox(hb)) if hb.active => {
-                        Some((id.clone(), e.world_transform.position, hb.clone()))
+                if let Some(ref mut st) = ent.stats_state
+                    && !st.active_effects.is_empty()
+                {
+                    let (_, died) = st.step_effects(dt);
+                    if died && st.destroy_on_zero_hp {
+                        died_ids.push(id.clone());
                     }
-                    _ => None,
                 }
-            })
-            .collect();
+            }
+            for did in died_ids {
+                self.emit_event(
+                    "entity-died",
+                    None,
+                    Some(did.clone()),
+                    serde_json::json!({ "entityId": did }),
+                );
+                let _ = self.despawn_entity(&did);
+            }
+        }
+
+        if self.active_indices.hitboxes.is_empty()
+            || (self.active_indices.hurtboxes.is_empty()
+                && self.active_indices.destructibles.is_empty())
+        {
+            return;
+        }
+
+        struct HitboxEntry<'a> {
+            id: &'a str,
+            pos: [f32; 3],
+            hb: &'a zulvox_contract::HitboxComponent,
+            aabb: Option<([f32; 3], [f32; 3])>,
+        }
+        struct HurtboxEntry<'a> {
+            id: &'a str,
+            pos: [f32; 3],
+            hurt: &'a zulvox_contract::HurtboxComponent,
+        }
+        struct DestructibleTarget<'a> {
+            id: &'a str,
+            pos: [f32; 3],
+            shape: zulvox_contract::CombatBoxShape,
+            extents: [f32; 3],
+            radius: f32,
+            offset: [f32; 3],
+        }
+
+        let mut hitboxes: Vec<HitboxEntry<'_>> =
+            Vec::with_capacity(self.active_indices.hitboxes.len());
+        for id in &self.active_indices.hitboxes {
+            let Some(e) = self.entities.get(id) else {
+                continue;
+            };
+            if !e.alive {
+                continue;
+            }
+            if let Some(Component::Hitbox(hb)) = e.components.get("hitbox")
+                && hb.active
+            {
+                let pos = e.world_transform.position;
+                let aabb = combat_volume_aabb(pos, hb.shape, hb.extents, hb.radius, hb.offset);
+                hitboxes.push(HitboxEntry {
+                    id: e.id.as_str(),
+                    pos,
+                    hb,
+                    aabb,
+                });
+            }
+        }
         if hitboxes.is_empty() {
             return;
         }
-        let hurtboxes: Vec<(String, [f32; 3], zulvox_contract::HurtboxComponent)> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive {
-                    return None;
-                }
-                match e.components.get("hurtbox") {
-                    Some(Component::Hurtbox(hb)) if hb.enabled => {
-                        Some((id.clone(), e.world_transform.position, hb.clone()))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        let destructibles: Vec<(String, [f32; 3])> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive {
-                    return None;
-                }
-                let ds = e.destructible_state.as_ref()?;
-                (!ds.broken).then_some((id.clone(), e.world_transform.position))
-            })
-            .collect();
 
-        let mut pending_hits = Vec::new();
-        let mut pending_destr = Vec::new();
-        for (aid, apos, hb) in &hitboxes {
-            for (did, dpos, hurt) in &hurtboxes {
-                if aid == did || !crate::combat::can_hit(hb, hurt) {
-                    continue;
-                }
-                if crate::combat::combat_volumes_overlap(
-                    *apos,
-                    hb.shape,
-                    hb.extents,
-                    hb.radius,
-                    hb.offset,
-                    *dpos,
+        let mut hurtboxes: Vec<HurtboxEntry<'_>> =
+            Vec::with_capacity(self.active_indices.hurtboxes.len());
+        let mut hurtbox_aabbs: Vec<Option<([f32; 3], [f32; 3])>> =
+            Vec::with_capacity(self.active_indices.hurtboxes.len());
+        for id in &self.active_indices.hurtboxes {
+            let Some(e) = self.entities.get(id) else {
+                continue;
+            };
+            if !e.alive {
+                continue;
+            }
+            if e.combat_state
+                .as_ref()
+                .is_some_and(|cb| cb.i_frame_timer_s > 0.0)
+            {
+                continue;
+            }
+            if let Some(Component::Hurtbox(hurt)) = e.components.get("hurtbox")
+                && hurt.enabled
+            {
+                let pos = e.world_transform.position;
+                hurtbox_aabbs.push(combat_volume_aabb(
+                    pos,
                     hurt.shape,
                     hurt.extents,
                     hurt.radius,
                     hurt.offset,
-                ) {
-                    pending_hits.push((
-                        did.clone(),
-                        hb.damage,
-                        hb.knockback,
-                        hb.hit_id.clone(),
-                        hb.status_effect.clone(),
-                    ));
+                ));
+                hurtboxes.push(HurtboxEntry {
+                    id: e.id.as_str(),
+                    pos,
+                    hurt,
+                });
+            }
+        }
+
+        let mut destructibles: Vec<DestructibleTarget<'_>> =
+            Vec::with_capacity(self.active_indices.destructibles.len());
+        let mut destr_aabbs: Vec<Option<([f32; 3], [f32; 3])>> =
+            Vec::with_capacity(self.active_indices.destructibles.len());
+        for id in &self.active_indices.destructibles {
+            let Some(e) = self.entities.get(id) else {
+                continue;
+            };
+            if !e.alive {
+                continue;
+            }
+            let Some(ds) = e.destructible_state.as_ref() else {
+                continue;
+            };
+            if ds.broken {
+                continue;
+            }
+            let pos = e.world_transform.position;
+            let (shape, extents, radius, offset) = resolve_destructible_volume(e);
+            destr_aabbs.push(combat_volume_aabb(pos, shape, extents, radius, offset));
+            destructibles.push(DestructibleTarget {
+                id: e.id.as_str(),
+                pos,
+                shape,
+                extents,
+                radius,
+                offset,
+            });
+        }
+
+        if hurtboxes.is_empty() && destructibles.is_empty() {
+            return;
+        }
+
+        let hurtbox_grid = (hurtboxes.len() > 8).then(|| SpatialAabbGrid::build(&hurtbox_aabbs));
+        let destr_grid = (destructibles.len() > 8).then(|| SpatialAabbGrid::build(&destr_aabbs));
+        let mut cand_indices: Vec<usize> = Vec::new();
+        let mut pending_hits: Vec<(usize, usize)> = Vec::new();
+        let mut pending_destr: Vec<(usize, f32)> = Vec::new();
+
+        for (hi, hbe) in hitboxes.iter().enumerate() {
+            if !hurtboxes.is_empty() {
+                if let Some(ref grid) = hurtbox_grid {
+                    grid.query(hbe.aabb, hurtboxes.len(), &mut cand_indices);
+                    for &di in &cand_indices {
+                        let d = &hurtboxes[di];
+                        if hbe.id == d.id || !crate::combat::can_hit(hbe.hb, d.hurt) {
+                            continue;
+                        }
+                        if crate::combat::combat_volumes_overlap(
+                            hbe.pos,
+                            hbe.hb.shape,
+                            hbe.hb.extents,
+                            hbe.hb.radius,
+                            hbe.hb.offset,
+                            d.pos,
+                            d.hurt.shape,
+                            d.hurt.extents,
+                            d.hurt.radius,
+                            d.hurt.offset,
+                        ) {
+                            pending_hits.push((hi, di));
+                        }
+                    }
+                } else {
+                    for (di, d) in hurtboxes.iter().enumerate() {
+                        if hbe.id == d.id || !crate::combat::can_hit(hbe.hb, d.hurt) {
+                            continue;
+                        }
+                        if crate::combat::combat_volumes_overlap(
+                            hbe.pos,
+                            hbe.hb.shape,
+                            hbe.hb.extents,
+                            hbe.hb.radius,
+                            hbe.hb.offset,
+                            d.pos,
+                            d.hurt.shape,
+                            d.hurt.extents,
+                            d.hurt.radius,
+                            d.hurt.offset,
+                        ) {
+                            pending_hits.push((hi, di));
+                        }
+                    }
                 }
             }
-            for (did, dpos) in &destructibles {
-                if aid == did {
-                    continue;
-                }
-                if crate::combat::combat_volumes_overlap(
-                    *apos,
-                    hb.shape,
-                    hb.extents,
-                    hb.radius,
-                    hb.offset,
-                    *dpos,
-                    zulvox_contract::CombatBoxShape::Box,
-                    [0.6, 0.6, 0.6],
-                    0.6,
-                    [0.0; 3],
-                ) {
-                    pending_destr.push((did.clone(), hb.damage));
+            if !destructibles.is_empty() {
+                if let Some(ref grid) = destr_grid {
+                    grid.query(hbe.aabb, destructibles.len(), &mut cand_indices);
+                    for &di in &cand_indices {
+                        let dtgt = &destructibles[di];
+                        if hbe.id == dtgt.id {
+                            continue;
+                        }
+                        if crate::combat::combat_volumes_overlap(
+                            hbe.pos,
+                            hbe.hb.shape,
+                            hbe.hb.extents,
+                            hbe.hb.radius,
+                            hbe.hb.offset,
+                            dtgt.pos,
+                            dtgt.shape,
+                            dtgt.extents,
+                            dtgt.radius,
+                            dtgt.offset,
+                        ) {
+                            pending_destr.push((di, hbe.hb.damage));
+                        }
+                    }
+                } else {
+                    for (di, dtgt) in destructibles.iter().enumerate() {
+                        if hbe.id == dtgt.id {
+                            continue;
+                        }
+                        if crate::combat::combat_volumes_overlap(
+                            hbe.pos,
+                            hbe.hb.shape,
+                            hbe.hb.extents,
+                            hbe.hb.radius,
+                            hbe.hb.offset,
+                            dtgt.pos,
+                            dtgt.shape,
+                            dtgt.extents,
+                            dtgt.radius,
+                            dtgt.offset,
+                        ) {
+                            pending_destr.push((di, hbe.hb.damage));
+                        }
+                    }
                 }
             }
         }
-        for (did, dmg, kb, hid, eff) in pending_hits {
-            let _ = self.combat_apply_damage(&did, dmg, Some(kb), hid.as_deref(), eff.as_ref());
+
+        if pending_hits.is_empty() && pending_destr.is_empty() {
+            return;
         }
-        for (did, dmg) in pending_destr {
+        let owned_hits: Vec<_> = pending_hits
+            .into_iter()
+            .map(|(hi, di)| {
+                let hbe = &hitboxes[hi];
+                let d = &hurtboxes[di];
+                (
+                    hbe.id.to_string(),
+                    d.id.to_string(),
+                    hbe.hb.damage,
+                    hbe.hb.knockback,
+                    hbe.hb.hit_id.clone(),
+                    hbe.hb.status_effect.clone(),
+                )
+            })
+            .collect();
+        let owned_destr: Vec<(String, f32)> = pending_destr
+            .into_iter()
+            .map(|(di, dmg)| (destructibles[di].id.to_string(), dmg))
+            .collect();
+        for (aid, did, dmg, kb, hid, eff) in owned_hits {
+            let _ = self.combat_apply_damage_from(
+                Some(&aid),
+                &did,
+                dmg,
+                Some(kb),
+                hid.as_deref(),
+                eff.as_ref(),
+            );
+        }
+        for (did, dmg) in owned_destr {
             let _ = self.destructible_damage(&did, dmg);
         }
     }
@@ -2844,6 +4668,21 @@ impl World {
             scene_path: norm.clone(),
             fade_s: dur,
         });
+        if !self.in_script_step
+            && let Some(target_doc) = self.scene_catalog.get(&norm).cloned()
+        {
+            if let Some(ref root) = self.project_root {
+                let mut visited = BTreeSet::new();
+                let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+                preload_scene_assets_best_effort(root, &target_doc, preloaded, &mut visited);
+            }
+            if let Some(ref mut engine) = self.script_engine {
+                if !self.preloaded_assets.script_sources.is_empty() {
+                    engine.seed_preloaded_sources(&self.preloaded_assets.script_sources);
+                }
+                let _ = engine.preload_scene_scripts(&[&target_doc]);
+            }
+        }
         if dur > 0.0 {
             self.transition_overlay = SceneTransitionOverlay {
                 active: true,
@@ -2933,6 +4772,7 @@ impl World {
         let next_physics = PhysicsWorld::new(target_doc.meta.space, gravity);
         let next_entities = BTreeMap::new();
         let next_terrain_grids = BTreeMap::new();
+        let next_prepared_terrains = BTreeMap::new();
         let next_vfx = VfxSystem::new();
         let next_camera_orbit = BTreeMap::new();
 
@@ -2972,7 +4812,9 @@ impl World {
             physics: next_physics,
             vfx: next_vfx,
             terrain_grids: next_terrain_grids,
+            prepared_terrains: next_prepared_terrains,
             nav_grid: None,
+            nav_cache: NavCache::new(),
             nav_agent_states: BTreeMap::new(),
             camera_orbit: next_camera_orbit,
             script_rotated_entities: BTreeSet::new(),
@@ -3018,6 +4860,9 @@ impl World {
             profiler: FlightRecorder::new(DEFAULT_RING_CAPACITY),
             net_status: self.net_status.clone(),
             net_lobby: self.net_lobby.clone(),
+            net_coordinator_attached: self.net_coordinator_attached,
+            pending_net_session_commands: self.pending_net_session_commands.clone(),
+            net_input_window: self.net_input_window.clone(),
             in_memory_saves: self.in_memory_saves.clone(),
             project_root: self.project_root.clone(),
             save_disk_enabled: self.save_disk_enabled,
@@ -3076,6 +4921,10 @@ impl World {
             tombstone_retention_ticks: self.tombstone_retention_ticks,
             cached_envelope: Arc::clone(&self.cached_envelope),
             envelope_dirty: true,
+            cached_local_catalogs: Arc::clone(&self.cached_local_catalogs),
+            cached_subscene_meta: Arc::clone(&self.cached_subscene_meta),
+            cached_nav_grids: None,
+            cached_empty_nav_grids: Arc::clone(&self.cached_empty_nav_grids),
             effect_confirmation_mode: self.effect_confirmation_mode,
             pending_effects: self.pending_effects.clone(),
             confirmed_effect_keys: self.confirmed_effect_keys.clone(),
@@ -3084,6 +4933,24 @@ impl World {
             speculative_deleted_saves: self.speculative_deleted_saves.clone(),
             next_effect_seq: self.next_effect_seq,
             next_achievement_seq: self.next_achievement_seq,
+            transform_topology_dirty: true,
+            transform_topology_epoch: 1,
+            all_transforms_dirty: true,
+            transform_topo_entity_count: 0,
+            transform_topo_order: Vec::new(),
+            transform_topo_cycles: Vec::new(),
+            transform_topo_parent: Vec::new(),
+            transform_topo_children: Vec::new(),
+            transform_sorted_indices: Vec::new(),
+            transform_dangling_parents: BTreeSet::new(),
+            dirty_transforms: BTreeSet::new(),
+            dirty_prev_transforms: BTreeSet::new(),
+            scratch_world_transforms: Vec::new(),
+            scratch_prev_world_transforms: Vec::new(),
+            active_indices: ActiveComponentIndices::default(),
+            prev_sync_dirty: BTreeSet::new(),
+            all_prev_sync_dirty: false,
+            preloaded_assets: Arc::clone(&self.preloaded_assets),
         };
 
         if let Some(root) = candidate.project_root.clone() {
@@ -3099,16 +4966,10 @@ impl World {
         let mut sorted_target_docs: Vec<EntityDoc> = candidate.scene.entities.clone();
         sorted_target_docs.sort_by(|a, b| a.id.cmp(&b.id));
         let mut all_ids = Vec::new();
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
+        let mut nav_radii_mm: Vec<u32> = Vec::new();
         for doc in &sorted_target_docs {
             if let Some(Component::NavAgent(nav)) = doc.components.get("navAgent") {
-                has_nav_agent = true;
-                max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                });
+                nav_radii_mm.push(quantize_clearance_mm(nav.radius));
             }
             let mut st = lifecycle::construct_entity_pass1(&mut candidate, doc, target_space);
             if let Some(prev) = carried.get(&doc.id) {
@@ -3121,12 +4982,7 @@ impl World {
             if !candidate.entities.contains_key(&cid) {
                 lifecycle::prepare_standalone_persistent_entity(&mut cent);
                 if let Some(Component::NavAgent(nav)) = cent.components.get("navAgent") {
-                    has_nav_agent = true;
-                    max_nav_radius = max_nav_radius.max(if nav.radius.is_finite() {
-                        nav.radius.max(0.0)
-                    } else {
-                        0.45
-                    });
+                    nav_radii_mm.push(quantize_clearance_mm(nav.radius));
                 }
                 lifecycle::upsert_entity_physics_and_subsystems(
                     &mut candidate,
@@ -3152,21 +5008,13 @@ impl World {
                 candidate.sync_equipment_sockets(cid);
             }
         }
+        candidate.rebuild_active_indices();
         candidate.refresh_world_transforms_inner(true);
-        candidate.nav_grid = if has_nav_agent {
-            Some(build_nav_grid(
-                &candidate.scene,
-                &candidate.entities,
-                &candidate.terrain_grids,
-                if max_nav_radius > 0.0 {
-                    max_nav_radius
-                } else {
-                    0.45
-                },
-            ))
-        } else {
-            None
-        };
+        nav_radii_mm.sort_unstable();
+        nav_radii_mm.dedup();
+        for mm in nav_radii_mm {
+            let _ = candidate.ensure_nav_grid((mm as f32) * 0.001);
+        }
 
         let needs_scripts = candidate.needs_scripts();
         let mut engine_opt = self.script_engine.take();
@@ -3174,7 +5022,10 @@ impl World {
         if engine_opt.is_none() && needs_scripts {
             match self.script_engine_factory.as_ref() {
                 Some(factory) => match factory.create_engine(self.project_root.as_deref()) {
-                    Ok(eng) => {
+                    Ok(mut eng) => {
+                        if !candidate.preloaded_assets.script_sources.is_empty() {
+                            eng.seed_preloaded_sources(&candidate.preloaded_assets.script_sources);
+                        }
                         engine_opt = Some(eng);
                         created_fresh = true;
                     }
@@ -3215,6 +5066,7 @@ impl World {
                 self.fail_scene_transition(&norm_path, None, None, err);
                 return false;
             }
+            candidate.rebuild_active_indices();
             candidate.refresh_world_transforms_inner(true);
             candidate.script_engine = Some(engine);
         }
@@ -3227,7 +5079,9 @@ impl World {
         self.physics = candidate.physics;
         self.vfx = candidate.vfx;
         self.terrain_grids = candidate.terrain_grids;
+        self.prepared_terrains = candidate.prepared_terrains;
         self.nav_grid = candidate.nav_grid;
+        self.nav_cache = candidate.nav_cache;
         self.nav_agent_states = candidate.nav_agent_states;
         self.camera_orbit = candidate.camera_orbit;
         self.script_rotated_entities = candidate.script_rotated_entities;
@@ -3278,6 +5132,23 @@ impl World {
         self.spritesheets = candidate.spritesheets;
         self.item_databases = candidate.item_databases;
         self.script_engine = candidate.script_engine;
+        self.transform_topology_dirty = candidate.transform_topology_dirty;
+        self.all_transforms_dirty = candidate.all_transforms_dirty;
+        self.transform_topo_entity_count = candidate.transform_topo_entity_count;
+        self.transform_topo_order = candidate.transform_topo_order;
+        self.transform_topo_cycles = candidate.transform_topo_cycles;
+        self.transform_topo_parent = candidate.transform_topo_parent;
+        self.transform_topo_children = candidate.transform_topo_children;
+        self.transform_sorted_indices = candidate.transform_sorted_indices;
+        self.transform_dangling_parents = candidate.transform_dangling_parents;
+        self.dirty_transforms = candidate.dirty_transforms;
+        self.dirty_prev_transforms = candidate.dirty_prev_transforms;
+        self.scratch_world_transforms = candidate.scratch_world_transforms;
+        self.scratch_prev_world_transforms = candidate.scratch_prev_world_transforms;
+        self.active_indices = candidate.active_indices;
+        self.prev_sync_dirty.clear();
+        self.all_prev_sync_dirty = false;
+        self.preloaded_assets = candidate.preloaded_assets;
         self.last_transition_error = None;
         self.refresh_snapshot_envelope_cache();
 
@@ -3322,7 +5193,11 @@ impl World {
                     "sub-scene '{norm_path}' requires scripting, but no ScriptEngine or ScriptEngineFactory is configured"
                 ));
             };
-            engine_opt = Some(factory.create_engine(self.project_root.as_deref())?);
+            let mut eng = factory.create_engine(self.project_root.as_deref())?;
+            if !self.preloaded_assets.script_sources.is_empty() {
+                eng.seed_preloaded_sources(&self.preloaded_assets.script_sources);
+            }
+            engine_opt = Some(eng);
             created_fresh = true;
         }
         if let Some(ref mut engine) = engine_opt
@@ -3335,6 +5210,7 @@ impl World {
         }
 
         let prev_nav_grid = self.nav_grid.take();
+        let prev_nav_cache = self.nav_cache.clone();
         let prev_state_rev = self.state_revision;
         let prev_nonfinite = self.nonfinite_scrubbed;
         let prev_script_initialized = self.script_initialized.clone();
@@ -3366,12 +5242,17 @@ impl World {
             }
             let st = lifecycle::construct_entity_pass1(self, doc, space);
             added_ids.push(doc.id.clone());
+            self.active_indices.sync_entity(&doc.id, &st);
             self.entities.insert(doc.id.clone(), st);
         }
+        if !added_ids.is_empty() {
+            self.transform_topology_dirty = true;
+            self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
+        }
 
-        // Pass 2: resolve local references, upsert joints after all bodies exist, and invalidate nav_grid.
+        // Pass 2: resolve local refs, upsert joints after all bodies exist, and invalidate nav_grid.
         lifecycle::resolve_entity_links_pass2(self, &added_ids, true, true);
-        self.nav_grid = None;
+        self.invalidate_nav();
         self.loaded_sub_scenes
             .insert(pfx.to_string(), norm_path.clone());
         self.subscene_instances.insert(
@@ -3390,8 +5271,17 @@ impl World {
             if let Err(err) = script_res {
                 // Roll back the staged sub-scene atomically.
                 for id in &added_ids {
+                    self.mark_children_dirty_before_removal(id);
+                }
+                for id in &added_ids {
                     lifecycle::teardown_entity_resources(self, id);
+                    self.active_indices.remove_all(id);
                     self.entities.remove(id);
+                }
+                if !added_ids.is_empty() {
+                    self.transform_topology_dirty = true;
+                    self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
+                    self.all_transforms_dirty = true;
                 }
                 for id in &added_ids {
                     engine.on_entity_despawned(self, id);
@@ -3404,6 +5294,7 @@ impl World {
                     self.envelope_dirty = true;
                 }
                 self.loaded_sub_scenes.remove(pfx);
+                self.nav_cache = prev_nav_cache;
                 self.nav_grid = prev_nav_grid;
                 self.state_revision = prev_state_rev;
                 self.nonfinite_scrubbed = prev_nonfinite;
@@ -3441,9 +5332,17 @@ impl World {
             .filter(|id| id.starts_with(&needle))
             .cloned()
             .collect();
-        for id in &to_remove {
-            lifecycle::teardown_entity_resources(self, id);
-            self.entities.remove(id);
+        if !to_remove.is_empty() {
+            for id in &to_remove {
+                self.mark_children_dirty_before_removal(id);
+            }
+            for id in &to_remove {
+                lifecycle::teardown_entity_resources(self, id);
+                self.active_indices.remove_all(id);
+                self.entities.remove(id);
+            }
+            self.transform_topology_dirty = true;
+            self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
         }
         if let Some(owned_keys) = self.subscene_owned_asset_keys.remove(pfx) {
             lifecycle::remove_owned_asset_keys(self, &owned_keys);
@@ -3454,7 +5353,7 @@ impl World {
         lifecycle::remove_resource_scope(&mut self.resource_refcounts, pfx);
         let was_loaded = self.loaded_sub_scenes.remove(pfx).is_some();
         if was_loaded || !to_remove.is_empty() {
-            self.nav_grid = None;
+            self.invalidate_nav();
             self.refresh_world_transforms_inner(false);
             self.refresh_snapshot_envelope_cache();
             self.emit_event(
@@ -3469,18 +5368,21 @@ impl World {
     }
 
     fn evaluate_stream_volumes(&mut self) {
-        let Some(player_pos) = self.entities.values().find_map(|e| {
-            (e.alive
-                && (e.components.contains_key("controller")
-                    || e.tags.iter().any(|t| t == "player")))
-            .then_some(e.world_transform.position)
-        }) else {
+        let Some(player_pos) = self
+            .active_indices
+            .player_tagged_or_ctrl
+            .iter()
+            .filter_map(|id| self.entities.get(id))
+            .find_map(|e| e.alive.then_some(e.world_transform.position))
+        else {
             return;
         };
         let volumes: Vec<(String, [f32; 3], zulvox_contract::StreamVolumeComponent)> = self
-            .entities
+            .active_indices
+            .stream_volumes
             .iter()
-            .filter_map(|(id, e)| {
+            .filter_map(|id| {
+                let e = self.entities.get(id)?;
                 if !e.alive {
                     return None;
                 }
@@ -3823,34 +5725,63 @@ impl World {
 
     /// Loads `sequence` (`*.seq.json`) assets declared in `scene.assets` from `root`.
     pub fn load_sequences_from_root(&mut self, root: &std::path::Path) {
+        let mut newly_cached = Vec::new();
         for (key, decl) in &self.scene.assets {
             if decl.kind == zulvox_contract::AssetKind::Sequence {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_sequence_json(&text)
-                {
-                    self.sequences.insert(key.clone(), doc);
+                let rel = lifecycle::normalize_asset_path(&decl.path);
+                if let Some(doc) = self.preloaded_assets.sequences.get(&rel) {
+                    self.sequences.insert(key.clone(), doc.clone());
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_sequence_json(&text)
+                    {
+                        newly_cached.push((rel, doc.clone()));
+                        self.sequences.insert(key.clone(), doc);
+                    }
                 }
             }
         }
+        if !newly_cached.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached {
+                preloaded.sequences.insert(rel, doc);
+            }
+        }
+        self.refresh_local_catalogs_cache();
     }
 
     pub fn register_sequence(&mut self, key: String, doc: zulvox_contract::SequenceDocument) {
         self.sequences.insert(key, doc);
+        self.refresh_local_catalogs_cache();
     }
 
     /// Loads `behavior` (`*.bt.json`) assets declared in `scene.assets` from `root`.
     pub fn load_behavior_trees_from_root(&mut self, root: &std::path::Path) {
+        let mut newly_cached = Vec::new();
         for (key, decl) in &self.scene.assets {
             if decl.kind == zulvox_contract::AssetKind::Behavior {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_behavior_tree_json(&text)
-                {
-                    self.behavior_trees.insert(key.clone(), doc);
+                let rel = lifecycle::normalize_asset_path(&decl.path);
+                if let Some(doc) = self.preloaded_assets.behavior_trees.get(&rel) {
+                    self.behavior_trees.insert(key.clone(), doc.clone());
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_behavior_tree_json(&text)
+                    {
+                        newly_cached.push((rel, doc.clone()));
+                        self.behavior_trees.insert(key.clone(), doc);
+                    }
                 }
             }
         }
+        if !newly_cached.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached {
+                preloaded.behavior_trees.insert(rel, doc);
+            }
+        }
+        self.refresh_local_catalogs_cache();
     }
 
     pub fn register_behavior_tree(
@@ -3859,20 +5790,35 @@ impl World {
         doc: zulvox_contract::BehaviorTreeDocument,
     ) {
         self.behavior_trees.insert(key, doc);
+        self.refresh_local_catalogs_cache();
     }
 
     /// Loads `dialogue` (`*.dialogue.json`) assets declared in `scene.assets` from `root`.
     pub fn load_dialogues_from_root(&mut self, root: &std::path::Path) {
+        let mut newly_cached = Vec::new();
         for (key, decl) in &self.scene.assets {
             if decl.kind == zulvox_contract::AssetKind::Dialogue {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_dialogue_json(&text)
-                {
-                    self.dialogues.insert(key.clone(), doc);
+                let rel = lifecycle::normalize_asset_path(&decl.path);
+                if let Some(doc) = self.preloaded_assets.dialogues.get(&rel) {
+                    self.dialogues.insert(key.clone(), doc.clone());
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_dialogue_json(&text)
+                    {
+                        newly_cached.push((rel, doc.clone()));
+                        self.dialogues.insert(key.clone(), doc);
+                    }
                 }
             }
         }
+        if !newly_cached.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached {
+                preloaded.dialogues.insert(rel, doc);
+            }
+        }
+        self.refresh_local_catalogs_cache();
         if self.dialogue_state.active_dialogue.is_none() {
             let auto_id = self
                 .entities
@@ -3891,6 +5837,7 @@ impl World {
 
     pub fn register_dialogue(&mut self, key: String, doc: zulvox_contract::DialogueDocument) {
         self.dialogues.insert(key, doc);
+        self.refresh_local_catalogs_cache();
     }
 
     fn apply_dialogue_effects(&mut self, effects: &[zulvox_contract::DialogueEffect]) {
@@ -4228,6 +6175,9 @@ impl World {
             elapsed_s: 0.0,
             duration_s: dur,
         });
+        if !self.active_indices.hit_reactions.contains(id) {
+            self.active_indices.hit_reactions.insert(id.to_string());
+        }
         self.state_revision += 1;
         true
     }
@@ -4314,14 +6264,25 @@ impl World {
 
     /// Enables or disables a dynamic carving `navObstacle` and invalidates the cached `NavGrid`.
     pub fn set_nav_obstacle_enabled(&mut self, id: &str, enabled: bool) -> bool {
-        let Some(ent) = self.entities.get_mut(id) else {
-            return false;
+        let carve_pos = {
+            let Some(ent) = self.entities.get_mut(id) else {
+                return false;
+            };
+            let Some(Component::NavObstacle(no)) = ent.components.get_mut("navObstacle") else {
+                return false;
+            };
+            no.enabled = enabled;
+            (enabled && no.carve).then_some(ent.world_transform.position)
         };
-        let Some(Component::NavObstacle(no)) = ent.components.get_mut("navObstacle") else {
-            return false;
-        };
-        no.enabled = enabled;
-        self.nav_grid = None;
+        if let Some(pos) = carve_pos {
+            self.prev_nav_obstacle_pos.insert(id.to_string(), pos);
+        } else {
+            self.prev_nav_obstacle_pos.remove(id);
+        }
+        if let Some(ent) = self.entities.get(id) {
+            self.active_indices.sync_entity(id, ent);
+        }
+        self.invalidate_nav();
         self.state_revision += 1;
         true
     }
@@ -4335,7 +6296,7 @@ impl World {
             return false;
         };
         nl.enabled = enabled;
-        self.nav_grid = None;
+        self.invalidate_nav();
         self.state_revision += 1;
         true
     }
@@ -4453,20 +6414,21 @@ impl World {
                 continue;
             }
             let mut sync_physics = false;
+            let mut tx_changed = false;
             match (prop.as_str(), sample) {
                 ("position", crate::sequence::SequenceSample::Vec3(v)) => {
                     ent.transform.position = *v;
                     sync_physics = true;
-                    any_tx = true;
+                    tx_changed = true;
                 }
                 ("rotation", crate::sequence::SequenceSample::Quat(q)) => {
                     ent.transform.rotation = *q;
                     sync_physics = true;
-                    any_tx = true;
+                    tx_changed = true;
                 }
                 ("scale", crate::sequence::SequenceSample::Vec3(s)) => {
                     ent.transform.scale = *s;
-                    any_tx = true;
+                    tx_changed = true;
                 }
                 ("visible", crate::sequence::SequenceSample::Bool(vis)) => {
                     ent.visible = *vis;
@@ -4478,6 +6440,9 @@ impl World {
                 }
                 _ => {}
             }
+            if tx_changed {
+                any_tx = true;
+            }
             if sync_physics
                 && (ent.components.contains_key("collider")
                     || ent.components.contains_key("rigidbody"))
@@ -4485,6 +6450,9 @@ impl World {
                 let pos = ent.transform.position;
                 let rot = ent.transform.rotation;
                 self.physics.set_pose(target_id, pos, rot);
+            }
+            if tx_changed {
+                self.dirty_transforms.insert(target_id.clone());
             }
         }
         if any_tx {
@@ -4494,26 +6462,39 @@ impl World {
 
     /// Loads any `animgraph` assets declared in `scene.assets` (or entity `animator.graph` paths) from `root`.
     pub fn load_anim_graphs_from_root(&mut self, root: &std::path::Path) {
+        let mut newly_cached_graphs = Vec::new();
+        let mut newly_cached_clips = Vec::new();
         for (key, decl) in &self.scene.assets {
+            let rel = lifecycle::normalize_asset_path(&decl.path);
             if decl.kind == zulvox_contract::AssetKind::AnimGraph {
-                let path = root.join(&decl.path);
-                if let Ok(text) = fs::read_to_string(&path)
-                    && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
-                {
-                    self.anim_graphs.insert(key.clone(), doc);
+                if let Some(doc) = self.preloaded_assets.anim_graphs.get(&rel) {
+                    self.anim_graphs.insert(key.clone(), doc.clone());
+                } else {
+                    let path = root.join(&decl.path);
+                    if let Ok(text) = fs::read_to_string(&path)
+                        && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+                    {
+                        newly_cached_graphs.push((rel, doc.clone()));
+                        self.anim_graphs.insert(key.clone(), doc);
+                    }
                 }
             } else if decl.kind == zulvox_contract::AssetKind::Mesh {
-                let path = root.join(&decl.path);
-                if path.is_file()
-                    && zulvox_anim::is_skinned_gltf(&path)
-                    && let Ok(asset) = zulvox_anim::load_skinned_gltf(&path)
-                {
-                    let durs: BTreeMap<String, f32> = asset
-                        .clips
-                        .iter()
-                        .map(|(k, c)| (k.clone(), c.duration_s))
-                        .collect();
-                    self.anim_clip_durations.insert(key.clone(), durs);
+                if let Some(durs) = self.preloaded_assets.anim_clip_durations.get(&rel) {
+                    self.anim_clip_durations.insert(key.clone(), durs.clone());
+                } else {
+                    let path = root.join(&decl.path);
+                    if path.is_file()
+                        && zulvox_anim::is_skinned_gltf(&path)
+                        && let Ok(asset) = zulvox_anim::load_skinned_gltf(&path)
+                    {
+                        let durs: BTreeMap<String, f32> = asset
+                            .clips
+                            .iter()
+                            .map(|(k, c)| (k.clone(), c.duration_s))
+                            .collect();
+                        newly_cached_clips.push((rel, durs.clone()));
+                        self.anim_clip_durations.insert(key.clone(), durs);
+                    }
                 }
             }
         }
@@ -4527,13 +6508,29 @@ impl World {
             .filter(|k| !self.anim_graphs.contains_key(k))
             .collect();
         for gpath in extra_paths {
-            let full = root.join(&gpath);
-            if let Ok(text) = fs::read_to_string(&full)
-                && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
-            {
-                self.anim_graphs.insert(gpath, doc);
+            let rel = lifecycle::normalize_asset_path(&gpath);
+            if let Some(doc) = self.preloaded_assets.anim_graphs.get(&rel) {
+                self.anim_graphs.insert(gpath, doc.clone());
+            } else {
+                let full = root.join(&gpath);
+                if let Ok(text) = fs::read_to_string(&full)
+                    && let Ok(doc) = zulvox_contract::parse_anim_graph_json(&text)
+                {
+                    newly_cached_graphs.push((rel, doc.clone()));
+                    self.anim_graphs.insert(gpath, doc);
+                }
             }
         }
+        if !newly_cached_graphs.is_empty() || !newly_cached_clips.is_empty() {
+            let preloaded = Arc::make_mut(&mut self.preloaded_assets);
+            for (rel, doc) in newly_cached_graphs {
+                preloaded.anim_graphs.insert(rel, doc);
+            }
+            for (rel, durs) in newly_cached_clips {
+                preloaded.anim_clip_durations.insert(rel, durs);
+            }
+        }
+        self.refresh_local_catalogs_cache();
     }
 
     /// Registers an [`zulvox_contract::AnimGraphDocument`] programmatically under `key`.
@@ -4543,6 +6540,7 @@ impl World {
         graph: zulvox_contract::AnimGraphDocument,
     ) {
         self.anim_graphs.insert(key.into(), graph);
+        self.refresh_local_catalogs_cache();
     }
 
     /// Returns a loaded animation graph document by asset key or path.
@@ -5006,18 +7004,35 @@ impl World {
     pub fn set_entity_position(&mut self, id: &str, position: [f32; 3]) -> Result<(), SimError> {
         let (clean_pos, scrubbed) = scrub_vec3(position);
         self.nonfinite_scrubbed += scrubbed;
-        let (rot, has_parent) = {
+        let (rot, has_parent, nav_affected) = {
             let ent = self
                 .entities
                 .get_mut(id)
                 .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
             ent.transform.position = clean_pos;
-            (ent.transform.rotation, ent.parent.is_some())
+            (
+                ent.transform.rotation,
+                ent.parent.is_some(),
+                lifecycle::entity_affects_static_nav(&ent.components),
+            )
         };
         if !has_parent {
             self.physics.set_pose(id, clean_pos, rot);
         }
+        self.dirty_transforms.insert(id.to_string());
         self.refresh_world_transforms();
+        if nav_affected {
+            if let Some(ent) = self.entities.get(id)
+                && matches!(
+                    ent.components.get("navObstacle"),
+                    Some(Component::NavObstacle(no)) if no.enabled && no.carve
+                )
+            {
+                self.prev_nav_obstacle_pos
+                    .insert(id.to_string(), ent.world_transform.position);
+            }
+            self.invalidate_nav();
+        }
         self.state_revision += 1;
         Ok(())
     }
@@ -5025,13 +7040,16 @@ impl World {
     pub fn set_entity_rotation(&mut self, id: &str, rotation: [f32; 4]) -> Result<(), SimError> {
         let (clean_rot, scrubbed) = scrub_quat(rotation);
         self.nonfinite_scrubbed += scrubbed;
-        let has_parent = {
+        let (has_parent, nav_affected) = {
             let ent = self
                 .entities
                 .get_mut(id)
                 .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
             ent.transform.rotation = clean_rot;
-            ent.parent.is_some()
+            (
+                ent.parent.is_some(),
+                lifecycle::entity_affects_static_nav(&ent.components),
+            )
         };
         if !has_parent {
             self.physics.set_body_rotation(id, clean_rot);
@@ -5040,7 +7058,11 @@ impl World {
         if self.in_script_step {
             self.script_rotated_entities.insert(id.to_string());
         }
+        self.dirty_transforms.insert(id.to_string());
         self.refresh_world_transforms();
+        if nav_affected {
+            self.invalidate_nav();
+        }
         self.state_revision += 1;
         Ok(())
     }
@@ -5048,12 +7070,19 @@ impl World {
     pub fn set_entity_scale(&mut self, id: &str, scale: [f32; 3]) -> Result<(), SimError> {
         let (clean_scale, scrubbed) = scrub_vec3(scale);
         self.nonfinite_scrubbed += scrubbed;
-        let ent = self
-            .entities
-            .get_mut(id)
-            .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
-        ent.transform.scale = clean_scale;
+        let nav_affected = {
+            let ent = self
+                .entities
+                .get_mut(id)
+                .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+            ent.transform.scale = clean_scale;
+            lifecycle::entity_affects_static_nav(&ent.components)
+        };
+        self.dirty_transforms.insert(id.to_string());
         self.refresh_world_transforms();
+        if nav_affected {
+            self.invalidate_nav();
+        }
         self.state_revision += 1;
         Ok(())
     }
@@ -5241,11 +7270,16 @@ impl World {
 
     pub fn set_collider_enabled(&mut self, id: &str, enabled: bool) -> bool {
         let ok = self.physics.set_collider_enabled(id, enabled);
-        if let Some(ent) = self.entities.get_mut(id) {
+        let (matched, has_col) = if let Some(ent) = self.entities.get_mut(id) {
             ent.collider_enabled = enabled;
-            self.nav_grid = None;
+            (true, ent.components.contains_key("collider"))
+        } else {
+            (false, false)
+        };
+        if matched {
+            self.invalidate_nav();
             self.state_revision += 1;
-            return ok || ent.components.contains_key("collider");
+            return ok || has_col;
         }
         false
     }
@@ -5257,6 +7291,7 @@ impl World {
             && let Some(Component::Collider(c)) = ent.components.get_mut("collider")
         {
             c.is_trigger = is_sensor;
+            self.invalidate_nav();
             self.state_revision += 1;
         }
         ok
@@ -5441,7 +7476,9 @@ impl World {
         self.dead_tombstones.remove(&id);
         let space = self.scene.meta.space;
         let ent_state = lifecycle::construct_entity_pass1(self, &doc, space);
+        self.active_indices.sync_entity(&id, &ent_state);
         self.entities.insert(id.clone(), ent_state);
+        self.transform_topology_dirty = true;
         lifecycle::resolve_entity_links_pass2(self, std::slice::from_ref(&id), true, false);
         self.state_revision += 1;
         Ok(id)
@@ -5457,6 +7494,7 @@ impl World {
         ent.alive = false;
         ent.visible = false;
         ent.collider_enabled = false;
+        self.active_indices.sync_entity(id, ent);
         lifecycle::teardown_entity_resources(self, id);
         self.state_revision += 1;
         true
@@ -5479,43 +7517,67 @@ impl World {
     }
 
     fn cleanup_dead_barrier(&mut self) {
-        let dead_ids: Vec<String> = self
-            .entities
-            .iter()
-            .filter(|(_, ent)| !ent.alive)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in dead_ids {
-            lifecycle::teardown_entity_resources(self, &id);
-            self.entities.remove(&id);
-            if self.tombstone_retention_ticks > 0 {
-                self.dead_tombstones.insert(
-                    id,
-                    DeadEntityTombstone {
-                        tick_died: self.clock.tick,
-                    },
-                );
+        let dead_ids: Vec<String> = if self.active_indices.pending_dead.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.active_indices.pending_dead)
+                .into_iter()
+                .collect()
+        };
+        let had_dead = !dead_ids.is_empty();
+        if had_dead {
+            for id in &dead_ids {
+                self.mark_children_dirty_before_removal(id);
             }
-        }
-        let tick = self.clock.tick;
-        let retention = self.tombstone_retention_ticks;
-        self.dead_tombstones
-            .retain(|_, ts| tick.saturating_sub(ts.tick_died) < retention);
-        self.fired_triggers.retain(|k| {
-            let mut has_colon = false;
-            for (pos, _) in k.match_indices(':') {
-                has_colon = true;
-                let prefix = &k[..pos];
-                if self.entities.contains_key(prefix) || self.dead_tombstones.contains_key(prefix) {
-                    return true;
+            for id in dead_ids {
+                lifecycle::teardown_entity_resources(self, &id);
+                self.active_indices.remove_all(&id);
+                self.prev_sync_dirty.remove(&id);
+                self.entities.remove(&id);
+                if self.tombstone_retention_ticks > 0 {
+                    self.dead_tombstones.insert(
+                        id,
+                        DeadEntityTombstone {
+                            tick_died: self.clock.tick,
+                        },
+                    );
                 }
             }
-            !has_colon
-        });
-        self.active_sensor_pairs.retain(|(a, b)| {
-            self.entities.get(a).is_some_and(|e| e.alive)
-                && self.entities.get(b).is_some_and(|e| e.alive)
-        });
+            self.transform_topology_dirty = true;
+            if !self.dirty_transforms.is_empty() {
+                self.refresh_world_transforms();
+            }
+        }
+        let mut any_tombstone_expired = false;
+        if !self.dead_tombstones.is_empty() {
+            let tick = self.clock.tick;
+            let retention = self.tombstone_retention_ticks;
+            let before = self.dead_tombstones.len();
+            self.dead_tombstones
+                .retain(|_, ts| tick.saturating_sub(ts.tick_died) < retention);
+            any_tombstone_expired = self.dead_tombstones.len() != before;
+        }
+        if (had_dead || any_tombstone_expired) && !self.fired_triggers.is_empty() {
+            self.fired_triggers.retain(|k| {
+                let mut has_colon = false;
+                for (pos, _) in k.match_indices(':') {
+                    has_colon = true;
+                    let prefix = &k[..pos];
+                    if self.entities.contains_key(prefix)
+                        || self.dead_tombstones.contains_key(prefix)
+                    {
+                        return true;
+                    }
+                }
+                !has_colon
+            });
+        }
+        if had_dead && !self.active_sensor_pairs.is_empty() {
+            self.active_sensor_pairs.retain(|(a, b)| {
+                self.entities.get(a).is_some_and(|e| e.alive)
+                    && self.entities.get(b).is_some_and(|e| e.alive)
+            });
+        }
     }
 
     pub fn set_recording_digest_version(&mut self, version: DigestVersion) {
@@ -5788,19 +7850,64 @@ impl World {
         &self.net_lobby
     }
 
-    /// Applies a built-in `ui-net-*` lobby action strictly outside `StateDigest` (`v3.4.0`).
+    pub fn set_net_coordinator_attached(&mut self, attached: bool) {
+        self.net_coordinator_attached = attached;
+    }
+
+    pub fn is_net_coordinator_attached(&self) -> bool {
+        self.net_coordinator_attached
+    }
+
+    pub fn queue_net_session_command(&mut self, cmd: NetSessionCommand) {
+        self.pending_net_session_commands.push(cmd);
+    }
+
+    pub fn drain_net_session_commands(&mut self) -> Vec<NetSessionCommand> {
+        std::mem::take(&mut self.pending_net_session_commands)
+    }
+
+    /// Applies confirmed coordinator state to `World.net_lobby` (and optional `NetUiStatus`).
+    pub fn apply_session_lobby_snapshot(
+        &mut self,
+        lobby: NetLobbyState,
+        status: Option<NetUiStatus>,
+    ) {
+        self.net_coordinator_attached = true;
+        self.net_lobby = lobby;
+        self.net_status = status;
+    }
+
+    pub fn set_net_input_window(&mut self, window: Option<NetInputWindowSnapshot>) {
+        self.net_input_window = window;
+    }
+
+    pub fn net_input_window(&self) -> Option<&NetInputWindowSnapshot> {
+        self.net_input_window.as_ref()
+    }
+
+    /// Emits a [`NetSessionCommand`] for any valid `ui-net-*` action strictly outside `StateDigest`.
+    /// When a live `SessionCoordinator` is attached (`net_coordinator_attached == true`), this ONLY
+    /// enqueues the command and leaves `net_lobby` untouched until [`Self::apply_session_lobby_snapshot`]
+    /// delivers confirmed coordinator state.
     pub fn apply_net_lobby_action(&mut self, action: &str) -> Result<NetLobbyState, String> {
         if action == "ui-net-host" {
-            self.net_lobby.mode = "hosting".to_string();
-            self.net_lobby.addr = Some("0.0.0.0:7800".to_string());
-            self.net_lobby.ready = true;
-            self.net_lobby.spectators = 0;
-            self.net_lobby.players = vec![NetLobbyPeer {
-                slot_id: 0,
-                player_index: Some(0),
-                name: "Host".to_string(),
-                ready: true,
-            }];
+            self.pending_net_session_commands
+                .push(NetSessionCommand::Host {
+                    room_code: Some(self.net_lobby.room_code.clone()),
+                    bind_addr: None,
+                });
+            if !self.net_coordinator_attached {
+                self.net_lobby.mode = "hosting".to_string();
+                self.net_lobby.addr = Some("0.0.0.0:7800".to_string());
+                self.net_lobby.ready = true;
+                self.net_lobby.spectators = 0;
+                self.net_lobby.players = vec![NetLobbyPeer {
+                    slot_id: 0,
+                    player_index: Some(0),
+                    name: "Host".to_string(),
+                    ready: true,
+                }];
+            }
             Ok(self.net_lobby.clone())
         } else if let Some(raw_addr) = action.strip_prefix("ui-net-join:") {
             let trimmed = raw_addr.trim();
@@ -5811,26 +7918,42 @@ impl World {
                 if target.is_empty() {
                     return Err("spectator join address must not be empty".to_string());
                 }
-                self.net_lobby.mode = "spectating".to_string();
-                self.net_lobby.addr = Some(target.to_string());
-                self.net_lobby.ready = true;
-                self.net_lobby.spectators = self.net_lobby.spectators.saturating_add(1);
-            } else {
-                self.net_lobby.mode = "joined".to_string();
-                self.net_lobby.addr = Some(trimmed.to_string());
-                self.net_lobby.ready = false;
-                if self.net_lobby.players.is_empty() {
-                    self.net_lobby.players.push(NetLobbyPeer {
-                        slot_id: 1,
-                        player_index: Some(1),
-                        name: "Guest".to_string(),
-                        ready: false,
+                self.pending_net_session_commands
+                    .push(NetSessionCommand::Join {
+                        addr: target.to_string(),
+                        spectator: true,
                     });
+                if !self.net_coordinator_attached {
+                    self.net_lobby.mode = "spectating".to_string();
+                    self.net_lobby.addr = Some(target.to_string());
+                    self.net_lobby.ready = true;
+                    self.net_lobby.spectators = self.net_lobby.spectators.saturating_add(1);
+                }
+            } else {
+                self.pending_net_session_commands
+                    .push(NetSessionCommand::Join {
+                        addr: trimmed.to_string(),
+                        spectator: false,
+                    });
+                if !self.net_coordinator_attached {
+                    self.net_lobby.mode = "joined".to_string();
+                    self.net_lobby.addr = Some(trimmed.to_string());
+                    self.net_lobby.ready = false;
+                    if self.net_lobby.players.is_empty() {
+                        self.net_lobby.players.push(NetLobbyPeer {
+                            slot_id: 1,
+                            player_index: Some(1),
+                            name: "Guest".to_string(),
+                            ready: false,
+                        });
+                    }
                 }
             }
             Ok(self.net_lobby.clone())
         } else if action == "ui-net-ready" {
-            if self.net_lobby.mode != "offline" {
+            self.pending_net_session_commands
+                .push(NetSessionCommand::SetReady { ready: None });
+            if !self.net_coordinator_attached && self.net_lobby.mode != "offline" {
                 self.net_lobby.ready = !self.net_lobby.ready;
                 if let Some(first) = self.net_lobby.players.last_mut() {
                     first.ready = self.net_lobby.ready;
@@ -5838,11 +7961,15 @@ impl World {
             }
             Ok(self.net_lobby.clone())
         } else if action == "ui-net-leave" {
-            self.net_lobby.mode = "offline".to_string();
-            self.net_lobby.addr = None;
-            self.net_lobby.ready = false;
-            self.net_lobby.spectators = 0;
-            self.net_lobby.players.clear();
+            self.pending_net_session_commands
+                .push(NetSessionCommand::Leave);
+            if !self.net_coordinator_attached {
+                self.net_lobby.mode = "offline".to_string();
+                self.net_lobby.addr = None;
+                self.net_lobby.ready = false;
+                self.net_lobby.spectators = 0;
+                self.net_lobby.players.clear();
+            }
             Ok(self.net_lobby.clone())
         } else {
             Err(format!("unknown net lobby action '{action}'"))
@@ -6427,7 +8554,10 @@ impl World {
     /// Picks the enabled zone with the highest `(priority, weight)` after smooth falloff blending.
     pub fn evaluate_audio_zone(&self, listener_pos: [f32; 3]) -> ResolvedAudioZone {
         let mut best: Option<(i32, f32, ResolvedAudioZone)> = None;
-        for ent in self.entities.values() {
+        for id in &self.active_indices.audio_zones {
+            let Some(ent) = self.entities.get(id) else {
+                continue;
+            };
             if !ent.alive {
                 continue;
             }
@@ -6782,6 +8912,15 @@ impl World {
             self.net_lobby.spectators.to_string(),
         );
         out.insert("net.room".to_string(), self.net_lobby.room_code.clone());
+        if let Some(ref ss) = self.net_lobby.session_state {
+            out.insert("net.sessionState".to_string(), ss.clone());
+        }
+        if let Some(ref dr) = self.net_lobby.disconnect_reason {
+            out.insert("net.disconnectReason".to_string(), dr.clone());
+        }
+        if let Some(ref rt) = self.net_lobby.runtime_tier {
+            out.insert("net.runtimeTier".to_string(), rt.clone());
+        }
         if let Some(ref ns) = self.net_status {
             out.insert("net.mode".to_string(), ns.mode.clone());
             out.insert("net.localPlayer".to_string(), ns.local_player.to_string());
@@ -7090,82 +9229,140 @@ impl World {
         position: [f32; 3],
         rotation: Option<[f32; 4]>,
     ) -> Result<(), SimError> {
-        let ent = self
-            .entities
-            .get_mut(id)
-            .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
-        let (clean_pos, c1) = scrub_vec3(position);
-        let (clean_rot, c2) = scrub_quat(rotation.unwrap_or(ent.transform.rotation));
-        self.nonfinite_scrubbed += c1 + c2;
-        ent.prev_transform = ent.transform;
-        ent.prev_world_transform = ent.world_transform;
-        ent.transform.position = clean_pos;
-        ent.transform.rotation = clean_rot;
-        ent.linear_velocity = [0.0, 0.0, 0.0];
-        let has_parent = ent.parent.is_some();
+        let (clean_pos, clean_rot, has_parent, nav_affected, scrubbed) = {
+            let ent = self
+                .entities
+                .get_mut(id)
+                .ok_or_else(|| SimError::EntityNotFound(id.to_string()))?;
+            let (clean_pos, c1) = scrub_vec3(position);
+            let (clean_rot, c2) = scrub_quat(rotation.unwrap_or(ent.transform.rotation));
+            ent.prev_transform = ent.transform;
+            ent.prev_world_transform = ent.world_transform;
+            ent.transform.position = clean_pos;
+            ent.transform.rotation = clean_rot;
+            ent.linear_velocity = [0.0, 0.0, 0.0];
+            (
+                clean_pos,
+                clean_rot,
+                ent.parent.is_some(),
+                lifecycle::entity_affects_static_nav(&ent.components),
+                c1 + c2,
+            )
+        };
+        self.nonfinite_scrubbed += scrubbed;
         self.player_vertical_vel.insert(id.to_string(), 0.0);
         if !has_parent {
             self.physics.set_pose(id, clean_pos, clean_rot);
         }
+        self.dirty_transforms.insert(id.to_string());
         self.refresh_world_transforms();
+        if nav_affected {
+            if let Some(ent) = self.entities.get(id)
+                && matches!(
+                    ent.components.get("navObstacle"),
+                    Some(Component::NavObstacle(no)) if no.enabled && no.carve
+                )
+            {
+                self.prev_nav_obstacle_pos
+                    .insert(id.to_string(), ent.world_transform.position);
+            }
+            self.invalidate_nav();
+        }
         self.state_revision += 1;
         Ok(())
     }
 
-    /// Samples the highest alive 3D terrain surface at world `(x, z)`, accounting for each
-    /// terrain entity's `transform.position` and `transform.scale`.
+    /// Returns the monotonic navigation cache revision (`G1`).
+    pub fn nav_revision(&self) -> u64 {
+        self.nav_cache.nav_revision
+    }
+
+    /// Returns the runtime [`NavAgentState`] for entity `id`, if present (`G1`).
+    pub fn nav_agent_state(&self, id: &str) -> Option<&NavAgentState> {
+        self.nav_agent_states.get(id)
+    }
+
+    /// Invalidates all cached clearance-class `NavGrid`s and advances `nav_revision` (`G1`).
+    pub fn invalidate_nav(&mut self) {
+        self.nav_cache.bump_revision();
+        self.nav_grid = None;
+    }
+
+    /// Returns the cached [`PreparedTerrain`] for entity `id`, if present (`G5`).
+    pub fn prepared_terrain(&self, id: &str) -> Option<&PreparedTerrain> {
+        self.prepared_terrains.get(id)
+    }
+
+    /// Samples the highest alive 3D terrain surface at world `(x, z)` via [`PreparedTerrain`],
+    /// supporting translation, Y-rotation, scale, and entity parenting (`G5`).
     pub fn sample_terrain_height(&self, x: f32, z: f32) -> Option<f32> {
-        if self.scene.meta.space != SceneSpace::ThreeD || self.terrain_grids.is_empty() {
+        if self.scene.meta.space != SceneSpace::ThreeD || self.prepared_terrains.is_empty() {
             return None;
         }
         if !x.is_finite() || !z.is_finite() {
             return None;
         }
         let mut best: Option<f32> = None;
-        for (id, grid) in &self.terrain_grids {
+        for (id, prepared) in &self.prepared_terrains {
             let Some(ent) = self.entities.get(id) else {
                 continue;
             };
             if !ent.alive {
                 continue;
             }
-            let sx = ent.transform.scale[0].abs().max(0.001);
-            let sy = ent.transform.scale[1].abs().max(0.001);
-            let sz = ent.transform.scale[2].abs().max(0.001);
-            let lx = (x - ent.transform.position[0]) / sx;
-            let lz = (z - ent.transform.position[2]) / sz;
-            let half_x = grid.size[0] * 0.5;
-            let half_z = grid.size[1] * 0.5;
-            if lx >= -half_x - 1e-4
-                && lx <= half_x + 1e-4
-                && lz >= -half_z - 1e-4
-                && lz <= half_z + 1e-4
+            if let Some(h) = prepared.sample_world_height(x, z)
+                && h.is_finite()
             {
-                let h = ent.transform.position[1] + grid.sample_height(lx, lz) * sy;
-                if h.is_finite() {
-                    best = Some(best.map_or(h, |cur| cur.max(h)));
-                }
+                best = Some(best.map_or(h, |cur| cur.max(h)));
             }
         }
         best
     }
 
-    /// Ensures a navigation grid is built (lazily if absent) and returns a shared reference to it.
+    /// Ensures a navigation grid is built for `radius` (quantized to clearance millimeters)
+    /// at the current `nav_revision` and returns a shared reference to it.
     pub fn ensure_nav_grid(&mut self, radius: f32) -> &NavGrid {
-        if self.nav_grid.is_none() {
-            let clean_r = if radius.is_finite() {
-                radius.max(0.0)
-            } else {
-                0.45
-            };
-            self.nav_grid = Some(build_nav_grid(
+        let mm = quantize_clearance_mm(radius);
+        let rev = self.nav_cache.nav_revision;
+        let needs_build = self
+            .nav_cache
+            .nav_grids
+            .get(&mm)
+            .is_none_or(|c| c.built_revision != rev);
+        if needs_build {
+            let quantized_r = (mm as f32) * 0.001;
+            let grid = build_nav_grid(
                 &self.scene,
                 &self.entities,
-                &self.terrain_grids,
-                clean_r,
-            ));
+                &self.prepared_terrains,
+                quantized_r,
+            );
+            self.nav_grid = Some(grid.clone());
+            self.nav_cache.nav_grids.insert(
+                mm,
+                crate::nav_cache::CachedNavGrid {
+                    clearance_mm: mm,
+                    radius_m: quantized_r,
+                    built_revision: rev,
+                    grid,
+                },
+            );
+            self.cached_nav_grids = Some(CachedNavGridsSnapshot {
+                rev,
+                len: self.nav_cache.nav_grids.len(),
+                grids: Arc::new(self.nav_cache.nav_grids.clone()),
+            });
+        } else if self.nav_grid.is_none()
+            && let Some(cached) = self.nav_cache.nav_grids.get(&mm)
+        {
+            self.nav_grid = Some(cached.grid.clone());
         }
-        self.nav_grid.as_ref().expect("nav_grid was just built")
+        &self
+            .nav_cache
+            .nav_grids
+            .get(&mm)
+            .expect("nav_cache entry was just built")
+            .grid
     }
 
     /// Computes a deterministic A* navigation path between `from` and `to`, lazily building the
@@ -7204,6 +9401,40 @@ impl World {
     /// Clears recorded profiler samples without affecting simulation state or digests.
     pub fn reset_profiler(&mut self) {
         self.profiler.clear();
+    }
+
+    /// Updates render timing and draw-call count on the latest tick sample.
+    pub fn record_render_stats(&mut self, render_us: u64, draw_count: u32) {
+        self.profiler.record_render_stats(render_us, draw_count);
+    }
+
+    /// Appends a per-frame / per-view [`FrameSample`] to the flight recorder.
+    pub fn record_frame_sample(&mut self, sample: FrameSample) {
+        self.profiler.record_frame_sample(sample);
+    }
+
+    /// Returns recorded [`FrameSample`] entries in chronological order.
+    pub fn frame_samples(&self) -> Vec<FrameSample> {
+        self.profiler.frame_samples()
+    }
+
+    /// Extracts an immutable [`ExtractedFrameData`] snapshot once under a brief lock
+    /// so rendering and PNG encoding never retain a lock on [`World`].
+    pub fn extract_frame_data(
+        &self,
+        frame_id: u64,
+    ) -> Arc<crate::frame_extract::ExtractedFrameData> {
+        crate::frame_extract::extract_world_frame_data(self, 1.0, frame_id)
+    }
+
+    /// Extracts an immutable [`ExtractedFrameData`] snapshot with interpolation `alpha` once
+    /// under a brief lock so rendering and PNG encoding never retain a lock on [`World`].
+    pub fn extract_frame_data_with_alpha(
+        &self,
+        alpha: f32,
+        frame_id: u64,
+    ) -> Arc<crate::frame_extract::ExtractedFrameData> {
+        crate::frame_extract::extract_world_frame_data(self, alpha, frame_id)
     }
 
     pub fn raycast(
@@ -7276,9 +9507,21 @@ impl World {
         }
 
         // 1. Preserve previous transforms for unlocked-FPS render interpolation (M3+).
-        for ent in self.entities.values_mut() {
-            ent.prev_transform = ent.transform;
-            ent.prev_world_transform = ent.world_transform;
+        if self.all_prev_sync_dirty {
+            self.all_prev_sync_dirty = false;
+            self.prev_sync_dirty.clear();
+            for ent in self.entities.values_mut() {
+                ent.prev_transform = ent.transform;
+                ent.prev_world_transform = ent.world_transform;
+            }
+        } else if !self.prev_sync_dirty.is_empty() {
+            let to_sync = std::mem::take(&mut self.prev_sync_dirty);
+            for id in to_sync {
+                if let Some(ent) = self.entities.get_mut(&id) {
+                    ent.prev_transform = ent.transform;
+                    ent.prev_world_transform = ent.world_transform;
+                }
+            }
         }
         self.script_rng_draws.clear();
 
@@ -7328,16 +9571,12 @@ impl World {
                 });
             }
 
-            let mut entity_count = 0u32;
-            let mut script_count = 0u32;
-            for ent in self.entities.values() {
-                if ent.alive {
-                    entity_count = entity_count.saturating_add(1);
-                    if ent.components.contains_key("script") {
-                        script_count = script_count.saturating_add(1);
-                    }
-                }
-            }
+            let entity_count = self
+                .entities
+                .len()
+                .saturating_sub(self.active_indices.pending_dead.len())
+                .min(u32::MAX as usize) as u32;
+            let script_count = self.active_indices.scripts.len().min(u32::MAX as usize) as u32;
             let particle_count = self.vfx.total_particles().min(u32::MAX as usize) as u32;
             let total_us = tick_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.profiler.record(TickSample {
@@ -7347,9 +9586,15 @@ impl World {
                 nav_us: 0,
                 anim_us: 0,
                 vfx_us: 0,
+                combat_us: 0,
+                camera_us: 0,
                 events_us: 0,
                 scripts_us,
                 render_us: 0,
+                state_revision: self.state_revision,
+                content_revision: self.content_revision().to_string(),
+                rollback_depth: 0,
+                wait_us: 0,
                 entity_count,
                 contact_count: 0,
                 particle_count,
@@ -7366,16 +9611,24 @@ impl World {
         self.evaluate_action_triggers(dt);
 
         // 2b. Step active FirstPerson / ThirdPerson / Orbit / Follow cameras from look input.
+        let t_cam_input = std::time::Instant::now();
         self.step_cameras(dt);
+        let cam_input_us = t_cam_input.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 2c. Advance deterministic Sequencer tracks BEFORE character controllers and record kinematic deltas.
         let mut kinematic_deltas: BTreeMap<String, [f32; 3]> = BTreeMap::new();
-        let seq_ids: Vec<String> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| (e.alive && e.sequence_state.is_some()).then_some(id.clone()))
-            .collect();
-        if !seq_ids.is_empty() {
+        if !self.active_indices.sequences.is_empty() {
+            let seq_ids: Vec<String> = self
+                .active_indices
+                .sequences
+                .iter()
+                .filter(|id| {
+                    self.entities
+                        .get(*id)
+                        .is_some_and(|e| e.alive && e.sequence_state.is_some())
+                })
+                .cloned()
+                .collect();
             let mut all_events = Vec::new();
             let mut all_samples = Vec::new();
             for sid in seq_ids {
@@ -7435,36 +9688,38 @@ impl World {
                 );
             }
         }
-        for (eid, ent) in &self.entities {
+        for eid in &self.active_indices.kinematic_bodies {
+            let Some(ent) = self.entities.get(eid) else {
+                continue;
+            };
             if !ent.alive {
                 continue;
             }
-            let is_kinematic = matches!(
-                ent.components.get("rigidbody"),
-                Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Kinematic
-            );
-            if is_kinematic {
-                let prev = self
-                    .prev_kinematic_pos
-                    .get(eid)
-                    .copied()
-                    .unwrap_or(ent.prev_transform.position);
-                let dx = ent.transform.position[0] - prev[0];
-                let dy = ent.transform.position[1] - prev[1];
-                let dz = ent.transform.position[2] - prev[2];
-                if dx.abs() > 1e-6 || dy.abs() > 1e-6 || dz.abs() > 1e-6 {
-                    kinematic_deltas.insert(eid.clone(), [dx, dy, dz]);
-                }
+            let prev = self
+                .prev_kinematic_pos
+                .get(eid)
+                .copied()
+                .unwrap_or(ent.prev_transform.position);
+            let dx = ent.transform.position[0] - prev[0];
+            let dy = ent.transform.position[1] - prev[1];
+            let dz = ent.transform.position[2] - prev[2];
+            if dx.abs() > 1e-6 || dy.abs() > 1e-6 || dz.abs() > 1e-6 {
+                kinematic_deltas.insert(eid.clone(), [dx, dy, dz]);
             }
         }
 
         // 3. Drive built-in character controllers from InputState (works before M2 scripting).
         let t_physics = std::time::Instant::now();
         let controller_ids: Vec<(String, zulvox_contract::ControllerComponent)> = self
-            .entities
+            .active_indices
+            .controllers
             .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive || e.components.contains_key("navAgent") {
+            .filter_map(|id| {
+                if self.active_indices.nav_agents.contains(id) {
+                    return None;
+                }
+                let e = self.entities.get(id)?;
+                if !e.alive {
                     return None;
                 }
                 match e.components.get("controller") {
@@ -7719,6 +9974,9 @@ impl World {
                     let (clean_vel, c2) = scrub_vec3(res.velocity);
                     self.nonfinite_scrubbed += c1 + c2;
                     if let Some(ent) = self.entities.get_mut(&p.cid) {
+                        let moved = !vec3_bits_eq(ent.transform.position, clean_pos)
+                            || p.facing_rot_to_apply
+                                .is_some_and(|rot| !quat_bits_eq(ent.transform.rotation, rot));
                         ent.transform.position = clean_pos;
                         if let Some(rot) = p.facing_rot_to_apply {
                             ent.transform.rotation = rot;
@@ -7728,6 +9986,9 @@ impl World {
                         ent.ground_entity = res.ground_entity.clone();
                         ent.coyote_timer_s = canonical_zero_f32(p.coyote_t);
                         ent.jump_buffer_timer_s = canonical_zero_f32(p.buffer_t);
+                        if moved {
+                            self.dirty_transforms.insert(p.cid.clone());
+                        }
                     }
                     if res.grounded && p.vy < 0.0 {
                         p.vy = 0.0;
@@ -7744,12 +10005,9 @@ impl World {
 
         // Record current kinematic positions for next tick's moving-platform carry delta.
         self.prev_kinematic_pos.clear();
-        for (eid, ent) in &self.entities {
-            if ent.alive
-                && matches!(
-                    ent.components.get("rigidbody"),
-                    Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Kinematic
-                )
+        for eid in &self.active_indices.kinematic_bodies {
+            if let Some(ent) = self.entities.get(eid)
+                && ent.alive
             {
                 self.prev_kinematic_pos
                     .insert(eid.clone(), ent.transform.position);
@@ -7762,6 +10020,8 @@ impl World {
                 let (clean_pos, c1) = scrub_vec3(pose.position);
                 let (clean_rot, c2) = scrub_quat(pose.rotation);
                 self.nonfinite_scrubbed += c1 + c2;
+                let tx_changed = !vec3_bits_eq(ent.transform.position, clean_pos)
+                    || !quat_bits_eq(ent.transform.rotation, clean_rot);
                 ent.transform.position = clean_pos;
                 ent.transform.rotation = clean_rot;
                 if !ent.components.contains_key("controller") {
@@ -7770,6 +10030,9 @@ impl World {
                     ent.linear_velocity = clean_vel;
                 }
                 ent.grounded = pose.grounded;
+                if tx_changed {
+                    self.dirty_transforms.insert(id);
+                }
             }
         }
         self.refresh_world_transforms();
@@ -7778,13 +10041,13 @@ impl World {
 
         // 5a-nav. Invalidate NavGrid if any carving navObstacle moved > 0.05 m, then tick Behavior Trees.
         let mut obs_moved = false;
-        for (eid, ent) in &self.entities {
-            if !ent.alive {
-                continue;
-            }
-            if let Some(Component::NavObstacle(no)) = ent.components.get("navObstacle")
-                && no.enabled
-                && no.carve
+        if !self.prev_nav_obstacle_pos.is_empty() {
+            self.prev_nav_obstacle_pos
+                .retain(|eid, _| self.active_indices.carving_nav_obstacles.contains(eid));
+        }
+        for eid in &self.active_indices.carving_nav_obstacles {
+            if let Some(ent) = self.entities.get(eid)
+                && ent.alive
             {
                 let cur = ent.world_transform.position;
                 if let Some(&prev) = self.prev_nav_obstacle_pos.get(eid) {
@@ -7801,12 +10064,14 @@ impl World {
             }
         }
         if obs_moved {
-            self.nav_grid = None;
+            self.invalidate_nav();
         }
         let bt_ids: Vec<String> = self
-            .entities
+            .active_indices
+            .behaviors
             .iter()
-            .filter_map(|(id, e)| {
+            .filter_map(|id| {
+                let e = self.entities.get(id)?;
                 let bt = e.behavior_state.as_ref()?;
                 (e.alive
                     && bt.enabled
@@ -7857,21 +10122,23 @@ impl World {
                 }
             }
             if !bt_moves.is_empty() {
-                if self.nav_grid.is_none() {
-                    self.nav_grid = Some(build_nav_grid(
-                        &self.scene,
-                        &self.entities,
-                        &self.terrain_grids,
-                        0.45,
-                    ));
-                }
                 for (bid, mg) in bt_moves {
-                    let Some(cur_pos) = self.entities.get(&bid).map(|e| e.world_transform.position)
-                    else {
-                        continue;
+                    let (cur_pos, bt_radius) = match self.entities.get(&bid) {
+                        Some(e) => {
+                            let r = match e.components.get("navAgent") {
+                                Some(Component::NavAgent(nav)) if nav.radius.is_finite() => {
+                                    nav.radius.clamp(0.0, 50.0)
+                                }
+                                _ => crate::nav_cache::DEFAULT_NAV_AGENT_RADIUS_M,
+                            };
+                            (e.world_transform.position, r)
+                        }
+                        None => continue,
                     };
-                    let grid = self.nav_grid.as_ref().expect("nav_grid built");
-                    let path = zulvox_nav::find_path(grid, cur_pos, mg.target);
+                    let path = {
+                        let grid = self.ensure_nav_grid(bt_radius);
+                        zulvox_nav::find_path(grid, cur_pos, mg.target)
+                    };
                     let next_pt = path
                         .waypoints
                         .iter()
@@ -7912,6 +10179,7 @@ impl World {
                         if let Some(ent) = self.entities.get_mut(&bid) {
                             ent.transform.position = next_pos;
                             ent.world_transform.position = next_pos;
+                            self.dirty_transforms.insert(bid.clone());
                         }
                     }
                 }
@@ -7923,184 +10191,224 @@ impl World {
 
         // 5b. Step deterministic NavAgent entities (only runs when at least one NavAgent is alive).
         let t_nav = std::time::Instant::now();
-        let nav_agents: Vec<(String, zulvox_contract::NavAgentComponent)> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| {
-                if !e.alive {
-                    return None;
-                }
-                match e.components.get("navAgent") {
-                    Some(Component::NavAgent(nav)) => Some((id.clone(), nav.clone())),
-                    _ => None,
-                }
-            })
-            .collect();
-
-        if !nav_agents.is_empty() {
-            let max_r = nav_agents
+        if !self.active_indices.nav_agents.is_empty() {
+            let nav_agents: Vec<(String, zulvox_contract::NavAgentComponent)> = self
+                .active_indices
+                .nav_agents
                 .iter()
-                .map(|(_, n)| {
-                    if n.radius.is_finite() {
-                        n.radius.max(0.0)
-                    } else {
-                        0.45
+                .filter_map(|id| {
+                    let e = self.entities.get(id)?;
+                    if !e.alive {
+                        return None;
+                    }
+                    match e.components.get("navAgent") {
+                        Some(Component::NavAgent(nav)) => Some((id.clone(), nav.clone())),
+                        _ => None,
                     }
                 })
-                .fold(0.0_f32, f32::max);
-            if self.nav_grid.is_none() {
-                let r = if max_r > 0.0 { max_r } else { 0.45 };
-                self.nav_grid = Some(build_nav_grid(
-                    &self.scene,
-                    &self.entities,
-                    &self.terrain_grids,
-                    r,
-                ));
-            }
-            let fallback_player_pos = self
-                .entities
-                .values()
-                .find(|e| {
-                    e.alive
-                        && matches!(
-                            e.components.get("spawn"),
-                            Some(Component::Spawn(sp)) if sp.for_kind == "player"
-                        )
-                })
-                .or_else(|| {
-                    self.entities.values().find(|e| {
-                        e.alive
-                            && e.components.contains_key("controller")
-                            && !e.components.contains_key("navAgent")
+                .collect();
+
+            if !nav_agents.is_empty() {
+                let fallback_player_pos = self
+                    .active_indices
+                    .player_spawns
+                    .iter()
+                    .filter_map(|id| self.entities.get(id))
+                    .find(|e| e.alive)
+                    .or_else(|| {
+                        self.active_indices
+                            .controllers
+                            .iter()
+                            .filter(|id| !self.active_indices.nav_agents.contains(*id))
+                            .filter_map(|id| self.entities.get(id))
+                            .find(|e| e.alive)
                     })
-                })
-                .map(|e| e.world_transform.position);
+                    .map(|e| e.world_transform.position);
 
-            for (nid, nav) in nav_agents {
-                let Some(agent_pos) = self.entities.get(&nid).map(|e| e.world_transform.position)
-                else {
-                    continue;
-                };
-                let target_pos = if let Some(ref tid) = nav.target {
-                    self.entities
-                        .get(tid)
-                        .filter(|e| e.alive)
-                        .map(|e| e.world_transform.position)
-                } else if matches!(nav.mode, NavAgentMode::Chase | NavAgentMode::Flee) {
-                    fallback_player_pos
-                } else {
-                    None
-                };
+                struct PlannedNavControllerStep {
+                    nid: String,
+                    desired_delta: [f32; 3],
+                    step_h: f32,
+                    slope_deg: f32,
+                    rot_opt: Option<[f32; 4]>,
+                    vy: f32,
+                }
+                let mut planned_nav_ctrls: Vec<PlannedNavControllerStep> = Vec::new();
 
-                let steer = {
-                    let grid = self.nav_grid.as_ref().expect("nav_grid initialized");
-                    let state = self.nav_agent_states.entry(nid.clone()).or_default();
-                    compute_agent_steering_with_id(
-                        agent_pos,
-                        &nav,
-                        state,
-                        target_pos,
-                        grid,
-                        self.clock.tick,
-                        Some(&nid),
-                    )
-                };
+                for (nid, nav) in nav_agents {
+                    let Some(agent_pos) =
+                        self.entities.get(&nid).map(|e| e.world_transform.position)
+                    else {
+                        continue;
+                    };
+                    let target_pos = if let Some(ref tid) = nav.target {
+                        self.entities
+                            .get(tid)
+                            .filter(|e| e.alive)
+                            .map(|e| e.world_transform.position)
+                    } else if matches!(nav.mode, NavAgentMode::Chase | NavAgentMode::Flee) {
+                        fallback_player_pos
+                    } else {
+                        None
+                    };
 
-                let (clean_vel, c_vel) = scrub_vec3(steer.velocity);
-                self.nonfinite_scrubbed += c_vel;
-                let ctrl_opt =
-                    self.entities
-                        .get(&nid)
-                        .and_then(|e| match e.components.get("controller") {
+                    let radius = if nav.radius.is_finite() {
+                        nav.radius.clamp(0.0, 50.0)
+                    } else {
+                        crate::nav_cache::DEFAULT_NAV_AGENT_RADIUS_M
+                    };
+                    let mm = quantize_clearance_mm(radius);
+                    let _ = self.ensure_nav_grid(radius);
+                    let steer = {
+                        let state = self.nav_agent_states.entry(nid.clone()).or_default();
+                        let _ = self.nav_cache.sync_agent_revision(&nid, state);
+                        let grid = &self
+                            .nav_cache
+                            .nav_grids
+                            .get(&mm)
+                            .expect("nav_cache entry built for agent clearance class")
+                            .grid;
+                        compute_agent_steering_with_id(
+                            agent_pos,
+                            &nav,
+                            state,
+                            target_pos,
+                            grid,
+                            self.clock.tick,
+                            Some(&nid),
+                        )
+                    };
+
+                    let (clean_vel, c_vel) = scrub_vec3(steer.velocity);
+                    self.nonfinite_scrubbed += c_vel;
+                    let ctrl_opt = self.entities.get(&nid).and_then(|e| {
+                        match e.components.get("controller") {
                             Some(Component::Controller(c)) => Some(c.clone()),
                             _ => None,
-                        });
+                        }
+                    });
 
-                if let Some(ctrl) = ctrl_opt {
-                    let mut vy = *self.player_vertical_vel.get(&nid).unwrap_or(&0.0);
-                    let grounded_before = self.entities.get(&nid).is_some_and(|e| e.grounded);
-                    let grav = ctrl.gravity.unwrap_or(default_gravity);
-                    let max_fall = ctrl.max_fall_speed.unwrap_or(40.0);
-                    let step_h = ctrl.step_height.unwrap_or(0.3);
-                    let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
-                    let desired_delta = match ctrl.kind {
-                        ControllerKind::Character3d => {
-                            if grounded_before && vy < 0.0 {
-                                vy = -0.5;
-                            } else {
-                                vy = (vy - grav * dt).max(-max_fall);
+                    if let Some(ctrl) = ctrl_opt {
+                        let mut vy = *self.player_vertical_vel.get(&nid).unwrap_or(&0.0);
+                        let grounded_before = self.entities.get(&nid).is_some_and(|e| e.grounded);
+                        let grav = ctrl.gravity.unwrap_or(default_gravity);
+                        let max_fall = ctrl.max_fall_speed.unwrap_or(40.0);
+                        let step_h = ctrl.step_height.unwrap_or(0.3);
+                        let slope_deg = ctrl.slope_limit_deg.unwrap_or(45.0);
+                        let desired_delta = match ctrl.kind {
+                            ControllerKind::Character3d => {
+                                if grounded_before && vy < 0.0 {
+                                    vy = -0.5;
+                                } else {
+                                    vy = (vy - grav * dt).max(-max_fall);
+                                }
+                                [clean_vel[0] * dt, vy * dt, clean_vel[2] * dt]
                             }
-                            [clean_vel[0] * dt, vy * dt, clean_vel[2] * dt]
-                        }
-                        ControllerKind::Character2d => {
-                            if grounded_before && vy < 0.0 {
-                                vy = -0.5;
-                            } else {
-                                vy = (vy - grav * dt).max(-max_fall);
+                            ControllerKind::Character2d => {
+                                if grounded_before && vy < 0.0 {
+                                    vy = -0.5;
+                                } else {
+                                    vy = (vy - grav * dt).max(-max_fall);
+                                }
+                                [clean_vel[0] * dt, vy * dt, 0.0]
                             }
-                            [clean_vel[0] * dt, vy * dt, 0.0]
-                        }
-                        ControllerKind::Topdown2d => {
-                            vy = 0.0;
-                            [clean_vel[0] * dt, clean_vel[1] * dt, 0.0]
-                        }
-                    };
-                    if let Some(res) =
-                        self.physics
-                            .move_character(&nid, desired_delta, dt, step_h, slope_deg)
-                    {
-                        let (clean_pos, c1) = scrub_vec3(res.position);
-                        let (res_vel, c2) = scrub_vec3(res.velocity);
-                        self.nonfinite_scrubbed += c1 + c2;
+                            ControllerKind::Topdown2d => {
+                                vy = 0.0;
+                                [clean_vel[0] * dt, clean_vel[1] * dt, 0.0]
+                            }
+                        };
                         let rot_opt = steer.facing_yaw.map(|yaw| {
                             scrub_quat([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]).0
                         });
+                        planned_nav_ctrls.push(PlannedNavControllerStep {
+                            nid,
+                            desired_delta,
+                            step_h,
+                            slope_deg,
+                            rot_opt,
+                            vy,
+                        });
+                    } else {
+                        let mut next_pos = [
+                            agent_pos[0] + clean_vel[0] * dt,
+                            agent_pos[1] + clean_vel[1] * dt,
+                            agent_pos[2] + clean_vel[2] * dt,
+                        ];
+                        if self.scene.meta.space == SceneSpace::ThreeD
+                            && let Some(gy) = self.sample_terrain_height(next_pos[0], next_pos[2])
+                        {
+                            next_pos[1] = gy;
+                        }
+                        let (clean_pos, c_pos) = scrub_vec3(next_pos);
+                        self.nonfinite_scrubbed += c_pos;
+                        let mut sync_physics = false;
+                        let mut sync_rot = [0.0, 0.0, 0.0, 1.0];
                         if let Some(ent) = self.entities.get_mut(&nid) {
+                            let mut moved = !vec3_bits_eq(ent.transform.position, clean_pos);
                             ent.transform.position = clean_pos;
-                            if let Some(rot) = rot_opt {
-                                ent.transform.rotation = rot;
+                            if let Some(yaw) = steer.facing_yaw {
+                                let (clean_rot, c_rot) =
+                                    scrub_quat([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]);
+                                self.nonfinite_scrubbed += c_rot;
+                                if !quat_bits_eq(ent.transform.rotation, clean_rot) {
+                                    moved = true;
+                                }
+                                ent.transform.rotation = clean_rot;
                             }
-                            ent.linear_velocity = res_vel;
-                            ent.grounded = res.grounded;
+                            ent.linear_velocity = clean_vel;
+                            sync_rot = ent.transform.rotation;
+                            sync_physics = ent.components.contains_key("collider")
+                                || ent.components.contains_key("rigidbody");
+                            if moved {
+                                self.dirty_transforms.insert(nid.clone());
+                                self.prev_sync_dirty.insert(nid.clone());
+                            }
                         }
-                        if let Some(rot) = rot_opt {
-                            self.physics.set_pose(&nid, clean_pos, rot);
+                        if sync_physics {
+                            self.physics.set_pose(&nid, clean_pos, sync_rot);
                         }
-                        if res.grounded && vy < 0.0 {
-                            vy = 0.0;
-                        }
-                        self.player_vertical_vel.insert(nid, vy);
                     }
-                } else {
-                    let mut next_pos = [
-                        agent_pos[0] + clean_vel[0] * dt,
-                        agent_pos[1] + clean_vel[1] * dt,
-                        agent_pos[2] + clean_vel[2] * dt,
-                    ];
-                    if self.scene.meta.space == SceneSpace::ThreeD
-                        && let Some(gy) = self.sample_terrain_height(next_pos[0], next_pos[2])
-                    {
-                        next_pos[1] = gy;
-                    }
-                    let (clean_pos, c_pos) = scrub_vec3(next_pos);
-                    self.nonfinite_scrubbed += c_pos;
-                    let mut sync_physics = false;
-                    let mut sync_rot = [0.0, 0.0, 0.0, 1.0];
-                    if let Some(ent) = self.entities.get_mut(&nid) {
-                        ent.transform.position = clean_pos;
-                        if let Some(yaw) = steer.facing_yaw {
-                            let (clean_rot, c_rot) =
-                                scrub_quat([0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()]);
-                            self.nonfinite_scrubbed += c_rot;
-                            ent.transform.rotation = clean_rot;
+                }
+
+                if !planned_nav_ctrls.is_empty() {
+                    let requests: Vec<zulvox_physics::CharacterMoveRequest<'_>> = planned_nav_ctrls
+                        .iter()
+                        .map(|p| zulvox_physics::CharacterMoveRequest {
+                            id: &p.nid,
+                            desired_delta: p.desired_delta,
+                            dt,
+                            step_height: p.step_h,
+                            slope_limit_deg: p.slope_deg,
+                            rotation: p.rot_opt,
+                        })
+                        .collect();
+                    let step_results = self.physics.move_characters_batch(&requests);
+                    for mut p in planned_nav_ctrls {
+                        if let Some(res) = step_results.get(&p.nid) {
+                            let (clean_pos, c1) = scrub_vec3(res.position);
+                            let (res_vel, c2) = scrub_vec3(res.velocity);
+                            self.nonfinite_scrubbed += c1 + c2;
+                            if let Some(ent) = self.entities.get_mut(&p.nid) {
+                                let moved = !vec3_bits_eq(ent.transform.position, clean_pos)
+                                    || p.rot_opt.is_some_and(|rot| {
+                                        !quat_bits_eq(ent.transform.rotation, rot)
+                                    });
+                                ent.transform.position = clean_pos;
+                                if let Some(rot) = p.rot_opt {
+                                    ent.transform.rotation = rot;
+                                }
+                                ent.linear_velocity = res_vel;
+                                ent.grounded = res.grounded;
+                                if moved {
+                                    self.dirty_transforms.insert(p.nid.clone());
+                                    self.prev_sync_dirty.insert(p.nid.clone());
+                                }
+                            }
+                            if res.grounded && p.vy < 0.0 {
+                                p.vy = 0.0;
+                            }
+                            self.player_vertical_vel.insert(p.nid, p.vy);
                         }
-                        ent.linear_velocity = clean_vel;
-                        sync_rot = ent.transform.rotation;
-                        sync_physics = ent.components.contains_key("collider")
-                            || ent.components.contains_key("rigidbody");
-                    }
-                    if sync_physics {
-                        self.physics.set_pose(&nid, clean_pos, sync_rot);
                     }
                 }
             }
@@ -8111,7 +10419,10 @@ impl World {
         let t_anim = std::time::Instant::now();
         let space = self.scene.meta.space;
         let mut pending_anim_events: Vec<(String, zulvox_anim::FiredAnimEvent)> = Vec::new();
-        for (eid, ent) in &mut self.entities {
+        for eid in &self.active_indices.animators {
+            let Some(ent) = self.entities.get_mut(eid) else {
+                continue;
+            };
             if !ent.alive {
                 continue;
             }
@@ -8254,33 +10565,37 @@ impl World {
         }
         // Step deterministic 2D sprite sheet flipbooks (`v3.1.0`, `GAP-2D1`).
         let mut pending_sprite_events = Vec::new();
-        let sprite_ids: Vec<String> = self
-            .entities
-            .iter()
-            .filter_map(|(id, e)| {
-                (e.alive && e.components.contains_key("spriteAnimator")).then_some(id.clone())
-            })
-            .collect();
-        for sid in sprite_ids {
-            let Some(ent) = self.entities.get_mut(&sid) else {
-                continue;
-            };
-            let Some(Component::SpriteAnimator(comp)) =
-                ent.components.get("spriteAnimator").cloned()
-            else {
-                continue;
-            };
-            let Some(sheet) = self.spritesheets.get(&comp.sheet) else {
-                continue;
-            };
-            let vel = ent.linear_velocity;
-            let grd = ent.grounded;
-            let st = ent.sprite_anim_state.get_or_insert_with(|| {
-                crate::spritesheet::init_sprite_anim_state(&comp, Some(sheet))
-            });
-            let evs = crate::spritesheet::step_sprite_animator(st, &comp, sheet, dt, vel, grd);
-            for ev in evs {
-                pending_sprite_events.push((sid.clone(), ev));
+        if !self.active_indices.sprite_animators.is_empty() {
+            let sprite_ids: Vec<String> = self
+                .active_indices
+                .sprite_animators
+                .iter()
+                .cloned()
+                .collect();
+            for sid in sprite_ids {
+                let Some(ent) = self.entities.get_mut(&sid) else {
+                    continue;
+                };
+                if !ent.alive {
+                    continue;
+                }
+                let Some(Component::SpriteAnimator(comp)) =
+                    ent.components.get("spriteAnimator").cloned()
+                else {
+                    continue;
+                };
+                let Some(sheet) = self.spritesheets.get(&comp.sheet) else {
+                    continue;
+                };
+                let vel = ent.linear_velocity;
+                let grd = ent.grounded;
+                let st = ent.sprite_anim_state.get_or_insert_with(|| {
+                    crate::spritesheet::init_sprite_anim_state(&comp, Some(sheet))
+                });
+                let evs = crate::spritesheet::step_sprite_animator(st, &comp, sheet, dt, vel, grd);
+                for ev in evs {
+                    pending_sprite_events.push((sid.clone(), ev));
+                }
             }
         }
         for (sid, ev) in pending_sprite_events {
@@ -8299,35 +10614,57 @@ impl World {
         // 5d. Sync alive VFX emitter poses, ribbon trail poses, and step particles.
         let t_vfx = std::time::Instant::now();
         if !self.vfx.emitters().is_empty() {
-            for (id, ent) in &self.entities {
-                if ent.alive && ent.components.contains_key("vfx") {
+            for id in &self.active_indices.vfx_emitters {
+                if let Some(ent) = self.entities.get(id)
+                    && ent.alive
+                {
                     self.vfx.set_emitter_pose(id, ent.world_transform.position);
                 }
             }
             self.vfx.step(dt);
         }
         if !self.vfx.trails().is_empty() {
-            for (id, ent) in &self.entities {
-                if ent.alive && ent.components.contains_key("trail") {
+            for id in &self.active_indices.trails {
+                if let Some(ent) = self.entities.get(id)
+                    && ent.alive
+                {
                     self.vfx
                         .step_trail_pose(id, ent.world_transform.position, dt);
                 }
             }
         }
-        // Advance deterministic impulse hit-reactions (`v3.0.0`, `GAP-G4`).
+        let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+        // 5e. Advance deterministic combat, destructibles, and impulse hit-reactions (`v3.0.0`, `GAP-G4`).
+        let t_combat = std::time::Instant::now();
         self.step_combat_and_destructibles(dt);
-        for ent in self.entities.values_mut() {
-            if let Some(ref mut hr) = ent.hit_reaction {
-                hr.elapsed_s += dt;
-                if hr.elapsed_s >= hr.duration_s {
-                    ent.hit_reaction = None;
+        if !self.active_indices.hit_reactions.is_empty() {
+            let mut cleared = Vec::new();
+            for id in &self.active_indices.hit_reactions {
+                if let Some(ent) = self.entities.get_mut(id)
+                    && let Some(ref mut hr) = ent.hit_reaction
+                {
+                    hr.elapsed_s += dt;
+                    if hr.elapsed_s >= hr.duration_s {
+                        ent.hit_reaction = None;
+                        cleared.push(id.clone());
+                    }
                 }
             }
+            for id in cleared {
+                self.active_indices.hit_reactions.remove(&id);
+            }
         }
-        // Advance presentation-only virtual camera rig & trauma shake (strictly outside `StateDigest`).
+        let combat_us = t_combat.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+        // 5f. Advance presentation-only virtual camera rig & trauma shake (strictly outside `StateDigest`).
+        let t_cam_rig = std::time::Instant::now();
         {
             let mut best_vcam: Option<(i32, String, f32, zulvox_contract::CameraBlendCurve)> = None;
-            for (id, ent) in &self.entities {
+            for id in &self.active_indices.virtual_cameras {
+                let Some(ent) = self.entities.get(id) else {
+                    continue;
+                };
                 if !ent.alive {
                     continue;
                 }
@@ -8383,7 +10720,8 @@ impl World {
                     .max(0.0);
             }
         }
-        let vfx_us = t_vfx.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let camera_us = cam_input_us
+            .saturating_add(t_cam_rig.elapsed().as_micros().min(u64::MAX as u128) as u64);
 
         // 6. Emit contact, trigger, and goal events deterministically.
         let t_events = std::time::Instant::now();
@@ -8480,17 +10818,20 @@ impl World {
         self.active_sensor_pairs = current_sensors;
 
         // 7. Out-of-bounds fell-out check for player entities.
-        if let Some(bounds) = self.scene.meta.bounds {
+        if let Some(bounds) = self.scene.meta.bounds
+            && !self.active_indices.controllers.is_empty()
+        {
             let fell_ids: Vec<String> = self
-                .entities
+                .active_indices
+                .controllers
                 .iter()
-                .filter(|(id, e)| {
-                    e.alive
-                        && !self.player_fell_out.contains(*id)
-                        && e.components.contains_key("controller")
-                        && e.transform.position[1] < bounds.min[1]
+                .filter_map(|id| {
+                    if self.player_fell_out.contains(id) {
+                        return None;
+                    }
+                    let e = self.entities.get(id)?;
+                    (e.alive && e.transform.position[1] < bounds.min[1]).then(|| id.clone())
                 })
-                .map(|(id, _)| id.clone())
                 .collect();
             for fid in fell_ids {
                 self.player_fell_out.insert(fid.clone());
@@ -8505,11 +10846,7 @@ impl World {
         let events_us = t_events.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // 7a. Evaluate automatic sub-scene streaming volumes (`v3.1.0`, `GAP-W3`).
-        if self
-            .entities
-            .values()
-            .any(|e| e.alive && e.components.contains_key("streamVolume"))
-        {
+        if !self.active_indices.stream_volumes.is_empty() {
             self.evaluate_stream_volumes();
         }
 
@@ -8545,16 +10882,12 @@ impl World {
             });
         }
 
-        let mut entity_count = 0u32;
-        let mut script_count = 0u32;
-        for ent in self.entities.values() {
-            if ent.alive {
-                entity_count = entity_count.saturating_add(1);
-                if ent.components.contains_key("script") {
-                    script_count = script_count.saturating_add(1);
-                }
-            }
-        }
+        let entity_count = self
+            .entities
+            .len()
+            .saturating_sub(self.active_indices.pending_dead.len())
+            .min(u32::MAX as usize) as u32;
+        let script_count = self.active_indices.scripts.len().min(u32::MAX as usize) as u32;
         let particle_count = self.vfx.total_particles().min(u32::MAX as usize) as u32;
         let total_us = tick_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.profiler.record(TickSample {
@@ -8564,9 +10897,15 @@ impl World {
             nav_us,
             anim_us,
             vfx_us,
+            combat_us,
+            camera_us,
             events_us,
             scripts_us,
             render_us: 0,
+            state_revision: self.state_revision,
+            content_revision: self.content_revision().to_string(),
+            rollback_depth: 0,
+            wait_us: 0,
             entity_count,
             contact_count,
             particle_count,
@@ -8826,6 +11165,25 @@ impl World {
         }
     }
 
+    pub(crate) fn refresh_local_catalogs_cache(&mut self) {
+        self.cached_local_catalogs = Arc::new(LocalWorldCatalogs {
+            anim_graphs: self.anim_graphs.clone(),
+            anim_clip_durations: self.anim_clip_durations.clone(),
+            sequences: self.sequences.clone(),
+            behavior_trees: self.behavior_trees.clone(),
+            dialogues: self.dialogues.clone(),
+            spritesheets: self.spritesheets.clone(),
+            item_databases: self.item_databases.clone(),
+        });
+    }
+
+    pub(crate) fn refresh_local_subscene_meta_cache(&mut self) {
+        self.cached_subscene_meta = Arc::new(LocalSubsceneMeta {
+            subscene_owned_asset_keys: self.subscene_owned_asset_keys.clone(),
+            resource_refcounts: self.resource_refcounts.clone(),
+        });
+    }
+
     pub(crate) fn refresh_snapshot_envelope_cache(&mut self) {
         let active_scene = Arc::new(self.scene.clone());
         let subscene_instances = self.subscene_instances.clone();
@@ -8849,6 +11207,601 @@ impl World {
             content_revision,
         });
         self.envelope_dirty = false;
+        self.refresh_local_catalogs_cache();
+        self.refresh_local_subscene_meta_cache();
+    }
+
+    fn current_local_catalogs(&self) -> Arc<LocalWorldCatalogs> {
+        let c = &self.cached_local_catalogs;
+        if c.anim_graphs.len() == self.anim_graphs.len()
+            && c.anim_clip_durations.len() == self.anim_clip_durations.len()
+            && c.sequences.len() == self.sequences.len()
+            && c.behavior_trees.len() == self.behavior_trees.len()
+            && c.dialogues.len() == self.dialogues.len()
+            && c.spritesheets.len() == self.spritesheets.len()
+            && c.item_databases.len() == self.item_databases.len()
+        {
+            Arc::clone(c)
+        } else {
+            Arc::new(LocalWorldCatalogs {
+                anim_graphs: self.anim_graphs.clone(),
+                anim_clip_durations: self.anim_clip_durations.clone(),
+                sequences: self.sequences.clone(),
+                behavior_trees: self.behavior_trees.clone(),
+                dialogues: self.dialogues.clone(),
+                spritesheets: self.spritesheets.clone(),
+                item_databases: self.item_databases.clone(),
+            })
+        }
+    }
+
+    fn current_subscene_meta(&self) -> Arc<LocalSubsceneMeta> {
+        let m = &self.cached_subscene_meta;
+        if m.subscene_owned_asset_keys.len() == self.subscene_owned_asset_keys.len()
+            && m.resource_refcounts.len() == self.resource_refcounts.len()
+        {
+            Arc::clone(m)
+        } else {
+            Arc::new(LocalSubsceneMeta {
+                subscene_owned_asset_keys: self.subscene_owned_asset_keys.clone(),
+                resource_refcounts: self.resource_refcounts.clone(),
+            })
+        }
+    }
+
+    fn current_nav_grids(&self) -> Arc<BTreeMap<u32, crate::nav_cache::CachedNavGrid>> {
+        if self.nav_cache.nav_grids.is_empty() {
+            return Arc::clone(&self.cached_empty_nav_grids);
+        }
+        if let Some(ref cached) = self.cached_nav_grids
+            && cached.rev == self.nav_cache.nav_revision
+            && cached.len == self.nav_cache.nav_grids.len()
+        {
+            return Arc::clone(&cached.grids);
+        }
+        Arc::new(self.nav_cache.nav_grids.clone())
+    }
+
+    /// Captures a typed in-memory [`LocalRollbackState`] without JSON serialization or disk hashing (`R2.4`).
+    pub fn capture_local_rollback_state(&self) -> LocalRollbackState {
+        let (dirty_scene, dirty_subscene_instances) = if self.envelope_dirty {
+            (
+                Some(Arc::new(self.scene.clone())),
+                Some(self.subscene_instances.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        let vfx = if self.vfx.emitters().is_empty() && self.vfx.trails().is_empty() {
+            None
+        } else {
+            Some(self.vfx.clone())
+        };
+        let mut entities = Vec::with_capacity(self.entities.len());
+        entities.extend(self.entities.values().cloned());
+
+        LocalRollbackState {
+            cached_envelope: Arc::clone(&self.cached_envelope),
+            envelope_dirty: self.envelope_dirty,
+            dirty_scene,
+            dirty_subscene_instances,
+            catalogs: self.current_local_catalogs(),
+            subscene_meta: self.current_subscene_meta(),
+            in_memory_saves: self.in_memory_saves.clone(),
+            seed: self.seed,
+            rng: self.rng.clone(),
+            clock: self.clock.clone(),
+            entities,
+            physics: self.physics.capture_local_snapshot(),
+            vfx,
+            prepared_terrains: self.prepared_terrains.clone(),
+            nav_revision: self.nav_cache.nav_revision,
+            nav_grids: self.current_nav_grids(),
+            nav_agent_revisions: self.nav_cache.planned_nav_revisions.clone(),
+            nav_agent_states: self.nav_agent_states.clone(),
+            prev_nav_obstacle_pos: self.prev_nav_obstacle_pos.clone(),
+            input: self.input.clone(),
+            player_inputs: self.player_inputs.clone(),
+            goals_reached: self.goals_reached.clone(),
+            fired_triggers: self.fired_triggers.clone(),
+            player_vertical_vel: self.player_vertical_vel.clone(),
+            player_fell_out: self.player_fell_out.clone(),
+            next_event_seq: self.next_event_seq,
+            last_script_event_seq: self.last_script_event_seq,
+            events: self.events.iter().cloned().collect(),
+            state_revision: self.state_revision,
+            nonfinite_scrubbed: self.nonfinite_scrubbed,
+            active_sensor_pairs: self.active_sensor_pairs.clone(),
+            script_initialized: self.script_initialized.clone(),
+            script_disabled_modules: self.script_disabled_modules.clone(),
+            script_rng_draws: self.script_rng_draws.clone(),
+            next_spawn_seq: self.next_spawn_seq,
+            camera_orbit: self.camera_orbit.clone(),
+            script_rotated_entities: self.script_rotated_entities.clone(),
+            prev_kinematic_pos: self.prev_kinematic_pos.clone(),
+            dialogue_state: self.dialogue_state.clone(),
+            active_scene_path: self.active_scene_path.clone(),
+            scene_generation: self.scene_generation,
+            loaded_sub_scenes: self.loaded_sub_scenes.clone(),
+            pending_scene_transition: self.pending_scene_transition.clone(),
+            input_hold_ticks: self.input_hold_ticks.clone(),
+            input_last_press_tick: self.input_last_press_tick.clone(),
+            input_triggered: self.input_triggered.clone(),
+            input_just_triggered: self.input_just_triggered.clone(),
+            input_context_stack: self.input_context_stack.clone(),
+            paused_ticks: self.paused_ticks,
+            dead_tombstones: self.dead_tombstones.clone(),
+            tombstone_retention_ticks: self.tombstone_retention_ticks,
+            next_effect_seq: self.next_effect_seq,
+            unlocked_achievements: self.unlocked_achievements.clone(),
+            speculative_deleted_saves: self.speculative_deleted_saves.clone(),
+            active_indices: self.active_indices.clone(),
+            transform_topology_epoch: self.transform_topology_epoch,
+            transform_topology_dirty: self.transform_topology_dirty,
+            all_transforms_dirty: self.all_transforms_dirty,
+            dirty_transforms: self.dirty_transforms.clone(),
+            dirty_prev_transforms: self.dirty_prev_transforms.clone(),
+            prev_sync_dirty: self.prev_sync_dirty.clone(),
+            all_prev_sync_dirty: self.all_prev_sync_dirty,
+        }
+    }
+
+    /// Captures a typed in-memory [`LocalRollbackState`] into an existing slot buffer,
+    /// reusing preallocated `Vec`, `String`, and Rapier buffers when possible (`R2.4`).
+    pub fn capture_local_rollback_state_into(&self, dst: &mut LocalRollbackState) {
+        dst.cached_envelope = Arc::clone(&self.cached_envelope);
+        dst.envelope_dirty = self.envelope_dirty;
+        if self.envelope_dirty {
+            dst.dirty_scene = Some(Arc::new(self.scene.clone()));
+            dst.dirty_subscene_instances = Some(self.subscene_instances.clone());
+        } else {
+            dst.dirty_scene = None;
+            dst.dirty_subscene_instances = None;
+        }
+        dst.catalogs = self.current_local_catalogs();
+        dst.subscene_meta = self.current_subscene_meta();
+        if !dst.in_memory_saves.is_empty() || !self.in_memory_saves.is_empty() {
+            dst.in_memory_saves.clone_from(&self.in_memory_saves);
+        }
+        dst.seed = self.seed;
+        dst.rng.clone_from(&self.rng);
+        dst.clock.clone_from(&self.clock);
+
+        let mut i = 0usize;
+        for src in self.entities.values() {
+            if i < dst.entities.len() {
+                copy_entity_state_into(&mut dst.entities[i], src);
+            } else {
+                dst.entities.push(src.clone());
+            }
+            i += 1;
+        }
+        dst.entities.truncate(i);
+
+        self.physics.capture_local_snapshot_into(&mut dst.physics);
+
+        if self.vfx.emitters().is_empty() && self.vfx.trails().is_empty() {
+            dst.vfx = None;
+        } else {
+            dst.vfx = Some(self.vfx.clone());
+        }
+        if !dst.prepared_terrains.is_empty() || !self.prepared_terrains.is_empty() {
+            dst.prepared_terrains.clone_from(&self.prepared_terrains);
+        }
+        dst.nav_revision = self.nav_cache.nav_revision;
+        dst.nav_grids = self.current_nav_grids();
+        if !dst.nav_agent_revisions.is_empty() || !self.nav_cache.planned_nav_revisions.is_empty() {
+            dst.nav_agent_revisions
+                .clone_from(&self.nav_cache.planned_nav_revisions);
+        }
+        if !dst.nav_agent_states.is_empty() || !self.nav_agent_states.is_empty() {
+            dst.nav_agent_states.clone_from(&self.nav_agent_states);
+        }
+        if !dst.prev_nav_obstacle_pos.is_empty() || !self.prev_nav_obstacle_pos.is_empty() {
+            dst.prev_nav_obstacle_pos
+                .clone_from(&self.prev_nav_obstacle_pos);
+        }
+        dst.input.clone_from(&self.input);
+        if !dst.player_inputs.is_empty() || !self.player_inputs.is_empty() {
+            dst.player_inputs.clone_from(&self.player_inputs);
+        }
+        if !dst.goals_reached.is_empty() || !self.goals_reached.is_empty() {
+            dst.goals_reached.clone_from(&self.goals_reached);
+        }
+        if !dst.fired_triggers.is_empty() || !self.fired_triggers.is_empty() {
+            dst.fired_triggers.clone_from(&self.fired_triggers);
+        }
+        if !dst.player_vertical_vel.is_empty() || !self.player_vertical_vel.is_empty() {
+            dst.player_vertical_vel
+                .clone_from(&self.player_vertical_vel);
+        }
+        if !dst.player_fell_out.is_empty() || !self.player_fell_out.is_empty() {
+            dst.player_fell_out.clone_from(&self.player_fell_out);
+        }
+        dst.next_event_seq = self.next_event_seq;
+        dst.last_script_event_seq = self.last_script_event_seq;
+        dst.events.clear();
+        dst.events.extend(self.events.iter().cloned());
+        dst.state_revision = self.state_revision;
+        dst.nonfinite_scrubbed = self.nonfinite_scrubbed;
+        if !dst.active_sensor_pairs.is_empty() || !self.active_sensor_pairs.is_empty() {
+            dst.active_sensor_pairs
+                .clone_from(&self.active_sensor_pairs);
+        }
+        if !dst.script_initialized.is_empty() || !self.script_initialized.is_empty() {
+            dst.script_initialized.clone_from(&self.script_initialized);
+        }
+        if !dst.script_disabled_modules.is_empty() || !self.script_disabled_modules.is_empty() {
+            dst.script_disabled_modules
+                .clone_from(&self.script_disabled_modules);
+        }
+        if !dst.script_rng_draws.is_empty() || !self.script_rng_draws.is_empty() {
+            dst.script_rng_draws.clone_from(&self.script_rng_draws);
+        }
+        dst.next_spawn_seq = self.next_spawn_seq;
+        if !dst.camera_orbit.is_empty() || !self.camera_orbit.is_empty() {
+            dst.camera_orbit.clone_from(&self.camera_orbit);
+        }
+        if !dst.script_rotated_entities.is_empty() || !self.script_rotated_entities.is_empty() {
+            dst.script_rotated_entities
+                .clone_from(&self.script_rotated_entities);
+        }
+        if !dst.prev_kinematic_pos.is_empty() || !self.prev_kinematic_pos.is_empty() {
+            dst.prev_kinematic_pos.clone_from(&self.prev_kinematic_pos);
+        }
+        dst.dialogue_state.clone_from(&self.dialogue_state);
+        dst.active_scene_path.clone_from(&self.active_scene_path);
+        dst.scene_generation = self.scene_generation;
+        if !dst.loaded_sub_scenes.is_empty() || !self.loaded_sub_scenes.is_empty() {
+            dst.loaded_sub_scenes.clone_from(&self.loaded_sub_scenes);
+        }
+        dst.pending_scene_transition
+            .clone_from(&self.pending_scene_transition);
+        if !dst.input_hold_ticks.is_empty() || !self.input_hold_ticks.is_empty() {
+            dst.input_hold_ticks.clone_from(&self.input_hold_ticks);
+        }
+        if !dst.input_last_press_tick.is_empty() || !self.input_last_press_tick.is_empty() {
+            dst.input_last_press_tick
+                .clone_from(&self.input_last_press_tick);
+        }
+        if !dst.input_triggered.is_empty() || !self.input_triggered.is_empty() {
+            dst.input_triggered.clone_from(&self.input_triggered);
+        }
+        if !dst.input_just_triggered.is_empty() || !self.input_just_triggered.is_empty() {
+            dst.input_just_triggered
+                .clone_from(&self.input_just_triggered);
+        }
+        dst.input_context_stack
+            .clone_from(&self.input_context_stack);
+        dst.paused_ticks = self.paused_ticks;
+        if !dst.dead_tombstones.is_empty() || !self.dead_tombstones.is_empty() {
+            dst.dead_tombstones.clone_from(&self.dead_tombstones);
+        }
+        dst.tombstone_retention_ticks = self.tombstone_retention_ticks;
+        dst.next_effect_seq = self.next_effect_seq;
+        if !dst.unlocked_achievements.is_empty() || !self.unlocked_achievements.is_empty() {
+            dst.unlocked_achievements
+                .clone_from(&self.unlocked_achievements);
+        }
+        if !dst.speculative_deleted_saves.is_empty() || !self.speculative_deleted_saves.is_empty() {
+            dst.speculative_deleted_saves
+                .clone_from(&self.speculative_deleted_saves);
+        }
+        dst.active_indices.clone_from(&self.active_indices);
+        dst.transform_topology_epoch = self.transform_topology_epoch;
+        dst.transform_topology_dirty = self.transform_topology_dirty;
+        dst.all_transforms_dirty = self.all_transforms_dirty;
+        if !dst.dirty_transforms.is_empty() || !self.dirty_transforms.is_empty() {
+            dst.dirty_transforms.clone_from(&self.dirty_transforms);
+        }
+        if !dst.dirty_prev_transforms.is_empty() || !self.dirty_prev_transforms.is_empty() {
+            dst.dirty_prev_transforms
+                .clone_from(&self.dirty_prev_transforms);
+        }
+        if !dst.prev_sync_dirty.is_empty() || !self.prev_sync_dirty.is_empty() {
+            dst.prev_sync_dirty.clone_from(&self.prev_sync_dirty);
+        }
+        dst.all_prev_sync_dirty = self.all_prev_sync_dirty;
+    }
+
+    /// Restores [`World`] state from a typed in-memory [`LocalRollbackState`] (`R2.4`).
+    pub fn restore_local_rollback_state(
+        &mut self,
+        state: &LocalRollbackState,
+    ) -> Result<(), SimError> {
+        self.physics.restore_local_snapshot(&state.physics)?;
+
+        let envelope_changed = !Arc::ptr_eq(&self.cached_envelope, &state.cached_envelope)
+            || self.envelope_dirty
+            || state.envelope_dirty;
+        if envelope_changed {
+            if let Some(ref dirty_scene) = state.dirty_scene {
+                self.scene = (**dirty_scene).clone();
+            } else {
+                self.scene = (*state.cached_envelope.active_scene).clone();
+            }
+            if let Some(ref dirty_sub) = state.dirty_subscene_instances {
+                self.subscene_instances = dirty_sub.clone();
+            } else {
+                self.subscene_instances = state.cached_envelope.subscene_instances.clone();
+            }
+            let cfg = &state.cached_envelope.session_config;
+            self.render_profile = cfg.render_profile.clone();
+            self.ui_config = cfg.ui_config.clone();
+            self.manifest_gravity = cfg.manifest_gravity;
+            self.manifest_input_map = cfg.manifest_input_map.clone();
+            self.input_map = self
+                .scene
+                .meta
+                .input
+                .clone()
+                .or_else(|| self.manifest_input_map.clone());
+            self.cached_envelope = Arc::clone(&state.cached_envelope);
+            self.envelope_dirty = state.envelope_dirty;
+        }
+
+        if !Arc::ptr_eq(&self.cached_subscene_meta, &state.subscene_meta) {
+            self.subscene_owned_asset_keys = state.subscene_meta.subscene_owned_asset_keys.clone();
+            self.resource_refcounts = state.subscene_meta.resource_refcounts.clone();
+            self.cached_subscene_meta = Arc::clone(&state.subscene_meta);
+        }
+
+        if !Arc::ptr_eq(&self.cached_local_catalogs, &state.catalogs) {
+            self.anim_graphs = state.catalogs.anim_graphs.clone();
+            self.anim_clip_durations = state.catalogs.anim_clip_durations.clone();
+            self.sequences = state.catalogs.sequences.clone();
+            self.behavior_trees = state.catalogs.behavior_trees.clone();
+            self.dialogues = state.catalogs.dialogues.clone();
+            self.spritesheets = state.catalogs.spritesheets.clone();
+            self.item_databases = state.catalogs.item_databases.clone();
+            self.cached_local_catalogs = Arc::clone(&state.catalogs);
+        }
+
+        self.seed = state.seed;
+        self.rng.clone_from(&state.rng);
+        self.clock.clone_from(&state.clock);
+        self.in_script_step = false;
+
+        self.entities.clear();
+        for ent in &state.entities {
+            self.entities.insert(ent.id.clone(), ent.clone());
+        }
+
+        if let Some(ref vfx) = state.vfx {
+            self.vfx = vfx.clone();
+        } else if !self.vfx.emitters().is_empty() || !self.vfx.trails().is_empty() {
+            self.vfx = VfxSystem::new();
+        }
+
+        let terrains_match = self.prepared_terrains.len() == state.prepared_terrains.len()
+            && self
+                .prepared_terrains
+                .iter()
+                .zip(state.prepared_terrains.iter())
+                .all(|((ka, pa), (kb, pb))| {
+                    ka == kb
+                        && Arc::ptr_eq(&pa.grid, &pb.grid)
+                        && pa.world_matrix == pb.world_matrix
+                });
+        if !terrains_match {
+            self.prepared_terrains = state.prepared_terrains.clone();
+            self.terrain_grids = state
+                .prepared_terrains
+                .iter()
+                .map(|(k, pt)| (k.clone(), (*pt.grid).clone()))
+                .collect();
+        }
+
+        let nav_grids_match = self.nav_cache.nav_revision == state.nav_revision
+            && self.nav_cache.nav_grids.len() == state.nav_grids.len();
+        self.nav_cache.nav_revision = state.nav_revision;
+        if !self.nav_cache.planned_nav_revisions.is_empty() || !state.nav_agent_revisions.is_empty()
+        {
+            self.nav_cache
+                .planned_nav_revisions
+                .clone_from(&state.nav_agent_revisions);
+        }
+        if !nav_grids_match {
+            self.nav_cache.nav_grids = (*state.nav_grids).clone();
+            self.nav_grid = self
+                .nav_cache
+                .nav_grids
+                .values()
+                .next_back()
+                .map(|c| c.grid.clone());
+            self.cached_nav_grids = if state.nav_grids.is_empty() {
+                None
+            } else {
+                Some(CachedNavGridsSnapshot {
+                    rev: state.nav_revision,
+                    len: state.nav_grids.len(),
+                    grids: Arc::clone(&state.nav_grids),
+                })
+            };
+        }
+        if !self.nav_agent_states.is_empty() || !state.nav_agent_states.is_empty() {
+            self.nav_agent_states.clone_from(&state.nav_agent_states);
+        }
+        if !self.prev_nav_obstacle_pos.is_empty() || !state.prev_nav_obstacle_pos.is_empty() {
+            self.prev_nav_obstacle_pos
+                .clone_from(&state.prev_nav_obstacle_pos);
+        }
+
+        self.input.clone_from(&state.input);
+        if !self.player_inputs.is_empty() || !state.player_inputs.is_empty() {
+            self.player_inputs.clone_from(&state.player_inputs);
+        }
+        if !self.goals_reached.is_empty() || !state.goals_reached.is_empty() {
+            self.goals_reached.clone_from(&state.goals_reached);
+        }
+        if !self.fired_triggers.is_empty() || !state.fired_triggers.is_empty() {
+            self.fired_triggers.clone_from(&state.fired_triggers);
+        }
+        if !self.player_vertical_vel.is_empty() || !state.player_vertical_vel.is_empty() {
+            self.player_vertical_vel
+                .clone_from(&state.player_vertical_vel);
+        }
+        if !self.player_fell_out.is_empty() || !state.player_fell_out.is_empty() {
+            self.player_fell_out.clone_from(&state.player_fell_out);
+        }
+        self.next_event_seq = state.next_event_seq;
+        self.last_script_event_seq = state.last_script_event_seq;
+        self.events.clear();
+        self.events.extend(state.events.iter().cloned());
+        self.state_revision = state.state_revision;
+        self.nonfinite_scrubbed = state.nonfinite_scrubbed;
+        if !self.active_sensor_pairs.is_empty() || !state.active_sensor_pairs.is_empty() {
+            self.active_sensor_pairs
+                .clone_from(&state.active_sensor_pairs);
+        }
+        let scripts_set_changed = self.active_indices.scripts != state.active_indices.scripts;
+        if !self.script_initialized.is_empty() || !state.script_initialized.is_empty() {
+            self.script_initialized
+                .clone_from(&state.script_initialized);
+        }
+        if !self.script_disabled_modules.is_empty() || !state.script_disabled_modules.is_empty() {
+            self.script_disabled_modules
+                .clone_from(&state.script_disabled_modules);
+        }
+        if !self.script_rng_draws.is_empty() || !state.script_rng_draws.is_empty() {
+            self.script_rng_draws.clone_from(&state.script_rng_draws);
+        }
+        self.next_spawn_seq = state.next_spawn_seq.max(1);
+        if !self.camera_orbit.is_empty() || !state.camera_orbit.is_empty() {
+            self.camera_orbit.clone_from(&state.camera_orbit);
+        }
+        if !self.script_rotated_entities.is_empty() || !state.script_rotated_entities.is_empty() {
+            self.script_rotated_entities
+                .clone_from(&state.script_rotated_entities);
+        }
+        if !self.prev_kinematic_pos.is_empty() || !state.prev_kinematic_pos.is_empty() {
+            self.prev_kinematic_pos
+                .clone_from(&state.prev_kinematic_pos);
+        }
+        self.dialogue_state.clone_from(&state.dialogue_state);
+        self.active_scene_path.clone_from(&state.active_scene_path);
+        self.scene_generation = state.scene_generation;
+        if !self.loaded_sub_scenes.is_empty() || !state.loaded_sub_scenes.is_empty() {
+            self.loaded_sub_scenes.clone_from(&state.loaded_sub_scenes);
+        }
+        self.pending_scene_transition
+            .clone_from(&state.pending_scene_transition);
+        if !self.input_hold_ticks.is_empty() || !state.input_hold_ticks.is_empty() {
+            self.input_hold_ticks.clone_from(&state.input_hold_ticks);
+        }
+        if !self.input_last_press_tick.is_empty() || !state.input_last_press_tick.is_empty() {
+            self.input_last_press_tick
+                .clone_from(&state.input_last_press_tick);
+        }
+        if !self.input_triggered.is_empty() || !state.input_triggered.is_empty() {
+            self.input_triggered.clone_from(&state.input_triggered);
+        }
+        if !self.input_just_triggered.is_empty() || !state.input_just_triggered.is_empty() {
+            self.input_just_triggered
+                .clone_from(&state.input_just_triggered);
+        }
+        self.input_context_stack
+            .clone_from(&state.input_context_stack);
+        self.paused_ticks = state.paused_ticks;
+        if !self.dead_tombstones.is_empty() || !state.dead_tombstones.is_empty() {
+            self.dead_tombstones.clone_from(&state.dead_tombstones);
+        }
+        self.tombstone_retention_ticks = state.tombstone_retention_ticks;
+        if !self.in_memory_saves.is_empty() || !state.in_memory_saves.is_empty() {
+            self.in_memory_saves.clone_from(&state.in_memory_saves);
+        }
+        if !self.unlocked_achievements.is_empty() || !state.unlocked_achievements.is_empty() {
+            self.unlocked_achievements
+                .clone_from(&state.unlocked_achievements);
+        }
+        if !self.speculative_deleted_saves.is_empty() || !state.speculative_deleted_saves.is_empty()
+        {
+            self.speculative_deleted_saves
+                .clone_from(&state.speculative_deleted_saves);
+        }
+        self.next_effect_seq = state.next_effect_seq.max(1);
+        self.active_indices.clone_from(&state.active_indices);
+
+        if self.transform_topology_epoch == state.transform_topology_epoch
+            && !self.transform_topology_dirty
+            && !state.transform_topology_dirty
+            && self.transform_topo_entity_count == self.entities.len()
+        {
+            self.transform_topology_dirty = false;
+            self.all_transforms_dirty = state.all_transforms_dirty;
+            self.dirty_transforms.clone_from(&state.dirty_transforms);
+            self.dirty_prev_transforms
+                .clone_from(&state.dirty_prev_transforms);
+        } else {
+            self.transform_topology_dirty = true;
+            self.all_transforms_dirty = true;
+            self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
+            self.dirty_transforms.clear();
+            self.dirty_prev_transforms.clear();
+            self.refresh_world_transforms_inner(false);
+        }
+
+        self.prev_sync_dirty.clone_from(&state.prev_sync_dirty);
+        self.all_prev_sync_dirty = state.all_prev_sync_dirty;
+        self.discard_speculative_effects_after(state.clock.tick);
+        self.pending_live_patches.clear();
+
+        let mut engine_opt = self.script_engine.take();
+        let mut created_fresh = false;
+        if engine_opt.is_none()
+            && self.needs_scripts()
+            && let Some(ref factory) = self.script_engine_factory
+        {
+            match factory.create_engine(self.project_root.as_deref()) {
+                Ok(eng) => {
+                    engine_opt = Some(eng);
+                    created_fresh = true;
+                }
+                Err(err) => return Err(SimError::Script(err)),
+            }
+        }
+        if let Some(mut engine) = engine_opt {
+            if envelope_changed || scripts_set_changed || created_fresh {
+                let mut extra_docs = Vec::new();
+                if !self.active_indices.scripts.is_empty() {
+                    let existing_ids: BTreeSet<&str> =
+                        self.scene.entities.iter().map(|e| e.id.as_str()).collect();
+                    for eid in &self.active_indices.scripts {
+                        if !existing_ids.contains(eid.as_str())
+                            && let Some(ent) = self.entities.get(eid)
+                            && ent.alive
+                        {
+                            let mut doc = EntityDoc::new(eid.clone(), ent.name.clone());
+                            doc.components.0 = ent.components.clone();
+                            extra_docs.push(doc);
+                        }
+                    }
+                }
+                let prep_res = if extra_docs.is_empty() {
+                    let scene_ref = self.scene.clone();
+                    engine.prepare_scene_modules(self, &scene_ref)
+                } else {
+                    let mut check_scene = self.scene.clone();
+                    check_scene.entities.extend(extra_docs);
+                    engine.prepare_scene_modules(self, &check_scene)
+                };
+                if let Err(err) = prep_res {
+                    if !created_fresh {
+                        self.script_engine = Some(engine);
+                    }
+                    return Err(SimError::Script(err));
+                }
+            }
+            if let Err(err) = engine.on_world_restored(self) {
+                if !created_fresh {
+                    self.script_engine = Some(engine);
+                }
+                return Err(SimError::Script(err));
+            }
+            self.script_engine = Some(engine);
+        }
+
+        Ok(())
     }
 
     pub fn subscene_instances(&self) -> &BTreeMap<String, SubsceneSnapshotRecord> {
@@ -8928,6 +11881,8 @@ impl World {
             next_spawn_seq: self.next_spawn_seq,
             vfx,
             nav_agent_states: self.nav_agent_states.clone(),
+            nav_revision: self.nav_cache.nav_revision,
+            nav_agent_revisions: self.nav_cache.planned_nav_revisions.clone(),
             camera_orbit: self.camera_orbit.clone(),
             script_rotated_entities: self.script_rotated_entities.clone(),
             prev_kinematic_pos: self.prev_kinematic_pos.clone(),
@@ -8947,6 +11902,7 @@ impl World {
             next_effect_seq: self.next_effect_seq,
             unlocked_achievements: self.unlocked_achievements.clone(),
             speculative_deleted_saves: self.speculative_deleted_saves.clone(),
+            net_input_window: self.net_input_window.clone(),
             physics,
         })
     }
@@ -9148,13 +12104,16 @@ impl World {
         candidate_physics.restore(&snap.physics)?;
 
         let mut candidate_terrain_grids = BTreeMap::new();
+        let mut candidate_prepared_terrains = BTreeMap::new();
         if candidate_scene.meta.space == SceneSpace::ThreeD {
             for (id, ent) in &snap.entities {
                 if ent.alive
                     && let Some(Component::Terrain(tc)) = ent.components.get("terrain")
                 {
-                    candidate_terrain_grids
-                        .insert(id.clone(), zulvox_terrain::evaluate_terrain(tc));
+                    let wt = resolve_world_transform_in_map(&snap.entities, id, false);
+                    let prepared = PreparedTerrain::from_component(tc, &wt);
+                    candidate_terrain_grids.insert(id.clone(), (*prepared.grid).clone());
+                    candidate_prepared_terrains.insert(id.clone(), prepared);
                 }
             }
         }
@@ -9215,36 +12174,50 @@ impl World {
             }
         };
 
-        let mut has_nav_agent = false;
-        let mut max_nav_radius = 0.0_f32;
+        let mut nav_radii_mm: Vec<u32> = Vec::new();
         for ent in snap.entities.values() {
             if ent.alive
                 && let Some(Component::NavAgent(nav)) = ent.components.get("navAgent")
             {
-                has_nav_agent = true;
-                let r = if nav.radius.is_finite() {
-                    nav.radius.max(0.0)
-                } else {
-                    0.45
-                };
-                max_nav_radius = max_nav_radius.max(r);
+                nav_radii_mm.push(quantize_clearance_mm(nav.radius));
             }
         }
-        let candidate_nav_grid = if has_nav_agent {
-            let radius = if max_nav_radius > 0.0 {
-                max_nav_radius
-            } else {
-                0.45
-            };
-            Some(build_nav_grid(
+        nav_radii_mm.sort_unstable();
+        nav_radii_mm.dedup();
+        let mut candidate_nav_cache = NavCache {
+            nav_grids: BTreeMap::new(),
+            nav_revision: snap.nav_revision,
+            planned_nav_revisions: snap.nav_agent_revisions.clone(),
+        };
+        if candidate_nav_cache.planned_nav_revisions.is_empty() {
+            for (id, ns) in &snap.nav_agent_states {
+                if !ns.cached_path.is_empty() {
+                    candidate_nav_cache
+                        .planned_nav_revisions
+                        .insert(id.clone(), snap.nav_revision);
+                }
+            }
+        }
+        let mut candidate_nav_grid = None;
+        for mm in nav_radii_mm {
+            let quantized_r = (mm as f32) * 0.001;
+            let grid = build_nav_grid(
                 &candidate_scene,
                 &snap.entities,
-                &candidate_terrain_grids,
-                radius,
-            ))
-        } else {
-            None
-        };
+                &candidate_prepared_terrains,
+                quantized_r,
+            );
+            candidate_nav_grid = Some(grid.clone());
+            candidate_nav_cache.nav_grids.insert(
+                mm,
+                crate::nav_cache::CachedNavGrid {
+                    clearance_mm: mm,
+                    radius_m: quantized_r,
+                    built_revision: snap.nav_revision,
+                    grid,
+                },
+            );
+        }
 
         let mut candidate_prev_nav_obstacle_pos = BTreeMap::new();
         for (eid, ent) in &snap.entities {
@@ -9293,7 +12266,9 @@ impl World {
             physics: candidate_physics,
             vfx: snap.vfx.clone().unwrap_or_default(),
             terrain_grids: candidate_terrain_grids,
+            prepared_terrains: candidate_prepared_terrains,
             nav_grid: candidate_nav_grid,
+            nav_cache: candidate_nav_cache,
             nav_agent_states: snap.nav_agent_states.clone(),
             camera_orbit: snap.camera_orbit.clone(),
             script_rotated_entities: snap.script_rotated_entities.clone(),
@@ -9336,6 +12311,8 @@ impl World {
             profiler: FlightRecorder::new(0),
             net_status: self.net_status.clone(),
             net_lobby: self.net_lobby.clone(),
+            net_coordinator_attached: self.net_coordinator_attached,
+            pending_net_session_commands: self.pending_net_session_commands.clone(),
             in_memory_saves: candidate_in_memory_saves,
             project_root: self.project_root.clone(),
             save_disk_enabled: self.save_disk_enabled,
@@ -9394,15 +12371,39 @@ impl World {
             tombstone_retention_ticks: snap.tombstone_retention_ticks,
             cached_envelope: candidate_cached_envelope,
             envelope_dirty: false,
+            cached_local_catalogs: Arc::new(LocalWorldCatalogs::default()),
+            cached_subscene_meta: Arc::new(LocalSubsceneMeta::default()),
+            cached_nav_grids: None,
+            cached_empty_nav_grids: Arc::clone(&self.cached_empty_nav_grids),
             effect_confirmation_mode: self.effect_confirmation_mode,
             pending_effects: self.pending_effects.clone(),
             confirmed_effect_keys: self.confirmed_effect_keys.clone(),
             confirmed_achievements: self.confirmed_achievements.clone(),
             unlocked_achievements: snap.unlocked_achievements.clone(),
             speculative_deleted_saves: snap.speculative_deleted_saves.clone(),
+            net_input_window: snap.net_input_window.clone(),
             next_effect_seq: snap.next_effect_seq.max(1),
             next_achievement_seq: self.next_achievement_seq,
+            transform_topology_dirty: true,
+            transform_topology_epoch: 1,
+            all_transforms_dirty: true,
+            transform_topo_entity_count: 0,
+            transform_topo_order: Vec::new(),
+            transform_topo_cycles: Vec::new(),
+            transform_topo_parent: Vec::new(),
+            transform_topo_children: Vec::new(),
+            transform_sorted_indices: Vec::new(),
+            transform_dangling_parents: BTreeSet::new(),
+            dirty_transforms: BTreeSet::new(),
+            dirty_prev_transforms: BTreeSet::new(),
+            scratch_world_transforms: Vec::new(),
+            scratch_prev_world_transforms: Vec::new(),
+            active_indices: ActiveComponentIndices::default(),
+            prev_sync_dirty: BTreeSet::new(),
+            all_prev_sync_dirty: false,
+            preloaded_assets: Arc::clone(&self.preloaded_assets),
         };
+        candidate.rebuild_active_indices();
         candidate.refresh_world_transforms_inner(true);
 
         let mut engine_opt = self.script_engine.take();
@@ -9412,7 +12413,10 @@ impl World {
             && let Some(ref factory) = self.script_engine_factory
         {
             match factory.create_engine(self.project_root.as_deref()) {
-                Ok(eng) => {
+                Ok(mut eng) => {
+                    if !candidate.preloaded_assets.script_sources.is_empty() {
+                        eng.seed_preloaded_sources(&candidate.preloaded_assets.script_sources);
+                    }
                     engine_opt = Some(eng);
                     created_fresh = true;
                 }
@@ -9460,7 +12464,9 @@ impl World {
         self.physics = candidate.physics;
         self.vfx = candidate.vfx;
         self.terrain_grids = candidate.terrain_grids;
+        self.prepared_terrains = candidate.prepared_terrains;
         self.nav_grid = candidate.nav_grid;
+        self.nav_cache = candidate.nav_cache;
         self.prev_nav_obstacle_pos = candidate.prev_nav_obstacle_pos;
         self.input = candidate.input;
         self.player_inputs = candidate.player_inputs;
@@ -9508,10 +12514,37 @@ impl World {
         self.resource_refcounts = candidate.resource_refcounts;
         self.cached_envelope = candidate.cached_envelope;
         self.envelope_dirty = candidate.envelope_dirty;
+        self.refresh_local_catalogs_cache();
+        self.refresh_local_subscene_meta_cache();
+        self.cached_nav_grids = if self.nav_cache.nav_grids.is_empty() {
+            None
+        } else {
+            Some(CachedNavGridsSnapshot {
+                rev: self.nav_cache.nav_revision,
+                len: self.nav_cache.nav_grids.len(),
+                grids: Arc::new(self.nav_cache.nav_grids.clone()),
+            })
+        };
         self.script_engine = candidate.script_engine;
         self.unlocked_achievements = candidate.unlocked_achievements;
         self.speculative_deleted_saves = candidate.speculative_deleted_saves;
         self.next_effect_seq = candidate.next_effect_seq;
+        self.transform_topology_dirty = candidate.transform_topology_dirty;
+        self.all_transforms_dirty = candidate.all_transforms_dirty;
+        self.transform_topo_entity_count = candidate.transform_topo_entity_count;
+        self.transform_topo_order = candidate.transform_topo_order;
+        self.transform_topo_cycles = candidate.transform_topo_cycles;
+        self.transform_topo_parent = candidate.transform_topo_parent;
+        self.transform_topo_children = candidate.transform_topo_children;
+        self.transform_sorted_indices = candidate.transform_sorted_indices;
+        self.transform_dangling_parents = candidate.transform_dangling_parents;
+        self.dirty_transforms = candidate.dirty_transforms;
+        self.dirty_prev_transforms = candidate.dirty_prev_transforms;
+        self.scratch_world_transforms = candidate.scratch_world_transforms;
+        self.scratch_prev_world_transforms = candidate.scratch_prev_world_transforms;
+        self.active_indices = candidate.active_indices;
+        self.prev_sync_dirty.clear();
+        self.all_prev_sync_dirty = true;
         self.discard_speculative_effects_after(snap.clock.tick);
         self.pending_live_patches.clear();
         Ok(())
@@ -9641,6 +12674,7 @@ impl World {
                         && ent.alive
                     {
                         lifecycle::apply_presentation_entity_update(ent, new_doc);
+                        self.active_indices.sync_entity(id, ent);
                     }
                 }
                 self.scene = outcome.scene;
@@ -9734,7 +12768,7 @@ impl World {
                         .or_else(|| self.manifest_input_map.clone());
                 }
                 if self.scene.meta.bounds != outcome.scene.meta.bounds {
-                    self.nav_grid = None;
+                    self.invalidate_nav();
                 }
 
                 let changed_asset_keys: Vec<String> = outcome
@@ -9752,10 +12786,18 @@ impl World {
                     .cloned()
                     .collect();
 
-                for id in removed_entities {
-                    lifecycle::teardown_entity_resources(self, id);
-                    self.script_initialized.remove(id);
-                    self.entities.remove(id);
+                if !removed_entities.is_empty() {
+                    for id in removed_entities {
+                        self.mark_children_dirty_before_removal(id);
+                    }
+                    for id in removed_entities {
+                        lifecycle::teardown_entity_resources(self, id);
+                        self.script_initialized.remove(id);
+                        self.active_indices.remove_all(id);
+                        self.entities.remove(id);
+                    }
+                    self.transform_topology_dirty = true;
+                    self.transform_topology_epoch = self.transform_topology_epoch.wrapping_add(1);
                 }
 
                 let space = outcome.scene.meta.space;
@@ -9768,7 +12810,13 @@ impl World {
                             self.reconcile_modified_entity(None, new_doc, space);
                         } else {
                             let st = lifecycle::construct_entity_pass1(self, new_doc, space);
+                            self.active_indices.sync_entity(id, &st);
                             self.entities.insert(id.clone(), st);
+                            self.transform_topology_dirty = true;
+                            self.transform_topology_epoch =
+                                self.transform_topology_epoch.wrapping_add(1);
+                            self.dirty_transforms.insert(id.clone());
+                            self.dirty_prev_transforms.insert(id.clone());
                             added_new_ids.push(id.clone());
                         }
                         touched_ids.insert(id.clone());
@@ -9937,18 +12985,29 @@ impl World {
         }
 
         let spritesheets_ref = &self.spritesheets;
+        let mut parent_changed = false;
+        let mut live_transform_dirty = false;
         let (live_transform, live_vel, live_col_enabled) = {
             let ent = self
                 .entities
                 .get_mut(&new_doc.id)
                 .expect("checked entity exists");
+            let prev_hb_active = matches!(
+                ent.components.get("hitbox"),
+                Some(Component::Hitbox(hb)) if hb.active
+            );
             ent.name = new_doc.name.clone();
             ent.tags = new_doc.tags.clone();
-            ent.parent = new_doc.parent.clone();
+            if ent.parent != new_doc.parent {
+                ent.parent = new_doc.parent.clone();
+                parent_changed = true;
+                live_transform_dirty = true;
+            }
             ent.persistent = new_doc.persistent;
             if let Some(ct) = clean_transform_opt {
                 ent.prev_transform = ent.transform;
                 ent.transform = ct;
+                live_transform_dirty = true;
             }
             ent.components = new_doc.components.0.clone();
             if script_reset {
@@ -9964,8 +13023,17 @@ impl World {
                 && !new_doc.components.contains_key("hitbox")
             {
                 ent.combat_state = None;
-            } else if ent.combat_state.is_none() {
-                ent.combat_state = Some(crate::combat::CombatRuntimeState::default());
+            } else {
+                let cb = ent
+                    .combat_state
+                    .get_or_insert_with(crate::combat::CombatRuntimeState::default);
+                let next_hb_active = matches!(
+                    new_doc.components.get("hitbox"),
+                    Some(Component::Hitbox(hb)) if hb.active
+                );
+                if !prev_hb_active && next_hb_active {
+                    cb.begin_attack();
+                }
             }
             if !new_doc.components.contains_key("inventory") {
                 ent.inventory_state = None;
@@ -10042,6 +13110,15 @@ impl World {
 
             (ent.transform, ent.linear_velocity, ent.collider_enabled)
         };
+        if let Some(ent) = self.entities.get(&new_doc.id) {
+            self.active_indices.sync_entity(&new_doc.id, ent);
+        }
+        if parent_changed {
+            self.transform_topology_dirty = true;
+        }
+        if live_transform_dirty {
+            self.dirty_transforms.insert(new_doc.id.clone());
+        }
 
         if !new_doc.components.contains_key("joint") {
             let _ = self.physics.remove_joint(&new_doc.id);
@@ -10108,14 +13185,32 @@ impl World {
         }
 
         if nav_changed {
-            self.nav_grid = None;
+            let carve_pos = self.entities.get(&new_doc.id).and_then(|e| {
+                (e.alive
+                    && matches!(
+                        e.components.get("navObstacle"),
+                        Some(Component::NavObstacle(no)) if no.enabled && no.carve
+                    ))
+                .then_some(e.world_transform.position)
+            });
+            if let Some(pos) = carve_pos {
+                self.prev_nav_obstacle_pos.insert(new_doc.id.clone(), pos);
+            } else {
+                self.prev_nav_obstacle_pos.remove(&new_doc.id);
+            }
+            self.invalidate_nav();
         }
     }
 
     fn active_camera_for_player(&self, player_index: u8) -> Option<(String, CameraComponent)> {
+        if self.active_indices.cameras.is_empty() {
+            return None;
+        }
         let by_player = self
-            .entities
-            .values()
+            .active_indices
+            .cameras
+            .iter()
+            .filter_map(|id| self.entities.get(id))
             .find_map(|e| match e.components.get("camera") {
                 Some(Component::Camera(c)) if e.alive && c.player_index == Some(player_index) => {
                     Some((e.id.clone(), c.clone()))
@@ -10125,8 +13220,10 @@ impl World {
         if by_player.is_some() || player_index != 0 {
             return by_player;
         }
-        self.entities
-            .values()
+        self.active_indices
+            .cameras
+            .iter()
+            .filter_map(|id| self.entities.get(id))
             .find_map(|e| match e.components.get("camera") {
                 Some(Component::Camera(c)) if e.alive && c.primary => {
                     Some((e.id.clone(), c.clone()))
@@ -10134,8 +13231,10 @@ impl World {
                 _ => None,
             })
             .or_else(|| {
-                self.entities
-                    .values()
+                self.active_indices
+                    .cameras
+                    .iter()
+                    .filter_map(|id| self.entities.get(id))
                     .find_map(|e| match e.components.get("camera") {
                         Some(Component::Camera(c)) if e.alive => Some((e.id.clone(), c.clone())),
                         _ => None,
@@ -10209,16 +13308,26 @@ impl World {
     }
 
     fn step_cameras(&mut self, dt: f32) {
-        let has_primary_or_indexed = self.entities.values().any(|e| {
-            e.alive
-                && matches!(
-                    e.components.get("camera"),
-                    Some(Component::Camera(c)) if c.primary || c.player_index.is_some()
-                )
-        });
+        if self.active_indices.cameras.is_empty() {
+            return;
+        }
+        let has_primary_or_indexed = self
+            .active_indices
+            .cameras
+            .iter()
+            .filter_map(|id| self.entities.get(id))
+            .any(|e| {
+                e.alive
+                    && matches!(
+                        e.components.get("camera"),
+                        Some(Component::Camera(c)) if c.primary || c.player_index.is_some()
+                    )
+            });
         let cams: Vec<(String, CameraComponent)> = if has_primary_or_indexed {
-            self.entities
-                .values()
+            self.active_indices
+                .cameras
+                .iter()
+                .filter_map(|id| self.entities.get(id))
                 .filter_map(|e| match e.components.get("camera") {
                     Some(Component::Camera(c))
                         if e.alive
@@ -10237,8 +13346,10 @@ impl World {
                 })
                 .collect()
         } else {
-            self.entities
-                .values()
+            self.active_indices
+                .cameras
+                .iter()
+                .filter_map(|id| self.entities.get(id))
                 .find_map(|e| match e.components.get("camera") {
                     Some(Component::Camera(c)) if e.alive => Some((e.id.clone(), c.clone())),
                     _ => None,
@@ -10312,6 +13423,7 @@ impl World {
                 let cam_rot = scrub_quat(quat_from_yxz(clean_yaw, clean_pitch)).0;
                 if let Some(cam_ent) = self.entities.get_mut(&cam_id) {
                     cam_ent.transform.rotation = cam_rot;
+                    self.dirty_transforms.insert(cam_id.clone());
                     any_transform_changed = true;
                 }
                 if let Some(ref tid) = cam.target
@@ -10329,6 +13441,7 @@ impl World {
                         let target_rot = scrub_quat(quat_from_yxz(clean_yaw, 0.0)).0;
                         if let Some(t_ent) = self.entities.get_mut(tid) {
                             t_ent.transform.rotation = target_rot;
+                            self.dirty_transforms.insert(tid.clone());
                         }
                         self.physics.set_body_rotation(tid, target_rot);
                         any_transform_changed = true;
@@ -10343,9 +13456,14 @@ impl World {
     }
 
     fn sync_first_person_camera_positions(&mut self) {
+        if self.active_indices.cameras.is_empty() {
+            return;
+        }
         let updates: Vec<(String, [f32; 3])> = self
-            .entities
-            .values()
+            .active_indices
+            .cameras
+            .iter()
+            .filter_map(|id| self.entities.get(id))
             .filter_map(|e| {
                 if !e.alive || e.parent.is_some() {
                     return None;
@@ -10372,8 +13490,11 @@ impl World {
         for (cam_id, pos) in updates {
             let (clean_pos, scrubbed) = scrub_vec3(pos);
             self.nonfinite_scrubbed += scrubbed;
-            if let Some(ent) = self.entities.get_mut(&cam_id) {
+            if let Some(ent) = self.entities.get_mut(&cam_id)
+                && !vec3_bits_eq(ent.transform.position, clean_pos)
+            {
                 ent.transform.position = clean_pos;
+                self.dirty_transforms.insert(cam_id);
             }
         }
         self.refresh_world_transforms();
@@ -10532,6 +13653,50 @@ fn hier_quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     rotate_vec3(m, v)
 }
 
+const IDENTITY_TRANSFORM: TransformDoc = TransformDoc {
+    position: [0.0, 0.0, 0.0],
+    rotation: [0.0, 0.0, 0.0, 1.0],
+    scale: [1.0, 1.0, 1.0],
+};
+
+#[inline]
+fn vec3_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+#[inline]
+fn quat_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
+#[inline]
+fn compose_world_transform(parent: TransformDoc, local: TransformDoc) -> TransformDoc {
+    let scaled = [
+        local.position[0] * parent.scale[0],
+        local.position[1] * parent.scale[1],
+        local.position[2] * parent.scale[2],
+    ];
+    let rotated = hier_quat_rotate(parent.rotation, scaled);
+    TransformDoc {
+        position: [
+            parent.position[0] + rotated[0],
+            parent.position[1] + rotated[1],
+            parent.position[2] + rotated[2],
+        ],
+        rotation: hier_quat_mul(parent.rotation, hier_quat_norm(local.rotation)),
+        scale: [
+            parent.scale[0] * local.scale[0],
+            parent.scale[1] * local.scale[1],
+            parent.scale[2] * local.scale[2],
+        ],
+    }
+}
+
 fn resolve_world_transform_in_map(
     entities: &BTreeMap<String, EntityState>,
     id: &str,
@@ -10586,10 +13751,134 @@ fn resolve_world_transform_in_map(
     }
 }
 
+fn resolve_destructible_volume(
+    ent: &EntityState,
+) -> (zulvox_contract::CombatBoxShape, [f32; 3], f32, [f32; 3]) {
+    let sx = ent.world_transform.scale[0].abs().max(0.001);
+    let sy = ent.world_transform.scale[1].abs().max(0.001);
+    let sz = ent.world_transform.scale[2].abs().max(0.001);
+    let max_s = sx.max(sy).max(sz);
+
+    if let Some(Component::Hurtbox(hurt)) = ent.components.get("hurtbox")
+        && hurt.enabled
+    {
+        return (
+            hurt.shape,
+            [
+                hurt.extents[0] * sx,
+                hurt.extents[1] * sy,
+                hurt.extents[2] * sz,
+            ],
+            hurt.radius * max_s,
+            [
+                hurt.offset[0] * sx,
+                hurt.offset[1] * sy,
+                hurt.offset[2] * sz,
+            ],
+        );
+    }
+
+    if let Some(Component::Collider(col)) = ent.components.get("collider") {
+        match col.shape {
+            ColliderShape::Box => {
+                let s = col.size.unwrap_or([1.0, 1.0, 1.0]);
+                return (
+                    zulvox_contract::CombatBoxShape::Box,
+                    [s[0] * 0.5 * sx, s[1] * 0.5 * sy, s[2] * 0.5 * sz],
+                    0.5 * max_s,
+                    col.center,
+                );
+            }
+            ColliderShape::Rect2d => {
+                let s = col.size.unwrap_or([1.0, 1.0, 1.0]);
+                return (
+                    zulvox_contract::CombatBoxShape::Box,
+                    [s[0] * 0.5 * sx, s[1] * 0.5 * sy, (s[2] * 0.5 * sz).max(0.5)],
+                    0.5 * max_s,
+                    col.center,
+                );
+            }
+            ColliderShape::Sphere => {
+                let r = col.radius.unwrap_or(0.5) * max_s;
+                return (
+                    zulvox_contract::CombatBoxShape::Sphere,
+                    [r, r, r],
+                    r,
+                    col.center,
+                );
+            }
+            ColliderShape::Circle2d => {
+                let r = col.radius.unwrap_or(0.5) * sx.max(sy);
+                return (
+                    zulvox_contract::CombatBoxShape::Sphere,
+                    [r, r, r],
+                    r,
+                    col.center,
+                );
+            }
+            ColliderShape::Capsule | ColliderShape::Cylinder => {
+                let r = col.radius.unwrap_or(0.4) * sx.max(sz);
+                let hh = (col.height.unwrap_or(1.8) * 0.5 * sy).max(r);
+                return (
+                    zulvox_contract::CombatBoxShape::Box,
+                    [r, hh, r],
+                    r,
+                    col.center,
+                );
+            }
+            ColliderShape::Capsule2d => {
+                let r = col.radius.unwrap_or(0.4) * sx;
+                let hh = (col.height.unwrap_or(1.6) * 0.5 * sy).max(r);
+                return (
+                    zulvox_contract::CombatBoxShape::Box,
+                    [r, hh, r.max(0.5)],
+                    r,
+                    col.center,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (
+        zulvox_contract::CombatBoxShape::Box,
+        [0.6 * sx, 0.6 * sy, 0.6 * sz],
+        0.6 * max_s,
+        [0.0; 3],
+    )
+}
+
+#[inline]
+fn transform_point_mat4(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+#[inline]
+fn is_identity_mat4(m: &[[f32; 4]; 4]) -> bool {
+    const ID: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for c in 0..4 {
+        for r in 0..4 {
+            if (m[c][r] - ID[c][r]).abs() > 1e-5 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn build_nav_grid(
     scene: &SceneDocument,
     entities: &BTreeMap<String, EntityState>,
-    terrain_grids: &BTreeMap<String, HeightfieldGrid>,
+    prepared_terrains: &BTreeMap<String, PreparedTerrain>,
     agent_radius: f32,
 ) -> NavGrid {
     const MAX_GRID_SIDE: f32 = 160.0;
@@ -10622,15 +13911,17 @@ fn build_nav_grid(
         let sy = ent.world_transform.scale[1].abs().max(0.001);
         let sz = ent.world_transform.scale[2].abs().max(0.001);
 
-        if let Some(grid) = terrain_grids.get(&ent.id) {
-            let hx = grid.size[0] * sx * 0.5;
-            let hz = grid.size[1] * sz * 0.5;
-            let tx0 = ent.world_transform.position[0] - hx;
-            let tx1 = ent.world_transform.position[0] + hx;
-            let tz0 = ent.world_transform.position[2] - hz;
-            let tz1 = ent.world_transform.position[2] + hz;
-            expand_bounds([tx0, ent.world_transform.position[1], tz0]);
-            expand_bounds([tx1, ent.world_transform.position[1], tz1]);
+        if let Some(prepared) = prepared_terrains.get(&ent.id) {
+            let hx = prepared.grid.size[0] * 0.5;
+            let hz = prepared.grid.size[1] * 0.5;
+            let (hmin, hmax) = prepared.grid.min_max();
+            for lx in [-hx, hx] {
+                for ly in [hmin, hmax] {
+                    for lz in [-hz, hz] {
+                        expand_bounds(transform_point_mat4(prepared.world_matrix, [lx, ly, lz]));
+                    }
+                }
+            }
         }
 
         if let Some(Component::NavObstacle(no)) = ent.components.get("navObstacle")
@@ -10783,31 +14074,6 @@ fn build_nav_grid(
     };
     let cell_size = (span_u.max(span_v) / MAX_GRID_SIDE).max(BASE_CELL_SIZE);
 
-    let primary_terrain = if space == SceneSpace::ThreeD {
-        terrain_grids.iter().find_map(|(id, grid)| {
-            let ent = entities.get(id)?;
-            if !ent.alive {
-                return None;
-            }
-            Some((
-                ent.world_transform.position,
-                ent.world_transform.scale,
-                grid,
-            ))
-        })
-    } else {
-        None
-    };
-
-    let identity_terrain = primary_terrain.filter(|(pos, scale, _)| {
-        pos[0].abs() <= 1e-5
-            && pos[1].abs() <= 1e-5
-            && pos[2].abs() <= 1e-5
-            && (scale[0] - 1.0).abs() <= 1e-5
-            && (scale[1] - 1.0).abs() <= 1e-5
-            && (scale[2] - 1.0).abs() <= 1e-5
-    });
-
     if space == SceneSpace::TwoD {
         let mut grid = NavGrid::build(
             space,
@@ -10823,6 +14089,18 @@ fn build_nav_grid(
         return grid;
     }
 
+    let alive_terrains: Vec<&PreparedTerrain> = prepared_terrains
+        .iter()
+        .filter_map(|(id, p)| entities.get(id).is_some_and(|e| e.alive).then_some(p))
+        .collect();
+
+    let single_identity_terrain =
+        if alive_terrains.len() == 1 && is_identity_mat4(&alive_terrains[0].world_matrix) {
+            Some(alive_terrains[0].grid.as_ref())
+        } else {
+            None
+        };
+
     let mut grid = NavGrid::build_3d_layered(
         &bounds,
         cell_size,
@@ -10830,36 +14108,28 @@ fn build_nav_grid(
         AGENT_HEIGHT_M,
         &surfaces,
         &obstacles,
-        identity_terrain.map(|(_, _, g)| g),
+        single_identity_terrain,
         MAX_SLOPE_DEG,
     );
 
-    if let Some((pos, scale, tf)) = primary_terrain
-        && identity_terrain.is_none()
-    {
-        let sx = scale[0].abs().max(0.001);
-        let sy = scale[1].abs().max(0.001);
-        let sz = scale[2].abs().max(0.001);
-        let eps = grid.cell_size.max(0.05);
+    if !alive_terrains.is_empty() && single_identity_terrain.is_none() {
         for row in 0..grid.rows {
             let z = grid.origin[1] + (row as f32 + 0.5) * grid.cell_size;
             for col in 0..grid.cols {
                 let x = grid.origin[0] + (col as f32 + 0.5) * grid.cell_size;
-                let lx = (x - pos[0]) / sx;
-                let lz = (z - pos[2]) / sz;
-                let h = pos[1] + tf.sample_height(lx, lz) * sy;
-                let dhdx = (tf.sample_height(lx + eps / sx, lz)
-                    - tf.sample_height(lx - eps / sx, lz))
-                    * sy
-                    / (2.0 * eps);
-                let dhdz = (tf.sample_height(lx, lz + eps / sz)
-                    - tf.sample_height(lx, lz - eps / sz))
-                    * sy
-                    / (2.0 * eps);
-                let ny = 1.0 / (dhdx * dhdx + 1.0 + dhdz * dhdz).sqrt();
-                let slope = ny.clamp(-1.0, 1.0).acos().to_degrees();
-                if slope <= MAX_SLOPE_DEG && h.is_finite() {
-                    let y = canonical_zero_f32(h);
+                for tf in &alive_terrains {
+                    let Some(wp) = tf.sample_world_point(x, z) else {
+                        continue;
+                    };
+                    if !wp[1].is_finite() {
+                        continue;
+                    }
+                    let n = tf.sample_world_normal(x, z).unwrap_or([0.0, 1.0, 0.0]);
+                    let slope = n[1].clamp(-1.0, 1.0).acos().to_degrees();
+                    if slope > MAX_SLOPE_DEG {
+                        continue;
+                    }
+                    let y = canonical_zero_f32(wp[1]);
                     let blocked = obstacles.iter().any(|obs| {
                         let ox0 = obs.min[0].min(obs.max[0]) - agent_radius;
                         let ox1 = obs.min[0].max(obs.max[0]) + agent_radius;
@@ -10877,7 +14147,15 @@ fn build_nav_grid(
                     if !blocked {
                         let idx = grid.index(col, row);
                         let cell_spans = &mut grid.layers[idx];
-                        if !cell_spans.iter().any(|s| (s.y - y).abs() <= 0.20) {
+                        if let Some(pos) = cell_spans.iter().position(|s| (s.y - y).abs() <= 0.20) {
+                            if y > cell_spans[pos].y {
+                                cell_spans[pos] = NavSpan {
+                                    y,
+                                    clearance_top: canonical_zero_f32(y + 100.0),
+                                };
+                                cell_spans.sort_by(|a, b| a.y.total_cmp(&b.y));
+                            }
+                        } else {
                             cell_spans.push(NavSpan {
                                 y,
                                 clearance_top: canonical_zero_f32(y + 100.0),
@@ -11174,6 +14452,7 @@ mod tests {
 
         // Cycle must terminate cleanly without hanging.
         world.entities.get_mut("parent").unwrap().parent = Some("child".to_string());
+        world.mark_transform_topology_dirty();
         world.refresh_world_transforms();
     }
 

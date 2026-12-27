@@ -50,6 +50,15 @@ pub enum ChannelPath {
     Scale,
 }
 
+/// Keyframe interpolation mode for an [`AnimChannel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelInterpolation {
+    #[default]
+    Linear,
+    Step,
+    CubicSpline,
+}
+
 /// Single keyframe track targeting one joint index and transform path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimChannel {
@@ -59,6 +68,14 @@ pub struct AnimChannel {
     /// Keyframe values: `[x, y, z, 0.0]` for translation/scale, `[x, y, z, w]` for rotation.
     pub values: Vec<[f32; 4]>,
     pub step: bool,
+    #[serde(default)]
+    pub interpolation: ChannelInterpolation,
+    /// Incoming tangents (`a_k`) for glTF 2.0 `CUBICSPLINE` channels, aligned with `times`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_tangents: Vec<[f32; 4]>,
+    /// Outgoing tangents (`b_k`) for glTF 2.0 `CUBICSPLINE` channels, aligned with `times`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_tangents: Vec<[f32; 4]>,
 }
 
 /// Named animation clip composed of joint transform channels.
@@ -143,6 +160,19 @@ pub struct SkinnedAsset {
     pub submeshes: Vec<SkinnedSubMesh>,
 }
 
+/// Diagnostic report returned alongside a loaded [`SkinnedAsset`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkinnedAssetLoadReport {
+    pub asset: SkinnedAsset,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub morph_target_channels: usize,
+    #[serde(default)]
+    pub cubic_spline_channels: usize,
+    #[serde(default)]
+    pub unmapped_node_channels: usize,
+}
 #[derive(Deserialize)]
 struct SkinProbe {
     skins: Option<Vec<serde::de::IgnoredAny>>,
@@ -274,12 +304,24 @@ fn convert_gltf_image_to_rgba(img: &gltf::image::Data) -> EmbeddedTexture {
 
 /// Loads a skinned glTF/GLB asset from disk using `gltf::import`.
 pub fn load_skinned_gltf(path: &Path) -> Result<SkinnedAsset, AnimError> {
+    Ok(load_skinned_gltf_with_report(path)?.asset)
+}
+
+/// Loads a skinned glTF/GLB asset from disk along with fidelity/feature warnings.
+pub fn load_skinned_gltf_with_report(path: &Path) -> Result<SkinnedAssetLoadReport, AnimError> {
     let (doc, buffers, images) = gltf::import(path)?;
     parse_document(&doc, &buffers, &images)
 }
 
 /// Loads a skinned GLB asset from in-memory bytes using `gltf::import_slice`.
 pub fn load_skinned_glb_bytes(bytes: &[u8]) -> Result<SkinnedAsset, AnimError> {
+    Ok(load_skinned_glb_bytes_with_report(bytes)?.asset)
+}
+
+/// Loads a skinned GLB asset from in-memory bytes along with fidelity/feature warnings.
+pub fn load_skinned_glb_bytes_with_report(
+    bytes: &[u8],
+) -> Result<SkinnedAssetLoadReport, AnimError> {
     let (doc, buffers, images) = gltf::import_slice(bytes)?;
     parse_document(&doc, &buffers, &images)
 }
@@ -323,7 +365,7 @@ fn parse_document(
     doc: &gltf::Document,
     buffers: &[gltf::buffer::Data],
     images: &[gltf::image::Data],
-) -> Result<SkinnedAsset, AnimError> {
+) -> Result<SkinnedAssetLoadReport, AnimError> {
     let skin = doc.skins().next().ok_or(AnimError::NoSkin)?;
 
     let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
@@ -562,6 +604,11 @@ fn parse_document(
     }
 
     let mut clips: BTreeMap<String, AnimationClip> = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let mut morph_target_channels = 0usize;
+    let mut cubic_spline_channels = 0usize;
+    let mut unmapped_node_channels = 0usize;
+
     for anim in doc.animations() {
         let base_name = anim
             .name()
@@ -576,7 +623,16 @@ fn parse_document(
         let mut duration_s = 0.0_f32;
         let mut channels = Vec::new();
         for ch in anim.channels() {
+            if ch.target().property() == gltf::animation::Property::MorphTargetWeights {
+                morph_target_channels += 1;
+                warnings.push(format!(
+                    "clip '{name}' contains unsupported MorphTargetWeights animation channel targeting node {} (skipped)",
+                    ch.target().node().index()
+                ));
+                continue;
+            }
             let Some(&joint_idx) = joint_map.get(&ch.target().node().index()) else {
+                unmapped_node_channels += 1;
                 continue;
             };
             let reader = ch.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
@@ -591,8 +647,13 @@ fn parse_document(
                 continue;
             };
             let interp = ch.sampler().interpolation();
-            let step = matches!(interp, Interpolation::Step);
-            let is_cubic = matches!(interp, Interpolation::CubicSpline);
+            let interpolation = match interp {
+                Interpolation::Linear => ChannelInterpolation::Linear,
+                Interpolation::Step => ChannelInterpolation::Step,
+                Interpolation::CubicSpline => ChannelInterpolation::CubicSpline,
+            };
+            let step = interpolation == ChannelInterpolation::Step;
+            let is_cubic = interpolation == ChannelInterpolation::CubicSpline;
 
             let (path, raw_values): (ChannelPath, Vec<[f32; 4]>) = match outputs {
                 ReadOutputs::Translations(it) => (
@@ -604,14 +665,31 @@ fn parse_document(
                     ChannelPath::Scale,
                     it.map(|v| [v[0], v[1], v[2], 0.0]).collect(),
                 ),
-                ReadOutputs::MorphTargetWeights(_) => continue,
+                ReadOutputs::MorphTargetWeights(_) => {
+                    morph_target_channels += 1;
+                    warnings.push(format!(
+                        "clip '{name}' contains unsupported MorphTargetWeights animation channel targeting node {} (skipped)",
+                        ch.target().node().index()
+                    ));
+                    continue;
+                }
             };
 
-            let values = if is_cubic && raw_values.len() == times.len() * 3 {
-                raw_values.as_chunks::<3>().0.iter().map(|c| c[1]).collect()
-            } else {
-                raw_values
-            };
+            let (values, in_tangents, out_tangents) =
+                if is_cubic && raw_values.len() == times.len() * 3 {
+                    cubic_spline_channels += 1;
+                    let mut vals = Vec::with_capacity(times.len());
+                    let mut ins = Vec::with_capacity(times.len());
+                    let mut outs = Vec::with_capacity(times.len());
+                    for chunk in raw_values.as_chunks::<3>().0 {
+                        ins.push(chunk[0]);
+                        vals.push(chunk[1]);
+                        outs.push(chunk[2]);
+                    }
+                    (vals, ins, outs)
+                } else {
+                    (raw_values, Vec::new(), Vec::new())
+                };
 
             if values.len() != times.len() {
                 return Err(AnimError::InvalidAsset(format!(
@@ -629,6 +707,9 @@ fn parse_document(
                 times,
                 values,
                 step,
+                interpolation,
+                in_tangents,
+                out_tangents,
             });
         }
 
@@ -642,7 +723,7 @@ fn parse_document(
         );
     }
 
-    Ok(SkinnedAsset {
+    let asset = SkinnedAsset {
         vertices,
         indices,
         joints,
@@ -654,5 +735,13 @@ fn parse_document(
         emissive_strength,
         textures,
         submeshes,
+    };
+
+    Ok(SkinnedAssetLoadReport {
+        asset,
+        warnings,
+        morph_target_channels,
+        cubic_spline_channels,
+        unmapped_node_channels,
     })
 }

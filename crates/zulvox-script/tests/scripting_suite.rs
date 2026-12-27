@@ -2336,6 +2336,8 @@ export function init(ctx: ScriptContext): void {
   ctx.state.countBefore = ctx.inventory.count("hero", "shard");
   ctx.state.removed = ctx.inventory.remove("hero", "shard", 1);
   ctx.state.countAfter = ctx.inventory.count("hero", "shard");
+  ctx.state.unownedEquip = ctx.inventory.equip("hero", "hand_r", "lantern");
+  ctx.state.addedLantern = ctx.inventory.add("hero", "lantern", 1);
   ctx.state.equipped = ctx.inventory.equip("hero", "hand_r", "lantern");
   ctx.state.lootLen = ctx.inventory.rollLoot("hero", "crate_loot").length;
   ctx.state.unequipped = ctx.inventory.unequip("hero", "hand_r");
@@ -2421,6 +2423,8 @@ export function init(ctx: ScriptContext): void {
     assert_eq!(st["countBefore"], json!(3));
     assert_eq!(st["removed"], json!(1));
     assert_eq!(st["countAfter"], json!(2));
+    assert_eq!(st["unownedEquip"], json!(false));
+    assert_eq!(st["addedLantern"], json!(1));
     assert_eq!(st["equipped"], json!(true));
     assert_eq!(st["lootLen"], json!(2));
     assert_eq!(st["unequipped"], json!(true));

@@ -23,15 +23,16 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zulvox_contract::storage::atomic_replace_file;
 use zulvox_contract::{
-    AnimBlendTree, AnimGraphDocument, Component, EntityDoc, FontDocument, ItemDatabaseDocument,
-    MAX_TICK_RATE, MIN_TICK_RATE, MaterialDocument, PrefabDocument, ProjectManifest,
-    ProjectTemplate, SceneDocument, SpriteSheetDocument, TransformDoc, UiDocument, UiNode,
-    apply_scene_patch, generate_template, parse_anim_graph_json, parse_behavior_tree_json,
-    parse_dialogue_json, parse_font_json, parse_items_json, parse_manifest_json,
-    parse_material_json, parse_prefab_json, parse_scene_json, parse_sequence_json,
-    parse_spritesheet_json,
+    AnimBlendTree, AnimGraphDocument, AnimParamDef, BehaviorTreeDocument, BtNode, Component,
+    DialogueDocument, EntityDoc, FontDocument, ItemDatabaseDocument, MAX_TICK_RATE, MIN_TICK_RATE,
+    MaterialDocument, PrefabDocument, ProjectManifest, ProjectTemplate, RuleSeverity,
+    SceneDocument, SequenceDocument, SpriteSheetDocument, TransformDoc, UiDocument, UiNode,
+    apply_scene_patch, find_rule, generate_template, parse_anim_graph_json,
+    parse_behavior_tree_json, parse_dialogue_json, parse_font_json, parse_items_json,
+    parse_manifest_json, parse_material_json, parse_prefab_json, parse_scene_json,
+    parse_sequence_json, parse_spritesheet_json,
 };
-use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui_with_project};
+use zulvox_critic::{Finding, ValidationReport, validate_scene, validate_scene_ui_with_project};
 
 pub use client::{
     ActivityResponse, HealthResponse, NotesResponse, PresenceHeartbeatResponse,
@@ -279,6 +280,759 @@ fn normalize_rel_path(rel: &str) -> Result<String, WorkspaceError> {
         return Err(WorkspaceError::InvalidPath(rel.to_string()));
     }
     Ok(clean)
+}
+
+fn push_asset_finding(
+    findings: &mut Vec<Finding>,
+    code: &str,
+    message: impl Into<String>,
+    path: &str,
+) {
+    let remediation = find_rule(code)
+        .map(|r| r.remediation.to_string())
+        .unwrap_or_default();
+    findings.push(Finding {
+        code: code.to_string(),
+        severity: RuleSeverity::Error,
+        message: message.into(),
+        entity_id: None,
+        path: Some(path.to_string()),
+        remediation,
+    });
+}
+
+/// Validates a typed [`SequenceDocument`] asset before authoring save or workspace commit.
+pub fn validate_sequence_asset_doc(
+    seq: &SequenceDocument,
+    path: &str,
+) -> Result<(), ValidationReport> {
+    let mut findings = Vec::new();
+    if seq.id.trim().is_empty() {
+        push_asset_finding(
+            &mut findings,
+            "sequence-invalid",
+            "sequence id must not be empty",
+            path,
+        );
+    }
+    if !seq.duration_s.is_finite() || seq.duration_s <= 0.0 {
+        push_asset_finding(
+            &mut findings,
+            "sequence-invalid",
+            format!(
+                "sequence '{}' durationS {} must be finite and > 0",
+                seq.id, seq.duration_s
+            ),
+            path,
+        );
+    }
+    for (ti, track) in seq.tracks.iter().enumerate() {
+        if track.target_entity.trim().is_empty() {
+            push_asset_finding(
+                &mut findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' track[{ti}] targetEntity must not be empty",
+                    seq.id
+                ),
+                path,
+            );
+        }
+        if !matches!(
+            track.property.as_str(),
+            "position" | "rotation" | "scale" | "visible" | "fov" | "splineProgress"
+        ) {
+            push_asset_finding(
+                &mut findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' track[{ti}] unsupported property '{}'",
+                    seq.id, track.property
+                ),
+                path,
+            );
+        }
+        if track.property == "splineProgress"
+            && track
+                .spline_entity
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            push_asset_finding(
+                &mut findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' track[{ti}] property 'splineProgress' requires non-empty splineEntity",
+                    seq.id
+                ),
+                path,
+            );
+        }
+        let mut prev_t = -1.0_f32;
+        for (ki, kf) in track.keyframes.iter().enumerate() {
+            if !kf.time_s.is_finite()
+                || kf.time_s < 0.0
+                || (seq.duration_s.is_finite() && kf.time_s > seq.duration_s + 1e-4)
+            {
+                push_asset_finding(
+                    &mut findings,
+                    "sequence-invalid",
+                    format!(
+                        "sequence '{}' track[{ti}] keyframe[{ki}] timeS {} out of [0, {}]",
+                        seq.id, kf.time_s, seq.duration_s
+                    ),
+                    path,
+                );
+            }
+            if kf.time_s < prev_t - 1e-5 {
+                push_asset_finding(
+                    &mut findings,
+                    "sequence-invalid",
+                    format!(
+                        "sequence '{}' track[{ti}] keyframe[{ki}] timeS {} decreases from {prev_t}",
+                        seq.id, kf.time_s
+                    ),
+                    path,
+                );
+            }
+            prev_t = kf.time_s;
+
+            match track.property.as_str() {
+                "position" | "scale" => {
+                    let valid_val = kf.vec3.is_some_and(|v| v.iter().all(|x| x.is_finite()));
+                    let extra = kf.quat.is_some() || kf.float.is_some() || kf.bool_value.is_some();
+                    if !valid_val || extra {
+                        push_asset_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!(
+                                "sequence '{}' track[{ti}] keyframe[{ki}] property '{}' requires finite 'vec3' only",
+                                seq.id, track.property
+                            ),
+                            path,
+                        );
+                    }
+                }
+                "rotation" => {
+                    let valid_val = kf.quat.is_some_and(|q| {
+                        q.iter().all(|x| x.is_finite())
+                            && (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]) > 1e-8
+                    });
+                    let extra = kf.vec3.is_some() || kf.float.is_some() || kf.bool_value.is_some();
+                    if !valid_val || extra {
+                        push_asset_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!(
+                                "sequence '{}' track[{ti}] keyframe[{ki}] property 'rotation' requires finite non-zero 'quat' only",
+                                seq.id
+                            ),
+                            path,
+                        );
+                    }
+                }
+                "fov" | "splineProgress" => {
+                    let valid_val = kf.float.is_some_and(|f| f.is_finite());
+                    let extra = kf.vec3.is_some() || kf.quat.is_some() || kf.bool_value.is_some();
+                    if !valid_val || extra {
+                        push_asset_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!(
+                                "sequence '{}' track[{ti}] keyframe[{ki}] property '{}' requires finite 'float' only",
+                                seq.id, track.property
+                            ),
+                            path,
+                        );
+                    }
+                }
+                "visible" => {
+                    let valid_val = kf.bool_value.is_some();
+                    let extra = kf.vec3.is_some() || kf.quat.is_some() || kf.float.is_some();
+                    if !valid_val || extra {
+                        push_asset_finding(
+                            &mut findings,
+                            "sequence-invalid",
+                            format!(
+                                "sequence '{}' track[{ti}] keyframe[{ki}] property 'visible' requires 'boolValue' only",
+                                seq.id
+                            ),
+                            path,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (ei, ev) in seq.events.iter().enumerate() {
+        if ev.name.trim().is_empty()
+            || !ev.time_s.is_finite()
+            || ev.time_s < 0.0
+            || (seq.duration_s.is_finite() && ev.time_s > seq.duration_s + 1e-4)
+        {
+            push_asset_finding(
+                &mut findings,
+                "sequence-invalid",
+                format!(
+                    "sequence '{}' event[{ei}] has invalid name or timeS {}",
+                    seq.id, ev.time_s
+                ),
+                path,
+            );
+        }
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationReport::from_findings(findings))
+    }
+}
+
+/// Validates a typed [`BehaviorTreeDocument`] asset before authoring save or workspace commit.
+pub fn validate_behavior_tree_asset_doc(
+    bt: &BehaviorTreeDocument,
+    path: &str,
+) -> Result<(), ValidationReport> {
+    let mut findings = Vec::new();
+    if bt.schema_version != 1 {
+        push_asset_finding(
+            &mut findings,
+            "behavior-invalid",
+            format!(
+                "behavior tree '{}' schemaVersion {} must equal 1",
+                bt.id, bt.schema_version
+            ),
+            path,
+        );
+    }
+    if bt.id.trim().is_empty() || bt.name.trim().is_empty() {
+        push_asset_finding(
+            &mut findings,
+            "behavior-invalid",
+            "behavior tree requires non-empty id and name",
+            path,
+        );
+    }
+
+    fn visit_bt(
+        findings: &mut Vec<Finding>,
+        bt_id: &str,
+        path: &str,
+        node: &BtNode,
+        seen: &mut BTreeSet<String>,
+    ) {
+        let nid = node.id();
+        if nid.trim().is_empty() {
+            push_asset_finding(
+                findings,
+                "behavior-invalid",
+                format!("behavior tree '{bt_id}' contains a node with an empty id"),
+                path,
+            );
+        } else if !seen.insert(nid.to_string()) {
+            push_asset_finding(
+                findings,
+                "behavior-invalid",
+                format!("behavior tree '{bt_id}' contains duplicate node id '{nid}'"),
+                path,
+            );
+        }
+        match node {
+            BtNode::Selector { children, .. } | BtNode::Sequence { children, .. } => {
+                if children.is_empty() {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!(
+                            "behavior tree '{bt_id}' composite node '{nid}' must have >= 1 child"
+                        ),
+                        path,
+                    );
+                }
+                for ch in children {
+                    visit_bt(findings, bt_id, path, ch, seen);
+                }
+            }
+            BtNode::Parallel {
+                success_threshold,
+                children,
+                ..
+            } => {
+                if children.is_empty()
+                    || *success_threshold == 0
+                    || *success_threshold as usize > children.len()
+                {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!(
+                            "behavior tree '{bt_id}' parallel node '{nid}' needs children and successThreshold in 1..={}",
+                            children.len()
+                        ),
+                        path,
+                    );
+                }
+                for ch in children {
+                    visit_bt(findings, bt_id, path, ch, seen);
+                }
+            }
+            BtNode::Inverter { child, .. } | BtNode::Repeat { child, .. } => {
+                visit_bt(findings, bt_id, path, child, seen);
+            }
+            BtNode::Cooldown {
+                duration_s, child, ..
+            } => {
+                if !duration_s.is_finite() || *duration_s <= 0.0 {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{bt_id}' cooldown '{nid}' durationS must be > 0"),
+                        path,
+                    );
+                }
+                visit_bt(findings, bt_id, path, child, seen);
+            }
+            BtNode::Wait { duration_s, .. } => {
+                if !duration_s.is_finite() || *duration_s <= 0.0 {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{bt_id}' wait '{nid}' durationS must be > 0"),
+                        path,
+                    );
+                }
+            }
+            BtNode::MoveTo {
+                stop_distance,
+                speed,
+                ..
+            } => {
+                if !stop_distance.is_finite() || *stop_distance < 0.0 {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!(
+                            "behavior tree '{bt_id}' move-to '{nid}' stopDistance must be >= 0"
+                        ),
+                        path,
+                    );
+                }
+                if let Some(sp) = speed
+                    && (!sp.is_finite() || *sp <= 0.0)
+                {
+                    push_asset_finding(
+                        findings,
+                        "behavior-invalid",
+                        format!("behavior tree '{bt_id}' move-to '{nid}' speed must be > 0"),
+                        path,
+                    );
+                }
+            }
+            BtNode::CheckBlackboard { .. }
+            | BtNode::SetBlackboard { .. }
+            | BtNode::EmitEvent { .. }
+            | BtNode::ScriptLeaf { .. } => {}
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    visit_bt(&mut findings, &bt.id, path, &bt.root, &mut seen);
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationReport::from_findings(findings))
+    }
+}
+
+/// Validates a typed [`DialogueDocument`] asset before authoring save or workspace commit.
+pub fn validate_dialogue_asset_doc(
+    dlg: &DialogueDocument,
+    path: &str,
+) -> Result<(), ValidationReport> {
+    let mut findings = Vec::new();
+    if dlg.schema_version != 1 {
+        push_asset_finding(
+            &mut findings,
+            "dialogue-invalid",
+            format!(
+                "dialogue '{}' schemaVersion {} must equal 1",
+                dlg.id, dlg.schema_version
+            ),
+            path,
+        );
+    }
+    if dlg.id.trim().is_empty() || dlg.name.trim().is_empty() || dlg.entry_node.trim().is_empty() {
+        push_asset_finding(
+            &mut findings,
+            "dialogue-invalid",
+            format!(
+                "dialogue '{}' requires non-empty id, name, and entryNode",
+                dlg.id
+            ),
+            path,
+        );
+    }
+    if dlg.nodes.is_empty() {
+        push_asset_finding(
+            &mut findings,
+            "dialogue-invalid",
+            format!("dialogue '{}' must define at least one node", dlg.id),
+            path,
+        );
+        return Err(ValidationReport::from_findings(findings));
+    }
+
+    let mut node_map = BTreeMap::new();
+    for node in &dlg.nodes {
+        let nid = node.id.trim();
+        if nid.is_empty() {
+            push_asset_finding(
+                &mut findings,
+                "dialogue-invalid",
+                format!("dialogue '{}' contains a node with an empty id", dlg.id),
+                path,
+            );
+            continue;
+        }
+        if node_map.insert(nid.to_string(), node).is_some() {
+            push_asset_finding(
+                &mut findings,
+                "dialogue-invalid",
+                format!("dialogue '{}' contains duplicate node id '{nid}'", dlg.id),
+                path,
+            );
+        }
+    }
+
+    if !node_map.contains_key(dlg.entry_node.trim()) {
+        push_asset_finding(
+            &mut findings,
+            "dialogue-invalid",
+            format!(
+                "dialogue '{}' entryNode '{}' does not exist",
+                dlg.id, dlg.entry_node
+            ),
+            path,
+        );
+    }
+
+    for node in &dlg.nodes {
+        let nid = node.id.as_str();
+        if node.speaker_key.trim().is_empty() || node.line_key.trim().is_empty() {
+            push_asset_finding(
+                &mut findings,
+                "dialogue-invalid",
+                format!(
+                    "dialogue '{}' node '{nid}' requires non-empty speakerKey and lineKey",
+                    dlg.id
+                ),
+                path,
+            );
+        }
+        if let Some(ref next) = node.next
+            && !node_map.contains_key(next.as_str())
+        {
+            push_asset_finding(
+                &mut findings,
+                "dialogue-invalid",
+                format!(
+                    "dialogue '{}' node '{nid}' next '{next}' does not exist",
+                    dlg.id
+                ),
+                path,
+            );
+        }
+        if !node.end && node.next.is_none() && node.choices.is_empty() {
+            push_asset_finding(
+                &mut findings,
+                "dialogue-invalid",
+                format!(
+                    "dialogue '{}' node '{nid}' is a dead end (set end=true, next, or choices)",
+                    dlg.id
+                ),
+                path,
+            );
+        }
+        let mut seen_choices = BTreeSet::new();
+        for ch in &node.choices {
+            if ch.id.trim().is_empty() || !seen_choices.insert(ch.id.as_str()) {
+                push_asset_finding(
+                    &mut findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{}' node '{nid}' has empty or duplicate choice id '{}'",
+                        dlg.id, ch.id
+                    ),
+                    path,
+                );
+            }
+            if ch.text_key.trim().is_empty() {
+                push_asset_finding(
+                    &mut findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{}' node '{nid}' choice '{}' requires non-empty textKey",
+                        dlg.id, ch.id
+                    ),
+                    path,
+                );
+            }
+            if let Some(ref next) = ch.next
+                && !node_map.contains_key(next.as_str())
+            {
+                push_asset_finding(
+                    &mut findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{}' node '{nid}' choice '{}' next '{next}' does not exist",
+                        dlg.id, ch.id
+                    ),
+                    path,
+                );
+            }
+        }
+    }
+
+    if node_map.contains_key(dlg.entry_node.trim()) {
+        let mut reachable = BTreeSet::new();
+        let mut queue = vec![dlg.entry_node.trim().to_string()];
+        while let Some(cur) = queue.pop() {
+            if !reachable.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(n) = node_map.get(&cur) {
+                if let Some(ref next) = n.next
+                    && node_map.contains_key(next.as_str())
+                {
+                    queue.push(next.clone());
+                }
+                for ch in &n.choices {
+                    if let Some(ref next) = ch.next
+                        && node_map.contains_key(next.as_str())
+                    {
+                        queue.push(next.clone());
+                    }
+                }
+            }
+        }
+        for nid in node_map.keys() {
+            if !reachable.contains(nid) {
+                push_asset_finding(
+                    &mut findings,
+                    "dialogue-invalid",
+                    format!(
+                        "dialogue '{}' node '{nid}' is unreachable from entryNode '{}'",
+                        dlg.id, dlg.entry_node
+                    ),
+                    path,
+                );
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationReport::from_findings(findings))
+    }
+}
+
+/// Validates a typed [`AnimGraphDocument`] asset before authoring save or workspace commit.
+pub fn validate_anim_graph_asset_doc(
+    graph: &AnimGraphDocument,
+    path: &str,
+) -> Result<(), ValidationReport> {
+    let mut findings = Vec::new();
+    if graph.id.trim().is_empty() {
+        push_asset_finding(
+            &mut findings,
+            "anim-graph-invalid",
+            "anim graph id must not be empty",
+            path,
+        );
+    }
+    if graph.states.is_empty() || !graph.states.contains_key(&graph.default_state) {
+        push_asset_finding(
+            &mut findings,
+            "anim-graph-invalid",
+            format!(
+                "anim graph '{}' defaultState '{}' does not exist in states",
+                graph.id, graph.default_state
+            ),
+            path,
+        );
+    }
+    for (sname, st) in &graph.states {
+        if sname.trim().is_empty() {
+            push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!("anim graph '{}' contains a state with empty name", graph.id),
+                path,
+            );
+        }
+        match (&st.clip, &st.blend_tree) {
+            (Some(_), Some(_)) | (None, None) => push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' state '{sname}' must specify exactly one of clip or blendTree",
+                    graph.id
+                ),
+                path,
+            ),
+            (Some(clip), None) if clip.trim().is_empty() => push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' state '{sname}' clip name must not be empty",
+                    graph.id
+                ),
+                path,
+            ),
+            (None, Some(AnimBlendTree::OneD { param, children })) => {
+                if children.is_empty()
+                    || !matches!(
+                        graph.parameters.get(param),
+                        Some(AnimParamDef::Float { .. })
+                    )
+                {
+                    push_asset_finding(
+                        &mut findings,
+                        "anim-graph-invalid",
+                        format!(
+                            "anim graph '{}' 1D blendTree in '{sname}' requires non-empty children and float param '{param}'",
+                            graph.id
+                        ),
+                        path,
+                    );
+                }
+            }
+            (
+                None,
+                Some(AnimBlendTree::TwoD {
+                    param_x,
+                    param_y,
+                    children,
+                }),
+            ) => {
+                let px_ok = matches!(
+                    graph.parameters.get(param_x),
+                    Some(AnimParamDef::Float { .. })
+                );
+                let py_ok = matches!(
+                    graph.parameters.get(param_y),
+                    Some(AnimParamDef::Float { .. })
+                );
+                if children.is_empty() || !px_ok || !py_ok {
+                    push_asset_finding(
+                        &mut findings,
+                        "anim-graph-invalid",
+                        format!(
+                            "anim graph '{}' 2D blendTree in '{sname}' requires non-empty children and float params '{param_x}', '{param_y}'",
+                            graph.id
+                        ),
+                        path,
+                    );
+                }
+            }
+            _ => {}
+        }
+        for ev in &st.events {
+            if !ev.time_norm.is_finite() || !(0.0..=1.0).contains(&ev.time_norm) {
+                push_asset_finding(
+                    &mut findings,
+                    "anim-graph-invalid",
+                    format!(
+                        "anim graph '{}' event '{}' in '{sname}' timeNorm {} must be in [0, 1]",
+                        graph.id, ev.name, ev.time_norm
+                    ),
+                    path,
+                );
+            }
+        }
+    }
+    for (ti, tr) in graph.transitions.iter().enumerate() {
+        let from_ok = tr.from == "*" || graph.states.contains_key(&tr.from);
+        let to_ok = graph.states.contains_key(&tr.to);
+        if !from_ok || !to_ok {
+            push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] references unknown state from='{}' to='{}'",
+                    graph.id, tr.from, tr.to
+                ),
+                path,
+            );
+        }
+        if !tr.crossfade_s.is_finite() || tr.crossfade_s < 0.0 {
+            push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] crossfadeS {} must be finite and >= 0",
+                    graph.id, tr.crossfade_s
+                ),
+                path,
+            );
+        }
+        if let Some(et) = tr.exit_time
+            && (!et.is_finite() || et <= 0.0 || et > 1.0)
+        {
+            push_asset_finding(
+                &mut findings,
+                "anim-graph-invalid",
+                format!(
+                    "anim graph '{}' transition[{ti}] exitTime {et} must be in (0, 1]",
+                    graph.id
+                ),
+                path,
+            );
+        }
+        for cond in &tr.conditions {
+            match graph.parameters.get(&cond.param) {
+                Some(AnimParamDef::Float { .. })
+                    if cond.float_value.is_some_and(f32::is_finite) => {}
+                Some(AnimParamDef::Bool { .. }) if cond.bool_value.is_some() => {}
+                _ => push_asset_finding(
+                    &mut findings,
+                    "anim-graph-invalid",
+                    format!(
+                        "anim graph '{}' transition[{ti}] condition on '{}' has unknown param or mismatched value",
+                        graph.id, cond.param
+                    ),
+                    path,
+                ),
+            }
+        }
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationReport::from_findings(findings))
+    }
+}
+
+fn validate_typed_json_asset(clean_path: &str, json_text: &str) -> Result<(), WorkspaceError> {
+    let lower = clean_path.to_ascii_lowercase();
+    if lower.ends_with(".seq.json") {
+        let doc = parse_sequence_json(json_text)?;
+        validate_sequence_asset_doc(&doc, clean_path).map_err(WorkspaceError::ValidationRefused)?;
+    } else if lower.ends_with(".bt.json") {
+        let doc = parse_behavior_tree_json(json_text)?;
+        validate_behavior_tree_asset_doc(&doc, clean_path)
+            .map_err(WorkspaceError::ValidationRefused)?;
+    } else if lower.ends_with(".dialogue.json") {
+        let doc = parse_dialogue_json(json_text)?;
+        validate_dialogue_asset_doc(&doc, clean_path).map_err(WorkspaceError::ValidationRefused)?;
+    } else if lower.ends_with(".anim.json") {
+        let doc = parse_anim_graph_json(json_text)?;
+        validate_anim_graph_asset_doc(&doc, clean_path)
+            .map_err(WorkspaceError::ValidationRefused)?;
+    }
+    Ok(())
 }
 
 fn write_atomic(target: &Path, contents: &[u8]) -> Result<(), WorkspaceError> {
@@ -794,6 +1548,7 @@ impl Workspace {
             return Err(WorkspaceError::InvalidPath(rel_path.to_string()));
         }
         let _: serde_json::Value = serde_json::from_str(json_text)?;
+        validate_typed_json_asset(&clean, json_text)?;
         let _lock = self.begin_locked_transaction(expected_revision)?;
         let full = self.root.join(&clean);
         let prev = if full.is_file() {

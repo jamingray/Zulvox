@@ -61,6 +61,60 @@ impl UdpTransport {
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
+
+    pub fn remove_peer(&mut self, peer_id: u8) {
+        if let Some(addr) = self.peers.remove(&peer_id) {
+            self.addr_to_peer.remove(&addr);
+        }
+    }
+
+    pub fn bind_addr(&self) -> Option<SocketAddr> {
+        self.socket.local_addr().ok()
+    }
+
+    pub fn send_to_addr(&mut self, addr: SocketAddr, packet: &NetPacket) -> Result<(), NetError> {
+        let bytes = encode_packet(packet)?;
+        match self.socket.send_to(&bytes, addr) {
+            Ok(_) => {
+                self.sent += 1;
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(NetError::Io(e.to_string())),
+        }
+    }
+
+    /// Receives all currently queued valid `ZVNP` packets with their resolved optional `peer_id`
+    /// and source `SocketAddr`, without dropping control/lobby/snapshot packets from unknown peers.
+    pub fn poll_recv_with_addrs(&mut self) -> Vec<(Option<u8>, SocketAddr, NetPacket)> {
+        let mut out = Vec::new();
+        loop {
+            match self.socket.recv_from(&mut self.recv_buf) {
+                Ok((n, src)) => {
+                    let Ok(pkt) = decode_packet(&self.recv_buf[..n]) else {
+                        continue;
+                    };
+                    let peer_id = self.addr_to_peer.get(&src).copied().or(match &pkt {
+                        NetPacket::Handshake { player_index, .. }
+                        | NetPacket::InputBundle { player_index, .. }
+                        | NetPacket::Checksum { player_index, .. }
+                        | NetPacket::Disconnect { player_index } => Some(*player_index),
+                        NetPacket::HandshakeAck { host_player, .. } => Some(*host_player),
+                        NetPacket::LobbyLeave {
+                            player_index: Some(p),
+                            ..
+                        } => Some(*p),
+                        _ => None,
+                    });
+                    self.received += 1;
+                    out.push((peer_id, src, pkt));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        out
+    }
 }
 
 impl NetTransport for UdpTransport {
@@ -97,6 +151,10 @@ impl NetTransport for UdpTransport {
                             | NetPacket::Checksum { player_index, .. }
                             | NetPacket::Disconnect { player_index } => Some(*player_index),
                             NetPacket::HandshakeAck { host_player, .. } => Some(*host_player),
+                            NetPacket::LobbyLeave {
+                                player_index: Some(p),
+                                ..
+                            } => Some(*p),
                             NetPacket::Ping { .. }
                             | NetPacket::Pong { .. }
                             | NetPacket::LobbyAnnounce { .. }
@@ -104,7 +162,14 @@ impl NetTransport for UdpTransport {
                             | NetPacket::LobbyState { .. }
                             | NetPacket::LobbyReady { .. }
                             | NetPacket::SnapshotRequest { .. }
-                            | NetPacket::SnapshotChunk { .. } => None,
+                            | NetPacket::SnapshotChunk { .. }
+                            | NetPacket::JoinRequest { .. }
+                            | NetPacket::JoinAccept { .. }
+                            | NetPacket::JoinReject { .. }
+                            | NetPacket::SessionStart { .. }
+                            | NetPacket::LobbyLeave {
+                                player_index: None, ..
+                            } => None,
                         };
                         if let Some(pid) = pid_opt {
                             self.add_peer(pid, src);

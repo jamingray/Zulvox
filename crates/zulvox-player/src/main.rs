@@ -28,8 +28,8 @@ use zulvox_query::{RenderBackend, RenderFrameRequest};
 use zulvox_render::graphics_ui::load_settings_from_storage;
 #[cfg(feature = "window")]
 use zulvox_render::{
-    SharedWgpuRenderer, WindowRunOptions, graphics_settings_from_scene_with_profile,
-    resolve_initial_overlay_state, run_play_window,
+    NetWindowConfig, NetWindowMode, SharedWgpuRenderer, WindowRunOptions,
+    graphics_settings_from_scene_with_profile, resolve_initial_overlay_state, run_play_window,
 };
 
 #[derive(Parser, Debug)]
@@ -117,6 +117,33 @@ struct Cli {
     /// User storage profile name under durable per-user storage (defaults to `default`).
     #[arg(long)]
     profile: Option<String>,
+    /// Host a live UDP rollback multiplayer session bound to `addr:port` (e.g. `127.0.0.1:7800`).
+    #[arg(long)]
+    net_host: Option<String>,
+    /// Join a live UDP rollback multiplayer host at `addr:port`.
+    #[arg(long)]
+    net_join: Option<String>,
+    /// Local bind address when using `--net-join` (defaults to `0.0.0.0:0`).
+    #[arg(long, default_value = "0.0.0.0:0")]
+    net_bind: String,
+    /// Number of players for `--net-host` / `--net-join` (1..=4).
+    #[arg(long, default_value_t = 2)]
+    players: u8,
+    /// Local player index when using `--net-join` (0..=3).
+    #[arg(long, default_value_t = 1)]
+    local_player: u8,
+    /// Input delay frames for live rollback networking (0..=16).
+    #[arg(long, default_value_t = 2)]
+    input_delay: u32,
+    /// Maximum rollback window depth in frames (1..=60).
+    #[arg(long, default_value_t = 12)]
+    max_rollback: u32,
+    /// Multiplayer room code for `--net-host` / `--net-join`.
+    #[arg(long, default_value = "DEFAULT")]
+    net_room: String,
+    /// Join as a read-only spectator when using `--net-join`.
+    #[arg(long)]
+    net_spectator: bool,
 }
 
 fn main() -> ExitCode {
@@ -169,6 +196,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
     if cli.self_test.is_some() && cli.playtest {
         return Err("--self-test and --playtest cannot be used together".to_string());
+    }
+    if cli.net_host.is_some() && cli.net_join.is_some() {
+        return Err("--net-host and --net-join cannot be used together".to_string());
     }
 
     let graphics_preset = cli
@@ -281,6 +311,27 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         cli.seed,
         loaded_scenario.as_ref().map(|(_, s)| s),
     )?;
+    if cli.net_host.is_some() || cli.net_join.is_some() {
+        world.set_net_coordinator_attached(true);
+        let mut lobby_init = world.net_lobby().clone();
+        if !cli.net_room.trim().is_empty() {
+            lobby_init.room_code = cli.net_room.clone();
+        }
+        lobby_init.runtime_tier = Some("native-rapier".to_string());
+        lobby_init.max_players = Some(cli.players.clamp(1, 4));
+        world.apply_session_lobby_snapshot(lobby_init, None);
+        if let Some(ref host_bind) = cli.net_host {
+            world.queue_net_session_command(zulvox_sim::world::NetSessionCommand::Host {
+                room_code: Some(cli.net_room.clone()),
+                bind_addr: Some(host_bind.clone()),
+            });
+        } else if let Some(ref join_addr) = cli.net_join {
+            world.queue_net_session_command(zulvox_sim::world::NetSessionCommand::Join {
+                addr: join_addr.clone(),
+                spectator: cli.net_spectator,
+            });
+        }
+    }
 
     #[cfg(feature = "window")]
     let need_offscreen = (cli.offscreen || cli.screenshot.is_some()) && !cli.window;
@@ -458,6 +509,31 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     sg
                 })
             });
+            let net_window_cfg = if let Some(ref host_addr) = cli.net_host {
+                Some(NetWindowConfig {
+                    mode: NetWindowMode::Host {
+                        bind_addr: host_addr.clone(),
+                        players: cli.players.clamp(1, 4),
+                    },
+                    input_delay_frames: cli.input_delay,
+                    max_rollback_frames: cli.max_rollback.max(1),
+                    desync_check_interval: 30,
+                    input_redundancy: 6,
+                })
+            } else {
+                cli.net_join.as_ref().map(|join_addr| NetWindowConfig {
+                    mode: NetWindowMode::Join {
+                        bind_addr: cli.net_bind.clone(),
+                        peer_addr: join_addr.clone(),
+                        local_player: cli.local_player.min(3),
+                        players: cli.players.clamp(1, 4),
+                    },
+                    input_delay_frames: cli.input_delay,
+                    max_rollback_frames: cli.max_rollback.max(1),
+                    desync_check_interval: 30,
+                    input_redundancy: 6,
+                })
+            };
             let opts = WindowRunOptions {
                 present_mode,
                 fps_cap,
@@ -489,7 +565,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     .builtin_graphics_overlay
                     .unwrap_or_default(),
                 split_screen: split_screen.clone(),
-                net: None,
+                net: net_window_cfg,
                 storage_paths: Some(storage_paths),
             };
             let shared = Arc::new(tokio::sync::Mutex::new(world));

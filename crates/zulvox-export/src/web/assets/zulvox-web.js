@@ -566,14 +566,20 @@ async function main() {
     }
   });
 
+  const urlParams = new URLSearchParams(window.location.search);
+  const backendParam = urlParams.get("backend");
+  const selftestParam = urlParams.get("selftest");
+
   let canvas = document.getElementById("viewport");
   const shaders = { pbr: PBR_WGSL, shadow: SHADOW_WGSL, sky: SKY_WGSL };
   const backendSelect = document.getElementById("backend-select");
-  const initialPref = bundle.distribution?.webBackend || "auto";
+  const initialPref = backendParam || bundle.distribution?.webBackend || "auto";
   backendSelect.value = initialPref;
 
   let renderer = null;
   let drawItems = [];
+  let renderedFrameCount = 0;
+  let lastDrawCount = 0;
   const initRenderer = async (pref) => {
     const prev = renderer;
     renderer = null;
@@ -773,15 +779,8 @@ async function main() {
     webUi.update();
   }
 
-  function frame(now) {
-    requestAnimationFrame(frame);
-    if (paused || !renderer) { lastTs = now; return; }
-    const dtMs = Math.min(100, Math.max(0, now - lastTs));
-    lastTs = now;
-    const steps = core.step_accumulator(state.accumMs, dtMs, state.fixedMs);
-    state.accumMs = Math.max(0, state.accumMs + dtMs - steps * state.fixedMs);
-    for (let i = 0; i < steps; i++) stepFixed();
-
+  function renderCurrentFrame() {
+    if (!renderer) return 0;
     const splitCfg = resolveSplitCfg();
     const viewports = computeSplitViewports(canvas.width, canvas.height, splitCfg);
     const cameras = viewports.map((vp) => resolveCameraForPlayer(state, vp.playerIndex, sim));
@@ -792,11 +791,117 @@ async function main() {
       timeS: state.timeS,
       dividerColor: splitCfg.dividerColor || "#0f172a",
     });
+    renderedFrameCount += 1;
+    lastDrawCount = visibleItems.length;
+    return visibleItems.length;
+  }
+
+  function probeCanvasNonEmpty() {
+    if (!renderer || !canvas || canvas.width <= 0 || canvas.height <= 0) return false;
+    renderCurrentFrame();
+    if (renderer.kind === "canvas2d" && renderer.ctx) {
+      const w = Math.min(64, canvas.width);
+      const h = Math.min(64, canvas.height);
+      const sx = Math.max(0, Math.floor((canvas.width - w) * 0.5));
+      const sy = Math.max(0, Math.floor((canvas.height - h) * 0.5));
+      const data = renderer.ctx.getImageData(sx, sy, w, h).data;
+      let nonZero = 0;
+      let firstR = data[0], firstG = data[1], firstB = data[2];
+      let hasVariance = false;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0) nonZero += 1;
+        if (data[i] !== firstR || data[i + 1] !== firstG || data[i + 2] !== firstB) hasVariance = true;
+      }
+      return nonZero > 0 && (hasVariance || lastDrawCount > 0);
+    }
+    if (renderer.kind === "webgl2" && renderer.gl) {
+      const gl = renderer.gl;
+      const w = Math.min(64, canvas.width);
+      const h = Math.min(64, canvas.height);
+      const sx = Math.max(0, Math.floor((canvas.width - w) * 0.5));
+      const sy = Math.max(0, Math.floor((canvas.height - h) * 0.5));
+      const buf = new Uint8Array(w * h * 4);
+      gl.readPixels(sx, sy, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      let nonZero = 0;
+      for (let i = 0; i < buf.length; i += 4) {
+        if (buf[i] !== 0 || buf[i + 1] !== 0 || buf[i + 2] !== 0) {
+          nonZero += 1;
+          break;
+        }
+      }
+      return nonZero > 0 && renderedFrameCount > 0;
+    }
+    // WebGPU path renders into configured swapchain texture; verify non-zero frame & draw count.
+    return renderedFrameCount > 0 && (lastDrawCount > 0 || (state.entities || []).length === 0);
+  }
+
+  window.__zulvoxRunSelfTests = async (filterName = null) => {
+    const testSim = new ZulvoxWebSim(bundle, core, 1);
+    const stMap = bundle.selftests || {};
+    let entries = Object.entries(stMap).sort(([a], [b]) => a.localeCompare(b));
+    if (filterName && filterName !== "all") {
+      entries = entries.filter(([k]) => k === filterName || k.endsWith(`/${filterName}.json`) || k.endsWith(`/${filterName}`));
+    }
+    const scenarios = [];
+    const failures = [];
+    let totalAssertionsChecked = 0;
+    let totalAssertionsPassed = 0;
+
+    if (entries.length === 0) {
+      failures.push(filterName && filterName !== "all"
+        ? `no selftest scenarios matched '${filterName}'`
+        : "bundle contains 0 selftest scenarios");
+    }
+
+    for (const [key, doc] of entries) {
+      const res = testSim.runSelfTest(doc, key);
+      scenarios.push(res);
+      totalAssertionsChecked += res.assertionsChecked || 0;
+      totalAssertionsPassed += res.assertionsPassed || 0;
+      if (!res.ok) {
+        for (const f of res.failures || []) {
+          failures.push(`${key}: ${f}`);
+        }
+      }
+    }
+
+    const canvasNonEmpty = probeCanvasNonEmpty();
+    if (!canvasNonEmpty) {
+      failures.push("canvas frame check failed: canvas appears empty or unrendered");
+    }
+    const allPassed = scenarios.length > 0 && scenarios.every((s) => s.ok) && failures.length === 0;
+    return {
+      ok: allPassed,
+      allPassed,
+      backend: renderer?.kind || "none",
+      adapter: renderer?.adapterName || renderer?.kind || "none",
+      physicsTier: "web-js-approx",
+      canvasWidth: canvas?.width || 0,
+      canvasHeight: canvas?.height || 0,
+      canvasNonEmpty,
+      renderedFrames: renderedFrameCount,
+      scenarios,
+      totalAssertionsChecked,
+      totalAssertionsPassed,
+      failures,
+    };
+  };
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (paused || !renderer) { lastTs = now; return; }
+    const dtMs = Math.min(100, Math.max(0, now - lastTs));
+    lastTs = now;
+    const steps = core.step_accumulator(state.accumMs, dtMs, state.fixedMs);
+    state.accumMs = Math.max(0, state.accumMs + dtMs - steps * state.fixedMs);
+    for (let i = 0; i < steps; i++) stepFixed();
+
+    const drawCount = renderCurrentFrame();
 
     tickEl.textContent = String(state.tick);
     if (f10ActiveCam) f10ActiveCam.textContent = sim.cameraRig?.activeVcam || "primary";
     if (f10Dialogue) f10Dialogue.textContent = sim.dialogueState?.activeNode || "idle";
-    if (f10Draws) f10Draws.textContent = String(visibleItems.length);
+    if (f10Draws) f10Draws.textContent = String(drawCount);
     if (state.controllers[0]) {
       playerEl.textContent = state.controllers[0].pos.map((v) => v.toFixed(1)).join(", ");
     }
@@ -809,6 +914,15 @@ async function main() {
   }
 
   statusLine.textContent = `Loaded ${pakManifest.projectName} (${pakManifest.entryCount} entries, ${renderer.kind.toUpperCase()}, ${bundle.startupScene}).`;
+  renderCurrentFrame();
+  if (selftestParam) {
+    const report = await window.__zulvoxRunSelfTests(selftestParam);
+    window.__zulvoxSelfTestReport = report;
+    statusLine.textContent = report.ok
+      ? `Self-tests PASSED (${report.scenarios.length} scenarios, ${report.totalAssertionsChecked} assertions, ${report.backend}).`
+      : `Self-tests FAILED: ${report.failures.join("; ")}`;
+    statusLine.className = report.ok ? "ok" : "err";
+  }
   requestAnimationFrame(frame);
 }
 
@@ -826,14 +940,37 @@ main().catch((err) => {
  * Supports binary `ZVNP` packets (`ArrayBuffer`/`Uint8Array`) and JSON `SnapshotChunk` text frames.
  */
 export class ZulvoxWsRelayClient {
-  constructor(baseUrl, roomCode) {
+  constructor(baseUrl, roomCode, options = {}) {
     this.baseUrl = String(baseUrl || "ws://127.0.0.1:7802/ws/relay").replace(/\/+$/, "");
     this.roomCode = String(roomCode || "default");
+    this.physicsTier = "web-js-approx";
+    this.spectator = Boolean(options.spectator);
     this.socket = null;
     this.connected = false;
     this.onBinary = null;
     this.onText = null;
     this.onStateChange = null;
+  }
+
+  /**
+   * Enforces the N2/X2 native-vs-web rollback compatibility boundary:
+   * WebJsApprox cannot participate in NativeRapier deterministic rollback; only WebSocket
+   * spectator or same-tier relay is permitted.
+   */
+  validateRollbackTier(hostPhysicsTier, spectator = this.spectator) {
+    const tier = String(hostPhysicsTier || "native-rapier");
+    if (!spectator && tier !== this.physicsTier) {
+      return {
+        ok: false,
+        code: "IncompatibleRuntimeTier",
+        message: "web-js cannot join native Rapier rollback",
+      };
+    }
+    return {
+      ok: true,
+      mode: spectator ? "spectator" : "relay",
+      physicsTier: this.physicsTier,
+    };
   }
 
   url() {
@@ -850,6 +987,19 @@ export class ZulvoxWsRelayClient {
     });
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg && typeof msg === "object" && msg.physicsTier) {
+            const check = this.validateRollbackTier(msg.physicsTier, Boolean(this.spectator || msg.spectator));
+            if (!check.ok) {
+              if (typeof this.onStateChange === "function") {
+                this.onStateChange("incompatible-runtime-tier", check);
+              }
+              this.disconnect();
+              return;
+            }
+          }
+        } catch (_) {}
         if (typeof this.onText === "function") this.onText(ev.data);
       } else if (ev.data instanceof ArrayBuffer) {
         if (typeof this.onBinary === "function") this.onBinary(new Uint8Array(ev.data));

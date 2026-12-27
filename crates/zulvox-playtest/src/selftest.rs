@@ -161,6 +161,12 @@ pub struct SelfTestReport {
     pub paused: bool,
     #[serde(default)]
     pub unexecuted_steps: usize,
+    #[serde(default)]
+    pub executed_ticks: u64,
+    #[serde(default)]
+    pub assertions_checked: usize,
+    #[serde(default)]
+    pub assertions_passed: usize,
     pub digest: StateDigest,
     pub failures: Vec<String>,
 }
@@ -308,7 +314,14 @@ pub fn execute_self_test(
     let total_steps = scenario.steps.len();
     let mut completed_steps = 0usize;
 
+    if scenario.max_frames == 0 {
+        failures.push("invalid maxFrames: must be >= 1".to_string());
+    }
+
     for step in &scenario.steps {
+        if scenario.max_frames == 0 {
+            break;
+        }
         if executed_ticks >= scenario.max_frames {
             failures.push(format!("exceeded maxFrames ({})", scenario.max_frames));
             break;
@@ -486,51 +499,87 @@ pub fn execute_self_test(
         ));
     }
 
-    if let Some(min_goals) = scenario.expect.goals
-        && world.goals_reached.len() < min_goals
-    {
-        failures.push(format!(
-            "expected at least {min_goals} goal(s) reached, got {} ({:?})",
-            world.goals_reached.len(),
-            world.goals_reached
-        ));
+    let mut assertions_checked: usize = 0;
+    let mut assertions_passed: usize = 0;
+
+    if let Some(min_goals) = scenario.expect.goals {
+        assertions_checked += 1;
+        if world.goals_reached.len() < min_goals {
+            failures.push(format!(
+                "expected at least {min_goals} goal(s) reached, got {} ({:?})",
+                world.goals_reached.len(),
+                world.goals_reached
+            ));
+        } else {
+            assertions_passed += 1;
+        }
     }
 
-    if let Some(max_goals) = scenario.expect.max_goals
-        && world.goals_reached.len() > max_goals
-    {
-        failures.push(format!(
-            "expected at most {max_goals} goal(s) reached, got {} ({:?})",
-            world.goals_reached.len(),
-            world.goals_reached
-        ));
+    if let Some(max_goals) = scenario.expect.max_goals {
+        assertions_checked += 1;
+        if world.goals_reached.len() > max_goals {
+            failures.push(format!(
+                "expected at most {max_goals} goal(s) reached, got {} ({:?})",
+                world.goals_reached.len(),
+                world.goals_reached
+            ));
+        } else {
+            assertions_passed += 1;
+        }
     }
 
     if let Some(ref req_events) = scenario.expect.events {
         for ev_name in req_events {
+            assertions_checked += 1;
             if world.events_since(0, Some(ev_name), 1).is_empty() {
                 failures.push(format!("expected event '{ev_name}' was not emitted"));
+            } else {
+                assertions_passed += 1;
             }
         }
     }
 
-    let max_nf = scenario.expect.max_nonfinite.unwrap_or(0);
-    if world.nonfinite_scrubbed > max_nf {
+    if let Some(max_nf) = scenario.expect.max_nonfinite {
+        assertions_checked += 1;
+        if world.nonfinite_scrubbed > max_nf {
+            failures.push(format!(
+                "nonfinite_scrubbed={} exceeded max_nonfinite={max_nf}",
+                world.nonfinite_scrubbed
+            ));
+        } else {
+            assertions_passed += 1;
+        }
+    } else if world.nonfinite_scrubbed > 0 {
         failures.push(format!(
-            "nonfinite_scrubbed={} exceeded max_nonfinite={max_nf}",
+            "nonfinite_scrubbed={} exceeded max_nonfinite=0",
             world.nonfinite_scrubbed
         ));
     }
 
-    let max_se = scenario.expect.max_script_errors.unwrap_or(0);
-    if world.script_errors.len() > max_se {
+    if let Some(max_se) = scenario.expect.max_script_errors {
+        assertions_checked += 1;
+        if world.script_errors.len() > max_se {
+            let msgs: Vec<String> = world
+                .script_errors
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.module, e.hook, e.message))
+                .collect();
+            failures.push(format!(
+                "script_errors={} exceeded max_script_errors={max_se}: {}",
+                world.script_errors.len(),
+                msgs.join("; ")
+            ));
+        } else {
+            assertions_passed += 1;
+        }
+    } else if !world.script_errors.is_empty() {
         let msgs: Vec<String> = world
             .script_errors
             .iter()
             .map(|e| format!("{}:{}: {}", e.module, e.hook, e.message))
             .collect();
         failures.push(format!(
-            "script_errors={} exceeded max_script_errors={max_se}: {}",
+            "script_errors={} exceeded max_script_errors=0: {}",
             world.script_errors.len(),
             msgs.join("; ")
         ));
@@ -539,16 +588,20 @@ pub fn execute_self_test(
     if let Some(ref expect_states) = scenario.expect.script_state {
         for (eid, fields) in expect_states {
             let Some(ent) = world.entities.get(eid) else {
+                assertions_checked += fields.len().max(1);
                 failures.push(format!("script_state references unknown entity '{eid}'"));
                 continue;
             };
             for (k, expected_val) in fields {
+                assertions_checked += 1;
                 let actual = ent.script_state.get(k);
                 if actual != Some(expected_val) {
                     failures.push(format!(
                         "entity '{eid}' script_state['{k}'] expected {expected_val}, got {:?}",
                         actual
                     ));
+                } else {
+                    assertions_passed += 1;
                 }
             }
         }
@@ -556,6 +609,7 @@ pub fn execute_self_test(
 
     if let Some(ref moved) = scenario.expect.entity_moved {
         for (eid, min_dist) in moved {
+            assertions_checked += 1;
             match (start_positions.get(eid), world.entities.get(eid)) {
                 (Some(s), Some(e)) => {
                     let dx = e.transform.position[0] - s[0];
@@ -566,6 +620,8 @@ pub fn execute_self_test(
                         failures.push(format!(
                             "entity '{eid}' moved {dist:.3} m (< required {min_dist:.3} m)"
                         ));
+                    } else {
+                        assertions_passed += 1;
                     }
                 }
                 _ => failures.push(format!("entity_moved references unknown entity '{eid}'")),
@@ -573,26 +629,33 @@ pub fn execute_self_test(
         }
     }
 
-    if let Some(expected_overlay) = scenario.expect.overlay_open
-        && world.builtin_overlay_open != expected_overlay
-    {
-        failures.push(format!(
-            "expected overlayOpen={expected_overlay}, got {}",
-            world.builtin_overlay_open
-        ));
+    if let Some(expected_overlay) = scenario.expect.overlay_open {
+        assertions_checked += 1;
+        if world.builtin_overlay_open != expected_overlay {
+            failures.push(format!(
+                "expected overlayOpen={expected_overlay}, got {}",
+                world.builtin_overlay_open
+            ));
+        } else {
+            assertions_passed += 1;
+        }
     }
 
-    if let Some(expected_paused) = scenario.expect.paused
-        && world.clock.paused != expected_paused
-    {
-        failures.push(format!(
-            "expected paused={expected_paused}, got {}",
-            world.clock.paused
-        ));
+    if let Some(expected_paused) = scenario.expect.paused {
+        assertions_checked += 1;
+        if world.clock.paused != expected_paused {
+            failures.push(format!(
+                "expected paused={expected_paused}, got {}",
+                world.clock.paused
+            ));
+        } else {
+            assertions_passed += 1;
+        }
     }
 
     if let Some(ref clip_checks) = scenario.expect.sprite_anim_clip {
         for (eid, expected_clip) in clip_checks {
+            assertions_checked += 1;
             let Some(ent) = world.entities.get(eid) else {
                 failures.push(format!("spriteAnimClip references unknown entity '{eid}'"));
                 continue;
@@ -603,18 +666,23 @@ pub fn execute_self_test(
                     "spriteAnimClip['{eid}'] expected '{expected_clip}', got {:?}",
                     actual
                 ));
+            } else {
+                assertions_passed += 1;
             }
         }
     }
 
     if let Some(ref vis_checks) = scenario.expect.entity_visible {
         for (eid, expected_vis) in vis_checks {
+            assertions_checked += 1;
             match world.effective_entity_visible(eid) {
                 Some(actual) => {
                     if actual != *expected_vis {
                         failures.push(format!(
                             "entityVisible['{eid}'] expected {expected_vis}, got {actual}"
                         ));
+                    } else {
+                        assertions_passed += 1;
                     }
                 }
                 None => failures.push(format!("entityVisible references unknown entity '{eid}'")),
@@ -627,6 +695,18 @@ pub fn execute_self_test(
         || scenario.expect.ui_image_asset.is_some();
 
     if need_ui_layout {
+        let ui_check_count = scenario
+            .expect
+            .ui_text_contains
+            .as_ref()
+            .map_or(0, BTreeMap::len)
+            + scenario.expect.ui_visible.as_ref().map_or(0, BTreeMap::len)
+            + scenario
+                .expect
+                .ui_image_asset
+                .as_ref()
+                .map_or(0, BTreeMap::len);
+        assertions_checked += ui_check_count;
         if let Some(doc) = world.scene.ui.as_ref() {
             match layout_world_ui(world, doc, 1280.0, 720.0) {
                 Ok(layout) => {
@@ -639,6 +719,8 @@ pub fn execute_self_test(
                                         failures.push(format!(
                                             "uiTextContains['{node_id}'] expected '{needle}', got '{actual}'"
                                         ));
+                                    } else {
+                                        assertions_passed += 1;
                                     }
                                 }
                                 None => failures.push(format!(
@@ -656,6 +738,8 @@ pub fn execute_self_test(
                                             "uiVisible['{node_id}'] expected {expected_vis}, got {}",
                                             n.visible
                                         ));
+                                    } else {
+                                        assertions_passed += 1;
                                     }
                                 }
                                 None => failures.push(format!(
@@ -673,6 +757,8 @@ pub fn execute_self_test(
                                             "uiImageAsset['{node_id}'] expected {:?}, got {:?}",
                                             expected_img, n.image_asset
                                         ));
+                                    } else {
+                                        assertions_passed += 1;
                                     }
                                 }
                                 None => failures.push(format!(
@@ -689,6 +775,11 @@ pub fn execute_self_test(
         }
     }
 
+    if assertions_checked == 0 && scenario.save_data.is_none() {
+        failures
+            .push("scenario checked 0 explicit assertions (empty expect is rejected)".to_string());
+    }
+
     SelfTestReport {
         ok: failures.is_empty(),
         scenario: scenario_name,
@@ -700,6 +791,9 @@ pub fn execute_self_test(
         overlay_open: world.builtin_overlay_open,
         paused: world.clock.paused,
         unexecuted_steps,
+        executed_ticks,
+        assertions_checked,
+        assertions_passed,
         digest: world.digest(),
         failures,
     }

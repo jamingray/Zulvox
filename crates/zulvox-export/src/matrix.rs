@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::pak::verify_pak_file;
-use crate::{ExportConfig, ExportProfile, ExportTarget, TargetExecutionStatus, export_project};
+use crate::{
+    ExportConfig, ExportProfile, ExportTarget, ExportVerificationStages, StageStatus,
+    TargetExecutionStatus, VerificationStage, export_project,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -48,6 +51,8 @@ pub struct MatrixCaseResult {
     pub test_ok: bool,
     pub runtime_status: TargetExecutionStatus,
     pub scaffold_only: bool,
+    pub release_ok: bool,
+    pub stages: ExportVerificationStages,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +138,7 @@ pub fn default_benchmark_cases(workspace_root: &Path) -> Vec<MatrixCase> {
                 max_ticks: 900,
             },
             expected_digest: Some(
-                "e85a4094a7e03fd937e2a3b65d4932e869bebdf1cb40c6a51f7445998ee209ef".to_string(),
+                "77452a0ae163f299faf5069462d42dc315ab1a1ad78b2ec8e01760dbfdb0fe80".to_string(),
             ),
         },
         MatrixCase {
@@ -288,6 +293,16 @@ pub fn run_export_matrix(
             let report = match export_project(&cfg) {
                 Ok(r) => r,
                 Err(e) => {
+                    let stages = ExportVerificationStages {
+                        package: StageStatus::Failed,
+                        content_validation: StageStatus::Failed,
+                        native_build: StageStatus::Skipped,
+                        launch: StageStatus::Skipped,
+                        rendered_frame: StageStatus::Skipped,
+                        scenario: StageStatus::Skipped,
+                        digest_comparison: StageStatus::Skipped,
+                        signing: StageStatus::Skipped,
+                    };
                     results.push(MatrixCaseResult {
                         name: case.name.clone(),
                         target,
@@ -298,6 +313,8 @@ pub fn run_export_matrix(
                         test_ok: false,
                         runtime_status: TargetExecutionStatus::Failed,
                         scaffold_only: matches!(target, ExportTarget::Android | ExportTarget::Ios),
+                        release_ok: false,
+                        stages,
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: case.expected_digest.as_ref().map(|_| false),
@@ -371,6 +388,55 @@ pub fn run_export_matrix(
                         && test_ok
                         && !scaffold_only
                         && digest_match.unwrap_or(true);
+                    let stages = ExportVerificationStages {
+                        package: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        content_validation: if report.preflight.ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        native_build: if report.native_binary_embedded {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        launch: if !pak_valid {
+                            StageStatus::Failed
+                        } else if !cfg!(windows) {
+                            StageStatus::Unsupported
+                        } else if test_ok || digest.is_some() {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        rendered_frame: if cfg!(windows) {
+                            StageStatus::Skipped
+                        } else {
+                            StageStatus::Unsupported
+                        },
+                        scenario: runtime_status,
+                        digest_comparison: match digest_match {
+                            Some(true) => StageStatus::Passed,
+                            Some(false) => StageStatus::Failed,
+                            None => StageStatus::Skipped,
+                        },
+                        signing: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                    };
+                    let req = ExportVerificationStages::required_stages(
+                        ExportTarget::Windows,
+                        case.expected_digest.is_some(),
+                        false,
+                        false,
+                    );
+                    let release_ok = stages.release_ok_for(&req);
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
@@ -381,6 +447,8 @@ pub fn run_export_matrix(
                         test_ok,
                         runtime_status,
                         scaffold_only,
+                        release_ok,
+                        stages,
                         digest,
                         expected_digest: case.expected_digest.clone(),
                         digest_match,
@@ -460,6 +528,50 @@ pub fn run_export_matrix(
                         && test_ok
                         && !scaffold_only
                         && digest_match.unwrap_or(true);
+                    let stages = ExportVerificationStages {
+                        package: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        content_validation: if report.preflight.ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        native_build: if report.native_binary_embedded {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Unsupported
+                        },
+                        launch: runtime_status,
+                        rendered_frame: if runtime_status == TargetExecutionStatus::Unsupported {
+                            StageStatus::Unsupported
+                        } else {
+                            StageStatus::Skipped
+                        },
+                        scenario: runtime_status,
+                        digest_comparison: match digest_match {
+                            Some(true) => StageStatus::Passed,
+                            Some(false) => StageStatus::Failed,
+                            None if runtime_status == TargetExecutionStatus::Unsupported => {
+                                StageStatus::Unsupported
+                            }
+                            None => StageStatus::Skipped,
+                        },
+                        signing: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                    };
+                    let req = ExportVerificationStages::required_stages(
+                        ExportTarget::Linux,
+                        case.expected_digest.is_some(),
+                        false,
+                        false,
+                    );
+                    let release_ok = stages.release_ok_for(&req);
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
@@ -470,6 +582,8 @@ pub fn run_export_matrix(
                         test_ok,
                         runtime_status,
                         scaffold_only,
+                        release_ok,
+                        stages,
                         digest,
                         expected_digest: case.expected_digest.clone(),
                         digest_match,
@@ -505,6 +619,36 @@ pub fn run_export_matrix(
                     };
                     let test_ok = false;
                     let ok = package_ok && pv && test_ok && !scaffold_only;
+                    let stages = ExportVerificationStages {
+                        package: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        content_validation: if report.preflight.ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        native_build: if report.native_binary_embedded {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Unsupported
+                        },
+                        launch: runtime_status,
+                        rendered_frame: runtime_status,
+                        scenario: runtime_status,
+                        digest_comparison: if case.expected_digest.is_some() {
+                            runtime_status
+                        } else {
+                            StageStatus::Skipped
+                        },
+                        signing: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                    };
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
@@ -515,6 +659,8 @@ pub fn run_export_matrix(
                         test_ok,
                         runtime_status,
                         scaffold_only,
+                        release_ok: false,
+                        stages,
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: None,
@@ -580,6 +726,35 @@ pub fn run_export_matrix(
                         TargetExecutionStatus::Failed
                     };
                     let ok = package_ok && pak_valid && test_ok;
+                    let stages = ExportVerificationStages {
+                        package: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        content_validation: if report.preflight.ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                        native_build: StageStatus::Skipped,
+                        launch: runtime_status,
+                        rendered_frame: StageStatus::Skipped,
+                        scenario: runtime_status,
+                        digest_comparison: StageStatus::Skipped,
+                        signing: if package_ok {
+                            StageStatus::Passed
+                        } else {
+                            StageStatus::Failed
+                        },
+                    };
+                    let req = [
+                        VerificationStage::Package,
+                        VerificationStage::ContentValidation,
+                        VerificationStage::Launch,
+                        VerificationStage::Scenario,
+                    ];
+                    let release_ok = stages.release_ok_for(&req);
                     MatrixCaseResult {
                         name: case.name.clone(),
                         target,
@@ -590,6 +765,8 @@ pub fn run_export_matrix(
                         test_ok,
                         runtime_status,
                         scaffold_only: false,
+                        release_ok,
+                        stages,
                         digest: None,
                         expected_digest: case.expected_digest.clone(),
                         digest_match: None,

@@ -51,6 +51,41 @@ pub struct FbxImportReport {
     pub bounds_max: [f32; 3],
 }
 
+/// Source feature summary extracted from a binary or ASCII `.fbx` file prior to conversion.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FbxFeatureProbe {
+    pub fbx_format: String,
+    pub fbx_version: u32,
+    pub mesh_count: usize,
+    pub joint_count: usize,
+    pub material_count: usize,
+    pub texture_count: usize,
+    pub animation_stack_count: usize,
+    pub has_skinning: bool,
+    pub has_blendshapes: bool,
+    pub has_animations: bool,
+    pub has_textures: bool,
+    pub unit_scale_factor: f64,
+    pub unit_scale_m: f32,
+    pub coord_axis: i32,
+    pub up_axis: i32,
+    pub front_axis: i32,
+    pub handedness: String,
+    pub unsupported_by_native: Vec<String>,
+}
+
+impl FbxFeatureProbe {
+    /// Returns `true` when the FBX contains features that native FBX-to-GLB conversion drops.
+    pub fn needs_external_bridge(&self) -> bool {
+        self.has_skinning
+            || self.has_blendshapes
+            || self.has_animations
+            || self.has_textures
+            || self.material_count > 1
+    }
+}
+
 #[derive(Debug, Clone)]
 enum FbxProp {
     I16(i16),
@@ -846,6 +881,384 @@ pub fn convert_fbx_file_to_glb(
     convert_fbx_bytes_to_glb(&bytes, opts)
 }
 
+fn compute_handedness(
+    coord_axis: i32,
+    coord_sign: i32,
+    up_axis: i32,
+    up_sign: i32,
+    front_axis: i32,
+    front_sign: i32,
+) -> String {
+    let axis_vec = |axis: i32, sign: i32| -> [i32; 3] {
+        let s = if sign < 0 { -1 } else { 1 };
+        match axis {
+            0 => [s, 0, 0],
+            1 => [0, s, 0],
+            2 => [0, 0, s],
+            _ => [0, 0, 0],
+        }
+    };
+    let r = axis_vec(coord_axis, coord_sign);
+    let u = axis_vec(up_axis, up_sign);
+    let f = axis_vec(front_axis, front_sign);
+    // Determinant of [r, u, f]
+    let det = r[0] * (u[1] * f[2] - u[2] * f[1]) - r[1] * (u[0] * f[2] - u[2] * f[0])
+        + r[2] * (u[0] * f[1] - u[1] * f[0]);
+    if det < 0 {
+        "left-handed".to_string()
+    } else if det > 0 {
+        "right-handed".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn finalize_probe(mut probe: FbxFeatureProbe) -> FbxFeatureProbe {
+    probe.unit_scale_m = if probe.unit_scale_factor.is_finite() && probe.unit_scale_factor > 0.0 {
+        (probe.unit_scale_factor * 0.01) as f32
+    } else {
+        1.0
+    };
+    let mut unsupported = Vec::new();
+    if probe.has_skinning {
+        unsupported.push("skinning".to_string());
+    }
+    if probe.has_blendshapes {
+        unsupported.push("blendshapes".to_string());
+    }
+    if probe.has_animations {
+        unsupported.push("animations".to_string());
+    }
+    if probe.has_textures {
+        unsupported.push("textures".to_string());
+    }
+    if probe.material_count > 1 {
+        unsupported.push("multiple-materials".to_string());
+    }
+    probe.unsupported_by_native = unsupported;
+    probe
+}
+
+fn prop_as_str(p: &FbxProp) -> Option<&str> {
+    match p {
+        FbxProp::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn probe_binary_fbx(bytes: &[u8]) -> Result<FbxFeatureProbe, ProcgenError> {
+    if bytes.len() < 27 {
+        return Err(ProcgenError::FbxParse("binary FBX header truncated".into()));
+    }
+    let mut cur = Cursor::new(bytes);
+    let _ = cur.read_bytes(23)?;
+    let version = cur.read_u32()?;
+    let mut roots = Vec::new();
+    while let Some(node) = read_fbx_node(&mut cur, version, 0)? {
+        roots.push(node);
+    }
+
+    let mut mesh_count = 0usize;
+    let mut joint_count = 0usize;
+    let mut cluster_count = 0usize;
+    let mut material_count = 0usize;
+    let mut texture_count = 0usize;
+    let mut animation_stack_count = 0usize;
+    let mut has_skinning = false;
+    let mut has_blendshapes = false;
+    let mut has_animations = false;
+
+    let mut unit_scale_factor = 1.0_f64;
+    let mut coord_axis = 0_i32;
+    let mut coord_sign = 1_i32;
+    let mut up_axis = 1_i32;
+    let mut up_sign = 1_i32;
+    let mut front_axis = 2_i32;
+    let mut front_sign = 1_i32;
+
+    if let Some(gs) = roots.iter().find(|n| n.name == "GlobalSettings")
+        && let Some(p70) = gs.children.iter().find(|c| c.name == "Properties70")
+    {
+        for p in &p70.children {
+            if p.name != "P" {
+                continue;
+            }
+            let Some(name) = p.props.first().and_then(prop_as_str) else {
+                continue;
+            };
+            let val = p.props.get(4).and_then(prop_to_f64);
+            match (name, val) {
+                ("UnitScaleFactor", Some(v)) if v.is_finite() && v > 0.0 => unit_scale_factor = v,
+                ("CoordAxis", Some(v)) => coord_axis = v.round() as i32,
+                ("CoordAxisSign", Some(v)) => coord_sign = v.round() as i32,
+                ("UpAxis", Some(v)) => up_axis = v.round() as i32,
+                ("UpAxisSign", Some(v)) => up_sign = v.round() as i32,
+                ("FrontAxis", Some(v)) => front_axis = v.round() as i32,
+                ("FrontAxisSign", Some(v)) => front_sign = v.round() as i32,
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(objects) = roots.iter().find(|n| n.name == "Objects") {
+        for obj in &objects.children {
+            let subtype = obj
+                .props
+                .get(2)
+                .and_then(prop_as_str)
+                .or_else(|| obj.props.get(1).and_then(prop_as_str))
+                .unwrap_or("");
+            match obj.name.as_str() {
+                "Geometry" => {
+                    if subtype.eq_ignore_ascii_case("Shape") {
+                        has_blendshapes = true;
+                    } else if obj
+                        .children
+                        .iter()
+                        .any(|c| c.name == "Vertices" || c.name == "PolygonVertexIndex")
+                        || subtype.eq_ignore_ascii_case("Mesh")
+                    {
+                        mesh_count += 1;
+                    }
+                }
+                "Material" => material_count += 1,
+                "Texture" | "Video" => {
+                    if obj.name == "Texture" {
+                        texture_count += 1;
+                    }
+                }
+                "Model" => {
+                    if subtype.eq_ignore_ascii_case("LimbNode")
+                        || subtype.eq_ignore_ascii_case("Skeleton")
+                    {
+                        has_skinning = true;
+                        joint_count += 1;
+                    }
+                }
+                "NodeAttribute" => {
+                    if subtype.eq_ignore_ascii_case("LimbNode")
+                        || subtype.eq_ignore_ascii_case("Skeleton")
+                    {
+                        has_skinning = true;
+                    }
+                }
+                "Deformer" => {
+                    if subtype.eq_ignore_ascii_case("Skin") {
+                        has_skinning = true;
+                    } else if subtype.eq_ignore_ascii_case("Cluster") {
+                        has_skinning = true;
+                        cluster_count += 1;
+                    } else if subtype.eq_ignore_ascii_case("BlendShape")
+                        || subtype.eq_ignore_ascii_case("BlendShapeChannel")
+                    {
+                        has_blendshapes = true;
+                    }
+                }
+                "AnimationStack" => {
+                    has_animations = true;
+                    animation_stack_count += 1;
+                }
+                "AnimationLayer" | "AnimationCurve" | "AnimationCurveNode" => {
+                    has_animations = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(takes) = roots.iter().find(|n| n.name == "Takes")
+        && takes.children.iter().any(|c| c.name == "Take")
+    {
+        has_animations = true;
+        animation_stack_count =
+            animation_stack_count.max(takes.children.iter().filter(|c| c.name == "Take").count());
+    }
+
+    Ok(finalize_probe(FbxFeatureProbe {
+        fbx_format: "binary-fbx".to_string(),
+        fbx_version: version,
+        mesh_count,
+        joint_count: joint_count.max(cluster_count),
+        material_count,
+        texture_count,
+        animation_stack_count,
+        has_skinning,
+        has_blendshapes,
+        has_animations,
+        has_textures: texture_count > 0,
+        unit_scale_factor,
+        unit_scale_m: 0.01,
+        coord_axis,
+        up_axis,
+        front_axis,
+        handedness: compute_handedness(
+            coord_axis, coord_sign, up_axis, up_sign, front_axis, front_sign,
+        ),
+        unsupported_by_native: Vec::new(),
+    }))
+}
+
+fn probe_ascii_fbx(text: &str) -> Result<FbxFeatureProbe, ProcgenError> {
+    let mut version = 7400u32;
+    if let Some(vp) = text.find("FBXVersion:") {
+        let num: String = text[vp + 11..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(v) = num.parse::<u32>() {
+            version = v;
+        }
+    }
+
+    let mut mesh_count = 0usize;
+    let mut joint_count = 0usize;
+    let mut cluster_count = 0usize;
+    let mut material_count = 0usize;
+    let mut texture_count = 0usize;
+    let mut animation_stack_count = 0usize;
+    let mut has_skinning = false;
+    let mut has_blendshapes = false;
+    let mut has_animations = false;
+
+    let mut unit_scale_factor = 1.0_f64;
+    let mut coord_axis = 0_i32;
+    let mut coord_sign = 1_i32;
+    let mut up_axis = 1_i32;
+    let mut up_sign = 1_i32;
+    let mut front_axis = 2_i32;
+    let mut front_sign = 1_i32;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with("Geometry:") {
+            if line.contains("\"Shape\"") {
+                has_blendshapes = true;
+            } else {
+                mesh_count += 1;
+            }
+        } else if line.starts_with("Material:") {
+            material_count += 1;
+        } else if line.starts_with("Texture:") {
+            texture_count += 1;
+        } else if line.starts_with("Model:") {
+            if line.contains("\"LimbNode\"") || line.contains("\"Skeleton\"") {
+                has_skinning = true;
+                joint_count += 1;
+            }
+        } else if line.starts_with("NodeAttribute:") {
+            if line.contains("\"LimbNode\"") || line.contains("\"Skeleton\"") {
+                has_skinning = true;
+            }
+        } else if line.starts_with("Deformer:") {
+            if line.contains("\"Skin\"") {
+                has_skinning = true;
+            } else if line.contains("\"Cluster\"") {
+                has_skinning = true;
+                cluster_count += 1;
+            } else if line.contains("\"BlendShape\"") || line.contains("\"BlendShapeChannel\"") {
+                has_blendshapes = true;
+            }
+        } else if line.starts_with("AnimationStack:") {
+            has_animations = true;
+            animation_stack_count += 1;
+        } else if line.starts_with("AnimationLayer:")
+            || line.starts_with("AnimationCurve:")
+            || line.starts_with("AnimationCurveNode:")
+        {
+            has_animations = true;
+        } else if line.starts_with("Take:") {
+            has_animations = true;
+            animation_stack_count = animation_stack_count.max(1);
+        } else if line.starts_with("P:") {
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() >= 5 {
+                let last_val = parts.last().and_then(|s| s.trim().parse::<f64>().ok());
+                if line.contains("\"UnitScaleFactor\"")
+                    && let Some(v) = last_val
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    unit_scale_factor = v;
+                } else if line.contains("\"CoordAxis\"")
+                    && let Some(v) = last_val
+                {
+                    coord_axis = v.round() as i32;
+                } else if line.contains("\"CoordAxisSign\"")
+                    && let Some(v) = last_val
+                {
+                    coord_sign = v.round() as i32;
+                } else if line.contains("\"UpAxis\"")
+                    && let Some(v) = last_val
+                {
+                    up_axis = v.round() as i32;
+                } else if line.contains("\"UpAxisSign\"")
+                    && let Some(v) = last_val
+                {
+                    up_sign = v.round() as i32;
+                } else if line.contains("\"FrontAxis\"")
+                    && let Some(v) = last_val
+                {
+                    front_axis = v.round() as i32;
+                } else if line.contains("\"FrontAxisSign\"")
+                    && let Some(v) = last_val
+                {
+                    front_sign = v.round() as i32;
+                }
+            }
+        }
+    }
+
+    Ok(finalize_probe(FbxFeatureProbe {
+        fbx_format: "ascii-fbx".to_string(),
+        fbx_version: version,
+        mesh_count,
+        joint_count: joint_count.max(cluster_count),
+        material_count,
+        texture_count,
+        animation_stack_count,
+        has_skinning,
+        has_blendshapes,
+        has_animations,
+        has_textures: texture_count > 0,
+        unit_scale_factor,
+        unit_scale_m: 0.01,
+        coord_axis,
+        up_axis,
+        front_axis,
+        handedness: compute_handedness(
+            coord_axis, coord_sign, up_axis, up_sign, front_axis, front_sign,
+        ),
+        unsupported_by_native: Vec::new(),
+    }))
+}
+
+/// Probes binary or ASCII FBX bytes for skinning, blendshapes, animations, materials, units, and axes.
+pub fn probe_fbx_bytes(bytes: &[u8]) -> Result<FbxFeatureProbe, ProcgenError> {
+    let is_binary = bytes.len() >= FBX_BINARY_MAGIC.len()
+        && &bytes[..FBX_BINARY_MAGIC.len()] == FBX_BINARY_MAGIC;
+    if is_binary {
+        probe_binary_fbx(bytes)
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            ProcgenError::FbxParse("FBX is neither valid binary FBX nor UTF-8 ASCII FBX".into())
+        })?;
+        probe_ascii_fbx(text)
+    }
+}
+
+/// Probes an `.fbx` file on disk for skinning, blendshapes, animations, materials, units, and axes.
+pub fn probe_fbx_features(path: &Path) -> Result<FbxFeatureProbe, ProcgenError> {
+    let bytes = std::fs::read(path).map_err(|source| ProcgenError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    probe_fbx_bytes(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,5 +1478,85 @@ Objects:  {
         assert_eq!(rep_a.triangle_count, 2);
         assert!((rep_a.bounds_min[1] - 0.0).abs() < 1e-4);
         assert_eq!(&rep_a.glb_bytes[0..4], b"glTF");
+    }
+
+    #[test]
+    fn probes_binary_and_ascii_fbx_features() {
+        let bin_fbx = build_test_binary_fbx_quad();
+        let bin_probe = probe_fbx_bytes(&bin_fbx).expect("binary probe");
+        assert_eq!(bin_probe.fbx_format, "binary-fbx");
+        assert_eq!(bin_probe.mesh_count, 1);
+        assert_eq!(bin_probe.material_count, 1);
+        assert!(!bin_probe.has_skinning);
+        assert!(!bin_probe.has_animations);
+        assert!(!bin_probe.needs_external_bridge());
+
+        let rigged_ascii = r#"
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+    FBXVersion: 7400
+}
+GlobalSettings:  {
+    Properties70:  {
+        P: "UnitScaleFactor", "double", "Number", "",100
+        P: "UpAxis", "int", "Integer", "",1
+        P: "FrontAxis", "int", "Integer", "",2
+        P: "CoordAxis", "int", "Integer", "",0
+    }
+}
+Objects:  {
+    Geometry: 1, "Geometry::Hero", "Mesh" {
+        Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }
+        PolygonVertexIndex: *3 { a: 0,1,-3 }
+    }
+    Model: 2, "Model::RootBone", "LimbNode" {
+    }
+    Deformer: 3, "Deformer::Skin", "Skin" {
+    }
+    Deformer: 4, "Deformer::ClusterRoot", "Cluster" {
+    }
+    Deformer: 5, "Deformer::Smile", "BlendShape" {
+    }
+    Texture: 6, "Texture::Albedo", "" {
+    }
+    AnimationStack: 7, "AnimStack::Idle", "" {
+    }
+    AnimationCurve: 8, "AnimationCurve::Rot", "" {
+    }
+}
+"#;
+        let probe = probe_fbx_bytes(rigged_ascii.as_bytes()).expect("ascii rigged probe");
+        assert_eq!(probe.fbx_format, "ascii-fbx");
+        assert_eq!(probe.mesh_count, 1);
+        assert_eq!(probe.joint_count, 1);
+        assert_eq!(probe.texture_count, 1);
+        assert_eq!(probe.animation_stack_count, 1);
+        assert!(probe.has_skinning);
+        assert!(probe.has_blendshapes);
+        assert!(probe.has_animations);
+        assert!(probe.has_textures);
+        assert!((probe.unit_scale_m - 1.0).abs() < 1e-5);
+        assert_eq!(probe.handedness, "right-handed");
+        assert!(probe.needs_external_bridge());
+        assert!(
+            probe
+                .unsupported_by_native
+                .contains(&"skinning".to_string())
+        );
+        assert!(
+            probe
+                .unsupported_by_native
+                .contains(&"animations".to_string())
+        );
+        assert!(
+            probe
+                .unsupported_by_native
+                .contains(&"blendshapes".to_string())
+        );
+        assert!(
+            probe
+                .unsupported_by_native
+                .contains(&"textures".to_string())
+        );
     }
 }

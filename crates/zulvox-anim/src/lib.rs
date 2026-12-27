@@ -13,8 +13,10 @@ pub use graph::{
 };
 pub use ik::{IkTargetOverride, solve_two_bone_ik};
 pub use loader::{
-    AnimChannel, AnimationClip, ChannelPath, EmbeddedTexture, JointDef, SkinnedAsset,
-    SkinnedSubMesh, SkinnedVertex, is_skinned_gltf, load_skinned_glb_bytes, load_skinned_gltf,
+    AnimChannel, AnimationClip, ChannelInterpolation, ChannelPath, EmbeddedTexture, JointDef,
+    SkinnedAsset, SkinnedAssetLoadReport, SkinnedSubMesh, SkinnedVertex, is_skinned_gltf,
+    load_skinned_glb_bytes, load_skinned_glb_bytes_with_report, load_skinned_gltf,
+    load_skinned_gltf_with_report,
 };
 pub use rigged_gen::{
     RiggedCharacterSpec, generate_rigged_character_glb, write_rigged_character_glb,

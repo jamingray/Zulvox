@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use zulvox_sim::world::LocalRollbackState;
 use zulvox_sim::{DigestVersion, EffectConfirmationMode, NetUiStatus, World, WorldSnapshot};
 
-use crate::protocol::{NetError, NetPacket, PlayerFrameInput};
+use crate::lobby::{AssembledSnapshot, JoinSnapshotBundle, SnapshotAssembler};
+use crate::protocol::{
+    LobbySlotInfo, NetError, NetPacket, PlayerFrameInput, build_net_input_window_snapshot,
+};
 use crate::transport::NetTransport;
 
 pub const DEFAULT_MAX_STALL_TICKS: u64 = 180;
@@ -83,14 +87,58 @@ pub enum StepOutcome {
     },
 }
 
-/// Deterministic peer-to-peer rollback engine layered cleanly over `WorldSnapshot` + `StateDigest`.
+struct LocalRollbackRing {
+    slots: Vec<Option<LocalRollbackState>>,
+    capacity: usize,
+}
+
+impl LocalRollbackRing {
+    fn new(max_rollback_frames: u32) -> Self {
+        let capacity = (max_rollback_frames as usize).saturating_add(32).max(40);
+        Self {
+            slots: vec![None; capacity],
+            capacity,
+        }
+    }
+
+    #[inline]
+    fn slot_index(&self, tick: u64) -> usize {
+        (tick as usize) % self.capacity
+    }
+
+    fn capture_from_world(&mut self, tick: u64, world: &World) {
+        let idx = self.slot_index(tick);
+        if let Some(ref mut existing) = self.slots[idx] {
+            world.capture_local_rollback_state_into(existing);
+        } else {
+            self.slots[idx] = Some(world.capture_local_rollback_state());
+        }
+    }
+
+    fn get(&self, tick: u64) -> Option<&LocalRollbackState> {
+        let idx = self.slot_index(tick);
+        self.slots[idx].as_ref().filter(|s| s.tick() == tick)
+    }
+
+    fn oldest_tick(&self) -> u64 {
+        self.slots
+            .iter()
+            .flatten()
+            .map(LocalRollbackState::tick)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+/// Deterministic peer-to-peer rollback engine layered over a preallocated typed
+/// `LocalRollbackState` ring buffer and `StateDigest`.
 pub struct RollbackSession<T: NetTransport> {
     pub config: RollbackConfig,
     pub transport: T,
     current_tick: u64,
     confirmed_tick: u64,
-    /// Snapshot captured *after* simulating tick `k`. Entry `0` is initial world state.
-    snapshots: BTreeMap<u64, WorldSnapshot>,
+    /// Preallocated bounded ring of typed `LocalRollbackState` captured after tick `k`.
+    snapshots: LocalRollbackRing,
     /// Authoritative/local confirmed inputs: `tick -> player_index -> input`.
     confirmed_inputs: BTreeMap<u64, BTreeMap<u8, PlayerFrameInput>>,
     /// Inputs actually fed into the simulation for tick `k` (confirmed or predicted).
@@ -120,6 +168,12 @@ pub struct RollbackSession<T: NetTransport> {
     next_ping_seq: u64,
     spectator: bool,
     digest_version: DigestVersion,
+    has_spectators: bool,
+    snapshot_assembler: SnapshotAssembler,
+    assembled_snapshots: Vec<AssembledSnapshot>,
+    pending_control_packets: Vec<(u8, NetPacket)>,
+    pending_lobby_states: Vec<(String, Vec<LobbySlotInfo>, bool)>,
+    pending_snapshot_chunks: Vec<NetPacket>,
 }
 
 impl<T: NetTransport> RollbackSession<T> {
@@ -155,15 +209,13 @@ impl<T: NetTransport> RollbackSession<T> {
             ));
         }
 
-        let snap0 = initial_world
-            .snapshot()
-            .map_err(|e| NetError::Sim(e.to_string()))?;
+        let initial_tick = initial_world.clock.tick;
         let d0 = initial_world.digest_with_version(digest_version).overall;
 
-        let mut snapshots = BTreeMap::new();
-        snapshots.insert(0, snap0);
+        let mut snapshots = LocalRollbackRing::new(config.max_rollback_frames);
+        snapshots.capture_from_world(initial_tick, initial_world);
         let mut digests = BTreeMap::new();
-        digests.insert(0, d0);
+        digests.insert(initial_tick, d0);
 
         // Seed idle confirmed inputs for the initial input-delay window on every player
         // so all peers agree identically on ticks `1..=input_delay_frames`.
@@ -173,16 +225,15 @@ impl<T: NetTransport> RollbackSession<T> {
         for p in 0..config.player_count {
             t0_inputs.insert(p, PlayerFrameInput::idle());
         }
-        applied_inputs.insert(0, t0_inputs);
+        applied_inputs.insert(initial_tick, t0_inputs);
 
-        for t in 1..=(config.input_delay_frames as u64) {
+        for t in (initial_tick + 1)..=(initial_tick + config.input_delay_frames as u64) {
             let entry = confirmed_inputs.entry(t).or_default();
             for p in 0..config.player_count {
                 entry.insert(p, PlayerFrameInput::idle());
             }
         }
 
-        let initial_tick = initial_world.clock.tick;
         let mut remote_ack_tick = BTreeMap::new();
         for p in 0..config.player_count {
             if p != config.local_player {
@@ -214,6 +265,12 @@ impl<T: NetTransport> RollbackSession<T> {
             next_ping_seq: 1,
             spectator: false,
             digest_version,
+            has_spectators: false,
+            snapshot_assembler: SnapshotAssembler::default(),
+            assembled_snapshots: Vec::new(),
+            pending_control_packets: Vec::new(),
+            pending_lobby_states: Vec::new(),
+            pending_snapshot_chunks: Vec::new(),
         })
     }
 
@@ -261,14 +318,32 @@ impl<T: NetTransport> RollbackSession<T> {
         world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         let base_tick = snapshot.clock.tick;
         let digest = world.digest_with_version(digest_version).overall;
-        let mut snapshots = BTreeMap::new();
-        snapshots.insert(base_tick, snapshot);
+        let mut snapshots = LocalRollbackRing::new(config.max_rollback_frames);
+        snapshots.capture_from_world(base_tick, world);
         let mut digests = BTreeMap::new();
         digests.insert(base_tick, digest);
+        let mut confirmed_inputs: BTreeMap<u64, BTreeMap<u8, PlayerFrameInput>> = BTreeMap::new();
         let mut applied_inputs = BTreeMap::new();
         let mut base_map = BTreeMap::new();
         for p in 0..config.player_count {
             base_map.insert(p, PlayerFrameInput::from_input_state(world.player_input(p)));
+        }
+        let mut last_local_target_tick = base_tick;
+        if let Some(ref win) = snapshot.net_input_window
+            && win.base_tick == base_tick
+        {
+            for (&p, frame) in &win.prev_player_inputs {
+                base_map.insert(p, PlayerFrameInput::from_held_frame(frame));
+            }
+            for (&t, map) in &win.delayed_input_window {
+                if t > base_tick {
+                    let entry = confirmed_inputs.entry(t).or_default();
+                    for (&p, frame) in map {
+                        entry.insert(p, PlayerFrameInput::from_held_frame(frame));
+                    }
+                    last_local_target_tick = last_local_target_tick.max(t);
+                }
+            }
         }
         applied_inputs.insert(base_tick, base_map);
 
@@ -285,7 +360,7 @@ impl<T: NetTransport> RollbackSession<T> {
             current_tick: base_tick,
             confirmed_tick: base_tick,
             snapshots,
-            confirmed_inputs: BTreeMap::new(),
+            confirmed_inputs,
             applied_inputs,
             digests,
             remote_checksums: BTreeMap::new(),
@@ -296,14 +371,274 @@ impl<T: NetTransport> RollbackSession<T> {
             stall_ticks_waiting: 0,
             max_stall_ticks: DEFAULT_MAX_STALL_TICKS,
             earliest_misprediction: None,
-            last_local_target_tick: base_tick,
+            last_local_target_tick,
             stats: RollbackStats::default(),
             desync_reports: Vec::new(),
             connected_peers: 0,
             next_ping_seq: 1,
             spectator,
             digest_version,
+            has_spectators: false,
+            snapshot_assembler: SnapshotAssembler::default(),
+            assembled_snapshots: Vec::new(),
+            pending_control_packets: Vec::new(),
+            pending_lobby_states: Vec::new(),
+            pending_snapshot_chunks: Vec::new(),
         })
+    }
+
+    /// Restores a late-joining peer or spectator from a [`JoinSnapshotBundle`], preserving exact
+    /// prior held button states (`prev_player_inputs`) and pending delayed inputs
+    /// (`delayed_input_window`) across the join boundary (`N2`).
+    pub fn from_join_bundle(
+        config: RollbackConfig,
+        transport: T,
+        bundle: &JoinSnapshotBundle,
+        world: &mut World,
+        spectator: bool,
+        digest_version: DigestVersion,
+    ) -> Result<Self, NetError> {
+        if !(1..=4).contains(&config.player_count) {
+            return Err(NetError::InvalidConfig(format!(
+                "player_count {} must be in 1..=4",
+                config.player_count
+            )));
+        }
+        if !spectator && config.local_player >= config.player_count {
+            return Err(NetError::InvalidConfig(format!(
+                "local_player {} must be < player_count {}",
+                config.local_player, config.player_count
+            )));
+        }
+        let snapshot = bundle.decode_world_snapshot()?;
+        world
+            .restore(&snapshot)
+            .map_err(|e| NetError::Sim(e.to_string()))?;
+        world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
+        let base_tick = bundle.tick;
+        let digest = world.digest_with_version(digest_version).overall;
+        let mut snapshots = LocalRollbackRing::new(config.max_rollback_frames);
+        snapshots.capture_from_world(base_tick, world);
+        let mut digests = BTreeMap::new();
+        digests.insert(base_tick, digest);
+
+        let mut base_map = BTreeMap::new();
+        for p in 0..config.player_count {
+            let inp = bundle
+                .prev_player_inputs
+                .get(&p)
+                .cloned()
+                .unwrap_or_else(|| PlayerFrameInput::from_input_state(world.player_input(p)));
+            base_map.insert(p, inp);
+        }
+        let mut applied_inputs = BTreeMap::new();
+        applied_inputs.insert(base_tick, base_map.clone());
+
+        let mut confirmed_inputs: BTreeMap<u64, BTreeMap<u8, PlayerFrameInput>> = BTreeMap::new();
+        confirmed_inputs.insert(base_tick, base_map);
+        for (&t, map) in &bundle.delayed_input_window {
+            if t > base_tick {
+                let entry = confirmed_inputs.entry(t).or_default();
+                for (&p, inp) in map {
+                    if p < config.player_count {
+                        entry.insert(p, inp.clone());
+                    }
+                }
+            }
+        }
+        let delay_end = base_tick + config.input_delay_frames as u64;
+        if !spectator {
+            for t in (base_tick + 1)..=delay_end {
+                let entry = confirmed_inputs.entry(t).or_default();
+                entry
+                    .entry(config.local_player)
+                    .or_insert_with(PlayerFrameInput::idle);
+            }
+        }
+
+        world.set_net_input_window(Some(build_net_input_window_snapshot(
+            base_tick,
+            config.input_delay_frames,
+            &bundle.prev_player_inputs,
+            &bundle.delayed_input_window,
+        )));
+
+        let mut remote_ack_tick = BTreeMap::new();
+        for p in 0..config.player_count {
+            if spectator || p != config.local_player {
+                remote_ack_tick.insert(p, base_tick);
+            }
+        }
+
+        Ok(Self {
+            config,
+            transport,
+            current_tick: base_tick,
+            confirmed_tick: base_tick,
+            snapshots,
+            confirmed_inputs,
+            applied_inputs,
+            digests,
+            remote_checksums: BTreeMap::new(),
+            remote_ack_tick,
+            max_remote_tick: BTreeMap::new(),
+            last_heard_ms: BTreeMap::new(),
+            disconnected_peers: BTreeSet::new(),
+            stall_ticks_waiting: 0,
+            max_stall_ticks: DEFAULT_MAX_STALL_TICKS,
+            earliest_misprediction: None,
+            last_local_target_tick: delay_end,
+            stats: RollbackStats::default(),
+            desync_reports: Vec::new(),
+            connected_peers: 0,
+            next_ping_seq: 1,
+            spectator,
+            digest_version,
+            has_spectators: false,
+            snapshot_assembler: SnapshotAssembler::default(),
+            assembled_snapshots: Vec::new(),
+            pending_control_packets: Vec::new(),
+            pending_lobby_states: Vec::new(),
+            pending_snapshot_chunks: Vec::new(),
+        })
+    }
+
+    /// Exports a [`JoinSnapshotBundle`] capturing `world`'s snapshot at `current_tick`,
+    /// exact prior held inputs (`prev_player_inputs`), and pending delayed inputs (`delayed_input_window`).
+    pub fn export_join_bundle(&self, world: &World) -> Result<JoinSnapshotBundle, NetError> {
+        let base_tick = self.current_tick;
+        let mut prev_player_inputs = BTreeMap::new();
+        for p in 0..self.config.player_count {
+            let inp = self
+                .applied_inputs
+                .get(&base_tick)
+                .and_then(|m| m.get(&p))
+                .cloned()
+                .or_else(|| {
+                    self.confirmed_inputs
+                        .get(&base_tick)
+                        .and_then(|m| m.get(&p))
+                        .cloned()
+                })
+                .unwrap_or_else(|| PlayerFrameInput::from_input_state(world.player_input(p)));
+            prev_player_inputs.insert(p, inp);
+        }
+
+        let mut delayed_input_window = BTreeMap::new();
+        for (&t, map) in self.confirmed_inputs.range((base_tick + 1)..) {
+            let mut filtered = BTreeMap::new();
+            for (&p, inp) in map {
+                if p < self.config.player_count {
+                    filtered.insert(p, inp.clone());
+                }
+            }
+            if !filtered.is_empty() {
+                delayed_input_window.insert(t, filtered);
+            }
+        }
+
+        let mut snap = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+        snap.net_input_window = Some(build_net_input_window_snapshot(
+            base_tick,
+            self.config.input_delay_frames,
+            &prev_player_inputs,
+            &delayed_input_window,
+        ));
+        let snapshot_bytes =
+            serde_json::to_vec(&snap).map_err(|e| NetError::Codec(e.to_string()))?;
+        let digest_overall = self
+            .digests
+            .get(&base_tick)
+            .cloned()
+            .unwrap_or_else(|| world.digest_with_version(self.digest_version).overall);
+
+        Ok(JoinSnapshotBundle {
+            bundle_version: 1,
+            tick: base_tick,
+            digest_overall,
+            snapshot_bytes,
+            delayed_input_window,
+            prev_player_inputs,
+            input_delay_frames: self.config.input_delay_frames,
+            player_count: self.config.player_count,
+        })
+    }
+
+    /// Registers a late-joining player slot at `at_tick`, expanding `player_count` if needed
+    /// and seeding the initial delayed-input window for the new player so host and joiner agree.
+    pub fn register_late_join_player(&mut self, player_index: u8, at_tick: u64) {
+        if player_index >= 4 {
+            return;
+        }
+        if player_index >= self.config.player_count {
+            self.config.player_count = player_index + 1;
+        }
+        self.disconnected_peers.remove(&player_index);
+        if player_index != self.config.local_player {
+            self.remote_ack_tick.entry(player_index).or_insert(at_tick);
+        }
+        let base_map = self.applied_inputs.entry(at_tick).or_default();
+        base_map
+            .entry(player_index)
+            .or_insert_with(PlayerFrameInput::idle);
+        let delay_end = at_tick + self.config.input_delay_frames as u64;
+        for t in (at_tick + 1)..=delay_end {
+            let entry = self.confirmed_inputs.entry(t).or_default();
+            entry
+                .entry(player_index)
+                .or_insert_with(PlayerFrameInput::idle);
+        }
+    }
+
+    pub fn set_has_spectators(&mut self, has_spectators: bool) {
+        self.has_spectators = has_spectators;
+    }
+
+    pub fn build_local_input_bundle(&self) -> Option<NetPacket> {
+        if self.spectator || self.last_local_target_tick == 0 {
+            return None;
+        }
+        let end = self.last_local_target_tick;
+        let window = self.config.input_redundancy.max(1) as u64;
+        let redundancy_start = end.saturating_sub(window - 1).max(1);
+        let min_ack = self.min_remote_ack();
+        let ack_start = min_ack.saturating_add(1).max(1);
+        let history_floor = end.saturating_sub(MAX_RESEND_HISTORY_TICKS - 1).max(1);
+        let start = redundancy_start.min(ack_start).max(history_floor);
+        let mut inputs = Vec::with_capacity((end.saturating_sub(start) + 1) as usize);
+        for t in start..=end {
+            if let Some(inp) = self
+                .confirmed_inputs
+                .get(&t)
+                .and_then(|m| m.get(&self.config.local_player))
+            {
+                inputs.push(inp.clone());
+            } else {
+                inputs.push(PlayerFrameInput::idle());
+            }
+        }
+        Some(NetPacket::InputBundle {
+            player_index: self.config.local_player,
+            start_tick: start,
+            inputs,
+            ack_tick: self.confirmed_tick,
+        })
+    }
+
+    pub fn drain_control_packets(&mut self) -> Vec<(u8, NetPacket)> {
+        std::mem::take(&mut self.pending_control_packets)
+    }
+
+    pub fn drain_lobby_states(&mut self) -> Vec<(String, Vec<LobbySlotInfo>, bool)> {
+        std::mem::take(&mut self.pending_lobby_states)
+    }
+
+    pub fn drain_snapshot_chunks(&mut self) -> Vec<NetPacket> {
+        std::mem::take(&mut self.pending_snapshot_chunks)
+    }
+
+    pub fn drain_assembled_snapshots(&mut self) -> Vec<AssembledSnapshot> {
+        std::mem::take(&mut self.assembled_snapshots)
     }
 
     pub fn digest_version(&self) -> DigestVersion {
@@ -512,13 +847,65 @@ impl<T: NetTransport> RollbackSession<T> {
                     {
                         self.disconnected_peers.insert(player_index);
                     }
+                    self.pending_control_packets.push((from_peer, pkt));
+                }
+                NetPacket::LobbyState {
+                    ref room_code,
+                    ref slots,
+                    started,
+                } => {
+                    self.last_heard_ms.insert(from_peer, now_ms);
+                    self.pending_lobby_states
+                        .push((room_code.clone(), slots.clone(), started));
+                    self.pending_control_packets.push((from_peer, pkt));
+                }
+                NetPacket::SnapshotChunk {
+                    transfer_id,
+                    tick,
+                    ref digest_overall,
+                    chunk_index,
+                    total_chunks,
+                    ref data_b64,
+                } => {
+                    self.last_heard_ms.insert(from_peer, now_ms);
+                    if let Ok(Some(assembled)) = self.snapshot_assembler.push_chunk_or_bundle(
+                        transfer_id,
+                        tick,
+                        digest_overall.clone(),
+                        chunk_index,
+                        total_chunks,
+                        data_b64,
+                    ) {
+                        self.assembled_snapshots.push(assembled);
+                    }
+                    self.pending_snapshot_chunks.push(pkt.clone());
+                    self.pending_control_packets.push((from_peer, pkt));
+                }
+                NetPacket::LobbyLeave {
+                    player_index: Some(p),
+                    ..
+                } => {
+                    if (self.spectator || p != self.config.local_player)
+                        && p < self.config.player_count
+                    {
+                        self.disconnected_peers.insert(p);
+                    }
+                    self.pending_control_packets.push((from_peer, pkt));
                 }
                 NetPacket::LobbyAnnounce { .. }
                 | NetPacket::LobbyJoin { .. }
-                | NetPacket::LobbyState { .. }
                 | NetPacket::LobbyReady { .. }
                 | NetPacket::SnapshotRequest { .. }
-                | NetPacket::SnapshotChunk { .. } => {}
+                | NetPacket::JoinRequest { .. }
+                | NetPacket::JoinAccept { .. }
+                | NetPacket::JoinReject { .. }
+                | NetPacket::SessionStart { .. }
+                | NetPacket::LobbyLeave {
+                    player_index: None, ..
+                } => {
+                    self.last_heard_ms.insert(from_peer, now_ms);
+                    self.pending_control_packets.push((from_peer, pkt));
+                }
             }
         }
         if !seen_remote.is_empty() {
@@ -577,17 +964,16 @@ impl<T: NetTransport> RollbackSession<T> {
             return Ok(0);
         }
         let restore_tick = bad_tick.saturating_sub(1);
-        let Some(snap) = self.snapshots.get(&restore_tick).cloned() else {
-            let oldest = self.snapshots.keys().copied().next().unwrap_or(0);
+        let Some(snap) = self.snapshots.get(restore_tick) else {
             return Err(NetError::RollbackOverflow {
                 target_tick: restore_tick,
-                oldest_snapshot: oldest,
+                oldest_snapshot: self.snapshots.oldest_tick(),
             });
         };
 
         world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         world
-            .restore(&snap)
+            .restore_local_rollback_state(snap)
             .map_err(|e| NetError::Sim(e.to_string()))?;
         world.discard_speculative_effects_after(restore_tick);
 
@@ -596,9 +982,8 @@ impl<T: NetTransport> RollbackSession<T> {
         for t in bad_tick..=target {
             self.apply_tick_inputs(world, t);
             world.step_tick();
-            let s = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+            self.snapshots.capture_from_world(t, world);
             let d = world.digest_with_version(self.digest_version).overall;
-            self.snapshots.insert(t, s);
             self.digests.insert(t, d);
         }
 
@@ -707,7 +1092,6 @@ impl<T: NetTransport> RollbackSession<T> {
             .current_tick
             .saturating_sub(MAX_RESEND_HISTORY_TICKS + self.config.max_rollback_frames as u64 + 16);
         let keep_from = desired_keep_from.max(max_retained_floor);
-        self.snapshots.retain(|&t, _| t >= keep_from);
         self.applied_inputs.retain(|&t, _| t >= keep_from);
         self.confirmed_inputs.retain(|&t, _| t >= keep_from);
         // Keep periodic digests slightly longer for delayed checksum packets.
@@ -869,9 +1253,8 @@ impl<T: NetTransport> RollbackSession<T> {
         world.step_tick();
         self.current_tick = next_tick;
 
-        let snap = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+        self.snapshots.capture_from_world(next_tick, world);
         let digest = world.digest_with_version(self.digest_version).overall;
-        self.snapshots.insert(next_tick, snap);
         self.digests.insert(next_tick, digest);
         self.advance_confirmed_tick(world);
 
@@ -901,12 +1284,12 @@ impl<T: NetTransport> RollbackSession<T> {
         offset_x: f32,
     ) -> Result<(), NetError> {
         let base_tick = self.confirmed_tick;
-        let Some(snap) = self.snapshots.get(&base_tick).cloned() else {
+        let Some(snap) = self.snapshots.get(base_tick) else {
             return Ok(());
         };
         world.set_effect_confirmation_mode(EffectConfirmationMode::SpeculativeRollback);
         world
-            .restore(&snap)
+            .restore_local_rollback_state(snap)
             .map_err(|e| NetError::Sim(e.to_string()))?;
         if let Some(ent) = world.entities.get(entity_id) {
             let mut pos = ent.transform.position;
@@ -915,16 +1298,14 @@ impl<T: NetTransport> RollbackSession<T> {
                 .set_entity_position(entity_id, pos)
                 .map_err(|e| NetError::Sim(e.to_string()))?;
         }
-        let corrupted = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+        self.snapshots.capture_from_world(base_tick, world);
         let d = world.digest_with_version(self.digest_version).overall;
-        self.snapshots.insert(base_tick, corrupted);
         self.digests.insert(base_tick, d);
         for t in (base_tick + 1)..=self.current_tick {
             self.apply_tick_inputs(world, t);
             world.step_tick();
-            let s = world.snapshot().map_err(|e| NetError::Sim(e.to_string()))?;
+            self.snapshots.capture_from_world(t, world);
             let dt = world.digest_with_version(self.digest_version).overall;
-            self.snapshots.insert(t, s);
             self.digests.insert(t, dt);
         }
         Ok(())

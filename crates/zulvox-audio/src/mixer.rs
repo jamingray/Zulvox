@@ -1,20 +1,28 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::FRAC_PI_4;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{AudioAttenuation, AudioBus};
 
 use crate::adaptive::AdaptiveMusicController;
 use crate::dsp::{BusDspConfig, BusDspState, SidechainDuckConfig, SidechainState};
-use crate::stream::{AudioStreamSource, resolve_loop_frames};
+use crate::ring::SpscProducer;
+use crate::stream::{AudioStreamSource, StreamPrefetcher, StreamPull, resolve_loop_frames};
 use crate::wav::AudioClip;
 
 /// Default stereo output sample rate used by [`AudioEngine`] and synth presets.
 pub const SAMPLE_RATE: u32 = 48_000;
 
+/// Preallocated per-block frame capacity in [`AudioEngine`] for allocation-free callbacks.
+pub const MAX_CALLBACK_FRAMES: usize = 4_096;
+
 const MAX_RECENT_LABELS: usize = 16;
 const DEFAULT_MAX_DISTANCE: f32 = 20.0;
+const PREALLOC_VOICES: usize = 64;
+const PREALLOC_STREAMS: usize = 32;
 const ALL_BUSES: [AudioBus; 5] = [
     AudioBus::Master,
     AudioBus::Music,
@@ -99,12 +107,155 @@ pub struct AudioStatus {
     pub bus_muted: BTreeMap<AudioBus, bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_music_state: Option<String>,
+    #[serde(default)]
+    pub callback_underruns: u64,
+    #[serde(default)]
+    pub stream_underruns: u64,
+}
+
+/// Unified fractional-rate linear resampler cursor shared by decoded clips and streaming voices.
+#[derive(Debug, Clone)]
+pub(crate) struct ResampledSourceCursor {
+    step: f64,
+    frac_pos: f64,
+    curr_frame: [f32; 2],
+    next_frame: [f32; 2],
+    initialized: bool,
+    has_next: bool,
+    on_last_frame: bool,
+    finished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorBlockOutcome {
+    Continue,
+    Finished,
+    Underrun,
+}
+
+impl ResampledSourceCursor {
+    pub fn new(source_sr: u32, output_sr: u32) -> Self {
+        let s_sr = f64::from(source_sr.max(1));
+        let o_sr = f64::from(output_sr.max(1));
+        Self {
+            step: s_sr / o_sr,
+            frac_pos: 0.0,
+            curr_frame: [0.0, 0.0],
+            next_frame: [0.0, 0.0],
+            initialized: false,
+            has_next: false,
+            on_last_frame: false,
+            finished: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.frac_pos = 0.0;
+        self.curr_frame = [0.0, 0.0];
+        self.next_frame = [0.0, 0.0];
+        self.initialized = false;
+        self.has_next = false;
+        self.on_last_frame = false;
+        self.finished = false;
+    }
+
+    /// Renders up to `frames` stereo frames by accumulating `sample * (gain_l, gain_r)` into `dst`.
+    /// Never allocates on the heap.
+    #[inline]
+    pub fn mix_block<F>(
+        &mut self,
+        dst: &mut [f32],
+        frames: usize,
+        gain_l: f32,
+        gain_r: f32,
+        mut pull_next: F,
+    ) -> CursorBlockOutcome
+    where
+        F: FnMut() -> StreamPull,
+    {
+        if self.finished {
+            return CursorBlockOutcome::Finished;
+        }
+
+        if !self.initialized {
+            match pull_next() {
+                StreamPull::Frame(f0) => {
+                    self.curr_frame = f0;
+                    self.initialized = true;
+                    self.has_next = false;
+                    self.on_last_frame = false;
+                }
+                StreamPull::EndOfStream => {
+                    self.finished = true;
+                    return CursorBlockOutcome::Finished;
+                }
+                StreamPull::Underrun => {
+                    return CursorBlockOutcome::Underrun;
+                }
+            }
+        }
+
+        for f in 0..frames {
+            if !self.has_next {
+                match pull_next() {
+                    StreamPull::Frame(f1) => {
+                        self.next_frame = f1;
+                        self.has_next = true;
+                    }
+                    StreamPull::EndOfStream => {
+                        self.next_frame = self.curr_frame;
+                        self.has_next = true;
+                        self.on_last_frame = true;
+                    }
+                    StreamPull::Underrun => {
+                        return CursorBlockOutcome::Underrun;
+                    }
+                }
+            }
+
+            let t = self.frac_pos as f32;
+            let sl = lerp(self.curr_frame[0], self.next_frame[0], t);
+            let sr = lerp(self.curr_frame[1], self.next_frame[1], t);
+            dst[f * 2] += sl * gain_l;
+            dst[f * 2 + 1] += sr * gain_r;
+
+            self.frac_pos += self.step;
+            while self.frac_pos >= 1.0 {
+                if self.on_last_frame {
+                    self.finished = true;
+                    return CursorBlockOutcome::Finished;
+                }
+                self.frac_pos -= 1.0;
+                self.curr_frame = self.next_frame;
+                self.has_next = false;
+                match pull_next() {
+                    StreamPull::Frame(f_next) => {
+                        self.next_frame = f_next;
+                        self.has_next = true;
+                    }
+                    StreamPull::EndOfStream => {
+                        self.next_frame = self.curr_frame;
+                        self.has_next = true;
+                        self.on_last_frame = true;
+                    }
+                    StreamPull::Underrun => {
+                        // Preserve `curr_frame`, `frac_pos`, and `has_next = false` so the
+                        // next block seamlessly pulls `next_frame` once data arrives.
+                        return CursorBlockOutcome::Underrun;
+                    }
+                }
+            }
+        }
+
+        CursorBlockOutcome::Continue
+    }
 }
 
 #[derive(Debug)]
 struct Voice {
     clip: Arc<AudioClip>,
-    frame_pos: f64,
+    clip_cursor: usize,
+    cursor: ResampledSourceCursor,
     position: Option<[f32; 3]>,
     volume: f32,
     spatial: bool,
@@ -119,71 +270,194 @@ struct Voice {
     rolloff: f32,
 }
 
+#[derive(Debug)]
+struct StreamVoice {
+    prefetcher: StreamPrefetcher,
+    cursor: ResampledSourceCursor,
+    volume: f32,
+    bus: AudioBus,
+}
+
+/// Lock-free mixer command issued from the control thread to an audio callback-owned [`AudioEngine`].
+#[derive(Debug)]
+pub(crate) enum AudioCommand {
+    Play {
+        id: u64,
+        clip: Arc<AudioClip>,
+        position: Option<[f32; 3]>,
+        volume: f32,
+        spatial: bool,
+        looped: bool,
+        loop_start_frame: u64,
+        loop_end_frame: Option<u64>,
+        persistent: bool,
+        max_distance: f32,
+        bus: AudioBus,
+        attenuation: AudioAttenuation,
+        ref_distance: f32,
+        rolloff: f32,
+    },
+    PlayStream {
+        id: u64,
+        prefetcher: StreamPrefetcher,
+        volume: f32,
+        bus: AudioBus,
+    },
+    Stop(u64),
+    StopBus(AudioBus),
+    StopNonPersistent,
+    RestartVoice(u64),
+    SetListener(Listener),
+    SetBusVolume(AudioBus, f32),
+    SetBusMuted(AudioBus, bool),
+    SetBusDsp(AudioBus, BusDspConfig),
+    SetSidechainDuck(SidechainDuckConfig),
+    ClearSidechainDuck(AudioBus),
+    SetAdaptiveMusic(Option<AdaptiveMusicController>),
+    SetAdaptiveMusicState(String),
+}
+
+/// Heap-owning resources retired on the audio thread so the control thread drops/joins them off-thread.
+#[derive(Debug)]
+pub(crate) enum RetiredAudioResource {
+    Clip(Arc<AudioClip>),
+    Stream(StreamPrefetcher),
+    Adaptive(AdaptiveMusicController),
+    Text(String),
+}
+
+impl RetiredAudioResource {
+    pub fn drop_off_thread(self) {
+        match self {
+            Self::Clip(c) => drop(c),
+            Self::Stream(s) => drop(s),
+            Self::Adaptive(a) => drop(a),
+            Self::Text(t) => drop(t),
+        }
+    }
+}
+
 /// Deterministic interleaved stereo spatial mixer operating outside simulation state hashing.
 #[derive(Debug)]
 pub struct AudioEngine {
     backend: String,
     sample_rate: u32,
     next_voice_id: u64,
-    voices: BTreeMap<u64, Voice>,
+    voices: Vec<(u64, Voice)>,
+    stream_voices: Vec<(u64, StreamVoice)>,
+    finished_ids: Vec<u64>,
+    pending_restarts_buf: Vec<u64>,
     listener: Listener,
     master_volume: f32,
     muted: bool,
-    bus_volumes: BTreeMap<AudioBus, f32>,
-    bus_muted: BTreeMap<AudioBus, bool>,
-    bus_dsp: BTreeMap<AudioBus, BusDspState>,
+    bus_volumes: [f32; 5],
+    bus_muted: [bool; 5],
+    bus_dsp: [BusDspState; 5],
+    bus_bufs: [Vec<f32>; 5],
     sidechains: Vec<SidechainState>,
     adaptive_music: Option<AdaptiveMusicController>,
-    stream_voices: BTreeMap<u64, StreamVoice>,
     total_played: u64,
     recent_labels: VecDeque<String>,
+    callback_underruns: Arc<AtomicU64>,
+    stream_underruns: Arc<AtomicU64>,
 }
 
-#[derive(Debug)]
-struct StreamVoice {
-    source: AudioStreamSource,
-    volume: f32,
-    bus: AudioBus,
-    scratch: Vec<f32>,
+#[inline]
+fn bus_idx(bus: AudioBus) -> usize {
+    match bus {
+        AudioBus::Master => 0,
+        AudioBus::Music => 1,
+        AudioBus::Sfx => 2,
+        AudioBus::Ambient => 3,
+        AudioBus::Ui => 4,
+    }
 }
 
 impl AudioEngine {
     /// Creates a new mixer targeting `sample_rate` with the given backend label.
     pub fn new(backend: impl Into<String>, sample_rate: u32) -> Self {
         let sr = sample_rate.max(1);
-        let bus_volumes = ALL_BUSES.into_iter().map(|b| (b, 1.0)).collect();
-        let bus_muted = ALL_BUSES.into_iter().map(|b| (b, false)).collect();
-        let bus_dsp = ALL_BUSES
-            .into_iter()
-            .map(|b| (b, BusDspState::new(sr)))
-            .collect();
+        let init_buf_len = MAX_CALLBACK_FRAMES * 2;
         Self {
             backend: backend.into(),
             sample_rate: sr,
             next_voice_id: 1,
-            voices: BTreeMap::new(),
+            voices: Vec::with_capacity(PREALLOC_VOICES),
+            stream_voices: Vec::with_capacity(PREALLOC_STREAMS),
+            finished_ids: Vec::with_capacity(PREALLOC_VOICES),
+            pending_restarts_buf: Vec::with_capacity(64),
             listener: Listener::default(),
             master_volume: 1.0,
             muted: false,
-            bus_volumes,
-            bus_muted,
-            bus_dsp,
-            sidechains: Vec::new(),
+            bus_volumes: [1.0; 5],
+            bus_muted: [false; 5],
+            bus_dsp: [
+                BusDspState::new(sr),
+                BusDspState::new(sr),
+                BusDspState::new(sr),
+                BusDspState::new(sr),
+                BusDspState::new(sr),
+            ],
+            bus_bufs: [
+                vec![0.0_f32; init_buf_len],
+                vec![0.0_f32; init_buf_len],
+                vec![0.0_f32; init_buf_len],
+                vec![0.0_f32; init_buf_len],
+                vec![0.0_f32; init_buf_len],
+            ],
+            sidechains: Vec::with_capacity(8),
             adaptive_music: None,
-            stream_voices: BTreeMap::new(),
             total_played: 0,
-            recent_labels: VecDeque::new(),
+            recent_labels: VecDeque::with_capacity(MAX_RECENT_LABELS),
+            callback_underruns: Arc::new(AtomicU64::new(0)),
+            stream_underruns: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns shared atomic underrun counters `(callback_underruns, stream_underruns)`.
+    pub fn underrun_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (
+            Arc::clone(&self.callback_underruns),
+            Arc::clone(&self.stream_underruns),
+        )
+    }
+
+    /// Returns the number of stream underrun events observed so far.
+    pub fn stream_underruns(&self) -> u64 {
+        self.stream_underruns.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of callback underrun events observed so far.
+    pub fn callback_underruns(&self) -> u64 {
+        self.callback_underruns.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total active voice + stream count without allocating.
+    pub fn active_voice_count(&self) -> usize {
+        self.voices.len() + self.stream_voices.len()
+    }
+
+    /// Returns the active adaptive music state name, if any.
+    pub fn adaptive_music_state_name(&self) -> Option<&str> {
+        self.adaptive_music
+            .as_ref()
+            .map(|m| m.active_state.as_str())
+    }
+
+    /// Waits on the control thread for all active streams to buffer at least `min_frames` (or reach EOF).
+    pub fn wait_for_streams_warmup(&self, min_frames: usize, timeout: Duration) -> bool {
+        let mut all_ok = true;
+        for (_, sv) in &self.stream_voices {
+            if !sv.prefetcher.wait_for_warmup(min_frames, timeout) {
+                all_ok = false;
+            }
+        }
+        all_ok
     }
 
     /// Configures per-bus stereo DSP filter and reverb chain.
     pub fn set_bus_dsp(&mut self, bus: AudioBus, cfg: BusDspConfig) {
-        let sr = self.sample_rate;
-        let entry = self
-            .bus_dsp
-            .entry(bus)
-            .or_insert_with(|| BusDspState::new(sr));
-        entry.apply(cfg, sr);
+        self.bus_dsp[bus_idx(bus)].apply(cfg, self.sample_rate);
     }
 
     /// Adds or replaces a sidechain ducking rule (`source_bus` attenuating `target_bus`).
@@ -241,10 +515,7 @@ impl AudioEngine {
         let id = self.next_voice_id;
         self.next_voice_id = self.next_voice_id.saturating_add(1);
         self.total_played = self.total_played.saturating_add(1);
-        if self.recent_labels.len() >= MAX_RECENT_LABELS {
-            self.recent_labels.pop_front();
-        }
-        self.recent_labels.push_back(label.into());
+        self.push_recent_label(label.into());
         source.set_loop_points(
             opts.loop_start_s,
             opts.loop_end_s,
@@ -254,15 +525,8 @@ impl AudioEngine {
         if opts.persistent {
             source.persistent = true;
         }
-        self.stream_voices.insert(
-            id,
-            StreamVoice {
-                source,
-                volume: sanitize_non_neg(volume),
-                bus,
-                scratch: Vec::new(),
-            },
-        );
+        let prefetcher = StreamPrefetcher::spawn(source);
+        self.insert_stream_voice(id, prefetcher, volume, bus);
         id
     }
 
@@ -276,11 +540,7 @@ impl AudioEngine {
         let id = self.next_voice_id;
         self.next_voice_id = self.next_voice_id.saturating_add(1);
         self.total_played = self.total_played.saturating_add(1);
-
-        if self.recent_labels.len() >= MAX_RECENT_LABELS {
-            self.recent_labels.pop_front();
-        }
-        self.recent_labels.push_back(req.label);
+        self.push_recent_label(req.label);
 
         if !req.clip.samples.is_empty() && req.clip.channels > 0 && req.clip.sample_rate > 0 {
             let (loop_start_frame, loop_end_frame) = resolve_loop_frames(
@@ -290,11 +550,13 @@ impl AudioEngine {
                 opts.loop_start_sample,
                 opts.loop_end_sample,
             );
-            self.voices.insert(
+            let cursor = ResampledSourceCursor::new(req.clip.sample_rate, self.sample_rate);
+            self.insert_voice(
                 id,
                 Voice {
                     clip: req.clip,
-                    frame_pos: 0.0,
+                    clip_cursor: 0,
+                    cursor,
                     position: req.position,
                     volume: sanitize_non_neg(req.volume),
                     spatial: req.spatial,
@@ -314,40 +576,177 @@ impl AudioEngine {
         id
     }
 
+    fn push_recent_label(&mut self, label: String) {
+        if self.recent_labels.len() >= MAX_RECENT_LABELS {
+            self.recent_labels.pop_front();
+        }
+        self.recent_labels.push_back(label);
+    }
+
+    fn insert_voice(&mut self, id: u64, voice: Voice) {
+        if let Some(last) = self.voices.last()
+            && last.0 < id
+        {
+            self.voices.push((id, voice));
+            return;
+        }
+        let pos = self
+            .voices
+            .binary_search_by_key(&id, |(vid, _)| *vid)
+            .unwrap_or_else(|p| p);
+        self.voices.insert(pos, (id, voice));
+    }
+
+    fn insert_stream_voice(
+        &mut self,
+        id: u64,
+        prefetcher: StreamPrefetcher,
+        volume: f32,
+        bus: AudioBus,
+    ) {
+        let cursor = ResampledSourceCursor::new(prefetcher.sample_rate, self.sample_rate);
+        let sv = StreamVoice {
+            prefetcher,
+            cursor,
+            volume: sanitize_non_neg(volume),
+            bus,
+        };
+        if let Some(last) = self.stream_voices.last()
+            && last.0 < id
+        {
+            self.stream_voices.push((id, sv));
+            return;
+        }
+        let pos = self
+            .stream_voices
+            .binary_search_by_key(&id, |(vid, _)| *vid)
+            .unwrap_or_else(|p| p);
+        self.stream_voices.insert(pos, (id, sv));
+    }
+
     /// Stops an active voice by ID, returning `true` if it was playing.
     pub fn stop(&mut self, id: u64) -> bool {
-        let a = self.voices.remove(&id).is_some();
-        let b = self.stream_voices.remove(&id).is_some();
-        a || b
+        self.stop_with_retire(id, None)
+    }
+
+    fn stop_with_retire(
+        &mut self,
+        id: u64,
+        mut retire: Option<&mut SpscProducer<RetiredAudioResource>>,
+    ) -> bool {
+        let mut stopped = false;
+        if let Some(pos) = self.voices.iter().position(|(vid, _)| *vid == id) {
+            let (_, v) = self.voices.remove(pos);
+            if let Some(ref mut tx) = retire {
+                let _ = tx.push(RetiredAudioResource::Clip(v.clip));
+            }
+            stopped = true;
+        }
+        if let Some(pos) = self.stream_voices.iter().position(|(vid, _)| *vid == id) {
+            let (_, sv) = self.stream_voices.remove(pos);
+            if let Some(ref mut tx) = retire {
+                let _ = tx.push(RetiredAudioResource::Stream(sv.prefetcher));
+            }
+            stopped = true;
+        }
+        stopped
     }
 
     /// Stops all active voices routed to `bus`. Clearing [`AudioBus::Music`] also clears `adaptive_music`.
     pub fn stop_bus(&mut self, bus: AudioBus) {
-        self.voices.retain(|_, v| v.bus != bus);
-        self.stream_voices.retain(|_, sv| sv.bus != bus);
-        if bus == AudioBus::Music {
-            self.adaptive_music = None;
+        self.stop_bus_with_retire(bus, None);
+    }
+
+    fn stop_bus_with_retire(
+        &mut self,
+        bus: AudioBus,
+        mut retire: Option<&mut SpscProducer<RetiredAudioResource>>,
+    ) {
+        let mut i = 0;
+        while i < self.voices.len() {
+            if self.voices[i].1.bus == bus {
+                let (_, v) = self.voices.remove(i);
+                if let Some(ref mut tx) = retire {
+                    let _ = tx.push(RetiredAudioResource::Clip(v.clip));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.stream_voices.len() {
+            if self.stream_voices[j].1.bus == bus {
+                let (_, sv) = self.stream_voices.remove(j);
+                if let Some(ref mut tx) = retire {
+                    let _ = tx.push(RetiredAudioResource::Stream(sv.prefetcher));
+                }
+            } else {
+                j += 1;
+            }
+        }
+        if bus == AudioBus::Music
+            && let Some(am) = self.adaptive_music.take()
+            && let Some(tx) = retire
+        {
+            let _ = tx.push(RetiredAudioResource::Adaptive(am));
         }
     }
 
     /// Stops all non-persistent voices and clears non-persistent adaptive music across scene transitions.
     pub fn stop_non_persistent(&mut self) {
-        self.voices.retain(|_, v| v.persistent);
-        self.stream_voices.retain(|_, sv| sv.source.persistent);
+        self.stop_non_persistent_with_retire(None);
+    }
+
+    fn stop_non_persistent_with_retire(
+        &mut self,
+        mut retire: Option<&mut SpscProducer<RetiredAudioResource>>,
+    ) {
+        let mut i = 0;
+        while i < self.voices.len() {
+            if !self.voices[i].1.persistent {
+                let (_, v) = self.voices.remove(i);
+                if let Some(ref mut tx) = retire {
+                    let _ = tx.push(RetiredAudioResource::Clip(v.clip));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.stream_voices.len() {
+            if !self.stream_voices[j].1.prefetcher.persistent {
+                let (_, sv) = self.stream_voices.remove(j);
+                if let Some(ref mut tx) = retire {
+                    let _ = tx.push(RetiredAudioResource::Stream(sv.prefetcher));
+                }
+            } else {
+                j += 1;
+            }
+        }
         if let Some(ref am) = self.adaptive_music
             && !am.persistent
+            && let Some(am_owned) = self.adaptive_music.take()
+            && let Some(tx) = retire
         {
-            self.adaptive_music = None;
+            let _ = tx.push(RetiredAudioResource::Adaptive(am_owned));
         }
     }
 
     /// Resets an active voice or stream back to its `loop_start_frame` (default `0`).
     pub fn restart_voice(&mut self, voice_id: u64) {
-        if let Some(voice) = self.voices.get_mut(&voice_id) {
+        self.restart_voice_inner(voice_id, true);
+    }
+
+    pub(crate) fn restart_voice_nonblocking(&mut self, voice_id: u64) {
+        self.restart_voice_inner(voice_id, false);
+    }
+
+    fn restart_voice_inner(&mut self, voice_id: u64, blocking_stream_seek: bool) {
+        if let Some((_, voice)) = self.voices.iter_mut().find(|(id, _)| *id == voice_id) {
             let channels = usize::from(voice.clip.channels).max(1);
             let clip_frames = voice.clip.samples.len() / channels;
             if clip_frames == 0 {
-                voice.frame_pos = 0.0;
+                voice.clip_cursor = 0;
             } else {
                 let eff_end = voice
                     .loop_end_frame
@@ -355,17 +754,23 @@ impl AudioEngine {
                     .min(clip_frames as u64)
                     .max(1);
                 let target = voice.loop_start_frame.min(eff_end.saturating_sub(1));
-                voice.frame_pos = target as f64;
+                voice.clip_cursor = target as usize;
             }
+            voice.cursor.reset();
             return;
         }
-        if let Some(sv) = self.stream_voices.get_mut(&voice_id) {
-            let target = if sv.source.total_frames == 0 {
-                0
+        if let Some((_, sv)) = self
+            .stream_voices
+            .iter_mut()
+            .find(|(id, _)| *id == voice_id)
+        {
+            let target = sv.prefetcher.loop_start_frame();
+            sv.cursor.reset();
+            if blocking_stream_seek {
+                sv.prefetcher.seek_blocking(target);
             } else {
-                sv.source.effective_loop_bounds().0
-            };
-            let _ = sv.source.seek_frame(target);
+                sv.prefetcher.seek_nonblocking(target);
+            }
         }
     }
 
@@ -415,7 +820,7 @@ impl AudioEngine {
         if bus == AudioBus::Master {
             self.master_volume = clamped;
         }
-        self.bus_volumes.insert(bus, clamped);
+        self.bus_volumes[bus_idx(bus)] = clamped;
     }
 
     /// Mutes or unmutes `bus`. Setting [`AudioBus::Master`] updates `muted` directly.
@@ -423,7 +828,7 @@ impl AudioEngine {
         if bus == AudioBus::Master {
             self.muted = muted;
         }
-        self.bus_muted.insert(bus, muted);
+        self.bus_muted[bus_idx(bus)] = muted;
     }
 
     /// Returns the configured volume for `bus` in `[0.0, 1.0]`.
@@ -431,7 +836,7 @@ impl AudioEngine {
         if bus == AudioBus::Master {
             self.master_volume
         } else {
-            self.bus_volumes.get(&bus).copied().unwrap_or(1.0)
+            self.bus_volumes[bus_idx(bus)]
         }
     }
 
@@ -440,12 +845,20 @@ impl AudioEngine {
         if bus == AudioBus::Master {
             self.muted
         } else {
-            self.bus_muted.get(&bus).copied().unwrap_or(false)
+            self.bus_muted[bus_idx(bus)]
         }
     }
 
     /// Returns a snapshot of current mixer status.
     pub fn status(&self) -> AudioStatus {
+        let bus_volumes = ALL_BUSES
+            .into_iter()
+            .map(|b| (b, self.bus_volumes[bus_idx(b)]))
+            .collect();
+        let bus_muted = ALL_BUSES
+            .into_iter()
+            .map(|b| (b, self.bus_muted[bus_idx(b)]))
+            .collect();
         AudioStatus {
             backend: self.backend.clone(),
             sample_rate: self.sample_rate,
@@ -454,73 +867,183 @@ impl AudioEngine {
             muted: self.muted,
             total_played: self.total_played,
             recent_labels: self.recent_labels.iter().cloned().collect(),
-            bus_volumes: self.bus_volumes.clone(),
-            bus_muted: self.bus_muted.clone(),
+            bus_volumes,
+            bus_muted,
             adaptive_music_state: self.adaptive_music.as_ref().map(|m| m.active_state.clone()),
+            callback_underruns: self.callback_underruns.load(Ordering::Relaxed),
+            stream_underruns: self.stream_underruns.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drains all pending lock-free commands from the control thread without locking or allocating.
+    pub(crate) fn drain_commands(
+        &mut self,
+        cmd_rx: &mut crate::ring::SpscConsumer<AudioCommand>,
+        mut retire: Option<&mut SpscProducer<RetiredAudioResource>>,
+    ) {
+        while let Some(cmd) = cmd_rx.pop() {
+            match cmd {
+                AudioCommand::Play {
+                    id,
+                    clip,
+                    position,
+                    volume,
+                    spatial,
+                    looped,
+                    loop_start_frame,
+                    loop_end_frame,
+                    persistent,
+                    max_distance,
+                    bus,
+                    attenuation,
+                    ref_distance,
+                    rolloff,
+                } => {
+                    self.total_played = self.total_played.saturating_add(1);
+                    if !clip.samples.is_empty() && clip.channels > 0 && clip.sample_rate > 0 {
+                        let cursor = ResampledSourceCursor::new(clip.sample_rate, self.sample_rate);
+                        self.insert_voice(
+                            id,
+                            Voice {
+                                clip,
+                                clip_cursor: 0,
+                                cursor,
+                                position,
+                                volume: sanitize_non_neg(volume),
+                                spatial,
+                                looped,
+                                loop_start_frame,
+                                loop_end_frame,
+                                persistent,
+                                max_distance,
+                                bus,
+                                attenuation,
+                                ref_distance,
+                                rolloff,
+                            },
+                        );
+                    } else if let Some(ref mut tx) = retire {
+                        let _ = tx.push(RetiredAudioResource::Clip(clip));
+                    }
+                }
+                AudioCommand::PlayStream {
+                    id,
+                    prefetcher,
+                    volume,
+                    bus,
+                } => {
+                    self.total_played = self.total_played.saturating_add(1);
+                    if prefetcher.total_frames > 0 {
+                        self.insert_stream_voice(id, prefetcher, volume, bus);
+                    } else if let Some(ref mut tx) = retire {
+                        let _ = tx.push(RetiredAudioResource::Stream(prefetcher));
+                    }
+                }
+                AudioCommand::Stop(id) => {
+                    self.stop_with_retire(id, retire.as_deref_mut());
+                }
+                AudioCommand::StopBus(bus) => {
+                    self.stop_bus_with_retire(bus, retire.as_deref_mut());
+                }
+                AudioCommand::StopNonPersistent => {
+                    self.stop_non_persistent_with_retire(retire.as_deref_mut());
+                }
+                AudioCommand::RestartVoice(id) => {
+                    self.restart_voice_nonblocking(id);
+                }
+                AudioCommand::SetListener(listener) => {
+                    self.set_listener(listener);
+                }
+                AudioCommand::SetBusVolume(bus, volume) => {
+                    self.set_bus_volume(bus, volume);
+                }
+                AudioCommand::SetBusMuted(bus, muted) => {
+                    self.set_bus_muted(bus, muted);
+                }
+                AudioCommand::SetBusDsp(bus, cfg) => {
+                    self.set_bus_dsp(bus, cfg);
+                }
+                AudioCommand::SetSidechainDuck(cfg) => {
+                    self.set_sidechain_duck(cfg);
+                }
+                AudioCommand::ClearSidechainDuck(bus) => {
+                    self.clear_sidechain_duck(bus);
+                }
+                AudioCommand::SetAdaptiveMusic(ctrl) => {
+                    if let Some(old) = self.adaptive_music.take()
+                        && let Some(ref mut tx) = retire
+                    {
+                        let _ = tx.push(RetiredAudioResource::Adaptive(old));
+                    }
+                    self.adaptive_music = ctrl;
+                }
+                AudioCommand::SetAdaptiveMusicState(state) => {
+                    self.set_adaptive_music_state(&state);
+                    if let Some(ref mut tx) = retire {
+                        let _ = tx.push(RetiredAudioResource::Text(state));
+                    }
+                }
+            }
         }
     }
 
     /// Renders interleaved stereo samples (`[L0, R0, L1, R1, ...]`) into `out`,
     /// running per-bus DSP (biquad LP/HP + reverb), sidechain ducking, and clamping to `[-1, 1]`.
+    /// Performs zero heap allocations for `frames <= MAX_CALLBACK_FRAMES` and zero disk I/O.
     pub fn render_stereo_block(&mut self, out: &mut [f32]) {
+        self.render_stereo_block_with_retire(out, None);
+    }
+
+    pub(crate) fn render_stereo_block_with_retire(
+        &mut self,
+        out: &mut [f32],
+        mut retire: Option<&mut SpscProducer<RetiredAudioResource>>,
+    ) {
         out.fill(0.0);
         let frames = out.len() / 2;
         if frames == 0 {
             return;
         }
-        let pending_restarts = if let Some(ref mut am) = self.adaptive_music {
+        if let Some(ref mut am) = self.adaptive_music {
             am.advance(frames, self.sample_rate);
-            am.drain_pending_restarts()
-        } else {
-            Vec::new()
-        };
-        for vid in pending_restarts {
-            self.restart_voice(vid);
+            am.drain_pending_restarts_into(&mut self.pending_restarts_buf);
+            for i in 0..self.pending_restarts_buf.len() {
+                let vid = self.pending_restarts_buf[i];
+                self.restart_voice_nonblocking(vid);
+            }
+            self.pending_restarts_buf.clear();
         }
         if self.voices.is_empty() && self.stream_voices.is_empty() {
             return;
         }
 
-        let bus_idx = |bus: AudioBus| -> usize {
-            match bus {
-                AudioBus::Master => 0,
-                AudioBus::Music => 1,
-                AudioBus::Sfx => 2,
-                AudioBus::Ambient => 3,
-                AudioBus::Ui => 4,
-            }
-        };
-
         let sample_len = frames * 2;
-        let mut bus_bufs = [
-            vec![0.0_f32; sample_len],
-            vec![0.0_f32; sample_len],
-            vec![0.0_f32; sample_len],
-            vec![0.0_f32; sample_len],
-            vec![0.0_f32; sample_len],
-        ];
+        for buf in &mut self.bus_bufs {
+            if buf.len() < sample_len {
+                buf.resize(sample_len, 0.0);
+            }
+            buf[..sample_len].fill(0.0);
+        }
 
         let listener = self.listener;
         let master_effective = if self.muted { 0.0 } else { self.master_volume };
-        let output_sr = f64::from(self.sample_rate);
-        let mut finished = Vec::new();
+        self.finished_ids.clear();
 
-        for (&id, voice) in &mut self.voices {
+        for (id, voice) in &mut self.voices {
             let channels = usize::from(voice.clip.channels);
             let clip_frames = voice.clip.samples.len() / channels;
             if clip_frames == 0 {
-                finished.push(id);
+                self.finished_ids.push(*id);
                 continue;
             }
             let stem_gain = self
                 .adaptive_music
                 .as_ref()
-                .and_then(|am| am.stem_gain_for_voice(id))
+                .and_then(|am| am.stem_gain_for_voice(*id))
                 .unwrap_or(1.0);
             let bus_gain = effective_bus_gain(&self.bus_volumes, &self.bus_muted, voice.bus);
             let (gl_raw, gr_raw) = compute_gains(1.0, bus_gain * stem_gain, voice, &listener);
-            let step = f64::from(voice.clip.sample_rate) / output_sr;
-            let dst = &mut bus_bufs[bus_idx(voice.bus)];
+            let dst = &mut self.bus_bufs[bus_idx(voice.bus)][..sample_len];
             let eff_end = if voice.looped {
                 voice
                     .loop_end_frame
@@ -535,83 +1058,78 @@ impl AudioEngine {
             } else {
                 0
             };
-            let loop_len = (eff_end - eff_start).max(1) as f64;
 
-            for f in 0..frames {
-                if voice.frame_pos >= eff_end as f64 {
-                    if voice.looped {
-                        voice.frame_pos = eff_start as f64
-                            + (voice.frame_pos - eff_end as f64).rem_euclid(loop_len);
+            let samples = &voice.clip.samples;
+            let looped = voice.looped;
+            let spatial = voice.spatial;
+            let clip_cursor = &mut voice.clip_cursor;
+            let outcome = voice.cursor.mix_block(dst, frames, gl_raw, gr_raw, || {
+                if *clip_cursor >= eff_end {
+                    if looped {
+                        *clip_cursor = eff_start;
                     } else {
-                        finished.push(id);
-                        break;
+                        return StreamPull::EndOfStream;
                     }
                 }
-                let idx0 = voice.frame_pos.floor() as usize;
-                let frac = (voice.frame_pos - idx0 as f64) as f32;
-                let idx1 = if voice.looped {
-                    if idx0 + 1 >= eff_end {
-                        eff_start
-                    } else {
-                        idx0 + 1
-                    }
-                } else if idx0 + 1 < clip_frames {
-                    idx0 + 1
-                } else {
-                    idx0
-                };
-                let (sl, sr) = sample_frame_pair(
-                    &voice.clip.samples,
-                    channels,
-                    idx0,
-                    idx1,
-                    frac,
-                    voice.spatial,
-                );
-                dst[f * 2] += sl * gl_raw;
-                dst[f * 2 + 1] += sr * gr_raw;
-                voice.frame_pos += step;
+                let frame = extract_clip_frame(samples, channels, *clip_cursor, spatial);
+                *clip_cursor += 1;
+                StreamPull::Frame(frame)
+            });
+
+            if outcome == CursorBlockOutcome::Finished {
+                self.finished_ids.push(*id);
             }
         }
-        for id in finished {
-            self.voices.remove(&id);
+        if !self.finished_ids.is_empty() {
+            let mut idx = 0;
+            while idx < self.finished_ids.len() {
+                let id = self.finished_ids[idx];
+                self.stop_with_retire(id, retire.as_deref_mut());
+                idx += 1;
+            }
+            self.finished_ids.clear();
         }
 
-        let mut finished_streams = Vec::new();
-        for (&id, sv) in &mut self.stream_voices {
-            if sv.scratch.len() != sample_len {
-                sv.scratch.resize(sample_len, 0.0);
-            }
-            let read_frames = sv.source.read_stereo_frames(&mut sv.scratch[..sample_len]);
-            if read_frames == 0 {
-                finished_streams.push(id);
+        for (id, sv) in &mut self.stream_voices {
+            if sv.prefetcher.total_frames == 0 {
+                self.finished_ids.push(*id);
                 continue;
             }
             let stem_gain = self
                 .adaptive_music
                 .as_ref()
-                .and_then(|am| am.stem_gain_for_voice(id))
+                .and_then(|am| am.stem_gain_for_voice(*id))
                 .unwrap_or(1.0);
             let bus_gain = effective_bus_gain(&self.bus_volumes, &self.bus_muted, sv.bus);
             let gain = bus_gain * sv.volume * stem_gain;
-            let dst = &mut bus_bufs[bus_idx(sv.bus)];
-            for f in 0..read_frames {
-                dst[f * 2] += sv.scratch[f * 2] * gain;
-                dst[f * 2 + 1] += sv.scratch[f * 2 + 1] * gain;
-            }
-            if read_frames < frames && !sv.source.looped {
-                finished_streams.push(id);
+            let dst = &mut self.bus_bufs[bus_idx(sv.bus)][..sample_len];
+            let prefetcher = &mut sv.prefetcher;
+            let outcome = sv
+                .cursor
+                .mix_block(dst, frames, gain, gain, || prefetcher.pull_frame());
+            match outcome {
+                CursorBlockOutcome::Finished => {
+                    self.finished_ids.push(*id);
+                }
+                CursorBlockOutcome::Underrun => {
+                    self.stream_underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                CursorBlockOutcome::Continue => {}
             }
         }
-        for id in finished_streams {
-            self.stream_voices.remove(&id);
+        if !self.finished_ids.is_empty() {
+            let mut idx = 0;
+            while idx < self.finished_ids.len() {
+                let id = self.finished_ids[idx];
+                self.stop_with_retire(id, retire.as_deref_mut());
+                idx += 1;
+            }
+            self.finished_ids.clear();
         }
 
         // Apply per-bus DSP chain (HP -> LP -> Reverb).
-        for bus in ALL_BUSES {
-            if let Some(dsp) = self.bus_dsp.get_mut(&bus) {
-                dsp.process_buffer(&mut bus_bufs[bus_idx(bus)]);
-            }
+        for bi in 0..ALL_BUSES.len() {
+            self.bus_dsp[bi].process_buffer(&mut self.bus_bufs[bi][..sample_len]);
         }
 
         // Apply sidechain bus ducking multipliers.
@@ -619,12 +1137,16 @@ impl AudioEngine {
         for sc in &mut self.sidechains {
             let src_i = bus_idx(sc.config.source_bus);
             let tgt_i = bus_idx(sc.config.target_bus);
-            let g = sc.update_gain(&bus_bufs[src_i], frames, self.sample_rate);
+            let g = sc.update_gain(
+                &self.bus_bufs[src_i][..sample_len],
+                frames,
+                self.sample_rate,
+            );
             bus_duck_gains[tgt_i] *= g;
         }
 
         // Sum all buses into output with master volume & hard clamp.
-        for (bi, buf) in bus_bufs.iter().enumerate() {
+        for (bi, buf) in self.bus_bufs.iter().enumerate() {
             let g = master_effective * bus_duck_gains[bi];
             if g <= 0.0 {
                 continue;
@@ -692,19 +1214,13 @@ pub fn compute_spatial_attenuation(
     }
 }
 
-fn effective_bus_gain(
-    bus_volumes: &BTreeMap<AudioBus, f32>,
-    bus_muted: &BTreeMap<AudioBus, bool>,
-    bus: AudioBus,
-) -> f32 {
+#[inline]
+fn effective_bus_gain(bus_volumes: &[f32; 5], bus_muted: &[bool; 5], bus: AudioBus) -> f32 {
     if bus == AudioBus::Master {
         return 1.0;
     }
-    if bus_muted.get(&bus).copied().unwrap_or(false) {
-        0.0
-    } else {
-        bus_volumes.get(&bus).copied().unwrap_or(1.0)
-    }
+    let i = bus_idx(bus);
+    if bus_muted[i] { 0.0 } else { bus_volumes[i] }
 }
 
 fn compute_gains(
@@ -757,33 +1273,28 @@ fn compute_gains(
     )
 }
 
-fn sample_frame_pair(
+#[inline]
+fn extract_clip_frame(
     samples: &[f32],
     channels: usize,
-    idx0: usize,
-    idx1: usize,
-    frac: f32,
+    frame_idx: usize,
     downmix_mono: bool,
-) -> (f32, f32) {
+) -> [f32; 2] {
     if channels == 1 {
-        let v = lerp(samples[idx0], samples[idx1], frac);
-        return (v, v);
+        let v = samples[frame_idx];
+        return [v, v];
     }
     if downmix_mono {
-        let a = frame_mono(samples, channels, idx0);
-        let b = frame_mono(samples, channels, idx1);
-        let v = lerp(a, b, frac);
-        return (v, v);
+        let v = frame_mono(samples, channels, frame_idx);
+        return [v, v];
     }
-    let l = lerp(samples[idx0 * channels], samples[idx1 * channels], frac);
-    let r = lerp(
-        samples[idx0 * channels + 1],
-        samples[idx1 * channels + 1],
-        frac,
-    );
-    (l, r)
+    [
+        samples[frame_idx * channels],
+        samples[frame_idx * channels + 1],
+    ]
 }
 
+#[inline]
 fn frame_mono(samples: &[f32], channels: usize, frame_idx: usize) -> f32 {
     let start = frame_idx * channels;
     let end = start + channels;
@@ -791,6 +1302,7 @@ fn frame_mono(samples: &[f32], channels: usize, frame_idx: usize) -> f32 {
     sum / channels as f32
 }
 
+#[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }

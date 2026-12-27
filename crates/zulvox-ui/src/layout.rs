@@ -21,7 +21,7 @@ pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
 
 /// Proportional `h_advance / units_per_em` metrics for `UBUNTU_LIGHT` across ASCII `0x20..=0x7E`,
 /// synchronized 1:1 with `zulvox_render::ui_pass`.
-const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
+pub(crate) const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
     0.203390, 0.244425, 0.349688, 0.582516, 0.503122, 0.741302, 0.578055, 0.214095, 0.276539,
     0.276539, 0.421053, 0.503122, 0.219447, 0.251561, 0.219447, 0.320250, 0.503122, 0.503122,
     0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.503122, 0.219447,
@@ -36,31 +36,11 @@ const UBUNTU_LIGHT_ADVANCE_EM: [f32; 95] = [
 ];
 
 /// Returns the proportional advance width (in `em` units, multiply by `font_size`) for `ch`
-/// in the embedded `UBUNTU_LIGHT` UI font, with deterministic widths for Latin-1, symbols, and CJK.
+/// in the embedded `UBUNTU_LIGHT` UI font, with deterministic widths for Arabic, emoji, symbols, and CJK.
 pub fn glyph_advance_em(ch: char) -> f32 {
-    let code = ch as u32;
-    if code < 0x20 {
-        return 0.0;
-    }
-    if (0x20..=0x7E).contains(&code) {
-        UBUNTU_LIGHT_ADVANCE_EM[(code - 0x20) as usize]
-    } else if (0x2E80..=0x9FFF).contains(&code)
-        || (0xAC00..=0xD7AF).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFF00..=0xFFEF).contains(&code)
-    {
-        0.95
-    } else if matches!(ch, '¡' | '¿') {
-        0.28
-    } else if matches!(ch, '—' | '–' | '…') {
-        0.82
-    } else if matches!(ch, '★' | '☆' | '→' | '←' | '↑' | '↓' | '×' | '·' | '•') {
-        0.62
-    } else if (0x00C0..=0x024F).contains(&code) {
-        0.52
-    } else {
-        UBUNTU_LIGHT_ADVANCE_EM[(b'?' - 0x20) as usize]
-    }
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    crate::text::builtin_glyph_advance_em(ch, s)
 }
 
 /// Errors returned by [`layout_ui`].
@@ -253,27 +233,10 @@ pub(crate) fn effective_padding(ui: &UiStyle) -> [f32; 4] {
 }
 
 /// Computes the deterministic bounding size `(width, height)` for unwrapped text lines
-/// using the proportional `UBUNTU_LIGHT` glyph advance table.
+/// using the unified [`crate::text::shape_and_measure_text`] shaping and metrics pipeline.
 pub fn measure_text_lines(text: &str, font_size: f32) -> (f32, f32) {
-    if text.is_empty() {
-        return (0.0, 0.0);
-    }
-    let fs = if font_size.is_finite() && font_size > 0.0 {
-        font_size
-    } else {
-        DEFAULT_FONT_SIZE
-    };
-    let line_h = fs * LINE_HEIGHT_FACTOR;
-    let mut line_count = 0usize;
-    let mut max_w = 0.0f32;
-    for line in text.split('\n') {
-        line_count += 1;
-        let line_w: f32 = line.chars().map(|ch| glyph_advance_em(ch) * fs).sum();
-        if line_w > max_w {
-            max_w = line_w;
-        }
-    }
-    (max_w, line_count as f32 * line_h)
+    let shaped = crate::text::shape_and_measure_text(text, font_size);
+    (shaped.width_px, shaped.height_px)
 }
 
 /// Measures unwrapped text lines using [`UiLayoutOptions::font_metrics`] when provided,

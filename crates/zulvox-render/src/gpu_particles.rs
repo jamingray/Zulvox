@@ -1,8 +1,14 @@
 //! GPU compute particle system (1k–65k curl-noise turbulence, weather presets, flipbooks, soft fade; `v3.3.0`).
 //!
 //! Strictly presentation-only (outside `StateDigest`).
+//!
+//! `prepare_and_update` runs at most once per presented frame (before per-camera/split-screen draws)
+//! with true zero-dt no-op (`raw_dt <= 1e-7`) and deterministic rewind/reset on `sim_time < last_time`,
+//! `scene_revision` change, or `(count, seed)` change. `draw_for_camera` purely renders the
+//! already-updated particle buffer for each camera view.
 
 use std::collections::HashMap;
+use std::sync::RwLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -34,6 +40,18 @@ struct GpuParticleUniforms {
     color_end: [f32; 4],
     flipbook_seed: [f32; 4],
     screen_near_far: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuParticleCameraUniforms {
+    pub view_proj: Mat4,
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub width: u32,
+    pub height: u32,
+    pub near: f32,
+    pub far: f32,
+    pub camera_ortho: bool,
 }
 
 const GPU_PARTICLES_CS_WGSL: &str = r#"
@@ -230,8 +248,9 @@ fn fs_particle(in: VsOut) -> @location(0) vec4<f32> {
 struct ParticleEmitterGpu {
     count: u32,
     seed: u64,
+    scene_revision: u64,
     buffer: wgpu::Buffer,
-    uniform_buf: wgpu::Buffer,
+    compute_uniform_buf: wgpu::Buffer,
     last_time: f32,
 }
 
@@ -241,12 +260,16 @@ pub struct GpuParticlesPass {
     compute_pipeline: wgpu::ComputePipeline,
     render_bgl: wgpu::BindGroupLayout,
     render_layout: wgpu::PipelineLayout,
-    render_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    render_pipelines: RwLock<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     sampler: wgpu::Sampler,
     emitters: HashMap<String, ParticleEmitterGpu>,
     last_scene_gen: u64,
     elapsed_s: f32,
+    total_compute_dispatches: u64,
+    last_frame_compute_dispatches: u64,
 }
+
+pub type GpuParticleSystem = GpuParticlesPass;
 
 fn preset_params(preset: GpuParticlePreset, cfg: &GpuParticlesComponent) -> ([f32; 3], f32, f32) {
     match preset {
@@ -375,11 +398,13 @@ impl GpuParticlesPass {
             compute_pipeline,
             render_bgl,
             render_layout,
-            render_pipelines: HashMap::new(),
+            render_pipelines: RwLock::new(HashMap::new()),
             sampler,
             emitters: HashMap::new(),
             last_scene_gen: u64::MAX,
             elapsed_s: 0.0,
+            total_compute_dispatches: 0,
+            last_frame_compute_dispatches: 0,
         }
     }
 
@@ -390,8 +415,73 @@ impl GpuParticlesPass {
         }
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.render_pipelines.contains_key(&format) {
+    pub fn total_compute_dispatches(&self) -> u64 {
+        self.total_compute_dispatches
+    }
+
+    pub fn last_frame_compute_dispatches(&self) -> u64 {
+        self.last_frame_compute_dispatches
+    }
+
+    pub fn emitter_last_time(&self, emitter_id: &str) -> Option<f32> {
+        self.emitters.get(emitter_id).map(|e| e.last_time)
+    }
+
+    pub fn emitter_scene_revision(&self, emitter_id: &str) -> Option<u64> {
+        self.emitters.get(emitter_id).map(|e| e.scene_revision)
+    }
+
+    pub fn emitter_count(&self, emitter_id: &str) -> Option<u32> {
+        self.emitters.get(emitter_id).map(|e| e.count)
+    }
+
+    pub fn readback_emitter_bytes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        emitter_id: &str,
+    ) -> Option<Vec<u8>> {
+        let em = self.emitters.get(emitter_id)?;
+        let size = (em.count as u64) * (std::mem::size_of::<GpuParticle>() as u64);
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zulvox-gp-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("zulvox-gp-readback-enc"),
+        });
+        encoder.copy_buffer_to_buffer(&em.buffer, 0, &staging, 0, size);
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let data = slice.get_mapped_range().ok()?.to_vec();
+        staging.unmap();
+        Some(data)
+    }
+
+    fn ensure_pipeline(&self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        {
+            let guard = self.render_pipelines.read().expect("render_pipelines read");
+            if guard.contains_key(&format) {
+                return;
+            }
+        }
+        let mut guard = self
+            .render_pipelines
+            .write()
+            .expect("render_pipelines write");
+        if guard.contains_key(&format) {
             return;
         }
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -434,7 +524,7 @@ impl GpuParticlesPass {
             multiview_mask: None,
             cache: None,
         });
-        self.render_pipelines.insert(format, pipe);
+        guard.insert(format, pipe);
     }
 
     fn init_particles(origin: [f32; 3], cfg: &GpuParticlesComponent) -> Vec<GpuParticle> {
@@ -471,128 +561,185 @@ impl GpuParticlesPass {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_all(
+    fn build_uniforms(
+        origin: [f32; 3],
+        count: u32,
+        cfg: &GpuParticlesComponent,
+        dt: f32,
+        sim_time: f32,
+        camera: Option<&GpuParticleCameraUniforms>,
+    ) -> GpuParticleUniforms {
+        let (base_vel, grav, turb_str) = preset_params(cfg.preset, cfg);
+        let c0 = parse_hex_color_linear(&cfg.color_start);
+        let c1 = parse_hex_color_linear(&cfg.color_end);
+        let fb = cfg.flipbook_grid.unwrap_or([1, 1]);
+        let (view_proj, cam_right, cam_up, width, height, near, far, camera_ortho) = match camera {
+            Some(c) => (
+                c.view_proj.to_cols_array_2d(),
+                c.cam_right,
+                c.cam_up,
+                c.width,
+                c.height,
+                c.near,
+                c.far,
+                c.camera_ortho,
+            ),
+            None => (
+                Mat4::IDENTITY.to_cols_array_2d(),
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1,
+                1,
+                0.1,
+                100.0,
+                false,
+            ),
+        };
+        GpuParticleUniforms {
+            view_proj,
+            cam_right_dt: [cam_right[0], cam_right[1], cam_right[2], dt],
+            cam_up_time: [cam_up[0], cam_up[1], cam_up[2], sim_time],
+            origin_count: [origin[0], origin[1], origin[2], count as f32],
+            bounds_gravity: [
+                cfg.bounds_extents[0],
+                cfg.bounds_extents[1],
+                cfg.bounds_extents[2],
+                grav,
+            ],
+            velocity_turb: [base_vel[0], base_vel[1], base_vel[2], turb_str],
+            turb_freq_soft_bounce_col: [
+                cfg.turbulence_frequency,
+                if camera_ortho {
+                    0.0
+                } else {
+                    cfg.soft_depth_fade
+                },
+                cfg.collision_bounce,
+                if cfg.depth_collision { 1.0 } else { 0.0 },
+            ],
+            size_life: [
+                cfg.size_range[0],
+                cfg.size_range[1],
+                cfg.lifetime_range[0],
+                cfg.lifetime_range[1],
+            ],
+            color_start: c0,
+            color_end: c1,
+            flipbook_seed: [
+                fb[0].max(1) as f32,
+                fb[1].max(1) as f32,
+                (cfg.seed % 1024) as f32,
+                0.0,
+            ],
+            screen_near_far: [
+                width.max(1) as f32,
+                height.max(1) as f32,
+                near.max(0.01),
+                far.max(near.max(0.01) + 1.0),
+            ],
+        }
+    }
+
+    /// Runs once per presented frame (before any camera/split-screen tile loops).
+    ///
+    /// - Re-initializes deterministically on `sim_time < last_time - 1e-6`, `scene_revision` change,
+    ///   or `(count, seed)` change.
+    /// - Performs a true zero-dt no-op (`0` compute dispatches) when `raw_dt <= 1e-7`.
+    pub fn prepare_and_update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
-        depth_view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-        view_proj: Mat4,
-        cam_right: [f32; 3],
-        cam_up: [f32; 3],
-        near: f32,
-        far: f32,
-        camera_ortho: bool,
+        items: &[(&str, [f32; 3], &GpuParticlesComponent)],
         sim_time: f32,
-        items: &[(String, [f32; 3], GpuParticlesComponent, &wgpu::TextureView)],
+        scene_revision: u64,
     ) {
-        if items.is_empty() {
+        self.last_frame_compute_dispatches = 0;
+        if !sim_time.is_finite() {
             return;
         }
-        self.ensure_pipeline(device, format);
-        self.elapsed_s = self.elapsed_s.max(sim_time);
+        if self.last_scene_gen != scene_revision {
+            self.emitters.clear();
+            self.last_scene_gen = scene_revision;
+            self.elapsed_s = sim_time;
+        }
+        if items.is_empty() {
+            if sim_time < self.elapsed_s - 1e-6 {
+                self.elapsed_s = sim_time;
+            }
+            return;
+        }
+        self.elapsed_s = sim_time;
 
-        for (eid, origin, cfg, tex_view) in items {
+        for &(eid, origin, cfg) in items {
             if !cfg.enabled || cfg.count == 0 {
                 continue;
             }
             let count = cfg.count.clamp(1, 65_536);
-            let need_init = !matches!(
-                self.emitters.get(eid),
-                Some(em) if em.count == count && em.seed == cfg.seed
-            );
-            if need_init {
-                let init = Self::init_particles(*origin, cfg);
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("zulvox-gp-buf"),
-                    contents: bytemuck::cast_slice(&init),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                });
-                let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("zulvox-gp-u"),
-                    contents: bytemuck::bytes_of(&GpuParticleUniforms {
-                        view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                        cam_right_dt: [1.0, 0.0, 0.0, 1.0 / 60.0],
-                        cam_up_time: [0.0, 1.0, 0.0, 0.0],
-                        origin_count: [0.0; 4],
-                        bounds_gravity: [1.0; 4],
-                        velocity_turb: [0.0; 4],
-                        turb_freq_soft_bounce_col: [0.35, 0.5, 0.35, 0.0],
-                        size_life: [0.06, 0.16, 2.0, 5.0],
-                        color_start: [1.0; 4],
-                        color_end: [0.0; 4],
-                        flipbook_seed: [1.0, 1.0, 1.0, 0.0],
-                        screen_near_far: [width as f32, height as f32, near, far],
-                    }),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
-                self.emitters.insert(
-                    eid.clone(),
-                    ParticleEmitterGpu {
-                        count,
-                        seed: cfg.seed,
-                        buffer,
-                        uniform_buf,
-                        last_time: sim_time - 1.0 / 60.0,
-                    },
-                );
-            }
-            let em = self.emitters.get_mut(eid).unwrap();
-            let dt = (sim_time - em.last_time).clamp(1.0 / 240.0, 0.05);
-            em.last_time = sim_time;
-            let (base_vel, grav, turb_str) = preset_params(cfg.preset, cfg);
-            let c0 = parse_hex_color_linear(&cfg.color_start);
-            let c1 = parse_hex_color_linear(&cfg.color_end);
-            let fb = cfg.flipbook_grid.unwrap_or([1, 1]);
-            let uniforms = GpuParticleUniforms {
-                view_proj: view_proj.to_cols_array_2d(),
-                cam_right_dt: [cam_right[0], cam_right[1], cam_right[2], dt],
-                cam_up_time: [cam_up[0], cam_up[1], cam_up[2], sim_time],
-                origin_count: [origin[0], origin[1], origin[2], count as f32],
-                bounds_gravity: [
-                    cfg.bounds_extents[0],
-                    cfg.bounds_extents[1],
-                    cfg.bounds_extents[2],
-                    grav,
-                ],
-                velocity_turb: [base_vel[0], base_vel[1], base_vel[2], turb_str],
-                turb_freq_soft_bounce_col: [
-                    cfg.turbulence_frequency,
-                    if camera_ortho {
-                        0.0
-                    } else {
-                        cfg.soft_depth_fade
-                    },
-                    cfg.collision_bounce,
-                    if cfg.depth_collision { 1.0 } else { 0.0 },
-                ],
-                size_life: [
-                    cfg.size_range[0],
-                    cfg.size_range[1],
-                    cfg.lifetime_range[0],
-                    cfg.lifetime_range[1],
-                ],
-                color_start: c0,
-                color_end: c1,
-                flipbook_seed: [
-                    fb[0].max(1) as f32,
-                    fb[1].max(1) as f32,
-                    (cfg.seed % 1024) as f32,
-                    0.0,
-                ],
-                screen_near_far: [
-                    width as f32,
-                    height as f32,
-                    near.max(0.01),
-                    far.max(near + 1.0),
-                ],
+
+            let (need_alloc, need_reset) = match self.emitters.get(eid) {
+                None => (true, true),
+                Some(em) if em.count != count => (true, true),
+                Some(em)
+                    if em.seed != cfg.seed
+                        || em.scene_revision != scene_revision
+                        || sim_time < em.last_time - 1e-6 =>
+                {
+                    (false, true)
+                }
+                Some(_) => (false, false),
             };
-            queue.write_buffer(&em.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+            if need_reset {
+                let init = Self::init_particles(origin, cfg);
+                if need_alloc {
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("zulvox-gp-buf"),
+                        contents: bytemuck::cast_slice(&init),
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                    });
+                    let init_u = Self::build_uniforms(origin, count, cfg, 0.0, sim_time, None);
+                    let compute_uniform_buf =
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("zulvox-gp-cs-u"),
+                            contents: bytemuck::bytes_of(&init_u),
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        });
+                    self.emitters.insert(
+                        eid.to_string(),
+                        ParticleEmitterGpu {
+                            count,
+                            seed: cfg.seed,
+                            scene_revision,
+                            buffer,
+                            compute_uniform_buf,
+                            last_time: sim_time,
+                        },
+                    );
+                } else if let Some(em) = self.emitters.get_mut(eid) {
+                    queue.write_buffer(&em.buffer, 0, bytemuck::cast_slice(&init));
+                    em.seed = cfg.seed;
+                    em.scene_revision = scene_revision;
+                    em.last_time = sim_time;
+                }
+                // On initialization/rewind, particles start at exact initial state for `sim_time`
+                // (`raw_dt == 0.0 <= 1e-7`), so no compute dispatch is performed.
+                continue;
+            }
+
+            let em = self.emitters.get_mut(eid).expect("emitter present");
+            let raw_dt = sim_time - em.last_time;
+            if raw_dt <= 1e-7 {
+                // True zero-dt no-op: paused simulation, repeated capture, or zero elapsed time.
+                continue;
+            }
+            let dt = raw_dt.min(0.05);
+            em.last_time = sim_time;
+
+            let uniforms = Self::build_uniforms(origin, count, cfg, dt, sim_time, None);
+            queue.write_buffer(&em.compute_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
             let cs_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("zulvox-gp-cs-bg"),
@@ -600,7 +747,7 @@ impl GpuParticlesPass {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: em.uniform_buf.as_entire_binding(),
+                        resource: em.compute_uniform_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -608,15 +755,60 @@ impl GpuParticlesPass {
                     },
                 ],
             });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("zulvox-gp-cs"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.compute_pipeline);
-                cpass.set_bind_group(0, &cs_bg, &[]);
-                cpass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("zulvox-gp-cs"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.compute_pipeline);
+            cpass.set_bind_group(0, &cs_bg, &[]);
+            cpass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            self.total_compute_dispatches = self.total_compute_dispatches.saturating_add(1);
+            self.last_frame_compute_dispatches =
+                self.last_frame_compute_dispatches.saturating_add(1);
+        }
+    }
+
+    /// Purely binds the already-updated particle buffer + per-camera uniforms and encodes the
+    /// render pass for a single camera view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_for_camera(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        items: &[(&str, [f32; 3], &GpuParticlesComponent, &wgpu::TextureView)],
+        camera_uniforms: &GpuParticleCameraUniforms,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.ensure_pipeline(device, format);
+        let pipes = self.render_pipelines.read().expect("render_pipelines read");
+        let pipe = &pipes[&format];
+
+        for &(eid, origin, cfg, tex_view) in items {
+            if !cfg.enabled || cfg.count == 0 {
+                continue;
             }
+            let Some(em) = self.emitters.get(eid) else {
+                continue;
+            };
+            let uniforms = Self::build_uniforms(
+                origin,
+                em.count,
+                cfg,
+                0.0,
+                em.last_time,
+                Some(camera_uniforms),
+            );
+            let render_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("zulvox-gp-rs-u"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
 
             let rs_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("zulvox-gp-rs-bg"),
@@ -624,7 +816,7 @@ impl GpuParticlesPass {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: em.uniform_buf.as_entire_binding(),
+                        resource: render_uniform_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -644,7 +836,6 @@ impl GpuParticlesPass {
                     },
                 ],
             });
-            let pipe = self.render_pipelines.get(&format).unwrap();
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("zulvox-gp-rs"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -663,7 +854,7 @@ impl GpuParticlesPass {
             });
             rpass.set_pipeline(pipe);
             rpass.set_bind_group(0, &rs_bg, &[]);
-            rpass.draw(0..6, 0..count);
+            rpass.draw(0..6, 0..em.count);
         }
     }
 }

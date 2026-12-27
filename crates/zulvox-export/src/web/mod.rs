@@ -682,6 +682,7 @@ fn render_index_html(title: &str, sri: &BTreeMap<String, String>, use_sri: bool)
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark light" />
+  <link rel="icon" href="data:," />
   <title>{title} — Zulvox Web Player</title>
   <link rel="stylesheet" href="./styles.css"{css_sri} />
 </head>

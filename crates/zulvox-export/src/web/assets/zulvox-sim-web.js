@@ -1,6 +1,8 @@
-// Zulvox Web Simulation Runtime (v2.5.0) — dual Browser + Node ESM deterministic gameplay core.
+// Zulvox Web Simulation Runtime (v3.4.0) — dual Browser + Node ESM deterministic gameplay core.
 // Executes transpiled @zulvox/api TypeScript scripts, fixed-tick 3D/2D controllers & AABB collisions,
 // tilemap solids, timeline sequences + moving-platform carry, triggers, goals, raycasts, and selftests.
+
+import { resolveUiText } from "./zulvox-ui-web.js";
 
 function normalizeQuat(q) {
   const len = Math.hypot(q[0], q[1], q[2], q[3]);
@@ -229,8 +231,12 @@ export class ZulvoxWebSim {
     }
   }
 
-  reset() {
-    const scene = this.bundle.startupSceneJson || { meta: { space: "3d", strings: {} }, assets: {}, entities: [] };
+  reset(sceneOverridePath = null, seedSaveData = null, seedEntityState = null) {
+    const normScene = sceneOverridePath ? String(sceneOverridePath).replace(/\\/g, "/") : null;
+    const scene = (normScene && this.bundle.scenes?.[normScene])
+      || this.bundle.startupSceneJson
+      || { meta: { space: "3d", strings: {} }, assets: {}, entities: [] };
+    this.physicsTier = "web-js-approx";
     this.scene = scene;
     this.is3d = (scene.meta?.space || "3d") === "3d";
     this.tickRate = Math.max(1, Math.min(240, scene.meta?.tickRate || this.bundle.project?.physics?.tickRate || 60));
@@ -243,6 +249,8 @@ export class ZulvoxWebSim {
     this.timeS = 0;
     this.accumMs = 0;
     this.paused = false;
+    this.builtinOverlayOpen = false;
+    this.nonfiniteScrubbed = 0;
     this.rng = makeRng(this.seed);
     this.events = [];
     this.eventLog = [];
@@ -268,6 +276,11 @@ export class ZulvoxWebSim {
       roomCode: lobbyCfg?.roomCode || "default",
     };
     this.saves = new Map();
+    if (seedSaveData && typeof seedSaveData === "object") {
+      for (const [slot, data] of Object.entries(seedSaveData)) {
+        this.saves.set(String(slot), JSON.parse(JSON.stringify(data)));
+      }
+    }
     this.goalsReachedIds = new Set();
     this.goalsTotal = 0;
     this.overlaps = new Set();
@@ -292,7 +305,7 @@ export class ZulvoxWebSim {
       shakeDecayPerS: 0,
       shakeTimeS: 0,
     };
-    this.activeScenePath = this.bundle.startupScene || null;
+    this.activeScenePath = normScene || this.bundle.startupScene || null;
     this.sceneGeneration = 0;
     this.loadedSubScenes = {};
     this.pendingSceneTransition = null;
@@ -325,7 +338,9 @@ export class ZulvoxWebSim {
         isSensor: Boolean(col?.isTrigger),
         collisionLayer: (col?.collisionLayer ?? 1) >>> 0,
         collisionMask: (col?.collisionMask ?? 0xffffffff) >>> 0,
-        scriptState: {},
+        scriptState: (seedEntityState && seedEntityState[raw.id])
+          ? JSON.parse(JSON.stringify(seedEntityState[raw.id]))
+          : {},
         animParams: {},
         animState: raw.components?.animator?.clip || "idle",
         persistent: Boolean(raw.persistent),
@@ -1235,7 +1250,9 @@ export class ZulvoxWebSim {
         isSensor: Boolean(raw.components?.collider?.isTrigger),
         collisionLayer: (raw.components?.collider?.collisionLayer ?? 1) >>> 0,
         collisionMask: (raw.components?.collider?.collisionMask ?? 0xffffffff) >>> 0,
-        scriptState: {},
+        scriptState: (seedEntityState && seedEntityState[raw.id])
+          ? JSON.parse(JSON.stringify(seedEntityState[raw.id]))
+          : {},
         persistent: Boolean(raw.persistent),
         spriteAnimState: this._initSpriteAnimState(raw.components?.spriteAnimator),
         statsState: this._initStatsState(raw.components?.stats),
@@ -1443,6 +1460,16 @@ export class ZulvoxWebSim {
       }
       this._flushEvents();
       return { handled: true };
+    }
+    if (action === "ui-open-graphics-settings") {
+      this.builtinOverlayOpen = true;
+      this._flushEvents();
+      return { handled: true, overlayOpen: true };
+    }
+    if (action === "ui-close-graphics-settings") {
+      this.builtinOverlayOpen = false;
+      this._flushEvents();
+      return { handled: true, overlayOpen: false };
     }
     if (action && action.startsWith("ui-graphics-")) {
       if (action.startsWith("ui-graphics-render-res:")) {
@@ -1740,6 +1767,15 @@ export class ZulvoxWebSim {
         this._moveAndSlide(ent, mx * speed * dt, my * speed * dt, 0);
       }
     }
+    for (const ent of this.entities) {
+      if (!ent.alive || ent.components?.controller) continue;
+      const rb = ent.components?.rigidbody;
+      if (!rb || String(rb.kind || "").toLowerCase() !== "dynamic" || !ent.colliderEnabled) continue;
+      ent.prevPos = [...ent.pos];
+      if (ent.grounded && ent.vel[1] < 0) ent.vel[1] = 0;
+      else ent.vel[1] = Math.max(-45, ent.vel[1] - gravMag * dt);
+      this._moveAndSlide(ent, ent.vel[0] * dt, ent.vel[1] * dt, this.is3d ? ent.vel[2] * dt : 0);
+    }
     this._stepSpriteAnimators(dt);
     this._stepV32Systems(dt);
     this._evaluateStreamVolumes();
@@ -1751,12 +1787,15 @@ export class ZulvoxWebSim {
       }
     }
 
-    // Trigger and goal overlap detection.
+    // Trigger and goal overlap detection (controllers + dynamic rigidbodies).
     const nextOverlaps = new Set();
-    for (const p of this.controllers) {
-      if (!p.alive) continue;
+    const actors = this.entities.filter((e) =>
+      e.alive && e.colliderEnabled && (e.components?.controller || String(e.components?.rigidbody?.kind || "").toLowerCase() === "dynamic")
+    );
+    for (const p of actors) {
       const pBox = aabbFromEntity(p, this.is3d);
       if (!pBox) continue;
+      const isController = Boolean(p.components?.controller);
       for (const other of this.entities) {
         if (!other.alive || other.id === p.id || !other.colliderEnabled) continue;
         if (!other.isSensor && !other.components?.goal) continue;
@@ -1769,7 +1808,12 @@ export class ZulvoxWebSim {
             if (other.components?.script) {
               this._callScriptHook(other, "onTrigger", [this._makeEntityHandle(p), "enter"]);
             }
-            if (other.components?.goal && !this.goalsReachedIds.has(other.components.goal.id || other.id)) {
+            const trig = other.components?.trigger;
+            if (trig?.event && (!trig.once || !other._triggerFired)) {
+              other._triggerFired = true;
+              this.emitEvent(trig.event, other.id, null, { by: p.id });
+            }
+            if (isController && other.components?.goal && !this.goalsReachedIds.has(other.components.goal.id || other.id)) {
               const gid = other.components.goal.id || other.id;
               this.goalsReachedIds.add(gid);
               this.emitEvent("goal-reached", other.id, null, { goalId: gid, by: p.id });
@@ -1802,69 +1846,195 @@ export class ZulvoxWebSim {
     return null;
   }
 
-  runSelfTest(scenario) {
-    this.reset();
-    const maxFrames = scenario?.maxFrames ?? 600;
+  runSelfTest(scenario, scenarioName = "selftest") {
+    this.reset(scenario?.scene || null, scenario?.saveData || null, scenario?.seedState || null);
+    const maxFrames = scenario?.maxFrames ?? 3600;
     const steps = scenario?.steps || [];
-    let si = 0;
-    let remaining = steps[0]?.frames ?? 0;
-    let stepTriggered = false;
+    const startPositions = new Map(this.entities.map((e) => [e.id, [...e.pos]]));
+    const failures = [];
+    const stepTypes = [];
+    let executedTicks = 0;
+    let stepsExecuted = 0;
 
-    for (let f = 0; f < maxFrames; f++) {
-      let move = [0, 0];
-      let jump = false;
-      if (si < steps.length) {
-        const st = steps[si];
-        if (!stepTriggered) {
-          if (st.uiClick) {
-            const uiNode = this._findUiNode(this.scene?.ui?.root, st.uiClick);
-            this.dispatchUiClick(st.uiClick, uiNode?.action ?? null);
-          }
-          if (st.reset) {
-            this.reset();
-          }
-          stepTriggered = true;
-        }
-        if (st.axis === "move" && Array.isArray(st.value)) {
-          move = [st.value[0] || 0, st.value[1] || 0];
-        }
-        if (st.action === "jump") jump = true;
-        remaining -= 1;
-        if (remaining <= 0) {
-          si += 1;
-          remaining = steps[si]?.frames ?? 0;
-          stepTriggered = false;
-        }
-      }
-      this.setInput(move, jump);
-      this.stepTick();
-      if (scenario?.expect?.goals != null && this.goalsReachedIds.size >= scenario.expect.goals) {
-        const evNames = new Set(this.eventLog.map((e) => e.name));
-        const allEvs = (scenario.expect.events || []).every((name) => evNames.has(name));
-        if (allEvs && si >= steps.length) break;
-      }
+    if (!(maxFrames >= 1)) {
+      failures.push(`invalid maxFrames (${maxFrames}): must be >= 1`);
     }
 
-    const failures = [];
+    for (const st of steps) {
+      if (!(maxFrames >= 1) || executedTicks >= maxFrames) {
+        if (maxFrames >= 1) failures.push(`exceeded maxFrames (${maxFrames})`);
+        break;
+      }
+      let stepAborted = false;
+      if (Object.prototype.hasOwnProperty.call(st, "frames") && !st.axis && !st.action && !st.uiClick) {
+        stepTypes.push("frames");
+        const count = st.frames;
+        if (!(count >= 1)) {
+          failures.push("invalid frames step: frames must be >= 1");
+          stepAborted = true;
+        } else {
+          for (let i = 0; i < count; i++) {
+            if (executedTicks >= maxFrames) {
+              failures.push(`exceeded maxFrames (${maxFrames}) during frames step`);
+              stepAborted = true;
+              break;
+            }
+            this.setInput([0, 0], false);
+            this.stepTick();
+            executedTicks += 1;
+          }
+        }
+      } else if (st.action) {
+        stepTypes.push("action");
+        const count = st.frames ?? 6;
+        const jump = st.action === "jump";
+        if (st.action !== "jump") {
+          this.input.prevActions = new Set(this.input.actions);
+          this.input.actions.clear();
+          this.input.actions.add(String(st.action));
+        }
+        for (let i = 0; i < count; i++) {
+          if (executedTicks >= maxFrames) {
+            failures.push(`exceeded maxFrames (${maxFrames}) during action step '${st.action}'`);
+            stepAborted = true;
+            break;
+          }
+          if (jump) {
+            this.setInput([0, 0], true);
+          } else {
+            this.input.prevActions = new Set(this.input.actions);
+            this.input.actions.add(String(st.action));
+          }
+          this.stepTick();
+          executedTicks += 1;
+        }
+        this.setInput([0, 0], false);
+      } else if (st.axis) {
+        stepTypes.push("axis");
+        const count = st.frames ?? 6;
+        const move = st.axis === "move" && Array.isArray(st.value) ? [st.value[0] || 0, st.value[1] || 0] : [0, 0];
+        for (let i = 0; i < count; i++) {
+          if (executedTicks >= maxFrames) {
+            failures.push(`exceeded maxFrames (${maxFrames}) during axis step '${st.axis}'`);
+            stepAborted = true;
+            break;
+          }
+          this.setInput(move, false);
+          this.stepTick();
+          executedTicks += 1;
+        }
+        this.setInput([0, 0], false);
+      } else if (st.wait) {
+        stepTypes.push("wait");
+        const timeout = st.timeoutFrames ?? 600;
+        if (!(timeout >= 1)) {
+          failures.push(`invalid wait step '${st.wait}': timeoutFrames must be >= 1`);
+          stepAborted = true;
+        } else {
+          const targetName = st.name ?? st.wait;
+          let found = false;
+          for (let i = 0; i < timeout; i++) {
+            if (executedTicks >= maxFrames) {
+              failures.push(`exceeded maxFrames (${maxFrames}) while waiting for '${st.wait}' (${targetName})`);
+              stepAborted = true;
+              break;
+            }
+            this.setInput([0, 0], false);
+            this.stepTick();
+            executedTicks += 1;
+            if (st.wait === "goal" && this.goalsReachedIds.size > 0) {
+              found = true;
+              break;
+            }
+            if (this.eventLog.some((e) => e.name === targetName)) {
+              found = true;
+              break;
+            }
+          }
+          if (!found && !stepAborted) {
+            failures.push(`timed out waiting for '${st.wait}' (${targetName}) after ${timeout} frames`);
+            stepAborted = true;
+          }
+        }
+      } else if (st.teleport) {
+        stepTypes.push("teleport");
+        const ent = this.entityMap.get(String(st.teleport));
+        if (!ent || !Array.isArray(st.position)) {
+          failures.push(`teleport failed: unknown entity '${st.teleport}'`);
+          stepAborted = true;
+        } else {
+          ent.pos = [Number(st.position[0]) || 0, Number(st.position[1]) || 0, Number(st.position[2]) || 0];
+        }
+      } else if (st.uiClick) {
+        stepTypes.push("uiClick");
+        const uiNode = this._findUiNode(this.scene?.ui?.root, st.uiClick);
+        if (!uiNode || uiNode.visible === false || (String(uiNode.kind || "").toLowerCase() !== "button" && !uiNode.action)) {
+          failures.push(`uiClick '${st.uiClick}' failed: interactive visible node not found`);
+          stepAborted = true;
+        } else {
+          this.dispatchUiClick(uiNode.id, uiNode.action ?? null);
+          const count = st.frames ?? 1;
+          if (count > 0 && !this.paused) {
+            for (let i = 0; i < count; i++) {
+              if (executedTicks >= maxFrames) {
+                failures.push(`exceeded maxFrames (${maxFrames}) during uiClick '${st.uiClick}' step`);
+                stepAborted = true;
+                break;
+              }
+              this.setInput([0, 0], false);
+              this.stepTick();
+              executedTicks += 1;
+            }
+          }
+        }
+      } else if (Object.prototype.hasOwnProperty.call(st, "reset")) {
+        stepTypes.push("reset");
+        if (st.reset) {
+          this.reset(scenario?.scene || null);
+        }
+      } else {
+        stepTypes.push("unknown");
+        failures.push(`unsupported selftest step: ${JSON.stringify(st)}`);
+        stepAborted = true;
+      }
+
+      if (stepAborted) break;
+      stepsExecuted += 1;
+    }
+
+    const unexecutedSteps = Math.max(0, steps.length - stepsExecuted);
+    if (unexecutedSteps > 0) {
+      failures.push(`aborted with ${unexecutedSteps} unexecutedSteps remaining (completed ${stepsExecuted}/${steps.length})`);
+    }
+
+    let assertionsChecked = 0;
+    let assertionsPassed = 0;
     const exp = scenario?.expect || {};
-    if (exp.goals != null && this.goalsReachedIds.size < exp.goals) {
-      failures.push(`expected goals >= ${exp.goals}, got ${this.goalsReachedIds.size}`);
+
+    if (exp.goals != null) {
+      assertionsChecked += 1;
+      if (this.goalsReachedIds.size < exp.goals) {
+        failures.push(`expected goals >= ${exp.goals}, got ${this.goalsReachedIds.size}`);
+      } else {
+        assertionsPassed += 1;
+      }
+    }
+    if (exp.maxGoals != null) {
+      assertionsChecked += 1;
+      if (this.goalsReachedIds.size > exp.maxGoals) {
+        failures.push(`expected maxGoals <= ${exp.maxGoals}, got ${this.goalsReachedIds.size}`);
+      } else {
+        assertionsPassed += 1;
+      }
     }
     const evNames = new Set(this.eventLog.map((e) => e.name));
-    for (const reqEv of exp.events || []) {
-      if (!evNames.has(reqEv)) {
-        failures.push(`missing expected event '${reqEv}' (seen: ${[...evNames].join(", ")})`);
-      }
-    }
-    for (const [entId, expectedFields] of Object.entries(exp.scriptState || {})) {
-      const ent = this.entityMap.get(entId);
-      if (!ent) {
-        failures.push(`missing entity '${entId}' for scriptState assertion`);
-        continue;
-      }
-      for (const [k, v] of Object.entries(expectedFields || {})) {
-        if (ent.scriptState[k] !== v) {
-          failures.push(`scriptState.${entId}.${k}: expected ${JSON.stringify(v)}, got ${JSON.stringify(ent.scriptState[k])}`);
+    if (Array.isArray(exp.events)) {
+      for (const reqEv of exp.events) {
+        assertionsChecked += 1;
+        if (!evNames.has(reqEv)) {
+          failures.push(`missing expected event '${reqEv}' (seen: ${[...evNames].join(", ")})`);
+        } else {
+          assertionsPassed += 1;
         }
       }
     }
@@ -1874,16 +2044,163 @@ export class ZulvoxWebSim {
         if (!Number.isFinite(v)) nonfinite += 1;
       }
     }
-    if (exp.maxNonfinite != null && nonfinite > exp.maxNonfinite) {
-      failures.push(`nonfinite values ${nonfinite} > ${exp.maxNonfinite}`);
+    if (exp.maxNonfinite != null) {
+      assertionsChecked += 1;
+      if (nonfinite > exp.maxNonfinite) {
+        failures.push(`nonfinite values ${nonfinite} > ${exp.maxNonfinite}`);
+      } else {
+        assertionsPassed += 1;
+      }
+    } else if (nonfinite > 0) {
+      failures.push(`nonfinite values ${nonfinite} > 0`);
     }
-    if (exp.maxScriptErrors != null && this.scriptErrors.length > exp.maxScriptErrors) {
-      failures.push(`scriptErrors ${this.scriptErrors.length} > ${exp.maxScriptErrors}: ${this.scriptErrors.join("; ")}`);
+    if (exp.maxScriptErrors != null) {
+      assertionsChecked += 1;
+      if (this.scriptErrors.length > exp.maxScriptErrors) {
+        failures.push(`scriptErrors ${this.scriptErrors.length} > ${exp.maxScriptErrors}: ${this.scriptErrors.join("; ")}`);
+      } else {
+        assertionsPassed += 1;
+      }
+    } else if (this.scriptErrors.length > 0) {
+      failures.push(`scriptErrors ${this.scriptErrors.length} > 0: ${this.scriptErrors.join("; ")}`);
+    }
+    if (exp.scriptState && typeof exp.scriptState === "object") {
+      for (const [entId, expectedFields] of Object.entries(exp.scriptState)) {
+        const ent = this.entityMap.get(entId);
+        const entries = Object.entries(expectedFields || {});
+        if (!ent) {
+          assertionsChecked += Math.max(1, entries.length);
+          failures.push(`missing entity '${entId}' for scriptState assertion`);
+          continue;
+        }
+        for (const [k, v] of entries) {
+          assertionsChecked += 1;
+          if (ent.scriptState[k] !== v) {
+            failures.push(`scriptState.${entId}.${k}: expected ${JSON.stringify(v)}, got ${JSON.stringify(ent.scriptState[k])}`);
+          } else {
+            assertionsPassed += 1;
+          }
+        }
+      }
+    }
+    if (exp.entityMoved && typeof exp.entityMoved === "object") {
+      for (const [entId, minDist] of Object.entries(exp.entityMoved)) {
+        assertionsChecked += 1;
+        const s = startPositions.get(entId);
+        const e = this.entityMap.get(entId);
+        if (!s || !e) {
+          failures.push(`entityMoved references unknown entity '${entId}'`);
+        } else {
+          const dist = Math.hypot(e.pos[0] - s[0], e.pos[1] - s[1], e.pos[2] - s[2]);
+          if (dist < minDist) {
+            failures.push(`entity '${entId}' moved ${dist.toFixed(3)} m (< required ${Number(minDist).toFixed(3)} m)`);
+          } else {
+            assertionsPassed += 1;
+          }
+        }
+      }
+    }
+    if (exp.overlayOpen != null) {
+      assertionsChecked += 1;
+      if (this.builtinOverlayOpen !== exp.overlayOpen) {
+        failures.push(`expected overlayOpen=${exp.overlayOpen}, got ${this.builtinOverlayOpen}`);
+      } else {
+        assertionsPassed += 1;
+      }
+    }
+    if (exp.paused != null) {
+      assertionsChecked += 1;
+      if (this.paused !== exp.paused) {
+        failures.push(`expected paused=${exp.paused}, got ${this.paused}`);
+      } else {
+        assertionsPassed += 1;
+      }
+    }
+    if (exp.spriteAnimClip && typeof exp.spriteAnimClip === "object") {
+      for (const [entId, expectedClip] of Object.entries(exp.spriteAnimClip)) {
+        assertionsChecked += 1;
+        const actual = this.entityMap.get(entId)?.spriteAnimState?.clip ?? null;
+        if (actual !== expectedClip) {
+          failures.push(`spriteAnimClip['${entId}'] expected '${expectedClip}', got ${JSON.stringify(actual)}`);
+        } else {
+          assertionsPassed += 1;
+        }
+      }
+    }
+    if (exp.entityVisible && typeof exp.entityVisible === "object") {
+      for (const [entId, expectedVis] of Object.entries(exp.entityVisible)) {
+        assertionsChecked += 1;
+        const ent = this.entityMap.get(entId);
+        if (!ent) {
+          failures.push(`entityVisible references unknown entity '${entId}'`);
+        } else if (Boolean(ent.visible) !== Boolean(expectedVis)) {
+          failures.push(`entityVisible['${entId}'] expected ${expectedVis}, got ${ent.visible}`);
+        } else {
+          assertionsPassed += 1;
+        }
+      }
+    }
+    if (exp.uiTextContains || exp.uiVisible || exp.uiImageAsset) {
+      const uiRoot = this.scene?.ui?.root;
+      const mergedStrings = { ...(this.scene?.meta?.strings || {}) };
+      const bindings = this.uiBindings();
+      for (const [nodeId, needle] of Object.entries(exp.uiTextContains || {})) {
+        assertionsChecked += 1;
+        const node = this._findUiNode(uiRoot, nodeId);
+        if (!node) {
+          failures.push(`uiTextContains references unknown UI node '${nodeId}'`);
+        } else {
+          const actual = resolveUiText(node, mergedStrings, bindings);
+          if (!actual.includes(String(needle))) {
+            failures.push(`uiTextContains['${nodeId}'] expected '${needle}', got '${actual}'`);
+          } else {
+            assertionsPassed += 1;
+          }
+        }
+      }
+      for (const [nodeId, expectedVis] of Object.entries(exp.uiVisible || {})) {
+        assertionsChecked += 1;
+        const node = this._findUiNode(uiRoot, nodeId);
+        if (!node) {
+          failures.push(`uiVisible references unknown UI node '${nodeId}'`);
+        } else {
+          const actualVis = node.visible !== false;
+          if (actualVis !== Boolean(expectedVis)) {
+            failures.push(`uiVisible['${nodeId}'] expected ${expectedVis}, got ${actualVis}`);
+          } else {
+            assertionsPassed += 1;
+          }
+        }
+      }
+      for (const [nodeId, expectedImg] of Object.entries(exp.uiImageAsset || {})) {
+        assertionsChecked += 1;
+        const node = this._findUiNode(uiRoot, nodeId);
+        if (!node) {
+          failures.push(`uiImageAsset references unknown UI node '${nodeId}'`);
+        } else if ((node.imageAsset ?? null) !== (expectedImg ?? null)) {
+          failures.push(`uiImageAsset['${nodeId}'] expected ${JSON.stringify(expectedImg)}, got ${JSON.stringify(node.imageAsset ?? null)}`);
+        } else {
+          assertionsPassed += 1;
+        }
+      }
+    }
+
+    if (assertionsChecked === 0) {
+      failures.push("scenario checked 0 explicit assertions (empty expect is rejected)");
     }
 
     return {
+      name: scenarioName,
       ok: failures.length === 0,
+      physicsTier: this.physicsTier,
       ticks: this.tick,
+      executedTicks,
+      stepsExecuted,
+      totalSteps: steps.length,
+      unexecutedSteps,
+      stepTypes,
+      assertionsChecked,
+      assertionsPassed,
       goalsReached: this.goalsReachedIds.size,
       events: [...evNames],
       scriptErrors: [...this.scriptErrors],

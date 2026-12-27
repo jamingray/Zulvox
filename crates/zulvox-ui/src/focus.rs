@@ -3,9 +3,115 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::UiNodeKind;
+use zulvox_contract::{SettingsDocument, UiNodeKind};
 
 use crate::layout::{ComputedUiNode, UiLayoutResult};
+
+/// Key under [`SettingsDocument::custom`] storing [`AccessibilitySettings`] without breaking
+/// the `v3.4.0` contract freeze.
+pub const SETTINGS_ACCESSIBILITY_KEY: &str = "accessibility";
+
+fn default_focus_ring_visible() -> bool {
+    true
+}
+
+/// Persistent UI accessibility preferences stored under `SettingsDocument.custom["accessibility"]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessibilitySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_scale_override: Option<f32>,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default = "default_focus_ring_visible")]
+    pub focus_ring_visible: bool,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            ui_scale_override: None,
+            high_contrast: false,
+            reduced_motion: false,
+            focus_ring_visible: true,
+        }
+    }
+}
+
+impl AccessibilitySettings {
+    /// Clamps `ui_scale_override` to `[0.5, 4.0]` when finite and positive, or clears invalid values.
+    pub fn normalized(mut self) -> Self {
+        self.ui_scale_override = self
+            .ui_scale_override
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.5, 4.0));
+        self
+    }
+
+    /// Reads [`AccessibilitySettings`] from `doc.custom["accessibility"]`, falling back to
+    /// `doc.ui_scale` if `ui_scale_override` is unset.
+    pub fn from_settings_doc(doc: &SettingsDocument) -> Self {
+        let mut parsed = doc
+            .custom
+            .get(SETTINGS_ACCESSIBILITY_KEY)
+            .map(|v| {
+                let ui_scale_override = v
+                    .get("uiScaleOverride")
+                    .and_then(|s| s.as_f64())
+                    .map(|f| f as f32);
+                let high_contrast = v
+                    .get("highContrast")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let reduced_motion = v
+                    .get("reducedMotion")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+                let focus_ring_visible = v
+                    .get("focusRingVisible")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(true);
+                Self {
+                    ui_scale_override,
+                    high_contrast,
+                    reduced_motion,
+                    focus_ring_visible,
+                }
+            })
+            .unwrap_or_default()
+            .normalized();
+        if parsed.ui_scale_override.is_none()
+            && let Some(s) = doc.ui_scale
+            && s.is_finite()
+            && s > 0.0
+        {
+            parsed.ui_scale_override = Some(s.clamp(0.5, 4.0));
+        }
+        parsed
+    }
+
+    /// Writes normalized [`AccessibilitySettings`] into `doc.custom["accessibility"]`.
+    pub fn apply_to_settings_doc(&self, doc: &mut SettingsDocument) {
+        let norm = self.clone().normalized();
+        let scale_json = match norm.ui_scale_override {
+            Some(s) => format!("{s}"),
+            None => "null".to_string(),
+        };
+        let json = format!(
+            "{{\"uiScaleOverride\":{scale_json},\"highContrast\":{},\"reducedMotion\":{},\"focusRingVisible\":{}}}",
+            norm.high_contrast, norm.reduced_motion, norm.focus_ring_visible
+        );
+        if let Ok(val) = crate::text::parse_json_via_serde(&json) {
+            doc.custom
+                .insert(SETTINGS_ACCESSIBILITY_KEY.to_string(), val);
+        }
+        if let Some(scale) = norm.ui_scale_override {
+            doc.ui_scale = Some(scale);
+        }
+    }
+}
 
 /// Cardinal or tab-order UI focus navigation direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

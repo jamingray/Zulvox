@@ -12,7 +12,7 @@ use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::{MonitorHandle, VideoModeHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId};
 use zulvox_audio::{
@@ -29,13 +29,17 @@ use zulvox_contract::{
     WindowMode,
 };
 use zulvox_net::{
-    BTN_INTERACT, BTN_JUMP, NetTransport, PlayerFrameInput, RollbackConfig, RollbackSession,
-    StepOutcome, UdpTransport,
+    BTN_INTERACT, BTN_JUMP, CoordinatorEvent, CoordinatorState, DisconnectReason, NetTransport,
+    PlayerFrameInput, RollbackSession, RuntimeTier, SessionCoordinator, SessionCoordinatorConfig,
+    StepOutcome,
 };
-use zulvox_sim::{AudioDspCommand, GraphicsCommand, InputCommand, ResolvedAudioZone, World};
+use zulvox_sim::world::NetSessionCommand;
+use zulvox_sim::{
+    AudioDspCommand, DigestVersion, GraphicsCommand, InputCommand, ResolvedAudioZone, World,
+};
 use zulvox_ui::{
-    UiFocusNavDir, UiFocusState, UiLayoutOptions, UiLayoutResult, hit_test_ui, layout_ui,
-    layout_ui_with_options, move_focus,
+    AccessibilitySettings, UiFocusNavDir, UiFocusState, UiLayoutOptions, UiLayoutResult,
+    hit_test_ui, layout_ui, layout_ui_with_options, move_focus,
 };
 
 use crate::ui_pass::UiFontLibrary;
@@ -47,11 +51,17 @@ use crate::graphics_ui::{
     graphics_settings_from_scene_with_profile, load_project_settings_with_presence,
     load_settings_from_storage, save_project_settings, save_settings_to_storage,
 };
+use crate::input_routing::{
+    GamepadBackend, InputRouter, InputRoutingSettings, StepClock, WindowsXInputBackend,
+};
 use crate::renderer::{RenderError, WgpuRenderer};
 use crate::streamline::{
     SL_REFLEX_MARKER_PRESENT_END, SL_REFLEX_MARKER_PRESENT_START,
     SL_REFLEX_MARKER_RENDERSUBMIT_END, SL_REFLEX_MARKER_RENDERSUBMIT_START,
     SL_REFLEX_MARKER_SIMULATION_END, SL_REFLEX_MARKER_SIMULATION_START, StreamlineSwapchain,
+};
+use crate::ui_text_input::{
+    UiTextInputManager, ime_event_from_winit, text_input_key_action_from_winit,
 };
 
 pub const MAX_TICKS_PER_FRAME: u32 = 8;
@@ -980,6 +990,60 @@ pub fn apply_custom_ui_graphics_action(
         return Some(OverlayOutcome::Changed);
     }
 
+    if let Some(a11y_str) = action.strip_prefix("ui-a11y-high-contrast:") {
+        let val = match a11y_str {
+            "toggle" => !state.accessibility.high_contrast,
+            "on" | "true" => true,
+            "off" | "false" => false,
+            _ => return None,
+        };
+        state.accessibility.high_contrast = val;
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(a11y_str) = action.strip_prefix("ui-a11y-reduced-motion:") {
+        let val = match a11y_str {
+            "toggle" => !state.accessibility.reduced_motion,
+            "on" | "true" => true,
+            "off" | "false" => false,
+            _ => return None,
+        };
+        state.accessibility.reduced_motion = val;
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(a11y_str) = action.strip_prefix("ui-a11y-focus-ring:") {
+        let val = match a11y_str {
+            "toggle" => !state.accessibility.focus_ring_visible,
+            "on" | "true" => true,
+            "off" | "false" => false,
+            _ => return None,
+        };
+        state.accessibility.focus_ring_visible = val;
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(dz_str) = action.strip_prefix("ui-input-deadzone:")
+        && let Ok(val) = dz_str.parse::<f32>()
+        && val.is_finite()
+    {
+        state.input_routing.stick_deadzone = val.clamp(0.0, 0.95);
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
+    if let Some(tt_str) = action.strip_prefix("ui-input-trigger-threshold:")
+        && let Ok(val) = tt_str.parse::<f32>()
+        && val.is_finite()
+    {
+        state.input_routing.trigger_threshold = val.clamp(0.0, 0.99);
+        state.dirty = true;
+        return Some(OverlayOutcome::Changed);
+    }
+
     None
 }
 
@@ -1046,30 +1110,33 @@ fn key_code_name(code: KeyCode) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 const XINPUT_DPAD_UP: u16 = 0x0001;
+#[cfg(test)]
 const XINPUT_DPAD_DOWN: u16 = 0x0002;
+#[cfg(test)]
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
+#[cfg(test)]
 const XINPUT_DPAD_RIGHT: u16 = 0x0008;
-const XINPUT_START: u16 = 0x0010;
 const XINPUT_BACK: u16 = 0x0020;
-const XINPUT_LEFT_SHOULDER: u16 = 0x0100;
-const XINPUT_RIGHT_SHOULDER: u16 = 0x0200;
+#[cfg(test)]
 const XINPUT_A: u16 = 0x1000;
-const XINPUT_B: u16 = 0x2000;
+#[cfg(test)]
 const XINPUT_X: u16 = 0x4000;
-const XINPUT_Y: u16 = 0x8000;
+#[cfg(test)]
 const XINPUT_LEFT_THUMB_DEADZONE: i32 = 7849;
 
 const GAMEPAD_BUTTON_BINDINGS: &[(u16, &str)] = &[
-    (XINPUT_A, "south"),
-    (XINPUT_X, "west"),
-    (XINPUT_B, "east"),
-    (XINPUT_Y, "north"),
-    (XINPUT_LEFT_SHOULDER, "left-bumper"),
-    (XINPUT_RIGHT_SHOULDER, "right-bumper"),
-    (XINPUT_START, "start"),
+    (0x1000, "south"),
+    (0x4000, "west"),
+    (0x2000, "east"),
+    (0x8000, "north"),
+    (0x0100, "left-bumper"),
+    (0x0200, "right-bumper"),
+    (0x0010, "start"),
 ];
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct GamepadSnapshot {
     buttons: u16,
@@ -1077,6 +1144,7 @@ struct GamepadSnapshot {
     thumb_ly: i16,
 }
 
+#[cfg(test)]
 fn xinput_thumb_axis(raw: i16) -> f32 {
     if (raw as i32).abs() <= XINPUT_LEFT_THUMB_DEADZONE {
         0.0
@@ -1085,6 +1153,7 @@ fn xinput_thumb_axis(raw: i16) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn xinput_move_axis(snap: GamepadSnapshot) -> [f32; 2] {
     let mut x = xinput_thumb_axis(snap.thumb_lx);
     let mut y = xinput_thumb_axis(snap.thumb_ly);
@@ -1157,76 +1226,6 @@ fn resolve_gamepad_button_action(
         }
     }
     None
-}
-
-#[cfg(target_os = "windows")]
-mod xinput {
-    use core::ffi::c_void;
-    use std::sync::OnceLock;
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct XInputGamepad {
-        pub w_buttons: u16,
-        pub b_left_trigger: u8,
-        pub b_right_trigger: u8,
-        pub s_thumb_lx: i16,
-        pub s_thumb_ly: i16,
-        pub s_thumb_rx: i16,
-        pub s_thumb_ry: i16,
-    }
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct XInputState {
-        pub dw_packet_number: u32,
-        pub gamepad: XInputGamepad,
-    }
-
-    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
-    }
-
-    static XINPUT_GET_STATE: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
-
-    fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
-        *XINPUT_GET_STATE.get_or_init(|| unsafe {
-            for dll in [
-                b"xinput1_4.dll\0".as_slice(),
-                b"xinput9_1_0.dll\0".as_slice(),
-            ] {
-                let h = LoadLibraryA(dll.as_ptr());
-                if !h.is_null() {
-                    let proc = GetProcAddress(h, b"XInputGetState\0".as_ptr());
-                    if !proc.is_null() {
-                        return Some(core::mem::transmute::<*mut c_void, XInputGetStateFn>(proc));
-                    }
-                }
-            }
-            None
-        })
-    }
-
-    pub fn poll_first_connected() -> Option<super::GamepadSnapshot> {
-        let get_state = resolve_xinput_get_state()?;
-        for slot in 0..4u32 {
-            let mut state = XInputState::default();
-            // SAFETY: `state` is properly aligned and initialized for `XInputGetState`.
-            let res = unsafe { get_state(slot, &mut state) };
-            if res == 0 {
-                return Some(super::GamepadSnapshot {
-                    buttons: state.gamepad.w_buttons,
-                    thumb_lx: state.gamepad.s_thumb_lx,
-                    thumb_ly: state.gamepad.s_thumb_ly,
-                });
-            }
-        }
-        None
-    }
 }
 
 /// Picks the best matching `(width, height, refresh_mhz, bit_depth)` video mode index:
@@ -1500,23 +1499,925 @@ impl WindowGpu {
     }
 }
 
+/// Live `SessionCoordinator` driver (`N2`) bridging `World` lobby actions/state,
+/// CLI `--net-host` / `--net-join` / `--net-spectator`, `StepClock`, and `PlayApp`.
+pub struct WindowNetCoordinator {
+    pub coordinator: SessionCoordinator,
+    pub step_state: NetStepState,
+    pub default_bind_addr: String,
+    pub target_players: Option<u8>,
+    pub auto_ready_sent: bool,
+}
+
+impl WindowNetCoordinator {
+    pub fn new(
+        world: &mut World,
+        net_cfg: Option<&NetWindowConfig>,
+        now: Instant,
+    ) -> Result<Self, RenderError> {
+        let pre_cmds = world.drain_net_session_commands();
+        let lobby_meta = world.net_lobby().clone();
+        let room_code = if lobby_meta.room_code.trim().is_empty() {
+            "DEFAULT".to_string()
+        } else {
+            lobby_meta.room_code.clone()
+        };
+
+        let mut step_state = NetStepState::new_at(now);
+        let (coordinator, default_bind_addr, target_players) = if let Some(cfg) = net_cfg {
+            let (is_host, bind_addr, peer_addr_opt, players) = match &cfg.mode {
+                NetWindowMode::Host { bind_addr, players } => {
+                    (true, bind_addr.clone(), None, (*players).clamp(1, 4))
+                }
+                NetWindowMode::Join {
+                    bind_addr,
+                    peer_addr,
+                    local_player: _,
+                    players,
+                } => (
+                    false,
+                    bind_addr.clone(),
+                    Some(peer_addr.clone()),
+                    (*players).clamp(1, 4),
+                ),
+            };
+            let spectator = pre_cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    NetSessionCommand::Join {
+                        spectator: true,
+                        ..
+                    }
+                )
+            });
+            let scfg = SessionCoordinatorConfig {
+                room_code,
+                max_players: players,
+                allow_late_join: lobby_meta.allow_late_join,
+                runtime_tier: RuntimeTier::NativeRapier,
+                digest_version: DigestVersion::V2,
+                input_delay_frames: cfg.input_delay_frames,
+                max_rollback_frames: cfg.max_rollback_frames.max(1),
+                desync_check_interval: cfg.desync_check_interval,
+                input_redundancy: cfg.input_redundancy.max(1),
+                ..SessionCoordinatorConfig::default()
+            };
+            let mut coord = SessionCoordinator::new(scfg);
+            world.set_net_coordinator_attached(true);
+            if is_host {
+                coord
+                    .host(&bind_addr, world)
+                    .map_err(|e| RenderError::Surface(e.to_string()))?;
+                let _ = coord.open_lobby();
+                coord.sync_to_world(world);
+            } else if let Some(peer_s) = peer_addr_opt {
+                let addr: std::net::SocketAddr = peer_s
+                    .parse()
+                    .map_err(|e| RenderError::Surface(format!("invalid --net-join addr: {e}")))?;
+                coord
+                    .join(&bind_addr, addr, world, spectator)
+                    .map_err(|e| RenderError::Surface(e.to_string()))?;
+                coord.sync_to_world(world);
+            }
+            (coord, bind_addr, Some(players))
+        } else {
+            let mut scfg = SessionCoordinatorConfig {
+                room_code,
+                allow_late_join: lobby_meta.allow_late_join,
+                runtime_tier: RuntimeTier::NativeRapier,
+                digest_version: DigestVersion::V2,
+                ..SessionCoordinatorConfig::default()
+            };
+            if let Some(mp) = lobby_meta.max_players {
+                scfg.max_players = mp.clamp(1, 4);
+            }
+            let mut coord = SessionCoordinator::new(scfg);
+            world.set_net_coordinator_attached(true);
+            for cmd in pre_cmds {
+                world.queue_net_session_command(cmd);
+            }
+            if !world.net_lobby().mode.is_empty()
+                && let Err(err) = coord.process_world_commands(world, "127.0.0.1:0", 0)
+            {
+                step_state.net_terminal_error = Some(err.to_string());
+                step_state.net_status_message = Some(err.to_string());
+            }
+            (coord, "127.0.0.1:0".to_string(), None)
+        };
+
+        Ok(Self {
+            coordinator,
+            step_state,
+            default_bind_addr,
+            target_players,
+            auto_ready_sent: false,
+        })
+    }
+
+    pub fn state(&self) -> &CoordinatorState {
+        self.coordinator.state()
+    }
+
+    pub fn is_match_active(&self) -> bool {
+        matches!(
+            self.coordinator.state(),
+            CoordinatorState::Playing | CoordinatorState::Spectating
+        )
+    }
+
+    pub fn is_session_pending(&self) -> bool {
+        !matches!(
+            self.coordinator.state(),
+            CoordinatorState::Idle
+                | CoordinatorState::Playing
+                | CoordinatorState::Spectating
+                | CoordinatorState::Disconnected { .. }
+        )
+    }
+
+    pub fn is_net_active(&self) -> bool {
+        self.is_match_active() || self.is_session_pending()
+    }
+
+    pub fn now_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.step_state.session_started_at)
+            .as_millis() as u64
+    }
+
+    fn handle_events(&mut self, world: &mut World) {
+        let events = self.coordinator.drain_events();
+        for ev in events {
+            match ev {
+                CoordinatorEvent::StateChanged(ref st) => {
+                    match st {
+                        CoordinatorState::Playing | CoordinatorState::Spectating => {
+                            self.step_state.net_stalled = false;
+                            self.step_state.net_status_message = None;
+                            self.step_state.net_terminal_error = None;
+                        }
+                        CoordinatorState::Disconnected {
+                            reason: DisconnectReason::LocalLeave,
+                        } => {
+                            self.step_state.net_stalled = false;
+                            self.step_state.net_status_message =
+                                Some("Disconnected: local leave".to_string());
+                            self.step_state.net_terminal_error = None;
+                            self.auto_ready_sent = false;
+                        }
+                        CoordinatorState::Disconnected { reason } => {
+                            let msg = format!("Session disconnected: {reason}");
+                            self.step_state.net_stalled = true;
+                            self.step_state.net_status_message = Some(msg.clone());
+                            self.step_state.net_terminal_error = Some(msg);
+                        }
+                        CoordinatorState::Idle => {
+                            self.step_state.net_stalled = false;
+                            self.step_state.net_status_message = None;
+                            self.step_state.net_terminal_error = None;
+                            self.auto_ready_sent = false;
+                        }
+                        _ => {
+                            self.step_state.net_status_message = Some(st.as_label().to_string());
+                        }
+                    }
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": st.as_label(),
+                            "message": self.step_state.net_status_message,
+                        }),
+                    );
+                }
+                CoordinatorEvent::Rejected(reason) => {
+                    let msg = format!("Join rejected: {reason}");
+                    self.step_state.net_stalled = true;
+                    self.step_state.net_status_message = Some(msg.clone());
+                    self.step_state.net_terminal_error = Some(msg.clone());
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({ "state": "rejected", "message": msg }),
+                    );
+                }
+                CoordinatorEvent::PeerTimedOut(missing_peers) => {
+                    let msg = format!("Network peer timed out (missing={missing_peers:?})");
+                    self.step_state.net_status_message = Some(msg.clone());
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "peer_timed_out",
+                            "missingPeers": missing_peers,
+                            "message": msg,
+                        }),
+                    );
+                }
+                CoordinatorEvent::Desync(rep) => {
+                    let msg = format!("Network desync at tick {}", rep.tick);
+                    self.step_state.net_stalled = true;
+                    self.step_state.net_status_message = Some(msg.clone());
+                    self.step_state.net_terminal_error = Some(msg.clone());
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({ "state": "desync", "tick": rep.tick, "message": msg }),
+                    );
+                }
+                CoordinatorEvent::MatchStarted {
+                    player_count,
+                    start_tick,
+                } => {
+                    self.step_state.net_stalled = false;
+                    self.step_state.net_terminal_error = None;
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "match_started",
+                            "playerCount": player_count,
+                            "startTick": start_tick,
+                        }),
+                    );
+                }
+                CoordinatorEvent::SnapshotInstalled { tick } => {
+                    self.step_state.net_stalled = false;
+                    self.step_state.net_terminal_error = None;
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({ "state": "snapshot_installed", "tick": tick }),
+                    );
+                }
+                CoordinatorEvent::PeerJoined {
+                    slot_id,
+                    player_index,
+                    name,
+                } => {
+                    world.emit_event(
+                        "net-lobby",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "event": "peer_joined",
+                            "slotId": slot_id,
+                            "playerIndex": player_index,
+                            "name": name,
+                        }),
+                    );
+                }
+                CoordinatorEvent::PeerLeft {
+                    slot_id,
+                    player_index,
+                    reason,
+                } => {
+                    world.emit_event(
+                        "net-lobby",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "event": "peer_left",
+                            "slotId": slot_id,
+                            "playerIndex": player_index,
+                            "reason": reason,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn process_world_commands(&mut self, world: &mut World, now: Instant) {
+        let now_ms = self.now_ms(now);
+        if let Err(err) =
+            self.coordinator
+                .process_world_commands(world, &self.default_bind_addr, now_ms)
+        {
+            let msg = format!("Network command error: {err}");
+            tracing::warn!("{msg}");
+            self.step_state.net_stalled = true;
+            self.step_state.net_status_message = Some(msg.clone());
+            self.step_state.net_terminal_error = Some(msg.clone());
+            world.emit_event(
+                "net-status",
+                Some("net".to_string()),
+                None,
+                json!({ "state": "error", "message": msg }),
+            );
+        }
+
+        if !self.coordinator.is_host()
+            && !self.auto_ready_sent
+            && self.target_players.is_some()
+            && matches!(self.coordinator.state(), CoordinatorState::Lobby { .. })
+        {
+            let _ = self.coordinator.set_ready(true);
+            self.auto_ready_sent = true;
+            self.coordinator.sync_to_world(world);
+        }
+
+        if self.coordinator.is_host()
+            && let Some(target_p) = self.target_players
+            && !matches!(
+                self.coordinator.state(),
+                CoordinatorState::Playing | CoordinatorState::Disconnected { .. }
+            )
+            && self
+                .coordinator
+                .lobby()
+                .is_some_and(|l| !l.started && l.players_connected() >= target_p)
+            && self.coordinator.can_start()
+        {
+            if let Err(err) = self.coordinator.start_match(world) {
+                let msg = format!("Failed to start match: {err}");
+                tracing::warn!("{msg}");
+                self.step_state.net_stalled = true;
+                self.step_state.net_status_message = Some(msg.clone());
+                self.step_state.net_terminal_error = Some(msg);
+            } else {
+                self.coordinator.sync_to_world(world);
+            }
+        }
+
+        if matches!(
+            self.coordinator.state(),
+            CoordinatorState::Playing
+                | CoordinatorState::Spectating
+                | CoordinatorState::CatchingUp { .. }
+        ) && let Err(err) = self.coordinator.pump_catchup(world, now_ms)
+        {
+            let msg = format!("Network catchup error: {err}");
+            tracing::warn!("{msg}");
+            self.step_state.net_stalled = true;
+            self.step_state.net_status_message = Some(msg.clone());
+            self.step_state.net_terminal_error = Some(msg);
+        }
+
+        self.handle_events(world);
+    }
+
+    pub fn step_tick(
+        &mut self,
+        world: &mut World,
+        local_input: PlayerFrameInput,
+        now: Instant,
+        clock: &mut StepClock,
+        fixed_dt: f64,
+    ) -> bool {
+        let now_ms = self.now_ms(now);
+        let prev_stalled = self.step_state.net_stalled;
+        let prev_msg = self.step_state.net_status_message.clone();
+        let res = self.coordinator.step_tick(world, local_input, now_ms);
+        self.handle_events(world);
+        match res {
+            Ok(Some(StepOutcome::Advanced { .. })) => {
+                self.step_state.net_stalled = false;
+                self.step_state.net_status_message = None;
+                if prev_stalled {
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({ "state": "connected" }),
+                    );
+                }
+                true
+            }
+            Ok(Some(StepOutcome::WaitingForRemote {
+                current_tick,
+                confirmed_tick,
+            })) => {
+                self.step_state.net_stalled = true;
+                let msg = format!(
+                    "Waiting for remote peers (tick {current_tick}, confirmed {confirmed_tick})"
+                );
+                self.step_state.net_status_message = Some(msg.clone());
+                if !prev_stalled || prev_msg.as_deref() != Some(msg.as_str()) {
+                    tracing::info!("{msg}");
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "waiting",
+                            "currentTick": current_tick,
+                            "confirmedTick": confirmed_tick,
+                            "message": msg,
+                        }),
+                    );
+                }
+                clock.clamp_on_net_stall(fixed_dt);
+                false
+            }
+            Ok(Some(StepOutcome::ResyncRequired {
+                current_tick,
+                confirmed_tick,
+                missing_from_tick,
+                reason,
+            })) => {
+                self.step_state.net_stalled = true;
+                let msg = format!(
+                    "Network resync required from tick {missing_from_tick} (cur={current_tick}, conf={confirmed_tick}): {reason}"
+                );
+                tracing::warn!("{msg}");
+                self.step_state.net_status_message = Some(msg.clone());
+                self.step_state.net_terminal_error = Some(msg.clone());
+                clock.accum_s = 0.0;
+                if prev_msg.as_deref() != Some(msg.as_str()) {
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "resync_required",
+                            "currentTick": current_tick,
+                            "confirmedTick": confirmed_tick,
+                            "missingFromTick": missing_from_tick,
+                            "message": msg,
+                        }),
+                    );
+                }
+                false
+            }
+            Ok(Some(StepOutcome::PeerTimedOut {
+                current_tick,
+                confirmed_tick,
+                missing_peers,
+            })) => {
+                self.step_state.net_stalled = true;
+                let msg = format!(
+                    "Network peer timed out (missing={missing_peers:?}, cur={current_tick}, conf={confirmed_tick})"
+                );
+                tracing::warn!("{msg}");
+                self.step_state.net_status_message = Some(msg.clone());
+                self.step_state.net_terminal_error = Some(msg.clone());
+                clock.accum_s = 0.0;
+                if prev_msg.as_deref() != Some(msg.as_str()) {
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "peer_timed_out",
+                            "currentTick": current_tick,
+                            "confirmedTick": confirmed_tick,
+                            "missingPeers": missing_peers,
+                            "message": msg,
+                        }),
+                    );
+                }
+                false
+            }
+            Ok(None) => {
+                self.step_state.net_stalled = true;
+                clock.clamp_on_net_stall(fixed_dt);
+                false
+            }
+            Err(err) => {
+                self.step_state.net_stalled = true;
+                let msg = format!("Network rollback error: {err}");
+                tracing::error!("{msg}");
+                self.step_state.net_status_message = Some(msg.clone());
+                self.step_state.net_terminal_error = Some(msg.clone());
+                clock.accum_s = 0.0;
+                if prev_msg.as_deref() != Some(msg.as_str()) {
+                    world.emit_event(
+                        "net-status",
+                        Some("net".to_string()),
+                        None,
+                        json!({
+                            "state": "error",
+                            "message": msg,
+                        }),
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    pub fn leave_if_active(&mut self) {
+        if !matches!(
+            self.coordinator.state(),
+            CoordinatorState::Idle | CoordinatorState::Disconnected { .. }
+        ) {
+            let _ = self.coordinator.leave(DisconnectReason::LocalLeave);
+        }
+    }
+}
+
+/// Shared headless-testable window integration core (`A2` + `A4` + `N2`), used by [`PlayApp`]
+/// and exercised directly by `m10_window_integration_tests`.
+pub struct WindowRuntimeCore {
+    pub input_map: InputMapConfig,
+    pub input_router: InputRouter,
+    pub gamepad_backend: Box<dyn GamepadBackend>,
+    pub step_clock: StepClock,
+    pub text_input_mgr: UiTextInputManager,
+    pub overlay_state: GraphicsOverlayState,
+    pub settings_doc: SettingsDocument,
+    pub ui_focus: UiFocusState,
+    pub ui_font_lib: UiFontLibrary,
+    pub net: WindowNetCoordinator,
+    pub modifiers: ModifiersState,
+    pub builtin_graphics_overlay: BuiltinGraphicsOverlayMode,
+    pub split_screen_override: Option<SplitScreenConfig>,
+    pub last_active_text_input_id: Option<String>,
+    pub ime_allowed_cached: Option<bool>,
+}
+
+impl WindowRuntimeCore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        world: &mut World,
+        project_root: Option<PathBuf>,
+        input_map: InputMapConfig,
+        settings_doc: SettingsDocument,
+        overlay_state: GraphicsOverlayState,
+        opts: &WindowRunOptions,
+        gamepad_backend: Box<dyn GamepadBackend>,
+        now: Instant,
+    ) -> Result<Self, RenderError> {
+        let local_split_players = opts
+            .split_screen
+            .as_ref()
+            .filter(|s| s.enabled)
+            .map(|s| s.players)
+            .or_else(|| {
+                world
+                    .scene
+                    .meta
+                    .multiplayer
+                    .as_ref()
+                    .and_then(|m| m.split_screen.as_ref())
+                    .filter(|s| s.enabled)
+                    .map(|s| s.players)
+            })
+            .unwrap_or(1)
+            .clamp(1, 4);
+
+        let active_ctx = if world.input.context.is_empty() {
+            input_map.default_context.clone()
+        } else {
+            world.input.context.clone()
+        };
+        let mut gamepad_backend = gamepad_backend;
+        let mut input_router =
+            InputRouter::from_settings(active_ctx, &settings_doc, local_split_players);
+        input_router.set_overlay_open(
+            overlay_state.open,
+            Some(world),
+            false,
+            gamepad_backend.as_mut(),
+        );
+        world.input_rebind_overrides = input_router.config.keyboard_bindings.clone();
+
+        let net = WindowNetCoordinator::new(world, opts.net.as_ref(), now)?;
+        let ui_font_lib = UiFontLibrary::new(project_root);
+        let mut overlay_state = overlay_state;
+        overlay_state.accessibility = AccessibilitySettings::from_settings_doc(&settings_doc);
+        overlay_state.accessibility.ui_scale_override = overlay_state.ui_scale;
+        overlay_state.input_routing = input_router.config.clone();
+
+        Ok(Self {
+            input_map,
+            input_router,
+            gamepad_backend,
+            step_clock: StepClock::new_at(now),
+            text_input_mgr: UiTextInputManager::new(),
+            overlay_state,
+            settings_doc,
+            ui_focus: UiFocusState::default(),
+            ui_font_lib,
+            net,
+            modifiers: ModifiersState::empty(),
+            builtin_graphics_overlay: opts.builtin_graphics_overlay,
+            split_screen_override: opts.split_screen.clone(),
+            last_active_text_input_id: None,
+            ime_allowed_cached: None,
+        })
+    }
+
+    /// Refreshes active input context and split-screen player count from `World` (e.g. after scene transitions).
+    pub fn refresh_context_from_world(&mut self, world: &World) {
+        self.input_router.active_input_context = if world.input.context.is_empty() {
+            self.input_map.default_context.clone()
+        } else {
+            world.input.context.clone()
+        };
+        let split_players = self
+            .split_screen_override
+            .as_ref()
+            .filter(|s| s.enabled)
+            .map(|s| s.players)
+            .or_else(|| {
+                world
+                    .scene
+                    .meta
+                    .multiplayer
+                    .as_ref()
+                    .and_then(|m| m.split_screen.as_ref())
+                    .filter(|s| s.enabled)
+                    .map(|s| s.players)
+            })
+            .unwrap_or(1)
+            .clamp(1, 4);
+        self.input_router.local_split_players = split_players;
+    }
+
+    /// Applies updated [`InputRoutingSettings`] + [`AccessibilitySettings`] from `overlay_state`
+    /// onto `InputRouter` and `World`.
+    pub fn apply_settings(&mut self, world: &mut World) {
+        let net_active = self.net.is_net_active();
+        self.overlay_state.accessibility.ui_scale_override = self.overlay_state.ui_scale;
+        self.input_router.apply_settings(
+            self.overlay_state.input_routing.clone(),
+            Some(world),
+            &self.input_map,
+            net_active,
+            self.gamepad_backend.as_mut(),
+        );
+        world.input_rebind_overrides = self.input_router.config.keyboard_bindings.clone();
+    }
+
+    /// Applies a single `WindowRuntimeCore` simulation/input/audio-rumble/net frame against `world`.
+    pub fn step_simulation_frame(
+        &mut self,
+        world: &mut World,
+        now: Instant,
+        frame_dt_s: f64,
+        mouse_look_enabled: bool,
+    ) -> (f32, u32, u64, u64) {
+        self.refresh_context_from_world(world);
+        self.net.process_world_commands(world, now);
+        let net_active = self.net.is_net_active();
+        let allow_escape = self.builtin_graphics_overlay == BuiltinGraphicsOverlayMode::Disabled;
+
+        self.input_router.poll_gamepads(
+            &self.input_map,
+            world,
+            self.gamepad_backend.as_mut(),
+            net_active,
+            allow_escape,
+        );
+        self.input_router
+            .update_rumble(world, frame_dt_s, self.gamepad_backend.as_mut());
+
+        let fixed_dt = world.clock.fixed_dt;
+        let hard_paused = world.clock.paused
+            || self.overlay_state.open
+            || self.net.step_state.net_terminal_error.is_some();
+        let _ = self.step_clock.begin_frame(
+            now,
+            hard_paused,
+            self.net.step_state.net_stalled,
+            fixed_dt,
+        );
+
+        if !hard_paused {
+            if self.net.is_session_pending() {
+                self.step_clock.clamp_on_net_stall(fixed_dt);
+            } else {
+                let mut applied_look = false;
+                if mouse_look_enabled && self.step_clock.accum_s >= fixed_dt {
+                    applied_look = submit_look_delta_to_world(
+                        world,
+                        &mut self.input_router.pending_look_delta,
+                    );
+                }
+                let max_ticks = self.step_clock.max_catchup_ticks.max(1);
+                let mut ticks_this_frame = 0u32;
+                while ticks_this_frame < max_ticks && self.step_clock.accum_s >= fixed_dt {
+                    if self.net.is_match_active() {
+                        let local_inp = self.input_router.sample_local_net_input(&self.input_map);
+                        if !self.net.step_tick(
+                            world,
+                            local_inp,
+                            now,
+                            &mut self.step_clock,
+                            fixed_dt,
+                        ) {
+                            break;
+                        }
+                    } else {
+                        world.step_tick();
+                    }
+                    if applied_look {
+                        world.apply_input(InputCommand {
+                            action: "look".to_string(),
+                            pressed: None,
+                            axis: Some([0.0, 0.0]),
+                            frames: None,
+                        });
+                        applied_look = false;
+                    }
+                    self.step_clock.accum_s -= fixed_dt;
+                    ticks_this_frame += 1;
+                }
+                self.step_clock.clamp_after_cap(fixed_dt, ticks_this_frame);
+            }
+        }
+
+        self.refresh_context_from_world(world);
+        let alpha = (self.step_clock.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
+        (
+            alpha,
+            world.clock.tick_rate,
+            world.clock.tick,
+            world.scene_generation,
+        )
+    }
+
+    pub fn handle_text_input_key(
+        &mut self,
+        world: &mut World,
+        code: KeyCode,
+        event_text: Option<&str>,
+        vw: f32,
+        vh: f32,
+    ) -> (bool, Vec<GraphicsCommand>) {
+        let Some(txt_id) = self.ui_focus.active_text_input_id.clone() else {
+            return (false, Vec::new());
+        };
+        if matches!(
+            code,
+            KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter
+        ) {
+            self.text_input_mgr.clear_preedit(&txt_id);
+            self.ui_focus.active_text_input_id = None;
+            return (true, Vec::new());
+        }
+        let shift = self.modifiers.shift_key()
+            || self.input_router.pressed_keys.contains("ShiftLeft")
+            || self.input_router.pressed_keys.contains("ShiftRight");
+        let ctrl = self.modifiers.control_key()
+            || self.input_router.pressed_keys.contains("ControlLeft")
+            || self.input_router.pressed_keys.contains("ControlRight");
+        let Some(action) = text_input_key_action_from_winit(code, shift, ctrl, event_text) else {
+            return (true, Vec::new());
+        };
+        let (cur_text, node_action, max_len) =
+            if let Some(l) = layout_world_ui(world, vw, vh, &self.ui_font_lib) {
+                l.nodes
+                    .iter()
+                    .find(|n| n.id == txt_id)
+                    .map(|n| {
+                        (
+                            n.text.clone().unwrap_or_default(),
+                            n.action.clone(),
+                            n.max_length,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                (String::new(), None, None)
+            };
+        if self
+            .text_input_mgr
+            .handle_key_action(&txt_id, &cur_text, action, max_len)
+        {
+            let next = self
+                .text_input_mgr
+                .get(&txt_id)
+                .map(|s| s.text.clone())
+                .unwrap_or_default();
+            world.dispatch_ui_widget_change(
+                &txt_id,
+                node_action.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                Some(&next),
+            );
+        }
+        (true, world.drain_graphics_commands())
+    }
+
+    pub fn handle_ime_event(
+        &mut self,
+        world: &mut World,
+        ime: &winit::event::Ime,
+        vw: f32,
+        vh: f32,
+    ) -> (bool, Vec<GraphicsCommand>) {
+        let Some(txt_id) = self.ui_focus.active_text_input_id.clone() else {
+            return (false, Vec::new());
+        };
+        let (cur_text, node_action, max_len) =
+            if let Some(l) = layout_world_ui(world, vw, vh, &self.ui_font_lib) {
+                l.nodes
+                    .iter()
+                    .find(|n| n.id == txt_id)
+                    .map(|n| {
+                        (
+                            n.text.clone().unwrap_or_default(),
+                            n.action.clone(),
+                            n.max_length,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                (String::new(), None, None)
+            };
+        let ev = ime_event_from_winit(ime);
+        let outcome = self
+            .text_input_mgr
+            .handle_ime_event(&txt_id, &cur_text, ev, max_len);
+        if outcome.text_changed {
+            let next = self
+                .text_input_mgr
+                .get(&txt_id)
+                .map(|s| s.text.clone())
+                .unwrap_or_default();
+            world.dispatch_ui_widget_change(
+                &txt_id,
+                node_action.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                Some(&next),
+            );
+        }
+        (
+            outcome.text_changed || outcome.preedit_changed,
+            world.drain_graphics_commands(),
+        )
+    }
+
+    /// Pushes focus, active `TextEditState` (including IME preedit), and [`AccessibilitySettings`]
+    /// onto [`WgpuRenderer`]'s `UiPass`.
+    pub fn sync_ui_pass(&mut self, renderer: &mut WgpuRenderer, frame_dt_s: f32) {
+        renderer.set_ui_focus_state(
+            self.ui_focus.focused_id.clone(),
+            self.ui_focus.open_dropdown_id.clone(),
+            self.ui_focus.active_text_input_id.clone(),
+            frame_dt_s,
+        );
+        if self.last_active_text_input_id != self.ui_focus.active_text_input_id {
+            if let Some(ref prev_id) = self.last_active_text_input_id {
+                self.text_input_mgr.clear_preedit(prev_id);
+                renderer.set_ui_text_edit_state(prev_id, self.text_input_mgr.get(prev_id).cloned());
+            }
+            self.last_active_text_input_id = self.ui_focus.active_text_input_id.clone();
+        }
+        if let Some(ref active_id) = self.ui_focus.active_text_input_id {
+            renderer.set_ui_text_edit_state(active_id, self.text_input_mgr.get(active_id).cloned());
+        }
+        let mut a11y = self.overlay_state.accessibility.clone();
+        a11y.ui_scale_override = self.overlay_state.ui_scale;
+        renderer.set_ui_accessibility(a11y);
+    }
+
+    pub fn sync_ime_window(
+        &mut self,
+        window: &Window,
+        world: &World,
+        vw: f32,
+        vh: f32,
+        ui_scale: f32,
+        mouse_look_captured: bool,
+    ) {
+        let allow = UiTextInputManager::should_allow_ime(
+            self.ui_focus.active_text_input_id.as_deref(),
+            self.overlay_state.open,
+            mouse_look_captured,
+        );
+        if self.ime_allowed_cached != Some(allow) {
+            window.set_ime_allowed(allow);
+            self.ime_allowed_cached = Some(allow);
+        }
+        if allow
+            && let Some(txt_id) = self.ui_focus.active_text_input_id.as_deref()
+            && let Some(layout) = layout_world_ui(world, vw, vh, &self.ui_font_lib)
+            && let Some(node) = layout.nodes.iter().find(|n| n.id == txt_id)
+        {
+            let state = self.text_input_mgr.get(txt_id);
+            let (pos, size) = UiTextInputManager::compute_ime_cursor_area(node, state, ui_scale);
+            window.set_ime_cursor_area(pos, size);
+        }
+    }
+}
+
 struct PlayApp {
     world: Arc<Mutex<World>>,
     project_root: Option<PathBuf>,
-    input_map: InputMapConfig,
-    input_state: WindowInputState,
+    core: WindowRuntimeCore,
     opts: WindowRunOptions,
     gpu: Option<WindowGpu>,
     cursor_pos: (f32, f32),
     hovered_ui: Option<String>,
     active_ui: Option<String>,
-    ui_focus: UiFocusState,
-    ui_font_lib: UiFontLibrary,
     dragging_slider_id: Option<String>,
-    overlay_state: GraphicsOverlayState,
     overlay_hovered: Option<String>,
     overlay_active: Option<String>,
-    settings_doc: SettingsDocument,
     caps_cache: Option<GraphicsCapabilities>,
     was_paused_before_overlay: bool,
     surface_caps: Option<wgpu::SurfaceCapabilities>,
@@ -1529,13 +2430,10 @@ struct PlayApp {
     persistent_autoplay_assets: BTreeSet<String>,
     active_adaptive_stem_assets: Vec<String>,
     last_event_seq: u64,
-    step_clock: FrameClockAccumulator,
     fps_timer: Instant,
     fps_frames: u32,
     total_rendered: u64,
     init_error: Option<RenderError>,
-    net_session: Option<RollbackSession<UdpTransport>>,
-    net_step_state: NetStepState,
     mouse_policy: CameraMousePolicy,
     mouse_look_captured: bool,
     window_focused: bool,
@@ -1703,27 +2601,30 @@ impl PlayApp {
             .gpu
             .as_ref()
             .map(|g| g.dims().1)
-            .unwrap_or(self.overlay_state.window_height.max(1));
+            .unwrap_or(self.core.overlay_state.window_height.max(1));
         compute_effective_ui_scale(
             phys_h,
             self.window_scale_factor,
             &self.ui_config,
-            self.overlay_state.ui_scale,
+            self.core.overlay_state.ui_scale,
         )
     }
 
     fn sync_ui_scale(&mut self) {
         let scale = self.effective_ui_scale();
-        let changed = (self.overlay_state.effective_ui_scale - scale).abs() > 1e-4;
-        self.overlay_state.effective_ui_scale = scale;
+        let changed = (self.core.overlay_state.effective_ui_scale - scale).abs() > 1e-4;
+        self.core.overlay_state.effective_ui_scale = scale;
+        self.core.overlay_state.accessibility.ui_scale_override = self.core.overlay_state.ui_scale;
         if let Some(ref mut gpu) = self.gpu {
             gpu.renderer.ui_scale = scale;
+            gpu.renderer
+                .set_ui_accessibility(self.core.overlay_state.accessibility.clone());
         }
         {
             let mut w = self.world.blocking_lock();
-            w.ui_scale_override = self.overlay_state.ui_scale;
+            w.ui_scale_override = self.core.overlay_state.ui_scale;
         }
-        if changed && self.overlay_state.open {
+        if changed && self.core.overlay_state.open {
             self.refresh_overlay_doc();
         }
     }
@@ -1738,16 +2639,29 @@ impl PlayApp {
         Some((vw, vh, cx, cy))
     }
 
+    fn sync_ime_from_state(&mut self) {
+        let scale = self.effective_ui_scale();
+        let (vw, vh) = self
+            .logical_viewport_and_cursor()
+            .map(|(w, h, _, _)| (w, h))
+            .unwrap_or((1280.0, 720.0));
+        if let Some(ref gpu) = self.gpu {
+            let w = self.world.blocking_lock();
+            self.core
+                .sync_ime_window(&gpu.window, &w, vw, vh, scale, self.mouse_look_captured);
+        }
+    }
+
     fn set_mouse_look_captured(&mut self, captured: bool) {
         let can_capture =
             self.mouse_policy.capture_on_click || self.mouse_policy.auto_capture_on_start;
-        let want = captured && can_capture && !self.overlay_state.open;
+        let want = captured && can_capture && !self.core.overlay_state.open;
         if want == self.mouse_look_captured {
-            self.input_state.pending_look_delta = [0.0, 0.0];
+            self.core.input_router.pending_look_delta = [0.0, 0.0];
             return;
         }
         self.mouse_look_captured = want;
-        self.input_state.pending_look_delta = [0.0, 0.0];
+        self.core.input_router.pending_look_delta = [0.0, 0.0];
         if let Some(ref gpu) = self.gpu {
             if want {
                 let _ = gpu
@@ -1762,6 +2676,7 @@ impl PlayApp {
                 gpu.window.set_cursor_visible(true);
             }
         }
+        self.sync_ime_from_state();
         let mut w = self.world.blocking_lock();
         w.emit_event(
             "mouse-look-state",
@@ -1772,18 +2687,19 @@ impl PlayApp {
     }
 
     fn sync_audio_on_startup(&mut self) {
-        self.audio.set_master_volume(self.settings_doc.audio_master);
-        self.audio.set_muted(self.settings_doc.audio_muted);
-        if let Some(v) = self.settings_doc.audio_music {
+        self.audio
+            .set_master_volume(self.core.settings_doc.audio_master);
+        self.audio.set_muted(self.core.settings_doc.audio_muted);
+        if let Some(v) = self.core.settings_doc.audio_music {
             self.audio.set_bus_volume(AudioBus::Music, v);
         }
-        if let Some(v) = self.settings_doc.audio_sfx {
+        if let Some(v) = self.core.settings_doc.audio_sfx {
             self.audio.set_bus_volume(AudioBus::Sfx, v);
         }
-        if let Some(v) = self.settings_doc.audio_ambient {
+        if let Some(v) = self.core.settings_doc.audio_ambient {
             self.audio.set_bus_volume(AudioBus::Ambient, v);
         }
-        if let Some(v) = self.settings_doc.audio_ui {
+        if let Some(v) = self.core.settings_doc.audio_ui {
             self.audio.set_bus_volume(AudioBus::Ui, v);
         }
         self.sync_scene_audio(false);
@@ -1986,9 +2902,9 @@ impl PlayApp {
     fn apply_window_mode_and_size(&mut self, mode: WindowMode, width: u32, height: u32) {
         let w = width.clamp(64, 7680);
         let h = height.clamp(64, 4320);
-        self.overlay_state.window_mode = mode;
-        self.overlay_state.window_width = w;
-        self.overlay_state.window_height = h;
+        self.core.overlay_state.window_mode = mode;
+        self.core.overlay_state.window_width = w;
+        self.core.overlay_state.window_height = h;
         {
             let mut world = self.world.blocking_lock();
             world.sync_display_presentation(mode, w, h);
@@ -2049,10 +2965,10 @@ impl PlayApp {
         &self,
         caps: &GraphicsCapabilities,
     ) -> Option<zulvox_contract::UiDocument> {
-        if self.overlay_state.open
+        if self.core.overlay_state.open
             || self.opts.builtin_graphics_overlay == BuiltinGraphicsOverlayMode::Button
         {
-            Some(build_settings_overlay_doc(&self.overlay_state, caps))
+            Some(build_settings_overlay_doc(&self.core.overlay_state, caps))
         } else {
             None
         }
@@ -2060,22 +2976,26 @@ impl PlayApp {
 
     fn sync_world_graphics(&self, caps: Option<GraphicsCapabilities>) {
         let mut w = self.world.blocking_lock();
-        w.sync_graphics_presentation(self.overlay_state.settings.clone(), caps);
+        w.sync_graphics_presentation(self.core.overlay_state.settings.clone(), caps);
     }
 
     fn apply_graphics_to_gpu(&mut self, reconfigure_surface: bool) {
         self.sync_ui_scale();
+        {
+            let mut w = self.world.blocking_lock();
+            self.core.apply_settings(&mut w);
+        }
         let Some(ref mut gpu) = self.gpu else {
             return;
         };
-        let gfx = self.overlay_state.settings.clone();
+        let gfx = self.core.overlay_state.settings.clone();
         let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
         let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
         gpu.renderer
             .set_frame_gen_mvec_enabled(is_sl_proxy && fg_cap && gfx.frame_gen);
         if is_sl_proxy {
             gpu.renderer.set_dlss_fg_proxy_state(
-                fg_cap && gfx.frame_gen && !self.overlay_state.open,
+                fg_cap && gfx.frame_gen && !self.core.overlay_state.open,
                 match &gpu.backend {
                     WindowSurfaceBackend::Streamline { swapchain, .. } => swapchain.last_fg_status,
                     WindowSurfaceBackend::Wgpu { .. } => 0,
@@ -2087,7 +3007,9 @@ impl PlayApp {
         let doc = self.build_overlay_doc_for_mode(&caps);
         if let Some(ref mut gpu) = self.gpu {
             gpu.renderer.overlay_doc = doc;
-            gpu.renderer.overlay_is_modal = self.overlay_state.open;
+            gpu.renderer.overlay_is_modal = self.core.overlay_state.open;
+            gpu.renderer
+                .set_ui_accessibility(self.core.overlay_state.accessibility.clone());
         }
 
         let mut fell_back = false;
@@ -2125,12 +3047,12 @@ impl PlayApp {
         }
         if fell_back {
             self.applied_window_mode = WindowMode::WindowedFullscreen;
-            self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+            self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
             let mut w = self.world.blocking_lock();
             w.sync_display_presentation(
                 WindowMode::WindowedFullscreen,
-                self.overlay_state.window_width,
-                self.overlay_state.window_height,
+                self.core.overlay_state.window_width,
+                self.core.overlay_state.window_height,
             );
         }
         self.sync_world_graphics(Some(caps));
@@ -2149,29 +3071,26 @@ impl PlayApp {
         let doc = self.build_overlay_doc_for_mode(&caps);
         if let Some(ref mut gpu) = self.gpu {
             gpu.renderer.overlay_doc = doc;
-            gpu.renderer.overlay_is_modal = self.overlay_state.open;
+            gpu.renderer.overlay_is_modal = self.core.overlay_state.open;
         }
         self.sync_world_graphics(Some(caps));
     }
 
     fn persist_graphics_settings(&mut self) {
-        self.settings_doc.graphics = Some(self.overlay_state.settings.clone());
-        self.settings_doc.present_mode = self.overlay_state.settings.present_mode;
-        self.settings_doc.ui_scale = self.overlay_state.ui_scale;
-        self.settings_doc.window_mode = self.overlay_state.window_mode;
-        self.settings_doc.width = self.overlay_state.window_width;
-        self.settings_doc.height = self.overlay_state.window_height;
+        self.core
+            .overlay_state
+            .apply_to_settings_document(&mut self.core.settings_doc);
         match save_window_settings(
             self.opts.storage_paths.as_ref(),
             self.project_root.as_deref(),
-            &self.settings_doc,
+            &self.core.settings_doc,
         ) {
             Ok(path) => {
-                self.overlay_state.dirty = false;
-                self.overlay_state.status_message = Some(format!("Saved {}", path.display()));
+                self.core.overlay_state.dirty = false;
+                self.core.overlay_state.status_message = Some(format!("Saved {}", path.display()));
             }
             Err(err) => {
-                self.overlay_state.status_message = Some(format!("Save failed: {err}"));
+                self.core.overlay_state.status_message = Some(format!("Save failed: {err}"));
             }
         }
         self.apply_graphics_to_gpu(true);
@@ -2181,96 +3100,118 @@ impl PlayApp {
         for cmd in commands {
             match cmd {
                 GraphicsCommand::SetPreset(preset) => {
-                    let keep_pm = self.overlay_state.settings.present_mode;
-                    self.overlay_state.settings = GraphicsSettings::from_preset(preset);
-                    self.overlay_state.settings.present_mode = keep_pm;
-                    self.overlay_state.dirty = true;
+                    let keep_pm = self.core.overlay_state.settings.present_mode;
+                    self.core.overlay_state.settings = GraphicsSettings::from_preset(preset);
+                    self.core.overlay_state.settings.present_mode = keep_pm;
+                    self.core.overlay_state.dirty = true;
                     self.apply_graphics_to_gpu(true);
                 }
                 GraphicsCommand::Apply(settings) => {
-                    self.overlay_state.settings = settings;
-                    self.overlay_state.dirty = true;
+                    self.core.overlay_state.settings = settings;
+                    self.core.overlay_state.dirty = true;
                     self.apply_graphics_to_gpu(true);
                 }
                 GraphicsCommand::SetUiScale(scale) => {
-                    self.overlay_state.ui_scale = scale;
-                    self.overlay_state.dirty = true;
+                    self.core.overlay_state.ui_scale = scale;
+                    self.core.overlay_state.accessibility.ui_scale_override = scale;
+                    self.core.overlay_state.dirty = true;
                     self.apply_graphics_to_gpu(false);
                 }
                 GraphicsCommand::SetWindowMode(mode) => {
                     let (w, h) = (
-                        self.overlay_state.window_width,
-                        self.overlay_state.window_height,
+                        self.core.overlay_state.window_width,
+                        self.core.overlay_state.window_height,
                     );
                     self.apply_window_mode_and_size(mode, w, h);
-                    self.overlay_state.dirty = true;
+                    self.core.overlay_state.dirty = true;
                     self.refresh_overlay_doc();
                 }
                 GraphicsCommand::SetWindowResolution { width, height } => {
-                    let mode = self.overlay_state.window_mode;
+                    let mode = self.core.overlay_state.window_mode;
                     self.apply_window_mode_and_size(mode, width, height);
-                    self.overlay_state.dirty = true;
+                    self.core.overlay_state.dirty = true;
                     self.refresh_overlay_doc();
                 }
                 GraphicsCommand::SetRenderResolution { width, height } => {
                     match (width, height) {
                         (Some(rw), Some(rh)) => {
-                            self.overlay_state.settings.render_width = Some(rw.clamp(64, 7680));
-                            self.overlay_state.settings.render_height = Some(rh.clamp(64, 4320));
+                            self.core.overlay_state.settings.render_width =
+                                Some(rw.clamp(64, 7680));
+                            self.core.overlay_state.settings.render_height =
+                                Some(rh.clamp(64, 4320));
                         }
                         _ => {
-                            self.overlay_state.settings.render_width = None;
-                            self.overlay_state.settings.render_height = None;
+                            self.core.overlay_state.settings.render_width = None;
+                            self.core.overlay_state.settings.render_height = None;
                         }
                     }
-                    self.overlay_state.settings.sync_quality_preset();
-                    self.overlay_state.dirty = true;
+                    self.core.overlay_state.settings.sync_quality_preset();
+                    self.core.overlay_state.dirty = true;
                     self.apply_graphics_to_gpu(false);
                 }
                 GraphicsCommand::Save => {
                     self.persist_graphics_settings();
                 }
                 GraphicsCommand::Reset => {
-                    let keep_pm = self.overlay_state.settings.present_mode;
-                    self.overlay_state.settings = GraphicsSettings::default();
-                    self.overlay_state.settings.present_mode = keep_pm;
-                    self.overlay_state.ui_scale = None;
-                    self.overlay_state.dirty = true;
-                    self.overlay_state.status_message =
+                    let keep_pm = self.core.overlay_state.settings.present_mode;
+                    self.core.overlay_state.settings = GraphicsSettings::default();
+                    self.core.overlay_state.settings.present_mode = keep_pm;
+                    self.core.overlay_state.ui_scale = None;
+                    self.core.overlay_state.accessibility = AccessibilitySettings::default();
+                    self.core.overlay_state.input_routing = InputRoutingSettings::default();
+                    self.core.overlay_state.dirty = true;
+                    self.core.overlay_state.status_message =
                         Some("Reset to High preset defaults".to_string());
                     self.apply_graphics_to_gpu(true);
                 }
                 GraphicsCommand::OpenOverlay => {
                     if self.opts.builtin_graphics_overlay != BuiltinGraphicsOverlayMode::Disabled {
                         self.set_mouse_look_captured(false);
-                        self.reconcile_inputs();
-                        if !self.overlay_state.open {
+                        {
+                            let net_active = self.core.net.is_net_active();
                             let mut w = self.world.blocking_lock();
-                            self.was_paused_before_overlay = w.clock.paused;
-                            w.was_paused_before_overlay = w.clock.paused;
-                            w.builtin_overlay_open = true;
-                            w.clock.paused = true;
+                            if !self.core.overlay_state.open {
+                                self.was_paused_before_overlay = w.clock.paused;
+                                w.was_paused_before_overlay = w.clock.paused;
+                                w.builtin_overlay_open = true;
+                                w.clock.paused = true;
+                            }
+                            self.core.input_router.set_overlay_open(
+                                true,
+                                Some(&mut w),
+                                net_active,
+                                self.core.gamepad_backend.as_mut(),
+                            );
                         }
-                        self.overlay_state.open = true;
-                        self.overlay_state.status_message = None;
-                        self.step_clock.reset(Instant::now());
+                        self.core.overlay_state.open = true;
+                        self.core.overlay_state.status_message = None;
+                        self.core.step_clock.reset(Instant::now());
+                        self.sync_ime_from_state();
                         self.refresh_overlay_doc();
                     }
                 }
                 GraphicsCommand::CloseOverlay => {
-                    if self.overlay_state.open {
-                        self.overlay_state.open = false;
-                        self.overlay_state.status_message = None;
-                        self.reconcile_inputs();
-                        let mut w = self.world.blocking_lock();
-                        w.builtin_overlay_open = false;
-                        if !self.was_paused_before_overlay {
-                            w.clock.paused = false;
+                    if self.core.overlay_state.open {
+                        self.core.overlay_state.open = false;
+                        self.core.overlay_state.status_message = None;
+                        {
+                            let net_active = self.core.net.is_net_active();
+                            let mut w = self.world.blocking_lock();
+                            w.builtin_overlay_open = false;
+                            if !self.was_paused_before_overlay {
+                                w.clock.paused = false;
+                            }
+                            self.core.input_router.set_overlay_open(
+                                false,
+                                Some(&mut w),
+                                net_active,
+                                self.core.gamepad_backend.as_mut(),
+                            );
                         }
-                        drop(w);
-                        self.step_clock.reset(Instant::now());
+                        self.core.step_clock.reset(Instant::now());
                         self.overlay_hovered = None;
                         self.overlay_active = None;
+                        self.sync_ime_from_state();
                         self.refresh_overlay_doc();
                     }
                 }
@@ -2279,17 +3220,21 @@ impl PlayApp {
     }
 
     fn reconcile_inputs(&mut self) {
+        let net_active = self.core.net.is_net_active();
         let mut w = self.world.blocking_lock();
-        self.input_state
-            .reconcile_inputs(&mut w, self.net_session.is_some());
+        self.core.input_router.reconcile_inputs(
+            Some(&mut w),
+            net_active,
+            self.core.gamepad_backend.as_mut(),
+        );
     }
 
     fn handle_overlay_outcome(&mut self, outcome: OverlayOutcome, event_loop: &ActiveEventLoop) {
         match outcome {
             OverlayOutcome::None => {
-                if self.overlay_state.open {
-                    self.reconcile_inputs();
-                    self.step_clock.reset(Instant::now());
+                if self.core.overlay_state.open {
+                    let net_active = self.core.net.is_net_active();
+                    self.core.step_clock.reset(Instant::now());
                     let mut w = self.world.blocking_lock();
                     w.builtin_overlay_open = true;
                     if !w.clock.paused {
@@ -2297,34 +3242,48 @@ impl PlayApp {
                         w.was_paused_before_overlay = false;
                         w.clock.paused = true;
                     }
+                    self.core.input_router.set_overlay_open(
+                        true,
+                        Some(&mut w),
+                        net_active,
+                        self.core.gamepad_backend.as_mut(),
+                    );
                 }
+                self.sync_ime_from_state();
                 self.refresh_overlay_doc();
             }
             OverlayOutcome::Close => {
-                self.reconcile_inputs();
                 {
+                    let net_active = self.core.net.is_net_active();
                     let mut w = self.world.blocking_lock();
                     w.builtin_overlay_open = false;
                     if !self.was_paused_before_overlay {
                         w.clock.paused = false;
                     }
+                    self.core.input_router.set_overlay_open(
+                        false,
+                        Some(&mut w),
+                        net_active,
+                        self.core.gamepad_backend.as_mut(),
+                    );
                 }
-                self.step_clock.reset(Instant::now());
+                self.core.step_clock.reset(Instant::now());
                 self.overlay_hovered = None;
                 self.overlay_active = None;
+                self.sync_ime_from_state();
                 self.refresh_overlay_doc();
             }
             OverlayOutcome::Changed => {
-                if self.overlay_state.window_mode != self.applied_window_mode
+                if self.core.overlay_state.window_mode != self.applied_window_mode
                     || (
-                        self.overlay_state.window_width,
-                        self.overlay_state.window_height,
+                        self.core.overlay_state.window_width,
+                        self.core.overlay_state.window_height,
                     ) != self.applied_window_size
                 {
                     self.apply_window_mode_and_size(
-                        self.overlay_state.window_mode,
-                        self.overlay_state.window_width,
-                        self.overlay_state.window_height,
+                        self.core.overlay_state.window_mode,
+                        self.core.overlay_state.window_width,
+                        self.core.overlay_state.window_height,
                     );
                 }
                 self.apply_graphics_to_gpu(true);
@@ -2333,6 +3292,7 @@ impl PlayApp {
                 self.persist_graphics_settings();
             }
             OverlayOutcome::Quit => {
+                self.core.net.leave_if_active();
                 event_loop.exit();
             }
         }
@@ -2364,28 +3324,28 @@ impl PlayApp {
             let layout = layout_ui(doc, vw, vh, &empty, &empty).ok()?;
             hit_test_ui(&layout, cx, cy).map(|n| n.id.clone())
         });
-        if self.overlay_state.open {
+        if self.core.overlay_state.open {
             self.hovered_ui = None;
             return;
         }
         let w = self.world.blocking_lock();
-        self.hovered_ui = layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+        self.hovered_ui = layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)
             .and_then(|layout| hit_test_ui(&layout, cx, cy).map(|n| n.id.clone()));
     }
 
     fn hit_test_cursor(&self) -> Option<(String, Option<String>)> {
         let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
-        let layout = layout_world_ui(&w, vw, vh, &self.ui_font_lib)?;
+        let layout = layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)?;
         let hit = hit_test_ui(&layout, cx, cy)?;
         Some((hit.id.clone(), hit.action.clone()))
     }
 
     fn hit_test_open_dropdown(&self) -> Option<(String, Option<String>, usize, String)> {
-        let open_id = self.ui_focus.open_dropdown_id.as_deref()?;
+        let open_id = self.core.ui_focus.open_dropdown_id.as_deref()?;
         let (vw, vh, cx, cy) = self.logical_viewport_and_cursor()?;
         let w = self.world.blocking_lock();
-        let layout = layout_world_ui(&w, vw, vh, &self.ui_font_lib)?;
+        let layout = layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)?;
         let dd = layout
             .nodes
             .iter()
@@ -2428,7 +3388,7 @@ impl PlayApp {
         };
         let (gfx_cmds, audio_vols) = {
             let mut w = self.world.blocking_lock();
-            let Some(layout) = layout_world_ui(&w, vw, vh, &self.ui_font_lib) else {
+            let Some(layout) = layout_world_ui(&w, vw, vh, &self.core.ui_font_lib) else {
                 return;
             };
             let Some(node) = layout.nodes.iter().find(|n| n.id == slider_id) else {
@@ -2468,36 +3428,49 @@ impl PlayApp {
             let mut w = self.world.blocking_lock();
             let prev_paused = w.clock.paused;
             w.was_paused_before_overlay = self.was_paused_before_overlay;
-            w.builtin_overlay_open = self.overlay_state.open;
+            w.builtin_overlay_open = self.core.overlay_state.open;
             let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
             self.was_paused_before_overlay = w.was_paused_before_overlay;
             if outcome.reset_performed {
-                self.step_clock.reset(Instant::now());
+                self.core.step_clock.reset(Instant::now());
                 self.last_event_seq = w.latest_event_seq();
             }
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
-            self.input_state.active_input_context = if w.input.context.is_empty() {
-                self.input_map.default_context.clone()
-            } else {
-                w.input.context.clone()
-            };
+            self.core.refresh_context_from_world(&w);
             (outcome, gfx_cmds, audio_vols, w.clock.paused != prev_paused)
         };
         if paused_changed {
-            self.step_clock.reset(Instant::now());
+            self.core.step_clock.reset(Instant::now());
         }
         for (bus, vol) in audio_vols {
             self.audio.set_bus_volume(bus, vol);
         }
-        if action.as_deref() == Some("ui-input-rebind-reset") {
-            self.input_state.input_rebind_overrides.clear();
-            self.settings_doc.input_bindings.clear();
-            let _ = save_window_settings(
-                self.opts.storage_paths.as_ref(),
-                self.project_root.as_deref(),
-                &self.settings_doc,
-            );
+        if let Some(ref act) = action {
+            if act == "ui-input-rebind-reset" {
+                self.core
+                    .overlay_state
+                    .input_routing
+                    .keyboard_bindings
+                    .clear();
+                self.core.settings_doc.input_bindings.clear();
+                {
+                    let mut w = self.world.blocking_lock();
+                    self.core.apply_settings(&mut w);
+                }
+                self.core
+                    .overlay_state
+                    .apply_to_settings_document(&mut self.core.settings_doc);
+                let _ = save_window_settings(
+                    self.opts.storage_paths.as_ref(),
+                    self.project_root.as_deref(),
+                    &self.core.settings_doc,
+                );
+            } else if let Some(custom_outcome) =
+                apply_custom_ui_graphics_action(&mut self.core.overlay_state, act)
+            {
+                self.handle_overlay_outcome(custom_outcome, event_loop);
+            }
         }
         if action.as_deref() == Some("ui-open-graphics-settings") {
             self.set_mouse_look_captured(false);
@@ -2538,30 +3511,17 @@ impl PlayApp {
             && cap > 0
         {
             let target = Duration::from_secs_f64(1.0 / cap as f64);
-            let elapsed = now.duration_since(self.step_clock.last_frame);
+            let elapsed = now.duration_since(self.core.step_clock.last_frame);
             if elapsed < target {
                 std::thread::sleep(target - elapsed);
             }
         }
         let now = Instant::now();
         let ui_dt_s = now
-            .saturating_duration_since(self.step_clock.last_frame)
+            .saturating_duration_since(self.core.step_clock.last_frame)
             .as_secs_f64()
             .min(0.1);
         let frame_dt = ui_dt_s;
-
-        #[cfg(target_os = "windows")]
-        let polled_gamepad = if self.window_focused
-            && !self.overlay_state.open
-            && self.net_session.is_none()
-            && self.input_state.local_split_players <= 1
-        {
-            xinput::poll_first_connected()
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "windows"))]
-        let polled_gamepad: Option<GamepadSnapshot> = None;
 
         let (
             alpha,
@@ -2576,94 +3536,17 @@ impl PlayApp {
             audio_zone,
             scene_generation,
             pending_ui_focus,
+            extracted_opt,
         ) = {
             let mut w = self.world.blocking_lock();
-            self.input_state.active_input_context = if w.input.context.is_empty() {
-                self.input_map.default_context.clone()
-            } else {
-                w.input.context.clone()
-            };
-            if self.window_focused
-                && !self.overlay_state.open
-                && self.net_session.is_none()
-                && self.input_state.local_split_players <= 1
-            {
-                let (curr_buttons, gp_move) = match polled_gamepad {
-                    Some(snap) => (snap.buttons, xinput_move_axis(snap)),
-                    None => (0u16, [0.0, 0.0]),
-                };
-                self.input_state.apply_gamepad_state(
-                    &self.input_map,
-                    curr_buttons,
-                    gp_move,
-                    &mut w,
-                    self.opts.builtin_graphics_overlay == BuiltinGraphicsOverlayMode::Disabled,
-                );
-            }
+            let (alpha, tick_rate, tick, scene_generation) = self.core.step_simulation_frame(
+                &mut w,
+                now,
+                frame_dt,
+                self.mouse_policy.mouse_look_enabled,
+            );
             let gfx_cmds = w.drain_graphics_commands();
             let audio_vols = w.drain_audio_bus_volumes();
-            let _rumble_cmds = w.drain_rumble_commands();
-            let fixed_dt = w.clock.fixed_dt;
-            let hard_paused = w.clock.paused
-                || self.overlay_state.open
-                || self.net_step_state.net_terminal_error.is_some();
-            let _ = self.step_clock.begin_frame(
-                now,
-                hard_paused,
-                self.net_step_state.net_stalled,
-                fixed_dt,
-            );
-            if !hard_paused {
-                let mut applied_look = false;
-                if self.mouse_policy.mouse_look_enabled && self.step_clock.accum_s >= fixed_dt {
-                    applied_look = submit_look_delta_to_world(
-                        &mut w,
-                        &mut self.input_state.pending_look_delta,
-                    );
-                }
-                let mut ticks_this_frame = 0u32;
-                while ticks_this_frame < MAX_TICKS_PER_FRAME && self.step_clock.accum_s >= fixed_dt
-                {
-                    if self.net_session.is_some() {
-                        let local_inp = self.input_state.sample_local_net_input(&self.input_map);
-                        let now_ms = now
-                            .saturating_duration_since(self.net_step_state.session_started_at)
-                            .as_millis() as u64;
-                        if let Some(ref mut net_sess) = self.net_session
-                            && !step_net_session(
-                                net_sess,
-                                &mut w,
-                                local_inp,
-                                now_ms,
-                                &mut self.net_step_state,
-                                &mut self.step_clock,
-                                fixed_dt,
-                            )
-                        {
-                            break;
-                        }
-                    } else {
-                        w.step_tick();
-                    }
-                    if applied_look {
-                        w.apply_input(InputCommand {
-                            action: "look".to_string(),
-                            pressed: None,
-                            axis: Some([0.0, 0.0]),
-                            frames: None,
-                        });
-                        applied_look = false;
-                    }
-                    self.step_clock.accum_s -= fixed_dt;
-                    ticks_this_frame += 1;
-                }
-                self.step_clock.clamp_after_cap(fixed_dt, ticks_this_frame);
-            }
-            self.input_state.active_input_context = if w.input.context.is_empty() {
-                self.input_map.default_context.clone()
-            } else {
-                w.input.context.clone()
-            };
             let audio_dsp_cmds: Vec<(AudioDspCommand, Option<String>)> = w
                 .drain_audio_dsp_commands()
                 .into_iter()
@@ -2677,14 +3560,12 @@ impl PlayApp {
                     (cmd, resolved)
                 })
                 .collect();
-            let scene_generation = w.scene_generation;
             let pending_ui_focus = w.take_pending_ui_focus();
-            let alpha = (self.step_clock.accum_s / fixed_dt).clamp(0.0, 1.0) as f32;
             let (vw, vh) = match self.gpu {
                 Some(ref gpu) => gpu.dims(),
                 None => (
-                    self.overlay_state.window_width.max(1),
-                    self.overlay_state.window_height.max(1),
+                    self.core.overlay_state.window_width.max(1),
+                    self.core.overlay_state.window_height.max(1),
                 ),
             };
             let cam = resolve_camera(&w, vw, vh, alpha, None);
@@ -2709,10 +3590,15 @@ impl PlayApp {
                 })
                 .collect();
             let audio_zone = w.evaluate_audio_zone(listener.position);
+            let extracted = if self.gpu.is_some() {
+                Some(w.extract_frame_data_with_alpha(alpha, self.total_rendered))
+            } else {
+                None
+            };
             (
                 alpha,
-                w.clock.tick_rate,
-                w.clock.tick,
+                tick_rate,
+                tick,
                 listener,
                 new_events,
                 cues,
@@ -2722,19 +3608,54 @@ impl PlayApp {
                 audio_zone,
                 scene_generation,
                 pending_ui_focus,
+                extracted,
             )
         };
         if let Some(focus_req) = pending_ui_focus {
-            if self.ui_focus.open_dropdown_id != focus_req {
-                self.ui_focus.open_dropdown_id = None;
+            if self.core.ui_focus.open_dropdown_id != focus_req {
+                self.core.ui_focus.open_dropdown_id = None;
             }
-            if self.ui_focus.active_text_input_id != focus_req {
-                self.ui_focus.active_text_input_id = None;
+            if self.core.ui_focus.active_text_input_id != focus_req {
+                self.core.ui_focus.active_text_input_id = None;
             }
-            self.ui_focus.focused_id = focus_req;
+            self.core.ui_focus.focused_id = focus_req;
+            self.sync_ime_from_state();
         }
         if scene_generation != self.last_scene_generation {
             self.last_scene_generation = scene_generation;
+            let (new_policy, new_split) = {
+                let w = self.world.blocking_lock();
+                self.core.refresh_context_from_world(&w);
+                let pcam = w
+                    .scene
+                    .entities
+                    .iter()
+                    .find_map(|e| match e.components.get("camera") {
+                        Some(Component::Camera(cam)) if cam.primary => Some(cam.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        w.scene
+                            .entities
+                            .iter()
+                            .find_map(|e| match e.components.get("camera") {
+                                Some(Component::Camera(cam)) => Some(cam.clone()),
+                                _ => None,
+                            })
+                    });
+                let has_look = self
+                    .core
+                    .input_map
+                    .contexts
+                    .get(&self.core.input_map.default_context)
+                    .is_some_and(|ctx| ctx.contains_key("look"));
+                (
+                    resolve_camera_mouse_policy(pcam.as_ref(), has_look),
+                    self.core.input_router.local_split_players,
+                )
+            };
+            self.mouse_policy = new_policy;
+            let _ = new_split;
             self.audio.stop_non_persistent();
             if self.audio.status().adaptive_music_state.is_none() {
                 self.active_adaptive_stem_assets.clear();
@@ -2950,18 +3871,19 @@ impl PlayApp {
         gpu.renderer.pump_streaming(4);
         gpu.renderer.set_external_frame_id(Some(frame_id));
         let fg_cap = gpu.renderer.streamline_status().dlss_fg_supported;
-        let want_fg = fg_cap && self.overlay_state.settings.frame_gen && !self.overlay_state.open;
+        let want_fg =
+            fg_cap && self.core.overlay_state.settings.frame_gen && !self.core.overlay_state.open;
         let is_sl_proxy = matches!(gpu.backend, WindowSurfaceBackend::Streamline { .. });
         gpu.renderer
             .set_frame_gen_mvec_enabled(is_sl_proxy && want_fg);
         if is_sl_proxy && want_fg {
-            let min_mode = match self.overlay_state.settings.low_latency {
+            let min_mode = match self.core.overlay_state.settings.low_latency {
                 LowLatencyMode::Boost => 2,
                 _ => 1,
             };
             gpu.renderer.ensure_reflex_for_fg(min_mode);
         }
-        if self.overlay_state.settings.low_latency != LowLatencyMode::Off
+        if self.core.overlay_state.settings.low_latency != LowLatencyMode::Off
             || (is_sl_proxy && want_fg)
         {
             let _ = gpu.renderer.reflex_sleep(frame_id);
@@ -2972,7 +3894,7 @@ impl PlayApp {
         let _ = gpu
             .renderer
             .set_reflex_marker(SL_REFLEX_MARKER_SIMULATION_END, frame_id);
-        if self.overlay_state.settings.low_latency == LowLatencyMode::Boost
+        if self.core.overlay_state.settings.low_latency == LowLatencyMode::Boost
             && !gpu.renderer.streamline_status().reflex_supported
         {
             let _ = gpu
@@ -2982,6 +3904,7 @@ impl PlayApp {
         }
         let (surf_w, surf_h) = gpu.dims();
         let surf_fmt = gpu.format();
+        self.core.sync_ui_pass(&mut gpu.renderer, frame_dt as f32);
         match &mut gpu.backend {
             WindowSurfaceBackend::Streamline {
                 swapchain,
@@ -2996,16 +3919,22 @@ impl PlayApp {
                 gpu.renderer.pressed_ui = self.active_ui.clone();
                 gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
                 gpu.renderer.overlay_pressed = self.overlay_active.clone();
-                gpu.renderer.set_ui_focus_state(
-                    self.ui_focus.focused_id.clone(),
-                    self.ui_focus.open_dropdown_id.clone(),
-                    self.ui_focus.active_text_input_id.clone(),
-                    frame_dt as f32,
-                );
                 let _ = gpu
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
-                let final_state = {
+                let final_state = if let Some(ref extracted) = extracted_opt {
+                    gpu.renderer.render_to_hudless_and_final_extracted(
+                        extracted,
+                        final_tex,
+                        final_view,
+                        hudless_tex,
+                        &gpu.depth_view,
+                        *format,
+                        *width,
+                        *height,
+                        alpha,
+                    )
+                } else {
                     let w = self.world.blocking_lock();
                     gpu.renderer.render_to_hudless_and_final(
                         &w,
@@ -3027,7 +3956,7 @@ impl PlayApp {
                     Some((d, m, rw, rh, ds, c)) => (Some(d), Some(m), rw, rh, ds, Some(c)),
                     None => (None, None, surf_w, surf_h, 0, None),
                 };
-                let vsync = self.overlay_state.settings.present_mode == PresentMode::Vsync;
+                let vsync = self.core.overlay_state.settings.present_mode == PresentMode::Vsync;
                 let _ = gpu
                     .renderer
                     .set_reflex_marker(SL_REFLEX_MARKER_PRESENT_START, frame_id);
@@ -3100,12 +4029,12 @@ impl PlayApp {
                     }
                     if fell_back {
                         self.applied_window_mode = WindowMode::WindowedFullscreen;
-                        self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                        self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
                         let mut w = self.world.blocking_lock();
                         w.sync_display_presentation(
                             WindowMode::WindowedFullscreen,
-                            self.overlay_state.window_width,
-                            self.overlay_state.window_height,
+                            self.core.overlay_state.window_width,
+                            self.core.overlay_state.window_height,
                         );
                     }
                     if !*configured {
@@ -3133,12 +4062,12 @@ impl PlayApp {
                         }
                         if fell_back {
                             self.applied_window_mode = WindowMode::WindowedFullscreen;
-                            self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                            self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
                             let mut w = self.world.blocking_lock();
                             w.sync_display_presentation(
                                 WindowMode::WindowedFullscreen,
-                                self.overlay_state.window_width,
-                                self.overlay_state.window_height,
+                                self.core.overlay_state.window_width,
+                                self.core.overlay_state.window_height,
                             );
                         }
                         return;
@@ -3155,25 +4084,31 @@ impl PlayApp {
                     gpu.renderer.pressed_ui = self.active_ui.clone();
                     gpu.renderer.overlay_hovered = self.overlay_hovered.clone();
                     gpu.renderer.overlay_pressed = self.overlay_active.clone();
-                    gpu.renderer.set_ui_focus_state(
-                        self.ui_focus.focused_id.clone(),
-                        self.ui_focus.open_dropdown_id.clone(),
-                        self.ui_focus.active_text_input_id.clone(),
-                        frame_dt as f32,
-                    );
                     let _ = gpu
                         .renderer
                         .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_START, frame_id);
-                    let w = self.world.blocking_lock();
-                    gpu.renderer.render_to_surface(
-                        &w,
-                        &view,
-                        &gpu.depth_view,
-                        surf_fmt,
-                        surf_w,
-                        surf_h,
-                        alpha,
-                    );
+                    if let Some(ref extracted) = extracted_opt {
+                        gpu.renderer.render_to_surface_extracted(
+                            extracted,
+                            &view,
+                            &gpu.depth_view,
+                            surf_fmt,
+                            surf_w,
+                            surf_h,
+                            alpha,
+                        );
+                    } else {
+                        let w = self.world.blocking_lock();
+                        gpu.renderer.render_to_surface(
+                            &w,
+                            &view,
+                            &gpu.depth_view,
+                            surf_fmt,
+                            surf_w,
+                            surf_h,
+                            alpha,
+                        );
+                    }
                     let _ = gpu
                         .renderer
                         .set_reflex_marker(SL_REFLEX_MARKER_RENDERSUBMIT_END, frame_id);
@@ -3201,23 +4136,34 @@ impl PlayApp {
                     }
                     if fell_back {
                         self.applied_window_mode = WindowMode::WindowedFullscreen;
-                        self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                        self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
                         let mut w = self.world.blocking_lock();
                         w.sync_display_presentation(
                             WindowMode::WindowedFullscreen,
-                            self.overlay_state.window_width,
-                            self.overlay_state.window_height,
+                            self.core.overlay_state.window_width,
+                            self.core.overlay_state.window_height,
                         );
                     }
                 }
             }
+        }
+        if let Some(mut sample) = gpu.renderer.take_last_frame_sample() {
+            let audio_st = self.audio.status();
+            sample.audio_underruns = audio_st
+                .callback_underruns
+                .saturating_add(audio_st.stream_underruns);
+            let render_us = sample.cpu_extract_us.saturating_add(sample.cpu_submit_us);
+            let draw_count = gpu.renderer.last_draw_count();
+            let mut w = self.world.blocking_lock();
+            w.profiler.record_render_stats(render_us, draw_count);
+            w.profiler.record_frame_sample(sample);
         }
         self.total_rendered += 1;
         self.fps_frames += 1;
 
         if now.duration_since(self.fps_timer) >= Duration::from_millis(500) {
             let fps = (self.fps_frames as f64) / now.duration_since(self.fps_timer).as_secs_f64();
-            let s = &self.overlay_state.settings;
+            let s = &self.core.overlay_state.settings;
             let st = gpu.renderer.streamline_status();
             let preset = match s.quality_preset {
                 GraphicsQualityPreset::Low => "Low",
@@ -3263,24 +4209,29 @@ impl PlayApp {
             } else {
                 ""
             };
-            let net_tag = if let Some(ref sess) = self.net_session {
-                let st = sess.stats();
-                let state_suffix = if self.net_step_state.net_terminal_error.is_some() {
+            let net_tag = if !matches!(self.core.net.state(), CoordinatorState::Idle) {
+                let st_label = self.core.net.state().as_label();
+                let state_suffix = if self.core.net.step_state.net_terminal_error.is_some() {
                     " [ERR]"
-                } else if self.net_step_state.net_stalled {
+                } else if self.core.net.step_state.net_stalled {
                     " [WAIT]"
                 } else {
                     ""
                 };
-                format!(
-                    " | NET P{}/{} rb:{}{}",
-                    sess.config.local_player + 1,
-                    sess.config.player_count,
-                    st.rollbacks,
-                    state_suffix
-                )
-            } else if self.input_state.local_split_players >= 2 {
-                format!(" | Split {}P", self.input_state.local_split_players)
+                if let Some(rb) = self.core.net.coordinator.rollback_session() {
+                    let rb_st = rb.stats();
+                    format!(
+                        " | NET P{}/{} rb:{}{}",
+                        rb.config.local_player + 1,
+                        rb.config.player_count,
+                        rb_st.rollbacks,
+                        state_suffix
+                    )
+                } else {
+                    format!(" | NET [{st_label}]{state_suffix}")
+                }
+            } else if self.core.input_router.local_split_players >= 2 {
+                format!(" | Split {}P", self.core.input_router.local_split_players)
             } else {
                 String::new()
             };
@@ -3310,13 +4261,13 @@ impl ApplicationHandler for PlayApp {
             .with_title(self.opts.title.clone())
             .with_resizable(self.effective_resizable)
             .with_inner_size(LogicalSize::new(
-                self.overlay_state.window_width,
-                self.overlay_state.window_height,
+                self.core.overlay_state.window_width,
+                self.core.overlay_state.window_height,
             ));
         let monitor = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
-        match self.overlay_state.window_mode {
+        match self.core.overlay_state.window_mode {
             WindowMode::Windowed => {}
             WindowMode::WindowedFullscreen => {
                 attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
@@ -3327,8 +4278,8 @@ impl ApplicationHandler for PlayApp {
                     .and_then(|m| {
                         select_exclusive_video_mode(
                             m,
-                            self.overlay_state.window_width,
-                            self.overlay_state.window_height,
+                            self.core.overlay_state.window_width,
+                            self.core.overlay_state.window_height,
                         )
                         .map(Fullscreen::Exclusive)
                     })
@@ -3336,10 +4287,10 @@ impl ApplicationHandler for PlayApp {
                 attrs = attrs.with_fullscreen(Some(fs));
             }
         }
-        self.applied_window_mode = self.overlay_state.window_mode;
+        self.applied_window_mode = self.core.overlay_state.window_mode;
         self.applied_window_size = (
-            self.overlay_state.window_width,
-            self.overlay_state.window_height,
+            self.core.overlay_state.window_width,
+            self.core.overlay_state.window_height,
         );
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -3437,7 +4388,7 @@ impl ApplicationHandler for PlayApp {
             self.surface_caps = None;
             renderer.set_dlss_fg_proxy_state(
                 renderer.streamline_status().dlss_fg_supported
-                    && self.overlay_state.settings.frame_gen,
+                    && self.core.overlay_state.settings.frame_gen,
                 0,
             );
             (
@@ -3469,13 +4420,14 @@ impl ApplicationHandler for PlayApp {
                 .copied()
                 .find(|f| f.has_srgb_suffix())
                 .unwrap_or(caps.formats[0]);
-            let present_mode = pick_present_mode(self.overlay_state.settings.present_mode, &caps);
-            let desired_latency = if self.overlay_state.settings.low_latency == LowLatencyMode::Off
-            {
-                2
-            } else {
-                1
-            };
+            let present_mode =
+                pick_present_mode(self.core.overlay_state.settings.present_mode, &caps);
+            let desired_latency =
+                if self.core.overlay_state.settings.low_latency == LowLatencyMode::Off {
+                    2
+                } else {
+                    1
+                };
             let alpha_mode = caps
                 .alpha_modes
                 .iter()
@@ -3504,12 +4456,12 @@ impl ApplicationHandler for PlayApp {
             );
             if fell_back {
                 self.applied_window_mode = WindowMode::WindowedFullscreen;
-                self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
                 let mut w = self.world.blocking_lock();
                 w.sync_display_presentation(
                     WindowMode::WindowedFullscreen,
-                    self.overlay_state.window_width,
-                    self.overlay_state.window_height,
+                    self.core.overlay_state.window_width,
+                    self.core.overlay_state.window_height,
                 );
             }
             let final_w = config.width.max(1);
@@ -3543,7 +4495,7 @@ impl ApplicationHandler for PlayApp {
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.step_clock.reset(Instant::now());
+        self.core.step_clock.reset(Instant::now());
         self.fps_timer = Instant::now();
         self.window_scale_factor = window.scale_factor();
         self.gpu = Some(WindowGpu {
@@ -3553,18 +4505,18 @@ impl ApplicationHandler for PlayApp {
             renderer,
         });
         self.sync_ui_scale();
-        if self.settings_doc.graphics.is_some()
+        if self.core.settings_doc.graphics.is_some()
             || self.opts.initial_graphics.is_some()
             || self.opts.graphics_preset.is_some()
             || (self.opts.render_width.is_some() && self.opts.render_height.is_some())
-            || (self.overlay_state.settings.render_width.is_some()
-                && self.overlay_state.settings.render_height.is_some())
+            || (self.core.overlay_state.settings.render_width.is_some()
+                && self.core.overlay_state.settings.render_height.is_some())
         {
             self.apply_graphics_to_gpu(false);
         } else {
             self.refresh_overlay_doc();
         }
-        if self.overlay_state.open {
+        if self.core.overlay_state.open {
             let mut w = self.world.blocking_lock();
             self.was_paused_before_overlay = w.clock.paused;
             w.was_paused_before_overlay = w.clock.paused;
@@ -3573,6 +4525,7 @@ impl ApplicationHandler for PlayApp {
         } else if self.mouse_policy.auto_capture_on_start {
             self.set_mouse_look_captured(true);
         }
+        self.sync_ime_from_state();
     }
 
     fn device_event(
@@ -3584,28 +4537,55 @@ impl ApplicationHandler for PlayApp {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.window_focused
             && self.mouse_policy.mouse_look_enabled
-            && !self.overlay_state.open
-            && (self.mouse_look_captured || self.input_state.rmb_held)
+            && !self.core.overlay_state.open
+            && (self.mouse_look_captured || self.core.input_router.rmb_held)
         {
-            self.input_state.pending_look_delta[0] += dx;
-            self.input_state.pending_look_delta[1] += dy;
+            self.core.input_router.pending_look_delta[0] += dx;
+            self.core.input_router.pending_look_delta[1] += dy;
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.core.net.leave_if_active();
+                event_loop.exit();
+            }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if !focused {
                     self.set_mouse_look_captured(false);
                 } else {
-                    self.step_clock.last_frame = Instant::now();
+                    self.core.step_clock.last_frame = Instant::now();
                 }
-                let net_active = self.net_session.is_some();
+                let net_active = self.core.net.is_net_active();
                 let mut w = self.world.blocking_lock();
-                self.input_state
-                    .set_window_focused(focused, &mut w, net_active);
+                self.core.input_router.set_window_focused(
+                    focused,
+                    Some(&mut w),
+                    net_active,
+                    self.core.gamepad_backend.as_mut(),
+                );
+            }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.core.modifiers = new_mods.state();
+            }
+            WindowEvent::Ime(ime) => {
+                if self.core.overlay_state.open || self.mouse_look_captured {
+                    return;
+                }
+                let (vw, vh) = self
+                    .logical_viewport_and_cursor()
+                    .map(|(w, h, _, _)| (w, h))
+                    .unwrap_or((1280.0, 720.0));
+                let (_changed, gfx_cmds) = {
+                    let mut w = self.world.blocking_lock();
+                    self.core.handle_ime_event(&mut w, &ime, vw, vh)
+                };
+                if !gfx_cmds.is_empty() {
+                    self.apply_queued_graphics_commands(gfx_cmds);
+                }
+                self.sync_ime_from_state();
             }
             WindowEvent::Resized(new_size) => {
                 if self.applied_window_mode == WindowMode::Windowed
@@ -3674,21 +4654,23 @@ impl ApplicationHandler for PlayApp {
                 }
                 if fell_back {
                     self.applied_window_mode = WindowMode::WindowedFullscreen;
-                    self.overlay_state.window_mode = WindowMode::WindowedFullscreen;
+                    self.core.overlay_state.window_mode = WindowMode::WindowedFullscreen;
                     let mut w = self.world.blocking_lock();
                     w.sync_display_presentation(
                         WindowMode::WindowedFullscreen,
-                        self.overlay_state.window_width,
-                        self.overlay_state.window_height,
+                        self.core.overlay_state.window_width,
+                        self.core.overlay_state.window_height,
                     );
                 }
                 self.sync_ui_scale();
                 self.update_hover_ui();
+                self.sync_ime_from_state();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.window_scale_factor = scale_factor;
                 self.sync_ui_scale();
                 self.update_hover_ui();
+                self.sync_ime_from_state();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(ref gpu) = self.gpu {
@@ -3712,7 +4694,7 @@ impl ApplicationHandler for PlayApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.overlay_state.open || self.mouse_look_captured {
+                if self.core.overlay_state.open || self.mouse_look_captured {
                     return;
                 }
                 let dy = match delta {
@@ -3726,7 +4708,7 @@ impl ApplicationHandler for PlayApp {
                     return;
                 };
                 let mut w = self.world.blocking_lock();
-                if let Some(layout) = layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+                if let Some(layout) = layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)
                     && let Some(sv) = layout.nodes.iter().rev().find(|n| {
                         n.kind == UiNodeKind::ScrollView
                             && n.visible
@@ -3753,8 +4735,8 @@ impl ApplicationHandler for PlayApp {
                 button: MouseButton::Right,
                 ..
             } => {
-                if self.mouse_policy.mouse_look_enabled && !self.overlay_state.open {
-                    self.input_state.rmb_held = state == ElementState::Pressed;
+                if self.mouse_policy.mouse_look_enabled && !self.core.overlay_state.open {
+                    self.core.input_router.rmb_held = state == ElementState::Pressed;
                 }
             }
             WindowEvent::MouseInput {
@@ -3763,15 +4745,15 @@ impl ApplicationHandler for PlayApp {
                 ..
             } => match state {
                 ElementState::Pressed => {
-                    if self.mouse_look_captured && !self.overlay_state.open {
+                    if self.mouse_look_captured && !self.core.overlay_state.open {
                         return;
                     }
                     if let Some((oid, action)) = self.hit_test_overlay()
-                        && (self.overlay_state.open || action.is_some())
+                        && (self.core.overlay_state.open || action.is_some())
                     {
                         self.overlay_active = Some(oid);
                         self.active_ui = None;
-                    } else if self.overlay_state.open {
+                    } else if self.core.overlay_state.open {
                         self.overlay_active = None;
                         self.active_ui = None;
                     } else {
@@ -3796,15 +4778,16 @@ impl ApplicationHandler for PlayApp {
                                 self.apply_queued_graphics_commands(gfx_cmds);
                             }
                             self.drain_world_audio_bus_volumes();
-                            self.ui_focus.open_dropdown_id = None;
-                            self.ui_focus.focused_id = Some(dd_id);
+                            self.core.ui_focus.open_dropdown_id = None;
+                            self.core.ui_focus.focused_id = Some(dd_id);
                             self.active_ui = None;
                             return;
                         }
                         let hit_ui = self.hit_test_cursor();
                         if hit_ui.is_none() {
-                            self.ui_focus.open_dropdown_id = None;
-                            self.ui_focus.active_text_input_id = None;
+                            self.core.ui_focus.open_dropdown_id = None;
+                            self.core.ui_focus.active_text_input_id = None;
+                            self.sync_ime_from_state();
                             if self.mouse_policy.capture_on_click {
                                 self.set_mouse_look_captured(true);
                                 return;
@@ -3819,21 +4802,22 @@ impl ApplicationHandler for PlayApp {
                                 return;
                             };
                             let w = self.world.blocking_lock();
-                            layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(|layout| {
+                            layout_world_ui(&w, vw, vh, &self.core.ui_font_lib).and_then(|layout| {
                                 layout
                                     .nodes
                                     .iter()
                                     .find(|n| n.id == hit_id)
-                                    .map(|n| (n.kind, n.checked.unwrap_or(false)))
+                                    .map(|n| (n.kind, n.checked.unwrap_or(false), n.text.clone()))
                             })
                         };
-                        if let Some((kind, cur_checked)) = widget_info {
-                            self.ui_focus.focused_id = Some(hit_id.clone());
+                        if let Some((kind, cur_checked, cur_text)) = widget_info {
+                            self.core.ui_focus.focused_id = Some(hit_id.clone());
                             if kind != UiNodeKind::Dropdown {
-                                self.ui_focus.open_dropdown_id = None;
+                                self.core.ui_focus.open_dropdown_id = None;
                             }
                             if kind != UiNodeKind::TextInput {
-                                self.ui_focus.active_text_input_id = None;
+                                self.core.ui_focus.active_text_input_id = None;
+                                self.sync_ime_from_state();
                             }
                             match kind {
                                 UiNodeKind::Slider => {
@@ -3864,19 +4848,23 @@ impl ApplicationHandler for PlayApp {
                                     return;
                                 }
                                 UiNodeKind::Dropdown => {
-                                    if self.ui_focus.open_dropdown_id.as_deref()
+                                    if self.core.ui_focus.open_dropdown_id.as_deref()
                                         == Some(hit_id.as_str())
                                     {
-                                        self.ui_focus.open_dropdown_id = None;
+                                        self.core.ui_focus.open_dropdown_id = None;
                                     } else {
-                                        self.ui_focus.open_dropdown_id = Some(hit_id);
+                                        self.core.ui_focus.open_dropdown_id = Some(hit_id);
                                     }
                                     self.active_ui = None;
                                     return;
                                 }
                                 UiNodeKind::TextInput => {
-                                    self.ui_focus.active_text_input_id = Some(hit_id);
+                                    self.core
+                                        .text_input_mgr
+                                        .ensure_state(&hit_id, cur_text.as_deref().unwrap_or(""));
+                                    self.core.ui_focus.active_text_input_id = Some(hit_id);
                                     self.active_ui = None;
+                                    self.sync_ime_from_state();
                                     return;
                                 }
                                 _ => {}
@@ -3887,7 +4875,7 @@ impl ApplicationHandler for PlayApp {
                 }
                 ElementState::Released => {
                     self.dragging_slider_id = None;
-                    if self.mouse_look_captured && !self.overlay_state.open {
+                    if self.mouse_look_captured && !self.core.overlay_state.open {
                         self.active_ui = None;
                         self.overlay_active = None;
                         return;
@@ -3897,13 +4885,16 @@ impl ApplicationHandler for PlayApp {
                         && prev_overlay.as_deref() == Some(oid.as_str())
                         && let Some(caps) = self.caps_cache.clone()
                     {
-                        let outcome =
-                            apply_graphics_overlay_action(&mut self.overlay_state, &caps, &action);
+                        let outcome = apply_graphics_overlay_action(
+                            &mut self.core.overlay_state,
+                            &caps,
+                            &action,
+                        );
                         self.handle_overlay_outcome(outcome, event_loop);
                         self.update_hover_ui();
                         return;
                     }
-                    if self.overlay_state.open {
+                    if self.core.overlay_state.open {
                         self.active_ui = None;
                         return;
                     }
@@ -3934,12 +4925,20 @@ impl ApplicationHandler for PlayApp {
                                     w.pending_rebind_action = None;
                                     w.get_input_bindings()
                                 };
-                                self.input_state.input_rebind_overrides = map.clone();
-                                self.settings_doc.input_bindings = map;
+                                self.core.overlay_state.input_routing.keyboard_bindings =
+                                    map.clone();
+                                self.core.settings_doc.input_bindings = map;
+                                {
+                                    let mut w = self.world.blocking_lock();
+                                    self.core.apply_settings(&mut w);
+                                }
+                                self.core
+                                    .overlay_state
+                                    .apply_to_settings_document(&mut self.core.settings_doc);
                                 let _ = save_window_settings(
                                     self.opts.storage_paths.as_ref(),
                                     self.project_root.as_deref(),
-                                    &self.settings_doc,
+                                    &self.core.settings_doc,
                                 );
                             }
                             return;
@@ -3947,7 +4946,7 @@ impl ApplicationHandler for PlayApp {
                         if code == KeyCode::Tab
                             && (self.mouse_policy.capture_on_click
                                 || self.mouse_policy.auto_capture_on_start)
-                            && !self.overlay_state.open
+                            && !self.core.overlay_state.open
                             && self.mouse_look_captured
                         {
                             self.set_mouse_look_captured(false);
@@ -3955,74 +4954,40 @@ impl ApplicationHandler for PlayApp {
                         }
                         if code == KeyCode::Escape
                             && self.mouse_look_captured
-                            && !self.overlay_state.open
+                            && !self.core.overlay_state.open
                         {
                             self.set_mouse_look_captured(false);
-                            self.input_state.rmb_held = false;
+                            self.core.input_router.rmb_held = false;
                             return;
                         }
-                        if !self.overlay_state.open && !self.mouse_look_captured {
-                            if let Some(txt_id) = self.ui_focus.active_text_input_id.clone() {
-                                if matches!(code, KeyCode::Escape | KeyCode::Enter) {
-                                    self.ui_focus.active_text_input_id = None;
-                                    return;
-                                }
-                                let gfx_cmds = {
+                        if !self.core.overlay_state.open && !self.mouse_look_captured {
+                            if self.core.ui_focus.active_text_input_id.is_some() {
+                                let (vw, vh) = self
+                                    .logical_viewport_and_cursor()
+                                    .map(|(w, h, _, _)| (w, h))
+                                    .unwrap_or((1280.0, 720.0));
+                                let (consumed, gfx_cmds) = {
                                     let mut w = self.world.blocking_lock();
-                                    let (cur_text, action, max_len) = if let Some(l) =
-                                        layout_world_ui(&w, 1280.0, 720.0, &self.ui_font_lib)
-                                    {
-                                        l.nodes
-                                            .iter()
-                                            .find(|n| n.id == txt_id)
-                                            .map(|n| {
-                                                (
-                                                    n.text.clone().unwrap_or_default(),
-                                                    n.action.clone(),
-                                                    n.max_length,
-                                                )
-                                            })
-                                            .unwrap_or_default()
-                                    } else {
-                                        (String::new(), None, None)
-                                    };
-                                    let mut next = cur_text;
-                                    let mut changed = false;
-                                    if code == KeyCode::Backspace {
-                                        if next.pop().is_some() {
-                                            changed = true;
-                                        }
-                                    } else if let Some(ref txt) = event.text {
-                                        for ch in txt.chars() {
-                                            if !ch.is_control()
-                                                && max_len.is_none_or(|m| next.chars().count() < m)
-                                            {
-                                                next.push(ch);
-                                                changed = true;
-                                            }
-                                        }
-                                    }
-                                    if changed {
-                                        w.dispatch_ui_widget_change(
-                                            &txt_id,
-                                            action.as_deref(),
-                                            None,
-                                            None,
-                                            None,
-                                            None,
-                                            Some(&next),
-                                        );
-                                    }
-                                    w.drain_graphics_commands()
+                                    self.core.handle_text_input_key(
+                                        &mut w,
+                                        code,
+                                        event.text.as_deref(),
+                                        vw,
+                                        vh,
+                                    )
                                 };
                                 if !gfx_cmds.is_empty() {
                                     self.apply_queued_graphics_commands(gfx_cmds);
                                 }
-                                return;
+                                self.sync_ime_from_state();
+                                if consumed {
+                                    return;
+                                }
                             }
                             if code == KeyCode::Tab {
-                                let shift = self.input_state.pressed_keys.contains("ShiftLeft")
-                                    || self.input_state.pressed_keys.contains("ShiftRight");
+                                let shift = self.core.modifiers.shift_key()
+                                    || self.core.input_router.pressed_keys.contains("ShiftLeft")
+                                    || self.core.input_router.pressed_keys.contains("ShiftRight");
                                 let dir = if shift {
                                     UiFocusNavDir::Prev
                                 } else {
@@ -4034,19 +4999,19 @@ impl ApplicationHandler for PlayApp {
                                         .map(|(w, h, _, _)| (w, h))
                                         .unwrap_or((1280.0, 720.0));
                                     let w = self.world.blocking_lock();
-                                    layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
+                                    layout_world_ui(&w, vw, vh, &self.core.ui_font_lib).and_then(
                                         |layout| {
                                             move_focus(
                                                 &layout,
-                                                self.ui_focus.focused_id.as_deref(),
+                                                self.core.ui_focus.focused_id.as_deref(),
                                                 dir,
                                             )
                                         },
                                     )
                                 };
                                 if next_focus.is_some() {
-                                    self.ui_focus.focused_id = next_focus;
-                                    self.ui_focus.open_dropdown_id = None;
+                                    self.core.ui_focus.focused_id = next_focus;
+                                    self.core.ui_focus.open_dropdown_id = None;
                                     return;
                                 } else if self.mouse_policy.capture_on_click
                                     || self.mouse_policy.auto_capture_on_start
@@ -4054,13 +5019,13 @@ impl ApplicationHandler for PlayApp {
                                     self.set_mouse_look_captured(true);
                                     return;
                                 }
-                            } else if let Some(focused_id) = self.ui_focus.focused_id.clone() {
+                            } else if let Some(focused_id) = self.core.ui_focus.focused_id.clone() {
                                 if code == KeyCode::Escape {
-                                    if self.ui_focus.open_dropdown_id.take().is_some() {
+                                    if self.core.ui_focus.open_dropdown_id.take().is_some() {
                                         return;
                                     }
-                                    self.ui_focus.focused_id = None;
-                                    if self.overlay_state.open
+                                    self.core.ui_focus.focused_id = None;
+                                    if self.core.overlay_state.open
                                         || self.opts.builtin_graphics_overlay
                                             != BuiltinGraphicsOverlayMode::Disabled
                                     {
@@ -4085,7 +5050,7 @@ impl ApplicationHandler for PlayApp {
                                             let mut out_focus: Option<String> = None;
                                             let mut consumed = false;
                                             if let Some(layout) =
-                                                layout_world_ui(&w, vw, vh, &self.ui_font_lib)
+                                                layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)
                                                 && let Some(cur) =
                                                     layout.nodes.iter().find(|n| n.id == focused_id)
                                             {
@@ -4125,7 +5090,11 @@ impl ApplicationHandler for PlayApp {
                                                         dir,
                                                         UiFocusNavDir::Up | UiFocusNavDir::Down
                                                     )
-                                                    && self.ui_focus.open_dropdown_id.as_deref()
+                                                    && self
+                                                        .core
+                                                        .ui_focus
+                                                        .open_dropdown_id
+                                                        .as_deref()
                                                         == Some(cur.id.as_str())
                                                     && !cur.options.is_empty()
                                                 {
@@ -4162,7 +5131,7 @@ impl ApplicationHandler for PlayApp {
                                         }
                                         self.drain_world_audio_bus_volumes();
                                         if let Some(nf) = handled.1 {
-                                            self.ui_focus.focused_id = Some(nf);
+                                            self.core.ui_focus.focused_id = Some(nf);
                                         }
                                         if handled.0 {
                                             return;
@@ -4170,8 +5139,8 @@ impl ApplicationHandler for PlayApp {
                                     } else if matches!(code, KeyCode::Enter | KeyCode::Space) {
                                         let activated = {
                                             let w = self.world.blocking_lock();
-                                            layout_world_ui(&w, vw, vh, &self.ui_font_lib).and_then(
-                                                |layout| {
+                                            layout_world_ui(&w, vw, vh, &self.core.ui_font_lib)
+                                                .and_then(|layout| {
                                                     layout
                                                         .nodes
                                                         .iter()
@@ -4182,12 +5151,13 @@ impl ApplicationHandler for PlayApp {
                                                                 n.kind,
                                                                 n.action.clone(),
                                                                 n.checked.unwrap_or(false),
+                                                                n.text.clone(),
                                                             )
                                                         })
-                                                },
-                                            )
+                                                })
                                         };
-                                        if let Some((aid, kind, act, cur_chk)) = activated {
+                                        if let Some((aid, kind, act, cur_chk, cur_txt)) = activated
+                                        {
                                             match kind {
                                                 UiNodeKind::Button => {
                                                     self.handle_ui_click(aid, act, event_loop);
@@ -4216,17 +5186,28 @@ impl ApplicationHandler for PlayApp {
                                                     return;
                                                 }
                                                 UiNodeKind::Dropdown => {
-                                                    if self.ui_focus.open_dropdown_id.as_deref()
+                                                    if self
+                                                        .core
+                                                        .ui_focus
+                                                        .open_dropdown_id
+                                                        .as_deref()
                                                         == Some(aid.as_str())
                                                     {
-                                                        self.ui_focus.open_dropdown_id = None;
+                                                        self.core.ui_focus.open_dropdown_id = None;
                                                     } else {
-                                                        self.ui_focus.open_dropdown_id = Some(aid);
+                                                        self.core.ui_focus.open_dropdown_id =
+                                                            Some(aid);
                                                     }
                                                     return;
                                                 }
                                                 UiNodeKind::TextInput => {
-                                                    self.ui_focus.active_text_input_id = Some(aid);
+                                                    self.core.text_input_mgr.ensure_state(
+                                                        &aid,
+                                                        cur_txt.as_deref().unwrap_or(""),
+                                                    );
+                                                    self.core.ui_focus.active_text_input_id =
+                                                        Some(aid);
+                                                    self.sync_ime_from_state();
                                                     return;
                                                 }
                                                 _ => {}
@@ -4236,7 +5217,7 @@ impl ApplicationHandler for PlayApp {
                                 }
                             }
                         }
-                        let overlay_disabled = !self.overlay_state.open
+                        let overlay_disabled = !self.core.overlay_state.open
                             && self.opts.builtin_graphics_overlay
                                 == BuiltinGraphicsOverlayMode::Disabled;
                         if overlay_disabled && code == KeyCode::Escape {
@@ -4249,19 +5230,27 @@ impl ApplicationHandler for PlayApp {
                         let overlay_key = match code {
                             KeyCode::F10 if !overlay_disabled => Some(OverlayKey::F10),
                             KeyCode::Escape if !overlay_disabled => Some(OverlayKey::Escape),
-                            KeyCode::ArrowUp if self.overlay_state.open => Some(OverlayKey::Up),
-                            KeyCode::ArrowDown if self.overlay_state.open => Some(OverlayKey::Down),
-                            KeyCode::ArrowLeft if self.overlay_state.open => Some(OverlayKey::Left),
-                            KeyCode::ArrowRight if self.overlay_state.open => {
+                            KeyCode::ArrowUp if self.core.overlay_state.open => {
+                                Some(OverlayKey::Up)
+                            }
+                            KeyCode::ArrowDown if self.core.overlay_state.open => {
+                                Some(OverlayKey::Down)
+                            }
+                            KeyCode::ArrowLeft if self.core.overlay_state.open => {
+                                Some(OverlayKey::Left)
+                            }
+                            KeyCode::ArrowRight if self.core.overlay_state.open => {
                                 Some(OverlayKey::Right)
                             }
-                            KeyCode::Enter if self.overlay_state.open => Some(OverlayKey::Enter),
+                            KeyCode::Enter if self.core.overlay_state.open => {
+                                Some(OverlayKey::Enter)
+                            }
                             _ => None,
                         };
                         if let Some(ok) = overlay_key
                             && let Some(caps) = self.caps_cache.clone()
                         {
-                            let was_open = self.overlay_state.open;
+                            let was_open = self.core.overlay_state.open;
                             if !was_open && matches!(ok, OverlayKey::F10 | OverlayKey::Escape) {
                                 self.set_mouse_look_captured(false);
                                 self.reconcile_inputs();
@@ -4269,26 +5258,26 @@ impl ApplicationHandler for PlayApp {
                                 self.was_paused_before_overlay = w.clock.paused;
                             }
                             let outcome =
-                                apply_graphics_overlay_key(&mut self.overlay_state, &caps, ok);
-                            if was_open != self.overlay_state.open {
+                                apply_graphics_overlay_key(&mut self.core.overlay_state, &caps, ok);
+                            if was_open != self.core.overlay_state.open {
                                 self.reconcile_inputs();
-                                self.step_clock.reset(Instant::now());
+                                self.core.step_clock.reset(Instant::now());
                             }
                             self.handle_overlay_outcome(outcome, event_loop);
                             self.update_hover_ui();
                             return;
                         }
                     }
-                    if self.overlay_state.open {
+                    if self.core.overlay_state.open {
                         return;
                     }
                     if let Some(name) = key_code_name(code) {
-                        let net_active = self.net_session.is_some();
+                        let net_active = self.core.net.is_net_active();
                         let pressed = event.state == ElementState::Pressed;
                         {
                             let mut w = self.world.blocking_lock();
-                            self.input_state.handle_key_event(
-                                &self.input_map,
+                            self.core.input_router.handle_key_event(
+                                &self.core.input_map,
                                 name,
                                 pressed,
                                 Some(&mut w),
@@ -4398,6 +5387,8 @@ pub fn resolve_initial_overlay_state(
         window_mode: effective_mode,
         window_width: effective_w,
         window_height: effective_h,
+        accessibility: AccessibilitySettings::from_settings_doc(settings_doc),
+        input_routing: InputRoutingSettings::from_settings_document(settings_doc),
         ..GraphicsOverlayState::default()
     };
     (overlay_state, effective_resizable)
@@ -4413,15 +5404,7 @@ pub fn run_play_window(
 ) -> Result<(), RenderError> {
     let event_loop = EventLoop::new().map_err(|e| RenderError::Surface(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let (
-        last_event_seq,
-        last_scene_generation,
-        scene_graphics,
-        ui_config,
-        local_split_players,
-        net_session,
-        primary_cam,
-    ) = {
+    let (last_event_seq, last_scene_generation, scene_graphics, ui_config, primary_cam) = {
         let mut w = world.blocking_lock();
         let _ = w.capture_initial_snapshot();
         let primary_cam = w
@@ -4441,69 +5424,11 @@ pub fn run_play_window(
                         _ => None,
                     })
             });
-        let split_players = opts
-            .split_screen
-            .as_ref()
-            .filter(|s| s.enabled)
-            .map(|s| s.players)
-            .or_else(|| {
-                w.scene
-                    .meta
-                    .multiplayer
-                    .as_ref()
-                    .and_then(|m| m.split_screen.as_ref())
-                    .filter(|s| s.enabled)
-                    .map(|s| s.players)
-            })
-            .unwrap_or(1)
-            .clamp(1, 4);
-        let net_sess = if let Some(ref net_cfg) = opts.net {
-            let (bind_addr, local_player, players, peer_opt) = match &net_cfg.mode {
-                NetWindowMode::Host { bind_addr, players } => {
-                    (bind_addr.as_str(), 0u8, (*players).clamp(1, 4), None)
-                }
-                NetWindowMode::Join {
-                    bind_addr,
-                    peer_addr,
-                    local_player,
-                    players,
-                } => (
-                    bind_addr.as_str(),
-                    (*local_player).min(3),
-                    (*players).clamp(1, 4),
-                    Some(peer_addr.as_str()),
-                ),
-            };
-            let mut transport =
-                UdpTransport::bind(bind_addr).map_err(|e| RenderError::Surface(e.to_string()))?;
-            if let Some(peer_s) = peer_opt {
-                let addr: std::net::SocketAddr = peer_s
-                    .parse()
-                    .map_err(|e| RenderError::Surface(format!("invalid --net-join addr: {e}")))?;
-                transport.add_peer(0, addr);
-            }
-            let rcfg = RollbackConfig {
-                player_count: players,
-                local_player,
-                max_rollback_frames: net_cfg.max_rollback_frames.max(1),
-                input_delay_frames: net_cfg.input_delay_frames,
-                desync_check_interval: net_cfg.desync_check_interval,
-                input_redundancy: net_cfg.input_redundancy.max(1),
-            };
-            let sess = RollbackSession::new(rcfg, transport, &w)
-                .map_err(|e| RenderError::Surface(e.to_string()))?;
-            w.sync_net_status(Some(sess.ui_status()));
-            Some(sess)
-        } else {
-            None
-        };
         (
             w.latest_event_seq(),
             w.scene_generation,
             graphics_settings_from_scene_with_profile(&w.scene, w.render_profile.as_deref()),
             w.ui_config.clone(),
-            split_players,
-            net_sess,
             primary_cam,
         )
     };
@@ -4520,7 +5445,7 @@ pub fn run_play_window(
         .and_then(|raw| zulvox_contract::parse_manifest_json(&raw).ok())
         .map(|m| m.window.resizable)
         .unwrap_or(true);
-    let initial_input_context = {
+    let (overlay_state, effective_resizable) = {
         let mut w = world.blocking_lock();
         let (state, resizable) = resolve_initial_overlay_state(
             &w,
@@ -4532,41 +5457,36 @@ pub fn run_play_window(
         );
         w.sync_display_presentation(state.window_mode, state.window_width, state.window_height);
         w.sync_graphics_presentation(state.settings.clone(), None);
-        w.input_rebind_overrides = settings_doc.input_bindings.clone();
-        let active_ctx = if w.input.context.is_empty() {
-            input_map.default_context.clone()
-        } else {
-            w.input.context.clone()
-        };
-        (state, resizable, active_ctx)
+        (state, resizable)
     };
-    let (overlay_state, effective_resizable, active_input_context) = initial_input_context;
     let effective_mode = overlay_state.window_mode;
     let effective_w = overlay_state.window_width;
     let effective_h = overlay_state.window_height;
-    let initial_rebinds = settings_doc.input_bindings.clone();
-    let ui_font_lib = UiFontLibrary::new(project_root.clone());
+    let core = {
+        let mut w = world.blocking_lock();
+        WindowRuntimeCore::new(
+            &mut w,
+            project_root.clone(),
+            input_map,
+            settings_doc,
+            overlay_state,
+            &opts,
+            Box::new(WindowsXInputBackend::new()),
+            Instant::now(),
+        )?
+    };
     let mut app = PlayApp {
         world,
         project_root,
-        input_map,
-        input_state: WindowInputState::new(
-            active_input_context,
-            initial_rebinds,
-            local_split_players,
-        ),
+        core,
         opts,
         gpu: None,
         cursor_pos: (-1.0, -1.0),
         hovered_ui: None,
         active_ui: None,
-        ui_focus: UiFocusState::default(),
-        ui_font_lib,
         dragging_slider_id: None,
-        overlay_state,
         overlay_hovered: None,
         overlay_active: None,
-        settings_doc,
         caps_cache: None,
         was_paused_before_overlay: false,
         surface_caps: None,
@@ -4579,13 +5499,10 @@ pub fn run_play_window(
         persistent_autoplay_assets: BTreeSet::new(),
         active_adaptive_stem_assets: Vec::new(),
         last_event_seq,
-        step_clock: FrameClockAccumulator::new_at(Instant::now()),
         fps_timer: Instant::now(),
         fps_frames: 0,
         total_rendered: 0,
         init_error: None,
-        net_session,
-        net_step_state: NetStepState::new_at(Instant::now()),
         mouse_policy,
         mouse_look_captured: false,
         window_focused: true,

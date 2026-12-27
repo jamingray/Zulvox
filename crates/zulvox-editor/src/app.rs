@@ -23,7 +23,7 @@ use zulvox_contract::{
 use zulvox_critic::{ValidationReport, validate_scene, validate_scene_ui};
 use zulvox_playtest::{PlaytestConfig, PlaytestReport, run_playtest};
 use zulvox_query::{CameraOverride, InspectRequest, project_world_point, resolve_camera_basis};
-use zulvox_render::WgpuRenderer;
+use zulvox_render::{StepClock, WgpuRenderer};
 use zulvox_script::{QuickJsScriptEngine, QuickJsScriptEngineFactory, ScriptConfig};
 use zulvox_sim::{
     ContentLoadReport, InputCommand, ScriptEngineFactory, SessionBuildConfig, World, WorldSnapshot,
@@ -298,6 +298,7 @@ pub struct EditorApp {
     pub code_editor: CodeEditorState,
     pub node_graph: NodeGraphState,
     pub timeline: TimelineState,
+    pub(crate) last_timeline_tick: Option<Instant>,
     pub debug_show: DebugShowFlags,
     pub watch_entities: Vec<String>,
     pub repl_input: String,
@@ -353,7 +354,7 @@ pub struct EditorApp {
     // Timing readout.
     pub fps_display: f32,
     pub last_render_ms: f32,
-    pub(crate) sim_accum_s: f64,
+    pub(crate) step_clock: StepClock,
     pub(crate) prop_counter: u32,
 }
 
@@ -597,6 +598,7 @@ impl EditorApp {
             code_editor: CodeEditorState::default(),
             node_graph: NodeGraphState::default(),
             timeline: TimelineState::default(),
+            last_timeline_tick: None,
             debug_show: DebugShowFlags::default(),
             watch_entities: Vec::new(),
             repl_input: String::new(),
@@ -644,7 +646,7 @@ impl EditorApp {
             playtest_report: None,
             fps_display: 60.0,
             last_render_ms: 16.6,
-            sim_accum_s: 0.0,
+            step_clock: StepClock::with_max_catchup_ticks(Instant::now(), 8),
             prop_counter: 1,
         };
 
@@ -907,6 +909,7 @@ impl EditorApp {
         self.draft_entity_id = None;
         self.renaming_entity = None;
         self.code_editor = CodeEditorState::default();
+        self.last_timeline_tick = None;
         self.active_settings_modal = None;
         self.project_settings_modal = None;
         self.show_welcome_overlay = false;
@@ -1133,7 +1136,7 @@ impl EditorApp {
                         self.edit_snapshot = None;
                         self.mode = EditorMode::Edit;
                         self.play_cursor_captured = false;
-                        self.sim_accum_s = 0.0;
+                        self.step_clock.reset(Instant::now());
                         self.validation_report =
                             compute_validation(&self.scene_doc, ws, &self.world);
                         if let Some(ref sel) = self.selected_entity
@@ -1196,6 +1199,21 @@ impl EditorApp {
                     actual.as_deref().unwrap_or("none"),
                 );
                 self.reload_scene_from_disk();
+                self.set_status(msg.clone(), true);
+                msg
+            }
+            WorkspaceError::ValidationRefused(report) => {
+                let detail = if report.findings.is_empty() {
+                    "validation failed".to_string()
+                } else {
+                    report
+                        .findings
+                        .iter()
+                        .map(|f| format!("[{}] {}", f.code, f.message))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                let msg = format!("{action} failed validation: {detail}");
                 self.set_status(msg.clone(), true);
                 msg
             }
@@ -1960,28 +1978,21 @@ impl EditorApp {
     }
 
     pub fn sim_accum_s(&self) -> f64 {
-        self.sim_accum_s
+        self.step_clock.accum_s
     }
 
     pub fn tick_playback(&mut self, dt_s: f64) {
-        if self.mode != EditorMode::Play || self.world.clock.paused {
-            self.sim_accum_s = 0.0;
-            return;
-        }
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return;
-        }
-        const MAX_TICKS_PER_FRAME: u32 = 8;
+        let hard_paused = self.mode != EditorMode::Play || self.world.clock.paused;
         let fixed_dt = self.world.clock.fixed_dt.max(1.0 / 240.0);
-        let max_accum = (fixed_dt * 2.0).max(0.25);
-        let dt = dt_s.min(fixed_dt.max(0.1));
-        self.sim_accum_s = (self.sim_accum_s + dt).min(max_accum);
-        let mut ticks = 0u32;
-        while ticks < MAX_TICKS_PER_FRAME && self.sim_accum_s >= fixed_dt {
-            self.world.step_tick();
-            self.sim_accum_s -= fixed_dt;
-            ticks += 1;
+        self.step_clock
+            .advance_dt(dt_s, hard_paused, false, fixed_dt);
+        if hard_paused {
+            return;
         }
+        let world = &mut self.world;
+        self.step_clock.step_ticks(fixed_dt, || {
+            world.step_tick();
+        });
     }
 
     pub fn handle_play_device_mouse_motion(&mut self, dx: f64, dy: f64) {
@@ -1997,7 +2008,7 @@ impl EditorApp {
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
         }
-        self.sim_accum_s = 0.0;
+        self.step_clock.reset(Instant::now());
         self.mode = EditorMode::Play;
         self.dragging_axis = None;
         // Auto-capture cursor for FirstPerson cameras if lock_cursor != Some(false).
@@ -2070,7 +2081,7 @@ impl EditorApp {
         if self.mode == EditorMode::Play {
             self.clear_play_inputs();
             self.mode = EditorMode::Paused;
-            self.sim_accum_s = 0.0;
+            self.step_clock.reset(Instant::now());
         }
     }
 
@@ -2080,7 +2091,7 @@ impl EditorApp {
             let _ = self.world.restore(&snap);
         }
         self.mode = EditorMode::Edit;
-        self.sim_accum_s = 0.0;
+        self.step_clock.reset(Instant::now());
         self.force_sync_draft_from_world();
     }
 
@@ -2091,7 +2102,7 @@ impl EditorApp {
         if self.mode == EditorMode::Edit {
             self.edit_snapshot = self.world.snapshot().ok();
         }
-        self.sim_accum_s = 0.0;
+        self.step_clock.reset(Instant::now());
         self.world.step_tick();
         self.mode = EditorMode::Paused;
         self.play_cursor_captured = false;
@@ -2287,14 +2298,78 @@ impl EditorApp {
                 self.known_head_revision = Some(new_rev.clone());
                 self.selected_revision = Some(new_rev.clone());
                 self.reload_scene_from_disk();
-                if let Some(ref rec) = self.revision_cache {
-                    for f in &rec.changed_files {
-                        self.pending_invalidated_assets.push(f.clone());
-                        if f.ends_with(".wgsl") {
-                            self.dirty_shader_reload = true;
+                let changed_files = self
+                    .revision_cache
+                    .as_ref()
+                    .map(|rec| rec.changed_files.clone())
+                    .unwrap_or_default();
+                for f in &changed_files {
+                    self.pending_invalidated_assets.push(f.clone());
+                    if f.ends_with(".wgsl") {
+                        self.dirty_shader_reload = true;
+                    }
+                    if f.ends_with(".ts") || f.ends_with(".js") || f.ends_with(".mjs") {
+                        self.dirty_script_reload = true;
+                    }
+                }
+                if let Some(tl_rel) = self.timeline.rel_path.clone()
+                    && changed_files.iter().any(|f| f == &tl_rel)
+                {
+                    let disk_raw = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|w| w.read_text_file(&tl_rel).ok());
+                    match disk_raw {
+                        Some(raw) => {
+                            if let Err(err) =
+                                self.timeline.load_json_preserving_state(&tl_rel, &raw)
+                            {
+                                self.timeline.status_msg = Some((err, true));
+                            } else {
+                                self.timeline.dirty = false;
+                                self.timeline.status_msg =
+                                    Some((format!("Reloaded ({new_rev})"), false));
+                            }
                         }
-                        if f.ends_with(".ts") || f.ends_with(".js") || f.ends_with(".mjs") {
-                            self.dirty_script_reload = true;
+                        None => {
+                            self.timeline.rel_path = None;
+                            self.timeline.doc = None;
+                            self.timeline.raw_json = None;
+                            self.timeline.playing = false;
+                            self.timeline.dirty = false;
+                            self.timeline.status_msg =
+                                Some((format!("Reverted deleted '{tl_rel}'"), false));
+                        }
+                    }
+                    self.last_timeline_tick = None;
+                }
+                if let Some(ng_rel) = self.node_graph.doc.as_ref().map(|d| d.rel_path.clone())
+                    && changed_files.iter().any(|f| f == &ng_rel)
+                {
+                    let disk_raw = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|w| w.read_text_file(&ng_rel).ok());
+                    match disk_raw {
+                        Some(raw) => {
+                            if let Err(err) = self
+                                .node_graph
+                                .load_json_preserving_selection(&ng_rel, &raw)
+                            {
+                                self.node_graph.status_msg = Some((err, true));
+                            } else {
+                                if let Some(doc) = self.node_graph.doc.as_mut() {
+                                    doc.dirty = false;
+                                }
+                                self.node_graph.status_msg =
+                                    Some((format!("Reloaded ({new_rev})"), false));
+                            }
+                        }
+                        None => {
+                            self.node_graph.doc = None;
+                            self.node_graph.selected_node = None;
+                            self.node_graph.status_msg =
+                                Some((format!("Reverted deleted '{ng_rel}'"), false));
                         }
                     }
                 }
@@ -2842,8 +2917,9 @@ impl EditorApp {
                 self.node_graph.live_running_nodes.insert(node_id);
             }
         }
+        self.step_timeline_preview(Instant::now());
         if self.timeline.playing {
-            self.timeline.advance(1.0 / 60.0);
+            ctx.request_repaint();
         }
 
         // Top Menu Bar.
@@ -4146,36 +4222,35 @@ impl EditorApp {
             SupervisorTab::CodeEditor => self.draw_code_editor_tab(ui),
             SupervisorTab::NodeGraph => {
                 if let Some((rel, json_text)) = self.node_graph.draw(ui) {
-                    let summary = format!("Save node graph {rel}");
-                    match self.save_json_asset_from_dock(&rel, &json_text, &summary) {
-                        Ok(rev) => {
-                            if let Some(doc) = self.node_graph.doc.as_mut() {
-                                doc.dirty = false;
-                            }
-                            self.node_graph.status_msg = Some((format!("Saved ({rev})"), false));
-                        }
-                        Err(e) => {
-                            self.node_graph.status_msg = Some((e, true));
-                        }
-                    }
+                    let _ = self.finish_save_node_graph_dock(&rel, &json_text);
                 }
             }
             SupervisorTab::Timeline => {
                 if let Some((rel, json_text)) = self.timeline.draw(ui) {
-                    let summary = format!("Save sequence timeline {rel}");
-                    match self.save_json_asset_from_dock(&rel, &json_text, &summary) {
-                        Ok(rev) => {
-                            self.timeline.dirty = false;
-                            self.timeline.status_msg = Some((format!("Saved ({rev})"), false));
-                        }
-                        Err(e) => {
-                            self.timeline.status_msg = Some((e, true));
-                        }
-                    }
+                    let _ = self.finish_save_timeline_dock(&rel, &json_text);
                 }
             }
             SupervisorTab::WatchConsole => self.draw_watch_console_tab(ui),
         }
+    }
+
+    pub fn step_timeline_preview(&mut self, now: Instant) {
+        if !self.timeline.playing {
+            self.last_timeline_tick = None;
+            return;
+        }
+        if let Some(prev) = self.last_timeline_tick {
+            let dt_s = now
+                .saturating_duration_since(prev)
+                .as_secs_f32()
+                .clamp(0.0, 0.1);
+            self.timeline.advance(dt_s);
+        }
+        self.last_timeline_tick = if self.timeline.playing {
+            Some(now)
+        } else {
+            None
+        };
     }
 
     pub fn open_node_graph_file(&mut self, rel_path: &str) -> Result<(), String> {
@@ -4201,9 +4276,97 @@ impl EditorApp {
         let raw = std::fs::read_to_string(root.join(rel_path))
             .map_err(|e| format!("failed to read '{rel_path}': {e}"))?;
         self.timeline.load_json(rel_path, &raw)?;
+        self.last_timeline_tick = None;
         self.supervisor_tab = SupervisorTab::Timeline;
         self.bottom_panel_expanded = true;
         Ok(())
+    }
+
+    fn finish_save_node_graph_dock(
+        &mut self,
+        rel: &str,
+        json_text: &str,
+    ) -> Result<String, String> {
+        let summary = format!("Save node graph {rel}");
+        match self.save_json_asset_from_dock(rel, json_text, &summary) {
+            Ok(rev) => {
+                if let Some(canonical) = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.read_text_file(rel).ok())
+                {
+                    let _ = self
+                        .node_graph
+                        .load_json_preserving_selection(rel, &canonical);
+                }
+                if let Some(doc) = self.node_graph.doc.as_mut() {
+                    doc.dirty = false;
+                }
+                self.node_graph.status_msg = Some((format!("Saved ({rev})"), false));
+                Ok(rev)
+            }
+            Err(e) => {
+                self.node_graph.status_msg = Some((e.clone(), true));
+                Err(e)
+            }
+        }
+    }
+
+    fn finish_save_timeline_dock(&mut self, rel: &str, json_text: &str) -> Result<String, String> {
+        let summary = format!("Save sequence timeline {rel}");
+        match self.save_json_asset_from_dock(rel, json_text, &summary) {
+            Ok(rev) => {
+                if let Some(canonical) = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.read_text_file(rel).ok())
+                {
+                    let _ = self.timeline.load_json_preserving_state(rel, &canonical);
+                }
+                self.timeline.dirty = false;
+                self.timeline.status_msg = Some((format!("Saved ({rev})"), false));
+                Ok(rev)
+            }
+            Err(e) => {
+                self.timeline.status_msg = Some((e.clone(), true));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn save_node_graph_dock(&mut self) -> Result<String, String> {
+        let rel = self
+            .node_graph
+            .doc
+            .as_ref()
+            .map(|d| d.rel_path.clone())
+            .ok_or_else(|| "no node graph loaded".to_string())?;
+        let json_text = match self.node_graph.serialize_pretty() {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.node_graph.status_msg = Some((e.clone(), true));
+                self.set_status(e.clone(), true);
+                return Err(e);
+            }
+        };
+        self.finish_save_node_graph_dock(&rel, &json_text)
+    }
+
+    pub fn save_timeline_dock(&mut self) -> Result<String, String> {
+        let rel = self
+            .timeline
+            .rel_path
+            .clone()
+            .ok_or_else(|| "no sequence loaded".to_string())?;
+        let json_text = match self.timeline.serialize_pretty() {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.timeline.status_msg = Some((e.clone(), true));
+                self.set_status(e.clone(), true);
+                return Err(e);
+            }
+        };
+        self.finish_save_timeline_dock(&rel, &json_text)
     }
 
     pub fn save_json_asset_from_dock(
@@ -5076,5 +5239,34 @@ mod tests {
                 "yaw={deg}: z was negative zero"
             );
         }
+    }
+
+    #[test]
+    fn step_clock_editor_1hz_and_multi_rate_stepping() {
+        let mut app = EditorApp::open(EditorConfig::welcome(1280, 720)).expect("open welcome");
+        app.set_persist_prefs(false);
+        let mut scene = empty_scene_doc();
+        scene.meta.tick_rate = Some(1);
+        app.scene_doc = scene.clone();
+        app.world = World::from_scene(scene, None, 0);
+        assert!((app.world.clock.fixed_dt - 1.0).abs() < 1e-6);
+
+        app.mode = EditorMode::Play;
+        app.step_clock.reset(Instant::now());
+        // Step at 60 FPS cadence (1/60s per frame) for 60 frames -> 1 full 1 Hz tick without starving.
+        for _ in 0..60 {
+            app.tick_playback(1.0 / 60.0);
+        }
+        assert_eq!(
+            app.world.clock.tick, 1,
+            "1 Hz editor stepping must not starve"
+        );
+
+        // Hard pause drops accumulated wall time cleanly.
+        app.tick_playback(0.75);
+        assert!((app.sim_accum_s() - 0.75).abs() < 1e-6);
+        app.world.clock.paused = true;
+        app.tick_playback(0.5);
+        assert_eq!(app.sim_accum_s(), 0.0);
     }
 }

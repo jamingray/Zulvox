@@ -438,7 +438,26 @@ impl NavGrid {
         self.cell_costs.get(idx).copied().unwrap_or(1.0).max(0.05)
     }
 
-    /// Applies weighted navigation cost zones across the grid (`v2.7.0`).
+    /// Returns the minimum traversal cost multiplier across the grid (`1.0` when unset).
+    pub fn min_cell_cost(&self) -> f32 {
+        if self.cell_costs.is_empty() {
+            return 1.0;
+        }
+        let mut min_cost = f32::INFINITY;
+        for &c in &self.cell_costs {
+            if c.is_finite() {
+                min_cost = min_cost.min(c);
+            }
+        }
+        if min_cost.is_finite() {
+            canonical_zero_f32(min_cost.clamp(0.05, 100.0))
+        } else {
+            1.0
+        }
+    }
+
+    /// Applies weighted navigation cost zones across the grid (`v2.7.0`, updated in `v3.4.0` for
+    /// `< 1.0` discounts and deterministic multiplicative overlap stacking).
     /// Leaves `cell_costs` empty when `zones` is empty so default scenes allocate zero extra memory.
     pub fn apply_cost_zones(&mut self, zones: &[NavCostZone]) {
         if zones.is_empty() {
@@ -452,15 +471,12 @@ impl NavGrid {
                 let idx = self.index(col, row);
                 let p = self.cell_to_world((col, row));
                 let mut mult = 1.0_f32;
+                let mut matched = false;
                 for z in zones {
-                    let z_mult = scrub_f32(z.cost_multiplier).0.max(0.05);
+                    let z_mult = scrub_f32(z.cost_multiplier).0.clamp(0.05, 100.0);
                     let inside = if z.is_sphere {
                         let dx = p[0] - z.center[0];
-                        let dy = if self.space == SceneSpace::ThreeD {
-                            p[1] - z.center[1]
-                        } else {
-                            p[1] - z.center[1]
-                        };
+                        let dy = p[1] - z.center[1];
                         let dz = if self.space == SceneSpace::ThreeD {
                             p[2] - z.center[2]
                         } else {
@@ -473,7 +489,12 @@ impl NavGrid {
                         p[0] >= z.min[0] && p[0] <= z.max[0] && p[1] >= z.min[1] && p[1] <= z.max[1]
                     };
                     if inside {
-                        mult = mult.max(z_mult);
+                        if !matched {
+                            mult = z_mult;
+                            matched = true;
+                        } else {
+                            mult = (mult * z_mult).clamp(0.05, 100.0);
+                        }
                     }
                 }
                 self.cell_costs[idx] = canonical_zero_f32(mult);

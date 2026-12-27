@@ -378,6 +378,10 @@ pub fn compute_digest_with_dialogue(
                     h_sc.update((hid.len() as u64).to_le_bytes());
                     h_sc.update(hid.as_bytes());
                 }
+                if cb.attack_instance != 0 {
+                    h_sc.update([0xAC]);
+                    h_sc.update(cb.attack_instance.to_le_bytes());
+                }
             } else {
                 h_sc.update([0]);
             }
@@ -944,6 +948,10 @@ pub fn compute_digest_v2(world: &World) -> StateDigest {
                 h_scripts.update((cb.hit_dedupe_order.len() as u64).to_le_bytes());
                 for hid in &cb.hit_dedupe_order {
                     hash_str(&mut h_scripts, hid);
+                }
+                if cb.attack_instance != 0 {
+                    h_scripts.update([0xAC]);
+                    h_scripts.update(cb.attack_instance.to_le_bytes());
                 }
             }
             None => h_scripts.update([0]),

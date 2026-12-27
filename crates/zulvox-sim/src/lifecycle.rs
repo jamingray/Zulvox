@@ -695,12 +695,9 @@ pub(crate) fn upsert_entity_physics_and_subsystems(
     if let Some(tc) = terrain
         && space == SceneSpace::ThreeD
     {
-        world
-            .terrain_grids
-            .insert(id.to_string(), zulvox_terrain::evaluate_terrain(tc));
-        world.physics.add_terrain_entity(id, transform, tc);
+        crate::terrain_sync::prepare_terrain_entity(world, id, transform, tc);
     } else {
-        world.terrain_grids.remove(id);
+        crate::terrain_sync::remove_terrain_entity(world, id);
         world.physics.upsert_entity(id, transform, rb, col, ctrl);
     }
 
@@ -720,6 +717,25 @@ pub(crate) fn entity_affects_nav(components: &BTreeMap<String, Component>) -> bo
         || components.contains_key("navObstacle")
         || components.contains_key("navLink")
         || components.contains_key("navCostZone")
+}
+
+pub(crate) fn entity_affects_static_nav(components: &BTreeMap<String, Component>) -> bool {
+    if components.contains_key("terrain")
+        || components.contains_key("navObstacle")
+        || components.contains_key("navLink")
+        || components.contains_key("navCostZone")
+    {
+        return true;
+    }
+    if components.contains_key("collider") {
+        let is_actor = components.contains_key("controller") || components.contains_key("navAgent");
+        let is_dynamic = matches!(
+            components.get("rigidbody"),
+            Some(Component::RigidBody(rb)) if rb.kind == zulvox_contract::RigidBodyKind::Dynamic
+        );
+        return !is_actor && !is_dynamic;
+    }
+    false
 }
 
 /// Pass 2 entity linking: resolves local references, upserts joints after all Pass 1 bodies exist,
@@ -763,10 +779,20 @@ pub(crate) fn resolve_entity_links_pass2(
         }
     }
 
-    world.refresh_world_transforms_inner(sync_prev_transforms);
+    if world.all_transforms_dirty {
+        world.refresh_world_transforms_inner(sync_prev_transforms);
+    } else {
+        for id in &sorted_ids {
+            world.dirty_transforms.insert(id.clone());
+            if sync_prev_transforms {
+                world.dirty_prev_transforms.insert(id.clone());
+            }
+        }
+        world.refresh_world_transforms_inner(false);
+    }
     world.physics.sync_query_pipeline();
     if nav_dirty {
-        world.nav_grid = None;
+        world.invalidate_nav();
     }
 }
 
@@ -781,8 +807,9 @@ pub(crate) fn teardown_entity_resources(world: &mut World, id: &str) {
     world.physics.remove_entity(id);
     world.vfx.remove_emitter(id);
     world.vfx.remove_trail(id);
-    world.terrain_grids.remove(id);
+    crate::terrain_sync::remove_terrain_entity(world, id);
     world.nav_agent_states.remove(id);
+    world.nav_cache.remove_agent(id);
     world.camera_orbit.remove(id);
     world.script_rotated_entities.remove(id);
     world.sprite_overrides.remove(id);
@@ -814,14 +841,18 @@ pub(crate) fn teardown_entity_resources(world: &mut World, id: &str) {
         world.camera_rig.prev_vcam = None;
     }
 
-    for other in world.entities.values_mut() {
-        if other.ground_entity.as_deref() == Some(id) {
+    world.active_indices.remove_active(id);
+
+    for cid in &world.active_indices.controllers {
+        if let Some(other) = world.entities.get_mut(cid)
+            && other.ground_entity.as_deref() == Some(id)
+        {
             other.ground_entity = None;
         }
     }
 
     if had_nav {
-        world.nav_grid = None;
+        world.invalidate_nav();
     }
 
     if let Some(mut engine) = world.script_engine.take() {

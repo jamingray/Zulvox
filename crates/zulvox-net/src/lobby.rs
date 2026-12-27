@@ -6,10 +6,11 @@ use std::net::{SocketAddr, UdpSocket};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use zulvox_sim::{DigestVersion, World, WorldSnapshot};
+use zulvox_sim::{DigestVersion, NetLobbyPeer, NetLobbyState, World, WorldSnapshot};
 
 use crate::protocol::{
-    LobbySlotInfo, MAX_PACKET_BYTES, NetError, NetPacket, decode_packet, encode_packet,
+    LobbySlotInfo, MAX_PACKET_BYTES, NetError, NetPacket, PlayerFrameInput, decode_packet,
+    encode_packet,
 };
 
 /// Maximum raw JSON bytes encoded per base64 `SnapshotChunk` (keeps encoded `ZVNP` well under 64 KB).
@@ -158,6 +159,89 @@ impl LobbySession {
             room_code: self.room_code.clone(),
             slots: self.slots.clone(),
             started: self.started,
+        }
+    }
+
+    pub fn slot(&self, slot_id: u8) -> Option<&LobbySlotInfo> {
+        self.slots.iter().find(|s| s.slot_id == slot_id)
+    }
+
+    pub fn slot_mut(&mut self, slot_id: u8) -> Option<&mut LobbySlotInfo> {
+        self.slots.iter_mut().find(|s| s.slot_id == slot_id)
+    }
+
+    pub fn slot_by_player(&self, player_index: u8) -> Option<&LobbySlotInfo> {
+        self.slots
+            .iter()
+            .find(|s| s.connected && s.player_index == Some(player_index))
+    }
+
+    pub fn set_slot_connected(&mut self, slot_id: u8, connected: bool) -> bool {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.slot_id == slot_id) {
+            s.connected = connected;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn replace_from_lobby_state(
+        &mut self,
+        room_code: String,
+        slots: Vec<LobbySlotInfo>,
+        started: bool,
+    ) {
+        self.room_code = room_code;
+        self.slots = slots;
+        self.started = started;
+        self.next_slot_id = self
+            .slots
+            .iter()
+            .map(|s| s.slot_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_world_lobby_state(
+        &self,
+        mode: &str,
+        addr: Option<String>,
+        local_slot_id: Option<u8>,
+        local_player_index: Option<u8>,
+        session_state: Option<String>,
+        disconnect_reason: Option<String>,
+        runtime_tier: Option<String>,
+    ) -> NetLobbyState {
+        let local_ready = local_slot_id
+            .and_then(|sid| self.slot(sid))
+            .is_some_and(|s| s.ready);
+        let players = self
+            .slots
+            .iter()
+            .filter(|s| s.connected && s.player_index.is_some())
+            .map(|s| NetLobbyPeer {
+                slot_id: s.slot_id,
+                player_index: s.player_index,
+                name: s.name.clone(),
+                ready: s.ready,
+            })
+            .collect();
+        NetLobbyState {
+            mode: mode.to_string(),
+            addr,
+            room_code: self.room_code.clone(),
+            ready: local_ready,
+            spectators: self.spectators_connected(),
+            players,
+            allow_late_join: self.allow_late_join,
+            session_state,
+            disconnect_reason,
+            local_slot_id,
+            local_player_index,
+            runtime_tier,
+            max_players: Some(self.max_players),
         }
     }
 }
@@ -314,6 +398,86 @@ pub fn encode_snapshot_chunks_from_snapshot(
         .collect())
 }
 
+mod b64_bytes_serde {
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error> {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        serializer.serialize_str(&encoded)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(&s)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Complete late-join / spectator catchup bundle transferring serialized `WorldSnapshot` bytes,
+/// authoritative `tick`, prior held button states (`prev_player_inputs`), and pending delayed inputs
+/// (`delayed_input_window`) so button releases across join emit proper release edges (`N2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinSnapshotBundle {
+    pub bundle_version: u32,
+    pub tick: u64,
+    pub digest_overall: String,
+    #[serde(with = "b64_bytes_serde")]
+    pub snapshot_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delayed_input_window: BTreeMap<u64, BTreeMap<u8, PlayerFrameInput>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prev_player_inputs: BTreeMap<u8, PlayerFrameInput>,
+    pub input_delay_frames: u32,
+    pub player_count: u8,
+}
+
+impl JoinSnapshotBundle {
+    pub fn decode_world_snapshot(&self) -> Result<WorldSnapshot, NetError> {
+        serde_json::from_slice(&self.snapshot_bytes).map_err(|e| NetError::Codec(e.to_string()))
+    }
+}
+
+/// Result produced by [`SnapshotAssembler::push_chunk_or_bundle`].
+#[derive(Debug, Clone)]
+pub enum AssembledSnapshot {
+    WorldSnapshot {
+        tick: u64,
+        digest_overall: String,
+        snapshot: Box<WorldSnapshot>,
+    },
+    JoinBundle(JoinSnapshotBundle),
+}
+
+/// Serializes a [`JoinSnapshotBundle`] into `<= 32 KB` base64-encoded `SnapshotChunk` packets.
+pub fn encode_join_bundle_chunks(
+    transfer_id: u32,
+    bundle: &JoinSnapshotBundle,
+) -> Result<Vec<NetPacket>, NetError> {
+    let raw = serde_json::to_vec(bundle).map_err(|e| NetError::Codec(e.to_string()))?;
+    let chunks: Vec<&[u8]> = if raw.is_empty() {
+        vec![&[]]
+    } else {
+        raw.chunks(SNAPSHOT_CHUNK_BYTES).collect()
+    };
+    let total = u16::try_from(chunks.len()).map_err(|_| NetError::PacketTooLarge(raw.len()))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slice)| NetPacket::SnapshotChunk {
+            transfer_id,
+            tick: bundle.tick,
+            digest_overall: bundle.digest_overall.clone(),
+            chunk_index: idx as u16,
+            total_chunks: total,
+            data_b64: b64.encode(slice),
+        })
+        .collect())
+}
+
 struct PendingTransfer {
     tick: u64,
     digest_overall: String,
@@ -321,7 +485,7 @@ struct PendingTransfer {
     parts: BTreeMap<u16, Vec<u8>>,
 }
 
-/// Reassembles chunked `SnapshotChunk` packets into a verified [`WorldSnapshot`].
+/// Reassembles chunked `SnapshotChunk` packets into a verified [`WorldSnapshot`] or [`JoinSnapshotBundle`].
 #[derive(Default)]
 pub struct SnapshotAssembler {
     transfers: BTreeMap<u32, PendingTransfer>,
@@ -337,6 +501,36 @@ impl SnapshotAssembler {
         total_chunks: u16,
         data_b64: &str,
     ) -> Result<Option<(u64, String, WorldSnapshot)>, NetError> {
+        match self.push_chunk_or_bundle(
+            transfer_id,
+            tick,
+            digest_overall,
+            chunk_index,
+            total_chunks,
+            data_b64,
+        )? {
+            Some(AssembledSnapshot::WorldSnapshot {
+                tick,
+                digest_overall,
+                snapshot,
+            }) => Ok(Some((tick, digest_overall, *snapshot))),
+            Some(AssembledSnapshot::JoinBundle(bundle)) => {
+                let snap = bundle.decode_world_snapshot()?;
+                Ok(Some((bundle.tick, bundle.digest_overall, snap)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn push_chunk_or_bundle(
+        &mut self,
+        transfer_id: u32,
+        tick: u64,
+        digest_overall: String,
+        chunk_index: u16,
+        total_chunks: u16,
+        data_b64: &str,
+    ) -> Result<Option<AssembledSnapshot>, NetError> {
         if total_chunks == 0 || chunk_index >= total_chunks {
             return Err(NetError::Codec(format!(
                 "invalid snapshot chunk index {chunk_index}/{total_chunks}"
@@ -395,9 +589,18 @@ impl SnapshotAssembler {
                 };
                 joined.extend_from_slice(part);
             }
+            if let Ok(bundle) = serde_json::from_slice::<JoinSnapshotBundle>(&joined)
+                && bundle.bundle_version >= 1
+            {
+                return Ok(Some(AssembledSnapshot::JoinBundle(bundle)));
+            }
             let snap: WorldSnapshot =
                 serde_json::from_slice(&joined).map_err(|e| NetError::Codec(e.to_string()))?;
-            Ok(Some((done.tick, done.digest_overall, snap)))
+            Ok(Some(AssembledSnapshot::WorldSnapshot {
+                tick: done.tick,
+                digest_overall: done.digest_overall,
+                snapshot: Box::new(snap),
+            }))
         } else {
             Ok(None)
         }

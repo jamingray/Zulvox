@@ -8,7 +8,8 @@ pub mod relay;
 pub mod render_api;
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
@@ -114,6 +115,15 @@ impl QueryServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct CapturedRevisionMeta {
+    tick: u64,
+    stamp: String,
+    state_revision: u64,
+    content_revision: String,
+    frame_id: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub world: Arc<Mutex<World>>,
@@ -126,6 +136,8 @@ pub struct AppState {
     pub renderer: Option<Arc<dyn RenderBackend>>,
     pub events_tx: broadcast::Sender<String>,
     pub shutdown_tx: watch::Sender<bool>,
+    cached_revision: Arc<RwLock<CapturedRevisionMeta>>,
+    next_frame_id: Arc<AtomicU64>,
 }
 
 pub struct RunningQueryServer {
@@ -186,15 +198,34 @@ fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Res
         .into_response()
 }
 
-fn stamp_headers(resp: &mut Response, tick: u64, stamp: &str) {
+fn stamp_headers(resp: &mut Response, meta: &CapturedRevisionMeta) {
     let h = resp.headers_mut();
     h.insert("x-zulvox-api", HeaderValue::from_static(QUERY_API_VERSION));
-    if let Ok(v) = HeaderValue::from_str(&tick.to_string()) {
-        h.insert("x-zulvox-frame", v);
+    if let Ok(v) = HeaderValue::from_str(&meta.tick.to_string()) {
+        h.insert("x-zulvox-frame", v.clone());
+        h.insert("x-zulvox-tick", v);
     }
-    if let Ok(v) = HeaderValue::from_str(stamp) {
+    if let Ok(v) = HeaderValue::from_str(&meta.stamp) {
         h.insert("x-zulvox-stamp", v);
     }
+    if let Ok(v) = HeaderValue::from_str(&meta.state_revision.to_string()) {
+        h.insert("x-zulvox-state-revision", v);
+    }
+    if !meta.content_revision.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&meta.content_revision)
+    {
+        h.insert("x-zulvox-content-revision", v);
+    }
+    if let Some(fid) = meta.frame_id
+        && let Ok(v) = HeaderValue::from_str(&fid.to_string())
+    {
+        h.insert("x-zulvox-frame-id", v);
+    }
+}
+
+fn with_revision_meta(mut resp: Response, meta: CapturedRevisionMeta) -> Response {
+    resp.extensions_mut().insert(meta);
+    resp
 }
 
 /// Checks loopback Host/Origin headers and managed-session identity (`x-zulvox-session` + `x-zulvox-nonce`).
@@ -260,11 +291,16 @@ async fn guard_middleware(State(state): State<AppState>, req: Request, next: Nex
     }
 
     let mut resp = next.run(req).await;
-    let (tick, stamp) = {
-        let w = state.world.lock().await;
-        (w.clock.tick, w.stamp())
+    let meta = if let Some(captured) = resp.extensions().get::<CapturedRevisionMeta>().cloned() {
+        captured
+    } else {
+        state
+            .cached_revision
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     };
-    stamp_headers(&mut resp, tick, &stamp);
+    stamp_headers(&mut resp, &meta);
     resp
 }
 
@@ -335,12 +371,19 @@ pub async fn start_query_server(
         return Err(QueryError::NonLoopbackBind(cfg.bind_ip));
     }
 
-    {
+    let initial_meta = {
         let mut w = world.lock().await;
         if !w.has_initial_snapshot() {
             let _ = w.capture_initial_snapshot();
         }
-    }
+        CapturedRevisionMeta {
+            tick: w.clock.tick,
+            stamp: w.stamp(),
+            state_revision: w.state_revision,
+            content_revision: w.content_revision().to_string(),
+            frame_id: None,
+        }
+    };
 
     let addr = SocketAddr::new(cfg.bind_ip, cfg.port);
     let listener = TcpListener::bind(addr).await?;
@@ -384,6 +427,8 @@ pub async fn start_query_server(
         renderer: cfg.renderer,
         events_tx,
         shutdown_tx,
+        cached_revision: Arc::new(RwLock::new(initial_meta)),
+        next_frame_id: Arc::new(AtomicU64::new(1)),
     };
 
     let router = build_router(state.clone());
@@ -499,14 +544,23 @@ async fn get_session(State(state): State<AppState>, headers: HeaderMap) -> Json<
     Json(obj)
 }
 
-async fn get_state(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.summary()).expect("summary serializes"))
+async fn get_state(State(state): State<AppState>) -> Response {
+    let (summary, meta) = {
+        let w = state.world.lock().await;
+        (w.summary(), state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(summary).expect("summary serializes")).into_response(),
+        meta,
+    )
 }
 
-async fn get_frame(State(state): State<AppState>) -> Json<u64> {
-    let w = state.world.lock().await;
-    Json(w.clock.tick)
+async fn get_frame(State(state): State<AppState>) -> Response {
+    let (tick, meta) = {
+        let w = state.world.lock().await;
+        (w.clock.tick, state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(Json(tick).into_response(), meta)
 }
 
 fn parse_vec3_param(s: &str) -> Option<[f32; 3]> {
@@ -566,15 +620,50 @@ async fn get_frame_png(State(state): State<AppState>, Query(q): Query<FramePngQu
         split_screen: None,
         ui_scale: None,
     };
-    let w = state.world.lock().await;
-    match renderer.render_png(&w, &req) {
+    let frame_id = state.next_frame_id.fetch_add(1, Ordering::Relaxed);
+    let alpha = req.alpha.unwrap_or(1.0);
+    let (rendered, meta) = if renderer.supports_extracted_rendering() {
+        let (extracted, meta) = {
+            let w = state.world.lock().await;
+            let ex = w.extract_frame_data_with_alpha(alpha, frame_id);
+            let meta = state.capture_revision_from_extracted(&ex, Some(frame_id));
+            (ex, meta)
+        };
+        let r = Arc::clone(renderer);
+        let req_cloned = req.clone();
+        let res =
+            tokio::task::spawn_blocking(move || r.render_png_extracted(extracted, &req_cloned))
+                .await
+                .map_err(|e| format!("render task join failed: {e}"))
+                .and_then(|inner| inner);
+        (res, meta)
+    } else {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, Some(frame_id));
+        (renderer.render_png(&w, &req), meta)
+    };
+    match rendered {
         Ok(frame) => {
+            if let Some(sample) = frame.frame_sample
+                && let Ok(mut w) = state.world.try_lock()
+            {
+                let render_us = sample
+                    .cpu_extract_us
+                    .saturating_add(sample.cpu_submit_us)
+                    .saturating_add(sample.readback_us)
+                    .saturating_add(sample.png_encode_us);
+                w.profiler.record_render_stats(render_us, sample.draw_count);
+                w.profiler.record_frame_sample(sample);
+            }
             let mut resp = frame.png_bytes.into_response();
             resp.headers_mut()
                 .insert("content-type", HeaderValue::from_static("image/png"));
-            resp
+            with_revision_meta(resp, meta)
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+            meta,
+        ),
     }
 }
 
@@ -589,14 +678,48 @@ async fn post_render(
             "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
         );
     };
-    let rendered = {
+    let frame_id = state.next_frame_id.fetch_add(1, Ordering::Relaxed);
+    let alpha = req.alpha.unwrap_or(1.0);
+    let (rendered, meta) = if renderer.supports_extracted_rendering() {
+        let (extracted, meta) = {
+            let w = state.world.lock().await;
+            let ex = w.extract_frame_data_with_alpha(alpha, frame_id);
+            let meta = state.capture_revision_from_extracted(&ex, Some(frame_id));
+            (ex, meta)
+        };
+        let r = Arc::clone(renderer);
+        let req_cloned = req.clone();
+        let res =
+            tokio::task::spawn_blocking(move || r.render_png_extracted(extracted, &req_cloned))
+                .await
+                .map_err(|e| format!("render task join failed: {e}"))
+                .and_then(|inner| inner);
+        (res, meta)
+    } else {
         let w = state.world.lock().await;
-        renderer.render_png(&w, &req)
+        let meta = state.capture_revision_from_world(&w, Some(frame_id));
+        (renderer.render_png(&w, &req), meta)
     };
     let frame = match rendered {
         Ok(f) => f,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+        Err(e) => {
+            return with_revision_meta(
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, "render_failed", e),
+                meta,
+            );
+        }
     };
+    if let Some(ref sample) = frame.frame_sample
+        && let Ok(mut w) = state.world.try_lock()
+    {
+        let render_us = sample
+            .cpu_extract_us
+            .saturating_add(sample.cpu_submit_us)
+            .saturating_add(sample.readback_us)
+            .saturating_add(sample.png_encode_us);
+        w.profiler.record_render_stats(render_us, sample.draw_count);
+        w.profiler.record_frame_sample(sample.clone());
+    }
     let saved_path = if let Some(ref save_to) = req.save_path {
         let p = std::path::Path::new(save_to);
         if let Some(parent) = p.parent()
@@ -605,10 +728,13 @@ async fn post_render(
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::write(p, &frame.png_bytes) {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_failed",
-                format!("failed to write PNG to {}: {e}", p.display()),
+            return with_revision_meta(
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "save_failed",
+                    format!("failed to write PNG to {}: {e}", p.display()),
+                ),
+                meta,
             );
         }
         Some(save_to.clone())
@@ -620,8 +746,11 @@ async fn post_render(
         "width": frame.width,
         "height": frame.height,
         "bytes": frame.png_bytes.len(),
-        "tick": frame.tick,
-        "stamp": frame.stamp,
+        "tick": meta.tick,
+        "stamp": meta.stamp,
+        "frameId": frame_id,
+        "stateRevision": meta.state_revision,
+        "contentRevision": meta.content_revision,
         "adapter": frame.adapter,
         "backend": frame.backend,
     });
@@ -632,7 +761,7 @@ async fn post_render(
         out["pngBase64"] =
             Value::String(base64::engine::general_purpose::STANDARD.encode(&frame.png_bytes));
     }
-    Json(out).into_response()
+    with_revision_meta(Json(out).into_response(), meta)
 }
 
 async fn post_inspect(State(state): State<AppState>, Json(req): Json<InspectRequest>) -> Response {
@@ -643,44 +772,89 @@ async fn post_inspect(State(state): State<AppState>, Json(req): Json<InspectRequ
             "This worker is running headless without a GPU renderer; start with --offscreen or --window.",
         );
     };
-    let w = state.world.lock().await;
-    match renderer.inspect(&w, &req) {
-        Ok(report) => {
-            Json(serde_json::to_value(report).expect("inspect report serializes")).into_response()
-        }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed", e),
+    let frame_id = state.next_frame_id.fetch_add(1, Ordering::Relaxed);
+    let alpha = req.alpha.unwrap_or(1.0);
+    let (inspected, meta) = if renderer.supports_extracted_rendering() {
+        let (extracted, meta) = {
+            let w = state.world.lock().await;
+            let ex = w.extract_frame_data_with_alpha(alpha, frame_id);
+            let meta = state.capture_revision_from_extracted(&ex, Some(frame_id));
+            (ex, meta)
+        };
+        let r = Arc::clone(renderer);
+        let req_cloned = req.clone();
+        let res = tokio::task::spawn_blocking(move || r.inspect_extracted(extracted, &req_cloned))
+            .await
+            .map_err(|e| format!("inspect task join failed: {e}"))
+            .and_then(|inner| inner);
+        (res, meta)
+    } else {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, Some(frame_id));
+        (renderer.inspect(&w, &req), meta)
+    };
+    if let Some(sample) = renderer.take_last_frame_sample()
+        && let Ok(mut w) = state.world.try_lock()
+    {
+        let render_us = sample
+            .cpu_extract_us
+            .saturating_add(sample.cpu_submit_us)
+            .saturating_add(sample.readback_us);
+        w.profiler.record_render_stats(render_us, sample.draw_count);
+        w.profiler.record_frame_sample(sample);
+    }
+    match inspected {
+        Ok(report) => with_revision_meta(
+            Json(serde_json::to_value(report).expect("inspect report serializes")).into_response(),
+            meta,
+        ),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "inspect_failed", e),
+            meta,
+        ),
     }
 }
 
-async fn get_cameras(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    let primary = resolve_camera_basis(&w, 1.0, None);
-    let cameras: Vec<_> = w
-        .entities
-        .values()
-        .filter_map(|e| match e.components.get("camera") {
-            Some(Component::Camera(c)) => Some(json!({
-                "id": e.id,
-                "name": e.name,
-                "primary": c.primary,
-                "kind": c.kind,
-                "projection": c.projection,
-                "position": resolve_entity_world_transform(&w, &e.id, 1.0)
-                    .map(|(p, _, _)| p)
-                    .unwrap_or(e.transform.position),
-                "target": c.target,
-                "fov": c.fov,
-                "orthoSize": c.ortho_size,
-                "pixelsPerUnit": c.pixels_per_unit,
-                "pixelSnap": c.pixel_snap,
-            })),
-            _ => None,
-        })
-        .collect();
-    Json(json!({
-        "primary": primary,
-        "cameras": cameras,
-    }))
+async fn get_cameras(State(state): State<AppState>) -> Response {
+    let (primary, cameras, meta) = {
+        let w = state.world.lock().await;
+        let primary = resolve_camera_basis(&w, 1.0, None);
+        let cameras: Vec<_> = w
+            .entities
+            .values()
+            .filter_map(|e| match e.components.get("camera") {
+                Some(Component::Camera(c)) => Some(json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "primary": c.primary,
+                    "kind": c.kind,
+                    "projection": c.projection,
+                    "position": resolve_entity_world_transform(&w, &e.id, 1.0)
+                        .map(|(p, _, _)| p)
+                        .unwrap_or(e.transform.position),
+                    "target": c.target,
+                    "fov": c.fov,
+                    "orthoSize": c.ortho_size,
+                    "pixelsPerUnit": c.pixels_per_unit,
+                    "pixelSnap": c.pixel_snap,
+                })),
+                _ => None,
+            })
+            .collect();
+        (
+            primary,
+            cameras,
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(json!({
+            "primary": primary,
+            "cameras": cameras,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -697,42 +871,54 @@ async fn get_camera_project(
     State(state): State<AppState>,
     Query(q): Query<ProjectQuery>,
 ) -> Response {
-    let w = state.world.lock().await;
-    let point = if let Some(ref eid) = q.entity {
-        let Some(ent) = w.entities.get(eid) else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("entity '{eid}' not found"),
+    let (point, cam, meta) = {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, None);
+        let point = if let Some(ref eid) = q.entity {
+            let Some(ent) = w.entities.get(eid) else {
+                return with_revision_meta(
+                    json_error(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("entity '{eid}' not found"),
+                    ),
+                    meta,
+                );
+            };
+            resolve_entity_world_transform(&w, eid, 1.0)
+                .map(|(p, _, _)| p)
+                .unwrap_or(ent.transform.position)
+        } else if let (Some(x), Some(y), Some(z)) = (q.x, q.y, q.z) {
+            [x, y, z]
+        } else {
+            return with_revision_meta(
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "provide either ?entity=<id> or ?x=&y=&z=",
+                ),
+                meta,
             );
         };
-        resolve_entity_world_transform(&w, eid, 1.0)
-            .map(|(p, _, _)| p)
-            .unwrap_or(ent.transform.position)
-    } else if let (Some(x), Some(y), Some(z)) = (q.x, q.y, q.z) {
-        [x, y, z]
-    } else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "provide either ?entity=<id> or ?x=&y=&z=",
-        );
+        (point, resolve_camera_basis(&w, 1.0, None), meta)
     };
     let width = q.width.unwrap_or(1280).max(1);
     let height = q.height.unwrap_or(720).max(1);
-    let cam = resolve_camera_basis(&w, 1.0, None);
     let (px, py, depth, in_front, in_bounds) = project_world_point(&cam, point, width, height);
-    Json(json!({
-        "world": point,
-        "px": px,
-        "py": py,
-        "depthM": depth,
-        "inFront": in_front,
-        "inBounds": in_bounds,
-        "width": width,
-        "height": height,
-    }))
-    .into_response()
+    with_revision_meta(
+        Json(json!({
+            "world": point,
+            "px": px,
+            "py": py,
+            "depthM": depth,
+            "inFront": in_front,
+            "inBounds": in_bounds,
+            "width": width,
+            "height": height,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -746,18 +932,27 @@ struct CameraRayQuery {
 async fn get_camera_ray(
     State(state): State<AppState>,
     Query(q): Query<CameraRayQuery>,
-) -> Json<Value> {
-    let w = state.world.lock().await;
+) -> Response {
+    let (cam, meta) = {
+        let w = state.world.lock().await;
+        (
+            resolve_camera_basis(&w, 1.0, None),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
     let width = q.width.unwrap_or(1280).max(1);
     let height = q.height.unwrap_or(720).max(1);
-    let cam = resolve_camera_basis(&w, 1.0, None);
     let (origin, dir) = world_ray_from_pixel(&cam, q.px, q.py, width, height);
-    Json(json!({
-        "origin": origin,
-        "dir": dir,
-        "width": width,
-        "height": height,
-    }))
+    with_revision_meta(
+        Json(json!({
+            "origin": origin,
+            "dir": dir,
+            "width": width,
+            "height": height,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
 async fn get_graphics_capabilities(State(state): State<AppState>) -> Response {
@@ -834,20 +1029,31 @@ async fn get_graphics_settings(State(state): State<AppState>) -> Response {
             "This renderer backend does not expose graphics settings.",
         );
     };
-    let ov = renderer.graphics_settings();
-    let effective = match ov.clone() {
-        Some(s) => s,
+    let (ov, effective, meta) = match renderer.graphics_settings() {
+        Some(s) => {
+            let meta = state
+                .cached_revision
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            (Some(s.clone()), s, meta)
+        }
         None => {
             let w = state.world.lock().await;
-            effective_graphics_from_scene(&w.scene)
+            let eff = effective_graphics_from_scene(&w.scene);
+            let meta = state.capture_revision_from_world(&w, None);
+            (None, eff, meta)
         }
     };
-    Json(json!({
-        "override": ov,
-        "effective": effective,
-        "capabilities": caps,
-    }))
-    .into_response()
+    with_revision_meta(
+        Json(json!({
+            "override": ov,
+            "effective": effective,
+            "capabilities": caps,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
 async fn post_graphics_settings(
@@ -991,17 +1197,23 @@ async fn post_graphics_settings(
 
     match renderer.set_graphics_settings(next_settings.clone()) {
         Ok(caps) => {
-            let mut w = state.world.lock().await;
-            let eff = next_settings
-                .clone()
-                .unwrap_or_else(|| effective_graphics_from_scene(&w.scene));
-            w.sync_graphics_presentation(eff, Some(caps.clone()));
-            Json(json!({
-                "ok": true,
-                "settings": next_settings,
-                "capabilities": caps,
-            }))
-            .into_response()
+            let meta = {
+                let mut w = state.world.lock().await;
+                let eff = next_settings
+                    .clone()
+                    .unwrap_or_else(|| effective_graphics_from_scene(&w.scene));
+                w.sync_graphics_presentation(eff, Some(caps.clone()));
+                state.capture_revision_from_world(&w, None)
+            };
+            with_revision_meta(
+                Json(json!({
+                    "ok": true,
+                    "settings": next_settings,
+                    "capabilities": caps,
+                }))
+                .into_response(),
+                meta,
+            )
         }
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1011,9 +1223,15 @@ async fn post_graphics_settings(
     }
 }
 
-async fn get_digest(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.digest()).expect("digest serializes"))
+async fn get_digest(State(state): State<AppState>) -> Response {
+    let (digest, meta) = {
+        let w = state.world.lock().await;
+        (w.digest(), state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(digest).expect("digest serializes")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1039,25 +1257,29 @@ fn serialize_entity_response(w: &World, ent: &EntityState) -> Value {
 }
 
 async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQuery>) -> Response {
-    let w = state.world.lock().await;
-    let filtered: Vec<_> = w
-        .entities
-        .values()
-        .filter(|e| q.tag.as_ref().is_none_or(|t| e.tags.contains(t)))
-        .filter(|e| {
-            q.component
-                .as_ref()
-                .is_none_or(|c| e.components.contains_key(c))
-        })
-        .collect();
-    let total = filtered.len();
-    let start = q.cursor.unwrap_or(0).min(total);
-    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
-    let end = (start + limit).min(total);
-    let page: Vec<Value> = filtered[start..end]
-        .iter()
-        .map(|ent| serialize_entity_response(&w, ent))
-        .collect();
+    let (total, end, page, meta) = {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, None);
+        let filtered: Vec<_> = w
+            .entities
+            .values()
+            .filter(|e| q.tag.as_ref().is_none_or(|t| e.tags.contains(t)))
+            .filter(|e| {
+                q.component
+                    .as_ref()
+                    .is_none_or(|c| e.components.contains_key(c))
+            })
+            .collect();
+        let total = filtered.len();
+        let start = q.cursor.unwrap_or(0).min(total);
+        let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+        let end = (start + limit).min(total);
+        let page: Vec<Value> = filtered[start..end]
+            .iter()
+            .map(|ent| serialize_entity_response(&w, ent))
+            .collect();
+        (total, end, page, meta)
+    };
 
     let mut resp = Json(page).into_response();
     if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
@@ -1068,17 +1290,28 @@ async fn get_entities(State(state): State<AppState>, Query(q): Query<EntitiesQue
     {
         resp.headers_mut().insert("x-zulvox-next-cursor", v);
     }
-    resp
+    with_revision_meta(resp, meta)
 }
 
 async fn get_entity(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let w = state.world.lock().await;
-    match w.entities.get(&id) {
-        Some(ent) => Json(serialize_entity_response(&w, ent)).into_response(),
-        None => json_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("entity '{id}' not found"),
+    let (val, meta) = {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, None);
+        let val = w
+            .entities
+            .get(&id)
+            .map(|ent| serialize_entity_response(&w, ent));
+        (val, meta)
+    };
+    match val {
+        Some(v) => with_revision_meta(Json(v).into_response(), meta),
+        None => with_revision_meta(
+            json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("entity '{id}' not found"),
+            ),
+            meta,
         ),
     }
 }
@@ -1095,18 +1328,35 @@ async fn post_teleport(
     Json(req): Json<TeleportRequest>,
 ) -> Response {
     let mut w = state.world.lock().await;
-    match w.teleport(&id, req.position, req.rotation) {
-        Ok(()) => {
-            Json(json!({ "ok": true, "id": id, "position": w.entities[&id].transform.position }))
-                .into_response()
-        }
-        Err(e) => json_error(StatusCode::NOT_FOUND, "not_found", e.to_string()),
+    let res = w.teleport(&id, req.position, req.rotation);
+    let pos = w.entities.get(&id).map(|e| e.transform.position);
+    let meta = state.capture_revision_from_world(&w, None);
+    drop(w);
+    match res {
+        Ok(()) => with_revision_meta(
+            Json(json!({ "ok": true, "id": id, "position": pos.unwrap_or(req.position) }))
+                .into_response(),
+            meta,
+        ),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::NOT_FOUND, "not_found", e.to_string()),
+            meta,
+        ),
     }
 }
 
-async fn get_contacts(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.physics.active_contacts()).expect("contacts serialize"))
+async fn get_contacts(State(state): State<AppState>) -> Response {
+    let (contacts, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.physics.active_contacts(),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(contacts).expect("contacts serialize")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1116,28 +1366,51 @@ struct EventsQuery {
     limit: Option<usize>,
 }
 
-async fn get_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Json<Value> {
-    let w = state.world.lock().await;
-    let evs = w.events_since(
-        q.after_seq.unwrap_or(0),
-        q.name.as_deref(),
-        q.limit.unwrap_or(100).clamp(1, 512),
-    );
-    Json(json!({
-        "latestSeq": w.latest_event_seq(),
-        "events": evs,
-    }))
+async fn get_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
+    let (latest_seq, evs, meta) = {
+        let w = state.world.lock().await;
+        let evs = w.events_since(
+            q.after_seq.unwrap_or(0),
+            q.name.as_deref(),
+            q.limit.unwrap_or(100).clamp(1, 512),
+        );
+        (
+            w.latest_event_seq(),
+            evs,
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(json!({
+            "latestSeq": latest_seq,
+            "events": evs,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
-async fn get_input(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(&w.input).expect("input serializes"))
+async fn get_input(State(state): State<AppState>) -> Response {
+    let (input, meta) = {
+        let w = state.world.lock().await;
+        (w.input.clone(), state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(&input).expect("input serializes")).into_response(),
+        meta,
+    )
 }
 
-async fn post_input(State(state): State<AppState>, Json(cmd): Json<InputCommand>) -> Json<Value> {
-    let mut w = state.world.lock().await;
-    w.apply_input(cmd);
-    Json(json!({ "ok": true, "tick": w.clock.tick }))
+async fn post_input(State(state): State<AppState>, Json(cmd): Json<InputCommand>) -> Response {
+    let (tick, meta) = {
+        let mut w = state.world.lock().await;
+        w.apply_input(cmd);
+        (w.clock.tick, state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(json!({ "ok": true, "tick": tick })).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1152,55 +1425,61 @@ struct StepRequest {
     pause: Option<bool>,
 }
 
-async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) -> Json<Value> {
+async fn post_step(State(state): State<AppState>, Json(req): Json<StepRequest>) -> Response {
     let ticks = req.ticks.min(10_000);
-    let mut w = state.world.lock().await;
-    let before_seq = w.latest_event_seq();
-    for cmd in req.inputs {
-        w.apply_input(cmd);
-    }
-    // Preserve debugger pause-after-step semantics by default for `play_step` harnesses.
-    w.clock.paused = req.pause.unwrap_or(true);
-    w.step_n(ticks);
-    sync_queued_graphics_if_offscreen(&state, &mut w);
-    let new_events = w.events_since(before_seq, None, 256);
-    let digest = w.digest();
-    let mut out = json!({
-        "frame": w.clock.tick,
-        "simTime": w.clock.sim_time,
-        "simulationPaused": w.clock.simulation_paused,
-        "goalsReached": w.goals_reached.iter().cloned().collect::<Vec<_>>(),
-        "digest": digest,
-        "events": new_events,
-    });
-    if req.return_entities {
-        let ents: Vec<_> = w
-            .entities
-            .values()
-            .map(|e| {
-                let mut obj = json!({
-                    "id": e.id,
-                    "position": resolve_entity_world_transform(&w, &e.id, 1.0)
-                    .map(|(p, _, _)| p)
-                    .unwrap_or(e.transform.position),
-                    "rotation": e.transform.rotation,
-                    "velocity": e.linear_velocity,
-                    "grounded": e.grounded,
-                    "visible": e.visible,
-                    "effectiveVisible": w.effective_entity_visible(&e.id).unwrap_or(e.alive && e.visible),
-                });
-                if let Some(sv) = w.effective_sprite_visible(&e.id) {
-                    obj["spriteVisible"] = json!(sv);
-                }
-                obj
-            })
-            .collect();
-        out["entities"] = Value::Array(ents);
-    }
-    let _ = state.events_tx.send(
-        json!({ "type": "step", "frame": w.clock.tick, "events": out["events"] }).to_string(),
-    );
-    Json(out)
+    let (out, meta) = {
+        let mut w = state.world.lock().await;
+        let before_seq = w.latest_event_seq();
+        for cmd in req.inputs {
+            w.apply_input(cmd);
+        }
+        // Preserve debugger pause-after-step semantics by default for `play_step` harnesses.
+        w.clock.paused = req.pause.unwrap_or(true);
+        w.step_n(ticks);
+        sync_queued_graphics_if_offscreen(&state, &mut w);
+        let new_events = w.events_since(before_seq, None, 256);
+        let digest = w.digest();
+        let meta = state.capture_revision_from_world(&w, None);
+        let mut out = json!({
+            "frame": w.clock.tick,
+            "simTime": w.clock.sim_time,
+            "simulationPaused": w.clock.simulation_paused,
+            "stateRevision": meta.state_revision,
+            "contentRevision": meta.content_revision,
+            "goalsReached": w.goals_reached.iter().cloned().collect::<Vec<_>>(),
+            "digest": digest,
+            "events": new_events,
+        });
+        if req.return_entities {
+            let ents: Vec<_> = w
+                .entities
+                .values()
+                .map(|e| {
+                    let mut obj = json!({
+                        "id": e.id,
+                        "position": resolve_entity_world_transform(&w, &e.id, 1.0)
+                        .map(|(p, _, _)| p)
+                        .unwrap_or(e.transform.position),
+                        "rotation": e.transform.rotation,
+                        "velocity": e.linear_velocity,
+                        "grounded": e.grounded,
+                        "visible": e.visible,
+                        "effectiveVisible": w.effective_entity_visible(&e.id).unwrap_or(e.alive && e.visible),
+                    });
+                    if let Some(sv) = w.effective_sprite_visible(&e.id) {
+                        obj["spriteVisible"] = json!(sv);
+                    }
+                    obj
+                })
+                .collect();
+            out["entities"] = Value::Array(ents);
+        }
+        let _ = state.events_tx.send(
+            json!({ "type": "step", "frame": w.clock.tick, "events": out["events"] }).to_string(),
+        );
+        (out, meta)
+    };
+    with_revision_meta(Json(out).into_response(), meta)
 }
 
 #[derive(Deserialize)]
@@ -1216,15 +1495,25 @@ async fn post_time(State(state): State<AppState>, Json(req): Json<TimeRequest>) 
     }
     if let Some(s) = req.scale {
         if !s.is_finite() || s < 0.0 || s > 16.0 {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                "time scale must be finite and in 0..=16",
+            let meta = state.capture_revision_from_world(&w, None);
+            return with_revision_meta(
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "time scale must be finite and in 0..=16",
+                ),
+                meta,
             );
         }
         w.clock.time_scale = s;
     }
-    Json(serde_json::to_value(&w.clock).expect("clock serializes")).into_response()
+    let clock = w.clock.clone();
+    let meta = state.capture_revision_from_world(&w, None);
+    drop(w);
+    with_revision_meta(
+        Json(serde_json::to_value(&clock).expect("clock serializes")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1247,45 +1536,63 @@ fn default_ray_max() -> f32 {
     100.0
 }
 
-async fn post_raycast(
-    State(state): State<AppState>,
-    Json(req): Json<RaycastRequest>,
-) -> Json<Value> {
-    let w = state.world.lock().await;
-    match req {
-        RaycastRequest::Single(r) => {
-            let hit = w.raycast(r.from, r.dir, r.max, r.exclude.as_deref());
-            Json(serde_json::to_value(hit).expect("raycast hit serializes"))
-        }
-        RaycastRequest::Batch { rays } => {
-            let hits: Vec<_> = rays
-                .into_iter()
-                .map(|r| w.raycast(r.from, r.dir, r.max, r.exclude.as_deref()))
-                .collect();
-            Json(json!({ "hits": hits }))
-        }
-    }
+async fn post_raycast(State(state): State<AppState>, Json(req): Json<RaycastRequest>) -> Response {
+    let (val, meta) = {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, None);
+        let val = match req {
+            RaycastRequest::Single(r) => {
+                let hit = w.raycast(r.from, r.dir, r.max, r.exclude.as_deref());
+                serde_json::to_value(hit).expect("raycast hit serializes")
+            }
+            RaycastRequest::Batch { rays } => {
+                let hits: Vec<_> = rays
+                    .into_iter()
+                    .map(|r| w.raycast(r.from, r.dir, r.max, r.exclude.as_deref()))
+                    .collect();
+                json!({ "hits": hits })
+            }
+        };
+        (val, meta)
+    };
+    with_revision_meta(Json(val).into_response(), meta)
 }
 
 async fn get_snapshot(State(state): State<AppState>) -> Response {
-    let w = state.world.lock().await;
-    match w.snapshot() {
-        Ok(snap) => Json(snap).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    let (snap_res, meta) = {
+        let w = state.world.lock().await;
+        (w.snapshot(), state.capture_revision_from_world(&w, None))
+    };
+    match snap_res {
+        Ok(snap) => with_revision_meta(Json(snap).into_response(), meta),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+            meta,
+        ),
     }
 }
 
 async fn post_snapshot(State(state): State<AppState>, Json(snap): Json<WorldSnapshot>) -> Response {
-    let mut w = state.world.lock().await;
-    match w.restore(&snap) {
-        Ok(()) => Json(json!({
-            "ok": true,
-            "frame": w.clock.tick,
-            "snapshotVersion": snap.snapshot_version,
-            "contentRevision": w.content_revision(),
-            "digest": w.digest(),
-        }))
-        .into_response(),
+    let (res, body_opt, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.restore(&snap);
+        let meta = state.capture_revision_from_world(&w, None);
+        let body_opt = if res.is_ok() {
+            Some(json!({
+                "ok": true,
+                "frame": w.clock.tick,
+                "snapshotVersion": snap.snapshot_version,
+                "contentRevision": w.content_revision(),
+                "stateRevision": w.state_revision,
+                "digest": w.digest(),
+            }))
+        } else {
+            None
+        };
+        (res, body_opt, meta)
+    };
+    match res {
+        Ok(()) => with_revision_meta(Json(body_opt.expect("body present")).into_response(), meta),
         Err(e) => {
             let code = match &e {
                 SimError::ContentMissing(_) => "content_missing",
@@ -1295,35 +1602,52 @@ async fn post_snapshot(State(state): State<AppState>, Json(snap): Json<WorldSnap
                 SimError::Script(_) => "script_restore_failed",
                 _ => "bad_request",
             };
-            json_error(StatusCode::BAD_REQUEST, code, e.to_string())
+            with_revision_meta(
+                json_error(StatusCode::BAD_REQUEST, code, e.to_string()),
+                meta,
+            )
         }
     }
 }
 
 async fn post_live_patch(State(state): State<AppState>, Json(ops): Json<Value>) -> Response {
-    let mut w = state.world.lock().await;
-    match w.apply_live_patch_detailed(&ops) {
-        Ok(outcome) => Json(json!({
-            "ok": true,
-            "inversePatch": outcome.inverse_patch,
-            "validation": outcome.validation,
-            "classification": outcome.classification,
-            "stateRevision": outcome.state_revision,
-            "appliedBetweenTicks": outcome.applied_between_ticks,
-        }))
-        .into_response(),
-        Err(SimError::UnsupportedLiveMutation(reason)) => (
-            StatusCode::CONFLICT,
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.apply_live_patch_detailed(&ops);
+        let meta = state.capture_revision_from_world(&w, None);
+        (res, meta)
+    };
+    match res {
+        Ok(outcome) => with_revision_meta(
             Json(json!({
-                "ok": false,
-                "error": "unsupported_live_mutation",
-                "restartRequired": true,
-                "restartReason": reason,
-                "message": format!("unsupported live mutation (restart required): {reason:?}"),
-            })),
-        )
+                "ok": true,
+                "inversePatch": outcome.inverse_patch,
+                "validation": outcome.validation,
+                "classification": outcome.classification,
+                "stateRevision": outcome.state_revision,
+                "appliedBetweenTicks": outcome.applied_between_ticks,
+            }))
             .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+            meta,
+        ),
+        Err(SimError::UnsupportedLiveMutation(reason)) => with_revision_meta(
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "unsupported_live_mutation",
+                    "restartRequired": true,
+                    "restartReason": reason,
+                    "message": format!("unsupported live mutation (restart required): {reason:?}"),
+                })),
+            )
+                .into_response(),
+            meta,
+        ),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+            meta,
+        ),
     }
 }
 
@@ -1338,32 +1662,51 @@ async fn post_reload_module(
     State(state): State<AppState>,
     Json(req): Json<ReloadModuleRequest>,
 ) -> Response {
-    let mut w = state.world.lock().await;
-    match w.reload_script_module(&req.module, req.source.as_deref()) {
-        Ok(res) if res.ok => {
-            Json(serde_json::to_value(res).expect("reload serializes")).into_response()
-        }
-        Ok(res) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(res).expect("reload serializes")),
-        )
-            .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, "reload_failed", e.to_string()),
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.reload_script_module(&req.module, req.source.as_deref());
+        let meta = state.capture_revision_from_world(&w, None);
+        (res, meta)
+    };
+    match res {
+        Ok(res) if res.ok => with_revision_meta(
+            Json(serde_json::to_value(res).expect("reload serializes")).into_response(),
+            meta,
+        ),
+        Ok(res) => with_revision_meta(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::to_value(res).expect("reload serializes")),
+            )
+                .into_response(),
+            meta,
+        ),
+        Err(e) => with_revision_meta(
+            json_error(StatusCode::BAD_REQUEST, "reload_failed", e.to_string()),
+            meta,
+        ),
     }
 }
 
-async fn get_scripts(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    match w.script_stats() {
-        Some(stats) => Json(serde_json::to_value(stats).expect("stats serialize")),
-        None => Json(json!({
+async fn get_scripts(State(state): State<AppState>) -> Response {
+    let (stats, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.script_stats(),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    let val = match stats {
+        Some(stats) => serde_json::to_value(stats).expect("stats serialize"),
+        None => json!({
             "loadedModules": [],
             "activeInstances": 0,
             "disabledModules": [],
             "lastTickCalls": 0,
             "totalErrors": 0
-        })),
-    }
+        }),
+    };
+    with_revision_meta(Json(val).into_response(), meta)
 }
 
 #[derive(Deserialize)]
@@ -1374,62 +1717,84 @@ struct ScriptLogsQuery {
 async fn get_script_logs(
     State(state): State<AppState>,
     Query(q): Query<ScriptLogsQuery>,
-) -> Json<Value> {
+) -> Response {
     let limit = q.limit.unwrap_or(100).clamp(1, 512);
-    let w = state.world.lock().await;
-    let logs: Vec<_> = w
-        .script_logs
-        .iter()
-        .rev()
-        .take(limit)
-        .rev()
-        .cloned()
-        .collect();
-    let errors: Vec<_> = w
-        .script_errors
-        .iter()
-        .rev()
-        .take(limit)
-        .rev()
-        .cloned()
-        .collect();
-    Json(json!({
-        "logs": logs,
-        "errors": errors,
-    }))
+    let (logs, errors, meta) = {
+        let w = state.world.lock().await;
+        let logs: Vec<_> = w
+            .script_logs
+            .iter()
+            .rev()
+            .take(limit)
+            .rev()
+            .cloned()
+            .collect();
+        let errors: Vec<_> = w
+            .script_errors
+            .iter()
+            .rev()
+            .take(limit)
+            .rev()
+            .cloned()
+            .collect();
+        (logs, errors, state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(json!({
+            "logs": logs,
+            "errors": errors,
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
-async fn get_ui(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    let bindings = w.ui_bindings();
-    Json(json!({
-        "present": w.scene.ui.is_some(),
-        "doc": w.scene.ui,
-        "bindings": bindings,
-        "overlayOpen": w.builtin_overlay_open,
-        "paused": w.clock.paused,
-        "simulationPaused": w.clock.simulation_paused,
-        "uiScaleOverride": w.ui_scale_override,
-    }))
+async fn get_ui(State(state): State<AppState>) -> Response {
+    let (val, meta) = {
+        let w = state.world.lock().await;
+        let bindings = w.ui_bindings();
+        let val = json!({
+            "present": w.scene.ui.is_some(),
+            "doc": w.scene.ui,
+            "bindings": bindings,
+            "overlayOpen": w.builtin_overlay_open,
+            "paused": w.clock.paused,
+            "simulationPaused": w.clock.simulation_paused,
+            "uiScaleOverride": w.ui_scale_override,
+        });
+        (val, state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(Json(val).into_response(), meta)
 }
 
 async fn post_reset(State(state): State<AppState>) -> Response {
-    let mut w = state.world.lock().await;
-    match w.reset_to_initial() {
-        Ok(reset_performed) => Json(json!({
-            "ok": true,
-            "resetPerformed": reset_performed,
-            "frame": w.clock.tick,
-            "paused": w.clock.paused,
-            "simulationPaused": w.clock.simulation_paused,
-            "overlayOpen": w.builtin_overlay_open,
-            "digest": w.digest(),
-        }))
-        .into_response(),
-        Err(e) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "reset_failed",
-            e.to_string(),
+    let (res, body_opt, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.reset_to_initial();
+        let meta = state.capture_revision_from_world(&w, None);
+        let body_opt = match &res {
+            Ok(reset_performed) => Some(json!({
+                "ok": true,
+                "resetPerformed": reset_performed,
+                "frame": w.clock.tick,
+                "paused": w.clock.paused,
+                "simulationPaused": w.clock.simulation_paused,
+                "overlayOpen": w.builtin_overlay_open,
+                "digest": w.digest(),
+            })),
+            Err(_) => None,
+        };
+        (res, body_opt, meta)
+    };
+    match res {
+        Ok(_) => with_revision_meta(Json(body_opt.expect("body present")).into_response(), meta),
+        Err(e) => with_revision_meta(
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "reset_failed",
+                e.to_string(),
+            ),
+            meta,
         ),
     }
 }
@@ -1443,43 +1808,51 @@ struct UiLayoutQuery {
 async fn get_ui_layout(State(state): State<AppState>, Query(q): Query<UiLayoutQuery>) -> Response {
     let width = q.width.unwrap_or(1280.0);
     let height = q.height.unwrap_or(720.0);
-    let w = state.world.lock().await;
-    let Some(doc) = w.scene.ui.as_ref() else {
-        return Json(json!({
-            "layout": Value::Null,
-            "findings": [],
-        }))
-        .into_response();
+    let (res, meta) = {
+        let w = state.world.lock().await;
+        let meta = state.capture_revision_from_world(&w, None);
+        let res = if let Some(doc) = w.scene.ui.as_ref() {
+            let eff_doc = w.apply_ui_overrides(doc);
+            let bindings = w.ui_bindings();
+            let opts = zulvox_ui::UiLayoutOptions {
+                default_font_asset: w.ui_config.default_font_asset.as_deref(),
+                font_metrics: None,
+            };
+            match zulvox_ui::layout_ui_with_options(
+                &eff_doc,
+                width,
+                height,
+                &w.scene.meta.strings,
+                &bindings,
+                &opts,
+            ) {
+                Ok(layout) => {
+                    let findings = zulvox_ui::audit_ui_layout_with_options(
+                        &eff_doc,
+                        &w.scene.meta.strings,
+                        &bindings,
+                        &[(width, height)],
+                        &opts,
+                    );
+                    Ok(json!({
+                        "layout": layout,
+                        "findings": findings,
+                    }))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            Ok(json!({
+                "layout": Value::Null,
+                "findings": [],
+            }))
+        };
+        (res, meta)
     };
-    let eff_doc = w.apply_ui_overrides(doc);
-    let bindings = w.ui_bindings();
-    let opts = zulvox_ui::UiLayoutOptions {
-        default_font_asset: w.ui_config.default_font_asset.as_deref(),
-        font_metrics: None,
-    };
-    let layout = match zulvox_ui::layout_ui_with_options(
-        &eff_doc,
-        width,
-        height,
-        &w.scene.meta.strings,
-        &bindings,
-        &opts,
-    ) {
-        Ok(l) => l,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
-    };
-    let findings = zulvox_ui::audit_ui_layout_with_options(
-        &eff_doc,
-        &w.scene.meta.strings,
-        &bindings,
-        &[(width, height)],
-        &opts,
-    );
-    Json(json!({
-        "layout": layout,
-        "findings": findings,
-    }))
-    .into_response()
+    match res {
+        Ok(val) => with_revision_meta(Json(val).into_response(), meta),
+        Err(e) => with_revision_meta(json_error(StatusCode::BAD_REQUEST, "bad_request", e), meta),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1492,21 +1865,40 @@ async fn post_debug_eval(
     State(state): State<AppState>,
     Json(req): Json<DebugEvalRequest>,
 ) -> Response {
-    let mut w = state.world.lock().await;
-    match w.eval_debug_expr(&req.expr) {
-        Ok(result) => Json(json!({
-            "ok": true,
-            "result": result,
-            "tick": w.clock.tick,
-        }))
-        .into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, "eval_error", err),
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.eval_debug_expr(&req.expr);
+        let meta = state.capture_revision_from_world(&w, None);
+        (res, meta)
+    };
+    match res {
+        Ok(result) => with_revision_meta(
+            Json(json!({
+                "ok": true,
+                "result": result,
+                "tick": meta.tick,
+            }))
+            .into_response(),
+            meta,
+        ),
+        Err(err) => {
+            with_revision_meta(json_error(StatusCode::BAD_REQUEST, "eval_error", err), meta)
+        }
     }
 }
 
-async fn get_net_lobby(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.net_lobby()).expect("net lobby serializes"))
+async fn get_net_lobby(State(state): State<AppState>) -> Response {
+    let (lobby, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.net_lobby().clone(),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(lobby).expect("net lobby serializes")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1519,14 +1911,25 @@ async fn post_net_lobby_action(
     State(state): State<AppState>,
     Json(req): Json<NetLobbyActionRequest>,
 ) -> Response {
-    let mut w = state.world.lock().await;
-    match w.apply_net_lobby_action(&req.action) {
-        Ok(lobby) => Json(json!({
-            "ok": true,
-            "lobby": lobby,
-        }))
-        .into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, "invalid_lobby_action", err),
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        let res = w.apply_net_lobby_action(&req.action);
+        let meta = state.capture_revision_from_world(&w, None);
+        (res, meta)
+    };
+    match res {
+        Ok(lobby) => with_revision_meta(
+            Json(json!({
+                "ok": true,
+                "lobby": lobby,
+            }))
+            .into_response(),
+            meta,
+        ),
+        Err(err) => with_revision_meta(
+            json_error(StatusCode::BAD_REQUEST, "invalid_lobby_action", err),
+            meta,
+        ),
     }
 }
 
@@ -1546,76 +1949,86 @@ struct UiClickRequest {
 async fn post_ui_click(State(state): State<AppState>, Json(req): Json<UiClickRequest>) -> Response {
     let width = req.width.unwrap_or(1280.0);
     let height = req.height.unwrap_or(720.0);
-    let mut w = state.world.lock().await;
-    let Some(doc) = w.scene.ui.as_ref() else {
-        return Json(json!({
-            "ok": true,
-            "clicked": false,
-            "nodeId": Value::Null,
-            "action": Value::Null,
-            "builtinHandled": false,
-            "resetPerformed": false,
-            "overlayOpen": w.builtin_overlay_open,
-            "paused": w.clock.paused,
-            "simulationPaused": w.clock.simulation_paused,
-            "tick": w.clock.tick,
-        }))
-        .into_response();
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        let res = if let Some(doc) = w.scene.ui.as_ref() {
+            let eff_doc = w.apply_ui_overrides(doc);
+            let bindings = w.ui_bindings();
+            let opts = zulvox_ui::UiLayoutOptions {
+                default_font_asset: w.ui_config.default_font_asset.as_deref(),
+                font_metrics: None,
+            };
+            match zulvox_ui::layout_ui_with_options(
+                &eff_doc,
+                width,
+                height,
+                &w.scene.meta.strings,
+                &bindings,
+                &opts,
+            ) {
+                Ok(layout) => {
+                    let hit = if let Some(ref target_id) = req.node_id {
+                        layout.nodes.iter().find(|n| {
+                            n.id == *target_id
+                                && n.visible
+                                && (n.kind == UiNodeKind::Button || n.action.is_some())
+                        })
+                    } else {
+                        zulvox_ui::hit_test_ui(&layout, req.x, req.y)
+                    };
+                    if let Some((node_id, action)) = hit.map(|n| (n.id.clone(), n.action.clone())) {
+                        let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
+                        sync_queued_graphics_if_offscreen(&state, &mut w);
+                        Ok(json!({
+                            "ok": true,
+                            "clicked": true,
+                            "nodeId": outcome.node_id,
+                            "action": outcome.action,
+                            "builtinHandled": outcome.builtin_handled,
+                            "resetPerformed": outcome.reset_performed,
+                            "overlayOpen": outcome.overlay_open,
+                            "paused": outcome.paused,
+                            "simulationPaused": w.clock.simulation_paused,
+                            "tick": w.clock.tick,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "ok": true,
+                            "clicked": false,
+                            "nodeId": Value::Null,
+                            "action": Value::Null,
+                            "builtinHandled": false,
+                            "resetPerformed": false,
+                            "overlayOpen": w.builtin_overlay_open,
+                            "paused": w.clock.paused,
+                            "simulationPaused": w.clock.simulation_paused,
+                            "tick": w.clock.tick,
+                        }))
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            Ok(json!({
+                "ok": true,
+                "clicked": false,
+                "nodeId": Value::Null,
+                "action": Value::Null,
+                "builtinHandled": false,
+                "resetPerformed": false,
+                "overlayOpen": w.builtin_overlay_open,
+                "paused": w.clock.paused,
+                "simulationPaused": w.clock.simulation_paused,
+                "tick": w.clock.tick,
+            }))
+        };
+        let meta = state.capture_revision_from_world(&w, None);
+        (res, meta)
     };
-    let eff_doc = w.apply_ui_overrides(doc);
-    let bindings = w.ui_bindings();
-    let opts = zulvox_ui::UiLayoutOptions {
-        default_font_asset: w.ui_config.default_font_asset.as_deref(),
-        font_metrics: None,
-    };
-    let layout = match zulvox_ui::layout_ui_with_options(
-        &eff_doc,
-        width,
-        height,
-        &w.scene.meta.strings,
-        &bindings,
-        &opts,
-    ) {
-        Ok(l) => l,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
-    };
-    let hit = if let Some(ref target_id) = req.node_id {
-        layout.nodes.iter().find(|n| {
-            n.id == *target_id && n.visible && (n.kind == UiNodeKind::Button || n.action.is_some())
-        })
-    } else {
-        zulvox_ui::hit_test_ui(&layout, req.x, req.y)
-    };
-    let Some((node_id, action)) = hit.map(|n| (n.id.clone(), n.action.clone())) else {
-        return Json(json!({
-            "ok": true,
-            "clicked": false,
-            "nodeId": Value::Null,
-            "action": Value::Null,
-            "builtinHandled": false,
-            "resetPerformed": false,
-            "overlayOpen": w.builtin_overlay_open,
-            "paused": w.clock.paused,
-            "simulationPaused": w.clock.simulation_paused,
-            "tick": w.clock.tick,
-        }))
-        .into_response();
-    };
-    let outcome = w.dispatch_ui_click(&node_id, action.as_deref());
-    sync_queued_graphics_if_offscreen(&state, &mut w);
-    Json(json!({
-        "ok": true,
-        "clicked": true,
-        "nodeId": outcome.node_id,
-        "action": outcome.action,
-        "builtinHandled": outcome.builtin_handled,
-        "resetPerformed": outcome.reset_performed,
-        "overlayOpen": outcome.overlay_open,
-        "paused": outcome.paused,
-        "simulationPaused": w.clock.simulation_paused,
-        "tick": w.clock.tick,
-    }))
-    .into_response()
+    match res {
+        Ok(val) => with_revision_meta(Json(val).into_response(), meta),
+        Err(e) => with_revision_meta(json_error(StatusCode::BAD_REQUEST, "bad_request", e), meta),
+    }
 }
 
 fn sync_queued_graphics_if_offscreen(state: &AppState, w: &mut World) {
@@ -1637,12 +2050,18 @@ fn sync_queued_graphics_if_offscreen(state: &AppState, w: &mut World) {
     }
 }
 
-async fn get_audio(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(json!({
-        "pendingCues": w.pending_audio_cues,
-        "cueCount": w.pending_audio_cues.len(),
-    }))
+async fn get_audio(State(state): State<AppState>) -> Response {
+    let (val, meta) = {
+        let w = state.world.lock().await;
+        (
+            json!({
+                "pendingCues": w.pending_audio_cues,
+                "cueCount": w.pending_audio_cues.len(),
+            }),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(Json(val).into_response(), meta)
 }
 
 #[derive(Deserialize)]
@@ -1675,9 +2094,17 @@ async fn get_nav_path(State(state): State<AppState>, Query(q): Query<NavPathQuer
             "'radius' must be finite and >= 0",
         );
     }
-    let mut w = state.world.lock().await;
-    let res = w.find_nav_path(from, to, radius);
-    Json(serde_json::to_value(res).expect("nav path result serializes")).into_response()
+    let (res, meta) = {
+        let mut w = state.world.lock().await;
+        (
+            w.find_nav_path(from, to, radius),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(res).expect("nav path result serializes")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1699,43 +2126,78 @@ async fn get_terrain_height(
             "'x' and 'z' must be finite numbers",
         );
     }
-    let w = state.world.lock().await;
-    let height = w.sample_terrain_height(x, z);
-    Json(json!({
-        "x": x,
-        "z": z,
-        "height": height,
-        "found": height.is_some(),
-    }))
-    .into_response()
+    let (height, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.sample_terrain_height(x, z),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(json!({
+            "x": x,
+            "z": z,
+            "height": height,
+            "found": height.is_some(),
+        }))
+        .into_response(),
+        meta,
+    )
 }
 
-async fn get_vfx(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.vfx_summary()).expect("vfx summary serializes"))
+async fn get_vfx(State(state): State<AppState>) -> Response {
+    let (sum, meta) = {
+        let w = state.world.lock().await;
+        (w.vfx_summary(), state.capture_revision_from_world(&w, None))
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(sum).expect("vfx summary serializes")).into_response(),
+        meta,
+    )
 }
 
 async fn get_anim(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let w = state.world.lock().await;
-    match w.anim_info(&id) {
-        Some((clip, time, playing)) => Json(json!({
-            "id": id,
-            "clip": clip,
-            "time": time,
-            "playing": playing,
-        }))
-        .into_response(),
-        None => json_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("animator state for entity '{id}' not found"),
+    let (info, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.anim_info(&id),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    match info {
+        Some((clip, time, playing)) => with_revision_meta(
+            Json(json!({
+                "id": id,
+                "clip": clip,
+                "time": time,
+                "playing": playing,
+            }))
+            .into_response(),
+            meta,
+        ),
+        None => with_revision_meta(
+            json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("animator state for entity '{id}' not found"),
+            ),
+            meta,
         ),
     }
 }
 
-async fn get_profile_summary(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.profile_summary()).expect("profile summary serializes"))
+async fn get_profile_summary(State(state): State<AppState>) -> Response {
+    let (sum, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.profile_summary(),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(sum).expect("profile summary serializes")).into_response(),
+        meta,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1756,14 +2218,28 @@ async fn get_profile_why(
             "'budget_ms' must be finite and > 0",
         );
     }
-    let w = state.world.lock().await;
-    Json(serde_json::to_value(w.profile_why(q.budget_ms)).expect("profile why serializes"))
-        .into_response()
+    let (why, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.profile_why(q.budget_ms),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(
+        Json(serde_json::to_value(why).expect("profile why serializes")).into_response(),
+        meta,
+    )
 }
 
-async fn get_profile_trace(State(state): State<AppState>) -> Json<Value> {
-    let w = state.world.lock().await;
-    Json(w.profile_trace())
+async fn get_profile_trace(State(state): State<AppState>) -> Response {
+    let (trace, meta) = {
+        let w = state.world.lock().await;
+        (
+            w.profile_trace(),
+            state.capture_revision_from_world(&w, None),
+        )
+    };
+    with_revision_meta(Json(trace).into_response(), meta)
 }
 
 #[derive(Deserialize)]
@@ -1790,18 +2266,26 @@ async fn post_profile_diff(
             "'thresholdPct' must be finite and >= 0",
         );
     }
-    let after = match req.after {
-        Some(a) => a,
+    let (after, meta_opt) = match req.after {
+        Some(a) => (a, None),
         None => {
             let w = state.world.lock().await;
-            w.profile_summary()
+            (
+                w.profile_summary(),
+                Some(state.capture_revision_from_world(&w, None)),
+            )
         }
     };
-    Json(
+    let resp = Json(
         serde_json::to_value(diff_profiles(&req.before, &after, threshold))
             .expect("profile diff serializes"),
     )
-    .into_response()
+    .into_response();
+    if let Some(meta) = meta_opt {
+        with_revision_meta(resp, meta)
+    } else {
+        resp
+    }
 }
 
 async fn get_schema_list() -> Json<Value> {
@@ -1885,6 +2369,42 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 impl AppState {
     fn shutdown_rx_clone(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    fn capture_revision_from_world(
+        &self,
+        w: &World,
+        frame_id: Option<u64>,
+    ) -> CapturedRevisionMeta {
+        let meta = CapturedRevisionMeta {
+            tick: w.clock.tick,
+            stamp: w.stamp(),
+            state_revision: w.state_revision,
+            content_revision: w.content_revision().to_string(),
+            frame_id,
+        };
+        if let Ok(mut guard) = self.cached_revision.write() {
+            *guard = meta.clone();
+        }
+        meta
+    }
+
+    fn capture_revision_from_extracted(
+        &self,
+        ex: &zulvox_sim::ExtractedFrameData,
+        frame_id: Option<u64>,
+    ) -> CapturedRevisionMeta {
+        let meta = CapturedRevisionMeta {
+            tick: ex.captured_tick,
+            stamp: ex.stamp.clone(),
+            state_revision: ex.state_revision,
+            content_revision: ex.content_revision.clone(),
+            frame_id,
+        };
+        if let Ok(mut guard) = self.cached_revision.write() {
+            *guard = meta.clone();
+        }
+        meta
     }
 }
 
@@ -1975,6 +2495,8 @@ mod tests {
             })),
             events_tx,
             shutdown_tx,
+            cached_revision: Arc::new(RwLock::new(CapturedRevisionMeta::default())),
+            next_frame_id: Arc::new(AtomicU64::new(1)),
         };
 
         // Partial patch auto-switches qualityPreset to custom.
@@ -2083,6 +2605,8 @@ mod tests {
             renderer: None,
             events_tx,
             shutdown_tx,
+            cached_revision: Arc::new(RwLock::new(CapturedRevisionMeta::default())),
+            next_frame_id: Arc::new(AtomicU64::new(1)),
         };
 
         let eval_resp = post_debug_eval(
@@ -2110,7 +2634,13 @@ mod tests {
         )
         .await;
         assert_eq!(host_resp.status(), StatusCode::OK);
-        let lobby = get_net_lobby(State(state.clone())).await.0;
+        let lobby_resp = get_net_lobby(State(state.clone())).await;
+        let lobby: Value = serde_json::from_slice(
+            &axum::body::to_bytes(lobby_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(lobby["mode"], "hosting");
         assert_eq!(lobby["ready"], true);
 
@@ -2122,7 +2652,13 @@ mod tests {
         )
         .await;
         assert_eq!(spec_resp.status(), StatusCode::OK);
-        let lobby_spec = get_net_lobby(State(state.clone())).await.0;
+        let lobby_spec_resp = get_net_lobby(State(state.clone())).await;
+        let lobby_spec: Value = serde_json::from_slice(
+            &axum::body::to_bytes(lobby_spec_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(lobby_spec["mode"], "spectating");
         assert_eq!(lobby_spec["spectators"], 1);
 
@@ -2137,7 +2673,14 @@ mod tests {
         )
         .await;
         assert_eq!(leave_resp.status(), StatusCode::OK);
-        assert_eq!(get_net_lobby(State(state)).await.0["mode"], "offline");
+        let lobby_off_resp = get_net_lobby(State(state)).await;
+        let lobby_off: Value = serde_json::from_slice(
+            &axum::body::to_bytes(lobby_off_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lobby_off["mode"], "offline");
     }
 
     async fn ws_connect(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {

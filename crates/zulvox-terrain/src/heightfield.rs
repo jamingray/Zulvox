@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{TerrainComponent, TerrainOp};
+use zulvox_contract::{TerrainComponent, TerrainOp, TransformDoc};
 
 /// Row-major heightfield grid centered at local `(0, 0)` spanning
 /// `[-size[0] * 0.5, +size[0] * 0.5]` in X and `[-size[1] * 0.5, +size[1] * 0.5]` in Z.
@@ -141,6 +143,357 @@ impl HeightfieldGrid {
         }
         (lo, hi)
     }
+}
+
+mod arc_heightfield_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::HeightfieldGrid;
+
+    pub fn serialize<S>(val: &Arc<HeightfieldGrid>, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Arc<HeightfieldGrid>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        HeightfieldGrid::deserialize(d).map(Arc::new)
+    }
+}
+
+/// Shared, transform-aware prepared terrain surface used across rendering, physics, nav, and scripting (`G5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedTerrain {
+    #[serde(with = "arc_heightfield_serde")]
+    pub grid: Arc<HeightfieldGrid>,
+    /// Column-major 4x4 world matrix (`T * R * S`).
+    pub world_matrix: [[f32; 4]; 4],
+    /// Column-major 4x4 inverse world matrix.
+    pub inv_world_matrix: [[f32; 4]; 4],
+    /// Effective positive Y scale extracted from the world transform.
+    pub y_scale: f32,
+}
+
+impl PreparedTerrain {
+    /// Wraps an already-evaluated [`HeightfieldGrid`] with a world [`TransformDoc`].
+    pub fn new(grid: Arc<HeightfieldGrid>, world_transform: &TransformDoc) -> Self {
+        let world_matrix = transform_to_mat4(world_transform);
+        let inv_world_matrix = invert_mat4(world_matrix).unwrap_or(MAT4_IDENTITY);
+        let y_scale = if world_transform.scale[1].is_finite() {
+            world_transform.scale[1].abs().max(0.001)
+        } else {
+            1.0
+        };
+        Self {
+            grid,
+            world_matrix,
+            inv_world_matrix,
+            y_scale,
+        }
+    }
+
+    /// Evaluates `comp` once into an `Arc<HeightfieldGrid>` and binds it to `world_transform`.
+    pub fn from_component(comp: &TerrainComponent, world_transform: &TransformDoc) -> Self {
+        Self::new(Arc::new(evaluate_terrain(comp)), world_transform)
+    }
+
+    /// Wraps an `Arc<HeightfieldGrid>` with an explicit column-major 4x4 `world_matrix`.
+    pub fn from_matrix(grid: Arc<HeightfieldGrid>, world_matrix: [[f32; 4]; 4]) -> Self {
+        let inv_world_matrix = invert_mat4(world_matrix).unwrap_or(MAT4_IDENTITY);
+        let y_col = world_matrix[1];
+        let y_len = (y_col[0] * y_col[0] + y_col[1] * y_col[1] + y_col[2] * y_col[2]).sqrt();
+        let y_scale = if y_len.is_finite() && y_len > 0.001 {
+            y_len
+        } else {
+            1.0
+        };
+        Self {
+            grid,
+            world_matrix,
+            inv_world_matrix,
+            y_scale,
+        }
+    }
+
+    /// Wraps an `Arc<HeightfieldGrid>` with composed `parent * local` transforms.
+    pub fn from_parent_and_local(
+        grid: Arc<HeightfieldGrid>,
+        parent: &TransformDoc,
+        local: &TransformDoc,
+    ) -> Self {
+        let world_matrix = mul_mat4(transform_to_mat4(parent), transform_to_mat4(local));
+        Self::from_matrix(grid, world_matrix)
+    }
+
+    /// Projects a vertical world ray `(world_x, y, world_z)` along `(0, -1, 0)` into terrain
+    /// local space via `inv_world_matrix` and returns the world-space hit Y height if inside bounds.
+    pub fn sample_world_height(&self, world_x: f32, world_z: f32) -> Option<f32> {
+        self.sample_world_point(world_x, world_z).map(|p| p[1])
+    }
+
+    /// Projects a vertical world ray at `(world_x, world_z)` onto the terrain surface and returns
+    /// the exact world-space `[x, y, z]` intersection point when inside terrain bounds.
+    pub fn sample_world_point(&self, world_x: f32, world_z: f32) -> Option<[f32; 3]> {
+        if !world_x.is_finite()
+            || !world_z.is_finite()
+            || self.grid.width == 0
+            || self.grid.depth == 0
+            || self.grid.heights.is_empty()
+        {
+            return None;
+        }
+        let p0 = mul_mat4_point(self.inv_world_matrix, [world_x, 0.0, world_z]);
+        let dir = mul_mat4_vector(self.inv_world_matrix, [0.0, -1.0, 0.0]);
+        if !p0[0].is_finite()
+            || !p0[1].is_finite()
+            || !p0[2].is_finite()
+            || !dir[0].is_finite()
+            || !dir[1].is_finite()
+            || !dir[2].is_finite()
+            || dir[1].abs() < 1e-6
+        {
+            return None;
+        }
+
+        let (lx, lz) = if dir[0].abs() < 1e-5 && dir[2].abs() < 1e-5 {
+            (p0[0], p0[2])
+        } else {
+            let mut t = -p0[1] / dir[1];
+            for _ in 0..6 {
+                let cx = p0[0] + dir[0] * t;
+                let cz = p0[2] + dir[2] * t;
+                let h = self.grid.sample_height(cx, cz);
+                t = (h - p0[1]) / dir[1];
+            }
+            (p0[0] + dir[0] * t, p0[2] + dir[2] * t)
+        };
+
+        let half_x = self.grid.size[0] * 0.5;
+        let half_z = self.grid.size[1] * 0.5;
+        if lx < -half_x - 1e-4 || lx > half_x + 1e-4 || lz < -half_z - 1e-4 || lz > half_z + 1e-4 {
+            return None;
+        }
+
+        let ly = self.grid.sample_height(lx, lz);
+        let wp = mul_mat4_point(self.world_matrix, [lx, ly, lz]);
+        if wp[0].is_finite() && wp[1].is_finite() && wp[2].is_finite() {
+            Some([scrub_f32(wp[0]), scrub_f32(wp[1]), scrub_f32(wp[2])])
+        } else {
+            None
+        }
+    }
+
+    /// Samples the world-space surface normal at `(world_x, world_z)` when inside bounds.
+    pub fn sample_world_normal(&self, world_x: f32, world_z: f32) -> Option<[f32; 3]> {
+        let wp = self.sample_world_point(world_x, world_z)?;
+        let lp = mul_mat4_point(self.inv_world_matrix, wp);
+        let ln = self.grid.sample_normal(lp[0], lp[2]);
+        // Normal transforms by inverse-transpose of upper 3x3 (rows of inv_world_matrix).
+        let inv = self.inv_world_matrix;
+        let nx = inv[0][0] * ln[0] + inv[0][1] * ln[1] + inv[0][2] * ln[2];
+        let ny = inv[1][0] * ln[0] + inv[1][1] * ln[1] + inv[1][2] * ln[2];
+        let nz = inv[2][0] * ln[0] + inv[2][1] * ln[1] + inv[2][2] * ln[2];
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if len > 1e-6 && len.is_finite() {
+            Some([
+                scrub_f32(nx / len),
+                scrub_f32(ny / len),
+                scrub_f32(nz / len),
+            ])
+        } else {
+            Some([0.0, 1.0, 0.0])
+        }
+    }
+}
+
+/// Evaluates a `TerrainComponent` and pairs it with its world [`TransformDoc`] in a [`PreparedTerrain`].
+pub fn prepare_terrain(comp: &TerrainComponent, world_transform: &TransformDoc) -> PreparedTerrain {
+    PreparedTerrain::from_component(comp, world_transform)
+}
+
+const MAT4_IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Builds a column-major 4x4 TRS matrix matching `TransformDoc` (`T * R * S`).
+pub fn transform_to_mat4(t: &TransformDoc) -> [[f32; 4]; 4] {
+    let q = t.rotation;
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    let (qx, qy, qz, qw) = if len_sq > 1e-12 && len_sq.is_finite() {
+        let inv = len_sq.sqrt().recip();
+        (q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+
+    let xx = qx * qx;
+    let yy = qy * qy;
+    let zz = qz * qz;
+    let xy = qx * qy;
+    let xz = qx * qz;
+    let yz = qy * qz;
+    let wx = qw * qx;
+    let wy = qw * qy;
+    let wz = qw * qz;
+
+    let sx = if t.scale[0].is_finite() {
+        t.scale[0].abs().max(0.001)
+    } else {
+        1.0
+    };
+    let sy = if t.scale[1].is_finite() {
+        t.scale[1].abs().max(0.001)
+    } else {
+        1.0
+    };
+    let sz = if t.scale[2].is_finite() {
+        t.scale[2].abs().max(0.001)
+    } else {
+        1.0
+    };
+
+    let px = if t.position[0].is_finite() {
+        t.position[0]
+    } else {
+        0.0
+    };
+    let py = if t.position[1].is_finite() {
+        t.position[1]
+    } else {
+        0.0
+    };
+    let pz = if t.position[2].is_finite() {
+        t.position[2]
+    } else {
+        0.0
+    };
+
+    [
+        [
+            (1.0 - 2.0 * (yy + zz)) * sx,
+            (2.0 * (xy + wz)) * sx,
+            (2.0 * (xz - wy)) * sx,
+            0.0,
+        ],
+        [
+            (2.0 * (xy - wz)) * sy,
+            (1.0 - 2.0 * (xx + zz)) * sy,
+            (2.0 * (yz + wx)) * sy,
+            0.0,
+        ],
+        [
+            (2.0 * (xz + wy)) * sz,
+            (2.0 * (yz - wx)) * sz,
+            (1.0 - 2.0 * (xx + yy)) * sz,
+            0.0,
+        ],
+        [px, py, pz, 1.0],
+    ]
+}
+
+/// Multiplies two column-major 4x4 matrices (`a * b`).
+pub fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0_f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] =
+                a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn mul_mat4_point(m: [[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+#[inline]
+fn mul_mat4_vector(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Inverts a column-major 4x4 matrix, returning `None` if singular.
+pub fn invert_mat4(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    let a00 = m[0][0];
+    let a01 = m[0][1];
+    let a02 = m[0][2];
+    let a03 = m[0][3];
+    let a10 = m[1][0];
+    let a11 = m[1][1];
+    let a12 = m[1][2];
+    let a13 = m[1][3];
+    let a20 = m[2][0];
+    let a21 = m[2][1];
+    let a22 = m[2][2];
+    let a23 = m[2][3];
+    let a30 = m[3][0];
+    let a31 = m[3][1];
+    let a32 = m[3][2];
+    let a33 = m[3][3];
+
+    let b00 = a00 * a11 - a01 * a10;
+    let b01 = a00 * a12 - a02 * a10;
+    let b02 = a00 * a13 - a03 * a10;
+    let b03 = a01 * a12 - a02 * a11;
+    let b04 = a01 * a13 - a03 * a11;
+    let b05 = a02 * a13 - a03 * a12;
+    let b06 = a20 * a31 - a21 * a30;
+    let b07 = a20 * a32 - a22 * a30;
+    let b08 = a20 * a33 - a23 * a30;
+    let b09 = a21 * a32 - a22 * a31;
+    let b10 = a21 * a33 - a23 * a31;
+    let b11 = a22 * a33 - a23 * a32;
+
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+
+    Some([
+        [
+            (a11 * b11 - a12 * b10 + a13 * b09) * inv_det,
+            (a02 * b10 - a01 * b11 - a03 * b09) * inv_det,
+            (a31 * b05 - a32 * b04 + a33 * b03) * inv_det,
+            (a22 * b04 - a21 * b05 - a23 * b03) * inv_det,
+        ],
+        [
+            (a12 * b08 - a10 * b11 - a13 * b07) * inv_det,
+            (a00 * b11 - a02 * b08 + a03 * b07) * inv_det,
+            (a32 * b02 - a30 * b05 - a33 * b01) * inv_det,
+            (a20 * b05 - a22 * b02 + a23 * b01) * inv_det,
+        ],
+        [
+            (a10 * b10 - a11 * b08 + a13 * b06) * inv_det,
+            (a01 * b08 - a00 * b10 - a03 * b06) * inv_det,
+            (a30 * b04 - a31 * b02 + a33 * b00) * inv_det,
+            (a21 * b02 - a20 * b04 - a23 * b00) * inv_det,
+        ],
+        [
+            (a11 * b07 - a10 * b09 - a12 * b06) * inv_det,
+            (a00 * b09 - a01 * b07 + a02 * b06) * inv_det,
+            (a31 * b01 - a30 * b03 - a32 * b00) * inv_det,
+            (a20 * b03 - a21 * b01 + a22 * b00) * inv_det,
+        ],
+    ])
 }
 
 /// Evaluates a `TerrainComponent` deterministically into a centered `HeightfieldGrid`.

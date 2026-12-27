@@ -17,6 +17,7 @@ use zulvox_audio::inspect_audio_file;
 use zulvox_contract::{AssetDecl, AssetKind};
 use zulvox_procgen::{
     FbxImportOptions, ObjImportOptions, convert_fbx_file_to_glb, convert_obj_file_to_glb,
+    fbx::{FbxFeatureProbe, probe_fbx_features},
 };
 
 use crate::{
@@ -232,6 +233,75 @@ impl Default for ImportAssetOptions {
             timeout_s: DEFAULT_IMPORT_TIMEOUT_S,
         }
     }
+}
+
+/// Feature preservation flags recorded by [`ImportFidelityReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreservedFeatures {
+    pub skinning: bool,
+    pub morph_targets: bool,
+    pub cubic_curves: bool,
+    pub materials: bool,
+    pub tangents: bool,
+    pub external_files: bool,
+    pub unit_scale_m: f32,
+    pub handedness: String,
+}
+
+impl Default for PreservedFeatures {
+    fn default() -> Self {
+        Self {
+            skinning: true,
+            morph_targets: true,
+            cubic_curves: true,
+            materials: true,
+            tangents: true,
+            external_files: true,
+            unit_scale_m: 1.0,
+            handedness: "right-handed".to_string(),
+        }
+    }
+}
+
+/// Source or output asset structural counts compared during import validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetFeatureCounts {
+    pub meshes: usize,
+    pub joints: usize,
+    pub animations: usize,
+    pub morph_targets: usize,
+    pub materials: usize,
+    pub external_refs: usize,
+    pub cubic_curves: usize,
+    pub tangents: usize,
+}
+
+/// Structured fidelity and loss-detection report produced during asset import (`G5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFidelityReport {
+    pub source_format: String,
+    pub importer_used: String,
+    pub warnings: Vec<String>,
+    pub unsupported_features: Vec<String>,
+    pub preserved: PreservedFeatures,
+    pub source_counts: AssetFeatureCounts,
+    pub output_counts: AssetFeatureCounts,
+}
+
+/// End-to-end import provenance linking source input, chosen backend, output artifact, and fidelity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProvenance {
+    pub source_path: String,
+    pub source_format: String,
+    pub source_sha256: String,
+    pub importer_used: String,
+    pub out_path: String,
+    pub output_sha256: String,
+    pub fidelity: ImportFidelityReport,
 }
 
 /// Outcome returned by `Workspace::import_asset`.
@@ -507,7 +577,7 @@ fn validate_safe_out_path(rel_path: &str) -> Result<String, WorkspaceError> {
     Ok(clean)
 }
 
-fn inspect_glb_bytes(bytes: &[u8]) -> Result<serde_json::Value, WorkspaceError> {
+fn inspect_glb_json(bytes: &[u8]) -> Result<serde_json::Value, WorkspaceError> {
     if bytes.len() < 20 {
         return Err(WorkspaceError::ImportFailed(
             "GLB file is shorter than 20-byte header".into(),
@@ -527,9 +597,94 @@ fn inspect_glb_bytes(bytes: &[u8]) -> Result<serde_json::Value, WorkspaceError> 
             "GLB file has missing or truncated JSON chunk".into(),
         ));
     }
-    let doc: serde_json::Value = serde_json::from_slice(&bytes[20..20 + chunk_len])
-        .map_err(|e| WorkspaceError::ImportFailed(format!("invalid GLB JSON chunk: {e}")))?;
+    serde_json::from_slice(&bytes[20..20 + chunk_len])
+        .map_err(|e| WorkspaceError::ImportFailed(format!("invalid GLB JSON chunk: {e}")))
+}
+
+fn inspect_glb_bytes(bytes: &[u8]) -> Result<serde_json::Value, WorkspaceError> {
+    let doc = inspect_glb_json(bytes)?;
     Ok(summarize_gltf_json(&doc))
+}
+
+fn extract_gltf_counts(doc: &serde_json::Value) -> (AssetFeatureCounts, usize) {
+    let meshes = doc["meshes"].as_array().map(|a| a.len()).unwrap_or(0);
+    let materials = doc["materials"].as_array().map(|a| a.len()).unwrap_or(0);
+    let animations = doc["animations"].as_array().map(|a| a.len()).unwrap_or(0);
+    let joints: usize = doc["skins"]
+        .as_array()
+        .map(|skins| {
+            skins
+                .iter()
+                .map(|s| s["joints"].as_array().map(|j| j.len()).unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0);
+
+    let mut morph_targets = 0usize;
+    let mut tangents = 0usize;
+    if let Some(mesh_arr) = doc["meshes"].as_array() {
+        for mesh in mesh_arr {
+            if let Some(prims) = mesh["primitives"].as_array() {
+                for prim in prims {
+                    if let Some(targets) = prim["targets"].as_array() {
+                        morph_targets += targets.len();
+                    }
+                    if prim["attributes"]["TANGENT"].is_number() {
+                        tangents += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cubic_curves = 0usize;
+    let mut morph_weight_channels = 0usize;
+    if let Some(anim_arr) = doc["animations"].as_array() {
+        for anim in anim_arr {
+            if let Some(samplers) = anim["samplers"].as_array() {
+                for s in samplers {
+                    if s["interpolation"].as_str() == Some("CUBICSPLINE") {
+                        cubic_curves += 1;
+                    }
+                }
+            }
+            if let Some(channels) = anim["channels"].as_array() {
+                for ch in channels {
+                    if ch["target"]["path"].as_str() == Some("weights") {
+                        morph_weight_channels += 1;
+                    }
+                }
+            }
+        }
+    }
+    morph_targets = morph_targets.max(morph_weight_channels);
+
+    let mut external_refs = 0usize;
+    for arr_key in ["buffers", "images"] {
+        if let Some(items) = doc[arr_key].as_array() {
+            for item in items {
+                if let Some(uri) = item["uri"].as_str()
+                    && !uri.starts_with("data:")
+                {
+                    external_refs += 1;
+                }
+            }
+        }
+    }
+
+    (
+        AssetFeatureCounts {
+            meshes,
+            joints,
+            animations,
+            morph_targets,
+            materials,
+            external_refs,
+            cubic_curves,
+            tangents,
+        },
+        morph_weight_channels,
+    )
 }
 
 fn summarize_gltf_json(doc: &serde_json::Value) -> serde_json::Value {
@@ -538,6 +693,7 @@ fn summarize_gltf_json(doc: &serde_json::Value) -> serde_json::Value {
     let skins = doc["skins"].as_array().map(|a| a.len()).unwrap_or(0);
     let animations = doc["animations"].as_array().map(|a| a.len()).unwrap_or(0);
     let images = doc["images"].as_array().map(|a| a.len()).unwrap_or(0);
+    let (counts, morph_weight_channels) = extract_gltf_counts(doc);
     let mut has_emissive_strength = false;
     let mut max_emissive_strength = 1.0_f64;
     if let Some(mats) = doc["materials"].as_array() {
@@ -558,8 +714,14 @@ fn summarize_gltf_json(doc: &serde_json::Value) -> serde_json::Value {
         "meshes": meshes,
         "materials": materials,
         "skins": skins,
+        "joints": counts.joints,
         "animations": animations,
+        "morphTargets": counts.morph_targets,
+        "morphWeightChannels": morph_weight_channels,
+        "cubicCurves": counts.cubic_curves,
+        "tangents": counts.tangents,
         "embeddedTextures": images,
+        "externalRefs": counts.external_refs,
         "hasEmissiveStrength": has_emissive_strength,
         "maxEmissiveStrength": max_emissive_strength,
     })
@@ -718,12 +880,18 @@ fn validate_texture_bytes(ext: &str, bytes: &[u8]) -> Result<serde_json::Value, 
     }
 }
 
+struct CollectedSidecars {
+    writes: Vec<(String, Vec<u8>)>,
+    missing: Vec<String>,
+}
+
 fn collect_gltf_sidecars(
     gltf_src_dir: &Path,
     gltf_json: &serde_json::Value,
     out_parent_rel: &Path,
-) -> Result<Vec<(String, Vec<u8>)>, WorkspaceError> {
+) -> Result<CollectedSidecars, WorkspaceError> {
     let mut staged = Vec::new();
+    let mut missing = Vec::new();
     let mut uris = Vec::new();
     for arr_key in ["buffers", "images"] {
         if let Some(items) = gltf_json[arr_key].as_array() {
@@ -743,6 +911,7 @@ fn collect_gltf_sidecars(
             || p.components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
+            missing.push(uri);
             continue;
         }
         let src_file = gltf_src_dir.join(p);
@@ -751,9 +920,139 @@ fn collect_gltf_sidecars(
             let clean_dst = normalize_rel_path(&dst_rel)?;
             let bytes = fs::read(&src_file)?;
             staged.push((clean_dst, bytes));
+        } else {
+            missing.push(uri);
         }
     }
-    Ok(staged)
+    Ok(CollectedSidecars {
+        writes: staged,
+        missing,
+    })
+}
+
+fn counts_from_fbx_probe(probe: &FbxFeatureProbe) -> AssetFeatureCounts {
+    AssetFeatureCounts {
+        meshes: probe.mesh_count,
+        joints: probe.joint_count,
+        animations: probe.animation_stack_count,
+        morph_targets: usize::from(probe.has_blendshapes),
+        materials: probe.material_count,
+        external_refs: probe.texture_count,
+        cubic_curves: 0,
+        tangents: 0,
+    }
+}
+
+fn validate_source_vs_output_fidelity(
+    source_format: &str,
+    importer_used: &str,
+    source_counts: AssetFeatureCounts,
+    output_counts: AssetFeatureCounts,
+    mut preserved: PreservedFeatures,
+    mut warnings: Vec<String>,
+    mut unsupported_features: Vec<String>,
+) -> ImportFidelityReport {
+    let mut push_unsupported = |feat: &str| {
+        if !unsupported_features.iter().any(|f| f == feat) {
+            unsupported_features.push(feat.to_string());
+        }
+    };
+
+    if source_counts.joints > 0 && output_counts.joints == 0 {
+        preserved.skinning = false;
+        push_unsupported("skinning");
+        warnings.push(format!(
+            "skinning dropped by '{importer_used}': source had {} joint(s), output has 0",
+            source_counts.joints
+        ));
+    } else if source_counts.joints > 0 && output_counts.joints < source_counts.joints {
+        warnings.push(format!(
+            "joint count reduced by '{importer_used}': source {} -> output {}",
+            source_counts.joints, output_counts.joints
+        ));
+    }
+
+    if source_counts.animations > 0 && output_counts.animations == 0 {
+        push_unsupported("animations");
+        warnings.push(format!(
+            "animations dropped by '{importer_used}': source had {} animation(s), output has 0",
+            source_counts.animations
+        ));
+    } else if source_counts.animations > 0 && output_counts.animations < source_counts.animations {
+        warnings.push(format!(
+            "animation count reduced by '{importer_used}': source {} -> output {}",
+            source_counts.animations, output_counts.animations
+        ));
+    }
+
+    if source_counts.morph_targets > 0 && output_counts.morph_targets == 0 {
+        preserved.morph_targets = false;
+        push_unsupported("blendshapes");
+        warnings.push(format!(
+            "morph targets/blendshapes dropped by '{importer_used}': source had {}, output has 0",
+            source_counts.morph_targets
+        ));
+    }
+
+    if source_counts.materials > output_counts.materials {
+        if source_counts.materials > 1 && output_counts.materials <= 1 {
+            preserved.materials = false;
+            push_unsupported("multiple-materials");
+        }
+        warnings.push(format!(
+            "material count reduced by '{importer_used}': source {} -> output {}",
+            source_counts.materials, output_counts.materials
+        ));
+    }
+
+    if source_counts.meshes > 0 && output_counts.meshes == 0 {
+        warnings.push(format!(
+            "mesh count dropped by '{importer_used}': source {} -> output 0",
+            source_counts.meshes
+        ));
+    }
+
+    if source_counts.tangents > 0 && output_counts.tangents == 0 {
+        preserved.tangents = false;
+        push_unsupported("tangents");
+        warnings.push("vertex tangents were not preserved in output".to_string());
+    }
+
+    ImportFidelityReport {
+        source_format: source_format.to_string(),
+        importer_used: importer_used.to_string(),
+        warnings,
+        unsupported_features,
+        preserved,
+        source_counts,
+        output_counts,
+    }
+}
+
+fn try_fbx_external_bridges(
+    tools: &ImportToolsStatus,
+    opts: &ImportAssetOptions,
+    warnings: &mut Vec<String>,
+) -> Option<(String, Vec<u8>, serde_json::Value)> {
+    if let Some(ref bin) = tools.blender.path {
+        match run_blender_bridge(bin, "fbx", &opts.source_path, opts) {
+            Ok((bytes, details)) => return Some(("blender".to_string(), bytes, details)),
+            Err(e) => warnings.push(format!("Blender FBX fallback failed: {e}")),
+        }
+    }
+    if let Some(ref bin) = tools.assimp.path {
+        match run_assimp_bridge(bin, &opts.source_path, opts.timeout_s) {
+            Ok((bytes, details)) => return Some(("assimp".to_string(), bytes, details)),
+            Err(e) => warnings.push(format!("Assimp FBX fallback failed: {e}")),
+        }
+    }
+    if let Some(ref bin) = tools.fbx2gltf.path {
+        match run_fbx2gltf_bridge(bin, &opts.source_path, opts.timeout_s) {
+            Ok((bytes, details)) => return Some(("fbx2gltf".to_string(), bytes, details)),
+            Err(e) => warnings.push(format!("FBX2glTF fallback failed: {e}")),
+        }
+    }
+    None
 }
 
 impl Workspace {
@@ -809,12 +1108,16 @@ impl Workspace {
             .and_then(|s| s.to_str())
             .unwrap_or("imported_asset");
 
-        let (kind, default_out, backend_used, out_bytes, details): (
+        let source_bytes_for_hash = fs::read(&opts.source_path)?;
+        let source_sha256 = hex::encode(Sha256::digest(&source_bytes_for_hash));
+
+        let (kind, default_out, backend_used, out_bytes, details, mut fidelity): (
             AssetKind,
             String,
             String,
             Vec<u8>,
             serde_json::Value,
+            ImportFidelityReport,
         ) = match ext.as_str() {
             "obj" => {
                 let default_out = format!("assets/{stem}.glb");
@@ -840,12 +1143,27 @@ impl Workspace {
                             "boundsMin": rep.bounds_min,
                             "boundsMax": rep.bounds_max,
                         });
+                        let counts = AssetFeatureCounts {
+                            meshes: 1,
+                            materials: rep.material_count,
+                            ..Default::default()
+                        };
+                        let fidelity = ImportFidelityReport {
+                            source_format: "obj".to_string(),
+                            importer_used: "native-obj".to_string(),
+                            warnings: Vec::new(),
+                            unsupported_features: Vec::new(),
+                            preserved: PreservedFeatures::default(),
+                            source_counts: counts.clone(),
+                            output_counts: counts,
+                        };
                         (
                             AssetKind::Mesh,
                             default_out,
                             "native-obj".to_string(),
                             rep.glb_bytes,
                             details,
+                            fidelity,
                         )
                     }
                     ImportBackend::Blender => {
@@ -858,12 +1176,25 @@ impl Workspace {
                         })?;
                         let (bytes, details) =
                             run_blender_bridge(&bin, "obj", &opts.source_path, opts)?;
+                        let (out_counts, _) = inspect_glb_json(&bytes)
+                            .map(|d| extract_gltf_counts(&d))
+                            .unwrap_or_default();
+                        let fidelity = ImportFidelityReport {
+                            source_format: "obj".to_string(),
+                            importer_used: "blender".to_string(),
+                            warnings: Vec::new(),
+                            unsupported_features: Vec::new(),
+                            preserved: PreservedFeatures::default(),
+                            source_counts: out_counts.clone(),
+                            output_counts: out_counts,
+                        };
                         (
                             AssetKind::Mesh,
                             default_out,
                             "blender".to_string(),
                             bytes,
                             details,
+                            fidelity,
                         )
                     }
                     ImportBackend::Assimp => {
@@ -875,12 +1206,25 @@ impl Workspace {
                         })?;
                         let (bytes, details) =
                             run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
+                        let (out_counts, _) = inspect_glb_json(&bytes)
+                            .map(|d| extract_gltf_counts(&d))
+                            .unwrap_or_default();
+                        let fidelity = ImportFidelityReport {
+                            source_format: "obj".to_string(),
+                            importer_used: "assimp".to_string(),
+                            warnings: Vec::new(),
+                            unsupported_features: Vec::new(),
+                            preserved: PreservedFeatures::default(),
+                            source_counts: out_counts.clone(),
+                            output_counts: out_counts,
+                        };
                         (
                             AssetKind::Mesh,
                             default_out,
                             "assimp".to_string(),
                             bytes,
                             details,
+                            fidelity,
                         )
                     }
                     ImportBackend::Fbx2Gltf => {
@@ -906,163 +1250,239 @@ impl Workspace {
                     )
                 })?;
                 let (bytes, details) = run_blender_bridge(&bin, "blend", &opts.source_path, opts)?;
+                let (out_counts, _) = inspect_glb_json(&bytes)
+                    .map(|d| extract_gltf_counts(&d))
+                    .unwrap_or_default();
+                let fidelity = ImportFidelityReport {
+                    source_format: "blend".to_string(),
+                    importer_used: "blender".to_string(),
+                    warnings: Vec::new(),
+                    unsupported_features: Vec::new(),
+                    preserved: PreservedFeatures::default(),
+                    source_counts: out_counts.clone(),
+                    output_counts: out_counts,
+                };
                 (
                     AssetKind::Mesh,
                     format!("assets/{stem}.glb"),
                     "blender".to_string(),
                     bytes,
                     details,
+                    fidelity,
                 )
             }
             "fbx" => {
                 let tools = probe_import_tools();
                 let default_out = format!("assets/{stem}.glb");
-                match opts.backend {
-                    ImportBackend::Auto => {
-                        let fbx_opts = FbxImportOptions {
-                            scale: opts.scale,
-                            ground_y: opts.ground_y,
-                            center_xz: opts.center_xz,
-                        };
-                        match convert_fbx_file_to_glb(&opts.source_path, fbx_opts) {
-                            Ok(rep) => {
-                                let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
-                                details["fbxFormat"] = serde_json::json!(rep.fbx_format);
-                                details["fbxVersion"] = serde_json::json!(rep.fbx_version);
-                                details["vertexCount"] = serde_json::json!(rep.vertex_count);
-                                details["triangleCount"] = serde_json::json!(rep.triangle_count);
-                                (
-                                    AssetKind::Mesh,
-                                    default_out,
-                                    "native-fbx".to_string(),
-                                    rep.glb_bytes,
-                                    details,
-                                )
-                            }
-                            Err(native_err) => {
-                                if let Some(bin) = tools.blender.path {
-                                    let (bytes, details) =
-                                        run_blender_bridge(&bin, "fbx", &opts.source_path, opts)?;
-                                    (
-                                        AssetKind::Mesh,
-                                        default_out,
-                                        "blender".to_string(),
-                                        bytes,
-                                        details,
-                                    )
-                                } else if let Some(bin) = tools.assimp.path {
-                                    let (bytes, details) =
-                                        run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
-                                    (
-                                        AssetKind::Mesh,
-                                        default_out,
-                                        "assimp".to_string(),
-                                        bytes,
-                                        details,
-                                    )
-                                } else if let Some(bin) = tools.fbx2gltf.path {
-                                    let (bytes, details) = run_fbx2gltf_bridge(
-                                        &bin,
-                                        &opts.source_path,
-                                        opts.timeout_s,
-                                    )?;
-                                    (
-                                        AssetKind::Mesh,
-                                        default_out,
-                                        "fbx2gltf".to_string(),
-                                        bytes,
-                                        details,
-                                    )
+                let probe = probe_fbx_features(&opts.source_path).ok();
+                let source_counts = probe
+                    .as_ref()
+                    .map(counts_from_fbx_probe)
+                    .unwrap_or_default();
+                let mut warnings = Vec::new();
+                let mut unsupported_features = Vec::new();
+
+                let (backend_used, bytes, details): (String, Vec<u8>, serde_json::Value) =
+                    match opts.backend {
+                        ImportBackend::Auto => {
+                            let needs_external = probe
+                                .as_ref()
+                                .is_some_and(FbxFeatureProbe::needs_external_bridge);
+                            if needs_external {
+                                if let Some(ext_res) =
+                                    try_fbx_external_bridges(&tools, opts, &mut warnings)
+                                {
+                                    ext_res
                                 } else {
-                                    return Err(WorkspaceError::ImportFailed(format!(
-                                        "native FBX import failed: {native_err}"
-                                    )));
+                                    if let Some(ref p) = probe {
+                                        for feat in &p.unsupported_by_native {
+                                            if !unsupported_features.contains(feat) {
+                                                unsupported_features.push(feat.clone());
+                                            }
+                                        }
+                                        warnings.push(format!(
+                                            "FBX source uses features unsupported by native converter ({}) and no external FBX bridge (blender/assimp/fbx2gltf) succeeded; falling back to geometry-only native FBX",
+                                            p.unsupported_by_native.join(", ")
+                                        ));
+                                    }
+                                    let fbx_opts = FbxImportOptions {
+                                        scale: opts.scale,
+                                        ground_y: opts.ground_y,
+                                        center_xz: opts.center_xz,
+                                    };
+                                    let rep = convert_fbx_file_to_glb(&opts.source_path, fbx_opts)
+                                        .map_err(|e| WorkspaceError::ImportFailed(e.to_string()))?;
+                                    let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
+                                    details["fbxFormat"] = serde_json::json!(rep.fbx_format);
+                                    details["fbxVersion"] = serde_json::json!(rep.fbx_version);
+                                    details["vertexCount"] = serde_json::json!(rep.vertex_count);
+                                    details["triangleCount"] =
+                                        serde_json::json!(rep.triangle_count);
+                                    ("native-fbx".to_string(), rep.glb_bytes, details)
+                                }
+                            } else {
+                                let fbx_opts = FbxImportOptions {
+                                    scale: opts.scale,
+                                    ground_y: opts.ground_y,
+                                    center_xz: opts.center_xz,
+                                };
+                                match convert_fbx_file_to_glb(&opts.source_path, fbx_opts) {
+                                    Ok(rep) => {
+                                        let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
+                                        details["fbxFormat"] = serde_json::json!(rep.fbx_format);
+                                        details["fbxVersion"] = serde_json::json!(rep.fbx_version);
+                                        details["vertexCount"] =
+                                            serde_json::json!(rep.vertex_count);
+                                        details["triangleCount"] =
+                                            serde_json::json!(rep.triangle_count);
+                                        ("native-fbx".to_string(), rep.glb_bytes, details)
+                                    }
+                                    Err(native_err) => {
+                                        warnings.push(format!(
+                                            "native FBX failed ({native_err}); trying external bridge"
+                                        ));
+                                        try_fbx_external_bridges(&tools, opts, &mut warnings)
+                                            .ok_or_else(|| {
+                                                WorkspaceError::ImportFailed(format!(
+                                                    "native FBX import failed: {native_err}"
+                                                ))
+                                            })?
+                                    }
                                 }
                             }
                         }
+                        ImportBackend::Blender => {
+                            let bin = tools.blender.path.ok_or_else(|| {
+                                WorkspaceError::ImportToolMissing(
+                                    "Blender not found (install Blender or set ZULVOX_BLENDER_BIN)"
+                                        .into(),
+                                )
+                            })?;
+                            let (bytes, details) =
+                                run_blender_bridge(&bin, "fbx", &opts.source_path, opts)?;
+                            ("blender".to_string(), bytes, details)
+                        }
+                        ImportBackend::Assimp => {
+                            let bin = tools.assimp.path.ok_or_else(|| {
+                                WorkspaceError::ImportToolMissing(
+                                    "Assimp not found (install assimp or set ZULVOX_ASSIMP_BIN)"
+                                        .into(),
+                                )
+                            })?;
+                            let (bytes, details) =
+                                run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
+                            ("assimp".to_string(), bytes, details)
+                        }
+                        ImportBackend::Fbx2Gltf => {
+                            let bin = tools.fbx2gltf.path.ok_or_else(|| {
+                                WorkspaceError::ImportToolMissing(
+                                    "FBX2glTF not found (install FBX2glTF or set ZULVOX_FBX2GLTF_BIN)"
+                                        .into(),
+                                )
+                            })?;
+                            let (bytes, details) =
+                                run_fbx2gltf_bridge(&bin, &opts.source_path, opts.timeout_s)?;
+                            ("fbx2gltf".to_string(), bytes, details)
+                        }
+                        ImportBackend::Native => {
+                            if let Some(ref p) = probe
+                                && p.needs_external_bridge()
+                            {
+                                for feat in &p.unsupported_by_native {
+                                    if !unsupported_features.contains(feat) {
+                                        unsupported_features.push(feat.clone());
+                                    }
+                                }
+                                warnings.push(format!(
+                                    "explicit native FBX backend drops: {}",
+                                    p.unsupported_by_native.join(", ")
+                                ));
+                            }
+                            let fbx_opts = FbxImportOptions {
+                                scale: opts.scale,
+                                ground_y: opts.ground_y,
+                                center_xz: opts.center_xz,
+                            };
+                            let rep = convert_fbx_file_to_glb(&opts.source_path, fbx_opts)
+                                .map_err(|e| WorkspaceError::ImportFailed(e.to_string()))?;
+                            let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
+                            details["fbxFormat"] = serde_json::json!(rep.fbx_format);
+                            details["fbxVersion"] = serde_json::json!(rep.fbx_version);
+                            details["vertexCount"] = serde_json::json!(rep.vertex_count);
+                            details["triangleCount"] = serde_json::json!(rep.triangle_count);
+                            ("native-fbx".to_string(), rep.glb_bytes, details)
+                        }
+                    };
+
+                let (out_counts, morph_weight_channels) = inspect_glb_json(&bytes)
+                    .map(|d| extract_gltf_counts(&d))
+                    .unwrap_or_default();
+                let mut preserved = PreservedFeatures::default();
+                if let Some(ref p) = probe {
+                    preserved.unit_scale_m = p.unit_scale_m;
+                    preserved.handedness = p.handedness.clone();
+                    if p.has_textures && backend_used == "native-fbx" {
+                        preserved.external_files = false;
                     }
-                    ImportBackend::Blender => {
-                        let bin = tools.blender.path.ok_or_else(|| {
-                            WorkspaceError::ImportToolMissing(
-                                "Blender not found (install Blender or set ZULVOX_BLENDER_BIN)"
-                                    .into(),
-                            )
-                        })?;
-                        let (bytes, details) =
-                            run_blender_bridge(&bin, "fbx", &opts.source_path, opts)?;
-                        (
-                            AssetKind::Mesh,
-                            default_out,
-                            "blender".to_string(),
-                            bytes,
-                            details,
-                        )
-                    }
-                    ImportBackend::Assimp => {
-                        let bin = tools.assimp.path.ok_or_else(|| {
-                            WorkspaceError::ImportToolMissing(
-                                "Assimp not found (install assimp or set ZULVOX_ASSIMP_BIN)".into(),
-                            )
-                        })?;
-                        let (bytes, details) =
-                            run_assimp_bridge(&bin, &opts.source_path, opts.timeout_s)?;
-                        (
-                            AssetKind::Mesh,
-                            default_out,
-                            "assimp".to_string(),
-                            bytes,
-                            details,
-                        )
-                    }
-                    ImportBackend::Fbx2Gltf => {
-                        let bin = tools.fbx2gltf.path.ok_or_else(|| {
-                            WorkspaceError::ImportToolMissing(
-                                "FBX2glTF not found (install FBX2glTF or set ZULVOX_FBX2GLTF_BIN)"
-                                    .into(),
-                            )
-                        })?;
-                        let (bytes, details) =
-                            run_fbx2gltf_bridge(&bin, &opts.source_path, opts.timeout_s)?;
-                        (
-                            AssetKind::Mesh,
-                            default_out,
-                            "fbx2gltf".to_string(),
-                            bytes,
-                            details,
-                        )
-                    }
-                    ImportBackend::Native => {
-                        let fbx_opts = FbxImportOptions {
-                            scale: opts.scale,
-                            ground_y: opts.ground_y,
-                            center_xz: opts.center_xz,
-                        };
-                        let rep = convert_fbx_file_to_glb(&opts.source_path, fbx_opts)
-                            .map_err(|e| WorkspaceError::ImportFailed(e.to_string()))?;
-                        let mut details = inspect_glb_bytes(&rep.glb_bytes)?;
-                        details["fbxFormat"] = serde_json::json!(rep.fbx_format);
-                        details["fbxVersion"] = serde_json::json!(rep.fbx_version);
-                        details["vertexCount"] = serde_json::json!(rep.vertex_count);
-                        details["triangleCount"] = serde_json::json!(rep.triangle_count);
-                        (
-                            AssetKind::Mesh,
-                            default_out,
-                            "native-fbx".to_string(),
-                            rep.glb_bytes,
-                            details,
-                        )
+                    if (p.unit_scale_m - 1.0).abs() > 1e-4 && backend_used == "native-fbx" {
+                        warnings.push(format!(
+                            "FBX source unit scale is {} m/unit (UnitScaleFactor={}); verify scale option",
+                            p.unit_scale_m, p.unit_scale_factor
+                        ));
                     }
                 }
+                if morph_weight_channels > 0 {
+                    warnings.push(format!(
+                        "output GLB contains {morph_weight_channels} MorphTargetWeights channel(s) not evaluated by skeletal runtime"
+                    ));
+                }
+                let fidelity = validate_source_vs_output_fidelity(
+                    "fbx",
+                    &backend_used,
+                    source_counts,
+                    out_counts,
+                    preserved,
+                    warnings,
+                    unsupported_features,
+                );
+                (
+                    AssetKind::Mesh,
+                    default_out,
+                    backend_used,
+                    bytes,
+                    details,
+                    fidelity,
+                )
             }
             "glb" => {
                 let bytes = fs::read(&opts.source_path)?;
-                let details = inspect_glb_bytes(&bytes)?;
+                let doc = inspect_glb_json(&bytes)?;
+                let details = summarize_gltf_json(&doc);
+                let (counts, morph_weight_channels) = extract_gltf_counts(&doc);
+                let mut warnings = Vec::new();
+                let mut unsupported = Vec::new();
+                if morph_weight_channels > 0 {
+                    unsupported.push("morph-target-weights".to_string());
+                    warnings.push(format!(
+                        "GLB contains {morph_weight_channels} MorphTargetWeights animation channel(s) which are not driven by skeletal runtime"
+                    ));
+                }
+                let fidelity = ImportFidelityReport {
+                    source_format: "glb".to_string(),
+                    importer_used: "native-glb".to_string(),
+                    warnings,
+                    unsupported_features: unsupported,
+                    preserved: PreservedFeatures::default(),
+                    source_counts: counts.clone(),
+                    output_counts: counts,
+                };
                 (
                     AssetKind::Mesh,
                     format!("assets/{file_name}"),
                     "native-glb".to_string(),
                     bytes,
                     details,
+                    fidelity,
                 )
             }
             "gltf" => {
@@ -1070,12 +1490,31 @@ impl Workspace {
                 let doc: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| WorkspaceError::ImportFailed(format!("invalid glTF JSON: {e}")))?;
                 let details = summarize_gltf_json(&doc);
+                let (counts, morph_weight_channels) = extract_gltf_counts(&doc);
+                let mut warnings = Vec::new();
+                let mut unsupported = Vec::new();
+                if morph_weight_channels > 0 {
+                    unsupported.push("morph-target-weights".to_string());
+                    warnings.push(format!(
+                        "glTF contains {morph_weight_channels} MorphTargetWeights animation channel(s) which are not driven by skeletal runtime"
+                    ));
+                }
+                let fidelity = ImportFidelityReport {
+                    source_format: "gltf".to_string(),
+                    importer_used: "native-gltf".to_string(),
+                    warnings,
+                    unsupported_features: unsupported,
+                    preserved: PreservedFeatures::default(),
+                    source_counts: counts.clone(),
+                    output_counts: counts,
+                };
                 (
                     AssetKind::Mesh,
                     format!("assets/{file_name}"),
                     "native-gltf".to_string(),
                     bytes,
                     details,
+                    fidelity,
                 )
             }
             "wav" | "ogg" | "oga" | "mp3" => {
@@ -1083,23 +1522,44 @@ impl Workspace {
                     .map_err(|e| WorkspaceError::ImportFailed(e.to_string()))?;
                 let bytes = fs::read(&opts.source_path)?;
                 let details = serde_json::to_value(&info)?;
+                let importer_used = format!("native-{}", info.format.as_str());
+                let fidelity = ImportFidelityReport {
+                    source_format: ext.clone(),
+                    importer_used: importer_used.clone(),
+                    warnings: Vec::new(),
+                    unsupported_features: Vec::new(),
+                    preserved: PreservedFeatures::default(),
+                    source_counts: AssetFeatureCounts::default(),
+                    output_counts: AssetFeatureCounts::default(),
+                };
                 (
                     AssetKind::Audio,
                     format!("assets/{file_name}"),
-                    format!("native-{}", info.format.as_str()),
+                    importer_used,
                     bytes,
                     details,
+                    fidelity,
                 )
             }
             "png" | "jpg" | "jpeg" | "hdr" | "ktx2" => {
                 let bytes = fs::read(&opts.source_path)?;
                 let details = validate_texture_bytes(&ext, &bytes)?;
+                let fidelity = ImportFidelityReport {
+                    source_format: ext.clone(),
+                    importer_used: "native-texture".to_string(),
+                    warnings: Vec::new(),
+                    unsupported_features: Vec::new(),
+                    preserved: PreservedFeatures::default(),
+                    source_counts: AssetFeatureCounts::default(),
+                    output_counts: AssetFeatureCounts::default(),
+                };
                 (
                     AssetKind::Texture,
                     format!("assets/{file_name}"),
                     "native-texture".to_string(),
                     bytes,
                     details,
+                    fidelity,
                 )
             }
             other => {
@@ -1120,13 +1580,23 @@ impl Workspace {
                 .parent()
                 .unwrap_or_else(|| Path::new(""));
             let sidecars = collect_gltf_sidecars(src_dir, &gltf_doc, out_parent_rel)?;
-            let count = sidecars.len();
-            for (path, bytes) in sidecars {
+            let count = sidecars.writes.len();
+            for (path, bytes) in sidecars.writes {
                 staged_writes.push(StagedWrite {
                     path,
                     new_bytes: bytes,
                     pre_write_disk_bytes: None,
                 });
+            }
+            if !sidecars.missing.is_empty() {
+                fidelity.preserved.external_files = false;
+                fidelity
+                    .unsupported_features
+                    .push("missing-external-files".to_string());
+                fidelity.warnings.push(format!(
+                    "missing external glTF sidecar file(s): {}",
+                    sidecars.missing.join(", ")
+                ));
             }
             if let Some(obj) = final_details.as_object_mut() {
                 obj.insert("sidecarsCopied".into(), serde_json::json!(count));
@@ -1134,6 +1604,19 @@ impl Workspace {
         }
 
         let sha256 = hex::encode(Sha256::digest(&out_bytes));
+        let provenance = ImportProvenance {
+            source_path: opts.source_path.display().to_string(),
+            source_format: ext.clone(),
+            source_sha256,
+            importer_used: backend_used.clone(),
+            out_path: clean_out.clone(),
+            output_sha256: sha256.clone(),
+            fidelity: fidelity.clone(),
+        };
+        if let Some(obj) = final_details.as_object_mut() {
+            obj.insert("fidelityReport".into(), serde_json::to_value(&fidelity)?);
+            obj.insert("provenance".into(), serde_json::to_value(&provenance)?);
+        }
         let bytes_len = out_bytes.len() as u64;
         staged_writes.push(StagedWrite {
             path: clean_out.clone(),

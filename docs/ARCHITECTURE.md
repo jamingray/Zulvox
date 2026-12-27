@@ -59,7 +59,7 @@ zulvox-contract       (zero engine/IO runtime deps; serde, schemars, json-patch,
 │       ├── zulvox-render   (wgpu 3D PBR + 2D sprite/tilemap + /inspect [M3])
 │       ├── zulvox-ui       (canonical UI Tree IR + taffy + wgpu [M4]; TSX/CSS [M6])
 │       ├── zulvox-audio    (spatial mixer + DSP + adaptive music + synth [M4/v2.5])
-│       ├── zulvox-nav      (3D navmesh + 2D grid + NPC AI [M5])
+│       ├── zulvox-nav      (3D layered grid + 2D grid + NPC AI [M5])
 │       ├── zulvox-playtest (headless goal playtester & selftest runner [M4/M8])
 │       ├── zulvox-profiler (ring buffer, /profile/why, Perfetto export [M7])
 │       ├── zulvox-net      (deterministic rollback, LAN lobby, late-join sync [v1.9/v3.4])

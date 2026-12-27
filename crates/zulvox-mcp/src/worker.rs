@@ -1,10 +1,19 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+
+/// Maximum number of concurrent/pending tool or worker operations before returning `queue_full`.
+pub const MAX_TOOL_QUEUE_DEPTH: usize = 64;
+
+/// Default tick chunk size for long `play_step` / `step_many` operations.
+pub const PLAY_STEP_CHUNK_TICKS: u64 = 120;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -21,13 +30,30 @@ pub struct WorkerHandshake {
     pub pid: u32,
 }
 
-pub struct ManagedWorker {
-    pub handshake: WorkerHandshake,
-    pub session_id: String,
+struct WorkerProcess {
     child: Child,
     // Kept open so `--parent-pipe` closes cleanly on worker stop or MCP server crash.
     stdin_keepalive: Option<ChildStdin>,
+}
+
+struct WorkerQueueGuard {
+    _permit: OwnedSemaphorePermit,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Drop for WorkerQueueGuard {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct ManagedWorker {
+    pub handshake: WorkerHandshake,
+    pub session_id: String,
+    process: Mutex<Option<WorkerProcess>>,
     client: reqwest::Client,
+    request_queue: Arc<Semaphore>,
+    pending_requests: Arc<AtomicUsize>,
 }
 
 impl ManagedWorker {
@@ -134,10 +160,86 @@ impl ManagedWorker {
         Ok(Self {
             handshake,
             session_id,
-            child,
-            stdin_keepalive,
+            process: Mutex::new(Some(WorkerProcess {
+                child,
+                stdin_keepalive,
+            })),
             client,
+            request_queue: Arc::new(Semaphore::new(MAX_TOOL_QUEUE_DEPTH)),
+            pending_requests: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    #[cfg(test)]
+    pub fn from_in_process_handshake(handshake: WorkerHandshake) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("HTTP client");
+        Self {
+            session_id: handshake.session_id.clone(),
+            handshake,
+            process: Mutex::new(None),
+            client,
+            request_queue: Arc::new(Semaphore::new(MAX_TOOL_QUEUE_DEPTH)),
+            pending_requests: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn pending_queue_depth(&self) -> usize {
+        self.pending_requests.load(Ordering::Acquire)
+    }
+
+    fn try_acquire_request_slot(&self) -> Result<WorkerQueueGuard, String> {
+        let permit = self
+            .request_queue
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                format!(
+                    "queue_full: worker '{}' pending request queue full (max depth {})",
+                    self.session_id, MAX_TOOL_QUEUE_DEPTH
+                )
+            })?;
+        self.pending_requests.fetch_add(1, Ordering::AcqRel);
+        Ok(WorkerQueueGuard {
+            _permit: permit,
+            pending: Arc::clone(&self.pending_requests),
+        })
+    }
+
+    pub async fn current_tick(&self) -> Result<u64, String> {
+        let val = self.request("GET", "/frame", None).await?;
+        val.as_u64()
+            .ok_or_else(|| format!("unexpected /frame response from worker: {val}"))
+    }
+
+    pub async fn check_ownership(
+        &self,
+        expected_session_id: Option<&str>,
+        expected_tick: Option<u64>,
+    ) -> Result<(), (&'static str, String)> {
+        if let Some(expected_sid) = expected_session_id
+            && expected_sid != self.session_id
+        {
+            return Err((
+                "session_mismatch",
+                format!(
+                    "expected session '{expected_sid}', active worker session is '{}'",
+                    self.session_id
+                ),
+            ));
+        }
+        if let Some(exp_tick) = expected_tick {
+            let actual_tick = self.current_tick().await.map_err(|e| ("worker_error", e))?;
+            if actual_tick != exp_tick {
+                return Err((
+                    "tick_mismatch",
+                    format!("expected tick {exp_tick}, worker is at tick {actual_tick}"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn request(
@@ -146,6 +248,7 @@ impl ManagedWorker {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        let _guard = self.try_acquire_request_slot()?;
         let rel = if path.starts_with('/') {
             path.to_string()
         } else {
@@ -180,28 +283,35 @@ impl ManagedWorker {
         Ok(val)
     }
 
-    pub async fn stop(mut self) {
+    pub async fn stop(&self) {
         let _ = self
             .request("POST", "/shutdown", Some(serde_json::json!({})))
             .await;
-        drop(self.stdin_keepalive.take());
+        let mut proc_opt = self.process.lock().await;
+        let Some(ref mut proc_guard) = *proc_opt else {
+            return;
+        };
+        drop(proc_guard.stdin_keepalive.take());
         for _ in 0..20 {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Ok(Some(_)) = proc_guard.child.try_wait() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = proc_guard.child.kill();
+        let _ = proc_guard.child.wait();
     }
 }
 
 impl Drop for ManagedWorker {
     fn drop(&mut self) {
-        drop(self.stdin_keepalive.take());
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let Some(ref mut proc_guard) = *self.process.get_mut() else {
+            return;
+        };
+        drop(proc_guard.stdin_keepalive.take());
+        if let Ok(None) = proc_guard.child.try_wait() {
+            let _ = proc_guard.child.kill();
+            let _ = proc_guard.child.wait();
         }
     }
 }

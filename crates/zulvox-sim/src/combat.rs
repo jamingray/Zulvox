@@ -117,27 +117,38 @@ impl StatsRuntimeState {
     }
 
     /// Advances timed status effects and applies `Dot`/`Regen` ticks. Returns `(hp_delta, died)`.
+    ///
+    /// Both continuous (`tick_interval_s == None`) and discrete (`tick_interval_s == Some(interval)`)
+    /// periodic effects clip against `active_dt = dt.min(remaining_s.max(0.0))` so expiring effects
+    /// are pro-rated to their active fraction of the tick rather than applying full-tick deltas.
     pub fn step_effects(&mut self, dt: f32) -> (f32, bool) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut hp_delta = 0.0f32;
         let mut pending: Vec<(String, f32)> = Vec::new();
         for eff in &mut self.active_effects {
+            let active_dt = dt.min(eff.remaining_s.max(0.0));
             eff.remaining_s -= dt;
-            if matches!(eff.op, StatusEffectOp::Dot | StatusEffectOp::Regen) {
+            if matches!(eff.op, StatusEffectOp::Dot | StatusEffectOp::Regen) && active_dt > 0.0 {
                 let sign = if eff.op == StatusEffectOp::Dot {
                     -1.0
                 } else {
                     1.0
                 };
+                let value = if eff.value.is_finite() {
+                    eff.value
+                } else {
+                    0.0
+                };
                 if let Some(interval) = eff.tick_interval_s
                     && interval > 1e-4
                 {
-                    eff.tick_accum_s += dt;
+                    eff.tick_accum_s += active_dt;
                     while eff.tick_accum_s >= interval {
                         eff.tick_accum_s -= interval;
-                        pending.push((eff.stat.clone(), sign * eff.value));
+                        pending.push((eff.stat.clone(), sign * value));
                     }
                 } else {
-                    pending.push((eff.stat.clone(), sign * eff.value * dt));
+                    pending.push((eff.stat.clone(), sign * value * active_dt));
                 }
             }
         }
@@ -173,12 +184,18 @@ fn apply_periodic_stat(st: &mut StatsRuntimeState, stat: &str, delta: f32, hp_de
 /// Maximum number of deduplicated hit IDs retained per entity (`SIM3`).
 pub const MAX_HIT_DEDUPE_PER_ENTITY: usize = 64;
 
-/// Per-entity combat runtime state tracking i-frames and per-hit-ID deduplication (`0xA9`).
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Per-entity combat runtime state tracking i-frames, attack-cycle counter, and per-hit-ID deduplication (`0xA9`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CombatRuntimeState {
     #[serde(default)]
     pub i_frame_timer_s: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub attack_instance: u64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hit_dedupe: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -186,6 +203,38 @@ pub struct CombatRuntimeState {
 }
 
 impl CombatRuntimeState {
+    /// Advances `attack_instance` for a new attack swing / hitbox activation cycle.
+    ///
+    /// Wraps from `u64::MAX` directly to `1` so an active attack never uses `0`.
+    pub fn begin_attack(&mut self) -> u64 {
+        self.attack_instance = self.attack_instance.checked_add(1).unwrap_or(1);
+        self.attack_instance
+    }
+
+    /// Formats the canonical hit-dedupe key `"{attacker_id}#{attack_instance}:{hit_id}"`.
+    pub fn canonical_hit_key(
+        attacker_id: &str,
+        attack_instance: u64,
+        raw_hit_id: Option<&str>,
+    ) -> String {
+        let hit_id = match raw_hit_id {
+            Some(h) if !h.is_empty() => h,
+            _ => "default",
+        };
+        format!("{attacker_id}#{attack_instance}:{hit_id}")
+    }
+
+    /// Records a scoped hit using [`Self::canonical_hit_key`] inside the bounded FIFO dedupe ring.
+    pub fn record_scoped_hit(
+        &mut self,
+        attacker_id: &str,
+        attack_instance: u64,
+        raw_hit_id: Option<&str>,
+    ) -> bool {
+        let key = Self::canonical_hit_key(attacker_id, attack_instance, raw_hit_id);
+        self.record_hit(&key)
+    }
+
     /// Records `hit_id` if unseen, evicting the oldest entry once `MAX_HIT_DEDUPE_PER_ENTITY` is reached.
     ///
     /// Returns `true` when `hit_id` was newly recorded, or `false` if it was already present.

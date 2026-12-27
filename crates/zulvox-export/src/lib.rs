@@ -2,6 +2,7 @@
 //! for Zulvox (Milestone 8).
 
 pub mod apple;
+pub mod capability;
 pub mod matrix;
 pub mod mobile;
 pub mod pak;
@@ -32,6 +33,7 @@ use zulvox_script::typecheck_project;
 pub use apple::{
     export_ios_bundle, export_macos_bundle, has_macho_magic, verify_ios_bundle, verify_macos_bundle,
 };
+pub use capability::{CapabilityDiagnostic, TargetCapabilityManifest, build_capability_manifest};
 pub use matrix::{
     ExportMatrixReport, MatrixCase, MatrixCaseResult, MatrixTestMode, default_benchmark_cases,
     run_export_matrix,
@@ -130,14 +132,110 @@ pub struct ExportConfig {
     pub skip_validation: bool,
 }
 
-/// Execution status for a target runtime verification step.
+/// Execution status for a target verification stage (`X1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum TargetExecutionStatus {
+pub enum StageStatus {
     Passed,
     Failed,
     Skipped,
     Unsupported,
+}
+
+/// Backward-compatible alias for [`StageStatus`].
+pub type TargetExecutionStatus = StageStatus;
+
+/// Named verification stages in the `X1` release qualification pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum VerificationStage {
+    Package,
+    ContentValidation,
+    NativeBuild,
+    Launch,
+    RenderedFrame,
+    Scenario,
+    DigestComparison,
+    Signing,
+}
+
+/// Independent per-stage verification results (`X1`).
+///
+/// Any missing required stage (`!= StageStatus::Passed`) marks `release_ok = false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportVerificationStages {
+    pub package: StageStatus,
+    pub content_validation: StageStatus,
+    pub native_build: StageStatus,
+    pub launch: StageStatus,
+    pub rendered_frame: StageStatus,
+    pub scenario: StageStatus,
+    pub digest_comparison: StageStatus,
+    pub signing: StageStatus,
+}
+
+impl ExportVerificationStages {
+    /// Returns the status of `stage`.
+    pub fn status(&self, stage: VerificationStage) -> StageStatus {
+        match stage {
+            VerificationStage::Package => self.package,
+            VerificationStage::ContentValidation => self.content_validation,
+            VerificationStage::NativeBuild => self.native_build,
+            VerificationStage::Launch => self.launch,
+            VerificationStage::RenderedFrame => self.rendered_frame,
+            VerificationStage::Scenario => self.scenario,
+            VerificationStage::DigestComparison => self.digest_comparison,
+            VerificationStage::Signing => self.signing,
+        }
+    }
+
+    /// Returns `true` iff `required` is non-empty and every required stage is [`StageStatus::Passed`].
+    pub fn release_ok_for(&self, required: &[VerificationStage]) -> bool {
+        !required.is_empty()
+            && required
+                .iter()
+                .all(|&stage| self.status(stage) == StageStatus::Passed)
+    }
+
+    /// Returns the required stages for `target` under the given options.
+    pub fn required_stages(
+        target: ExportTarget,
+        require_digest: bool,
+        require_rendered_frame: bool,
+        require_signing: bool,
+    ) -> Vec<VerificationStage> {
+        let mut req = vec![
+            VerificationStage::Package,
+            VerificationStage::ContentValidation,
+        ];
+        match target {
+            ExportTarget::Windows | ExportTarget::Linux | ExportTarget::Macos => {
+                req.push(VerificationStage::NativeBuild);
+                req.push(VerificationStage::Launch);
+                req.push(VerificationStage::Scenario);
+            }
+            ExportTarget::Android | ExportTarget::Ios => {
+                req.push(VerificationStage::NativeBuild);
+                req.push(VerificationStage::Launch);
+                req.push(VerificationStage::Scenario);
+            }
+            ExportTarget::Web => {
+                req.push(VerificationStage::Launch);
+                req.push(VerificationStage::Scenario);
+            }
+        }
+        if require_rendered_frame {
+            req.push(VerificationStage::RenderedFrame);
+        }
+        if require_digest {
+            req.push(VerificationStage::DigestComparison);
+        }
+        if require_signing {
+            req.push(VerificationStage::Signing);
+        }
+        req
+    }
 }
 
 /// Validation gate summary executed before packaging an export.
@@ -151,6 +249,8 @@ pub struct ExportPreflightReport {
     pub strings_ok: bool,
     #[serde(default)]
     pub messages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_warnings: Vec<String>,
 }
 
 /// Project-wide static validation summary covering manifest, all scenes, prefabs,
@@ -187,26 +287,111 @@ pub struct ExportTargetParity {
     pub audio: String,
     #[serde(default)]
     pub scaffold_only: bool,
+    #[serde(default)]
+    pub host_supported: bool,
+    #[serde(default)]
+    pub qualification_status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Returns the canonical runtime feature parity descriptor for `target`.
+/// Returns the canonical runtime feature parity descriptor for `target` on the current host.
 pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
+    target_feature_parity_with_embedded(target, None)
+}
+
+/// Returns the runtime feature parity descriptor for `target`, accounting for whether a native
+/// player binary was embedded (`Some(true/false)`) or probed from the host (`None`).
+pub fn target_feature_parity_with_embedded(
+    target: ExportTarget,
+    embedded_override: Option<bool>,
+) -> ExportTargetParity {
     match target {
-        ExportTarget::Windows | ExportTarget::Linux | ExportTarget::Macos => ExportTargetParity {
-            renderer: "Native wgpu (DX12 / Vulkan / Metal)".to_string(),
-            physics_rapier: true,
-            quickjs_scripts: true,
-            scene_ui_overlay: true,
-            ui_click_actions: true,
-            builtin_graphics_overlay: true,
-            audio: "cpal + symphonia".to_string(),
-            scaffold_only: false,
-            notes: vec![
-                "Full runtime parity with editor/player: QuickJS gameplay scripts, Rapier physics, SceneDocument.ui overlays, ui-click actions, and built-in Graphics Settings modal.".to_string(),
-            ],
-        },
+        ExportTarget::Windows => {
+            let has_bin = embedded_override.unwrap_or_else(|| {
+                resolve_player_binary(ExportTarget::Windows, ExportProfile::Release, None)
+                    .is_some()
+                    || resolve_player_binary(ExportTarget::Windows, ExportProfile::Debug, None)
+                        .is_some()
+            });
+            let host_supported = cfg!(windows);
+            let scaffold_only = !has_bin;
+            ExportTargetParity {
+                renderer: "Native wgpu (DX12 / Vulkan)".to_string(),
+                physics_rapier: true,
+                quickjs_scripts: true,
+                scene_ui_overlay: true,
+                ui_click_actions: true,
+                builtin_graphics_overlay: true,
+                audio: "cpal + symphonia".to_string(),
+                scaffold_only,
+                host_supported,
+                qualification_status: if host_supported && !scaffold_only {
+                    "qualified".to_string()
+                } else {
+                    "scaffold_only".to_string()
+                },
+                notes: vec![
+                    "Windows desktop runtime qualified end-to-end: QuickJS gameplay scripts, Rapier physics, SceneDocument.ui overlays, ui-click actions, and built-in Graphics Settings modal.".to_string(),
+                ],
+            }
+        }
+        ExportTarget::Linux => {
+            let has_bin = embedded_override.unwrap_or_else(|| {
+                resolve_player_binary(ExportTarget::Linux, ExportProfile::Release, None).is_some()
+                    || resolve_player_binary(ExportTarget::Linux, ExportProfile::Debug, None)
+                        .is_some()
+            });
+            let host_supported = cfg!(target_os = "linux");
+            let scaffold_only = !has_bin;
+            ExportTargetParity {
+                renderer: "Native wgpu (Vulkan)".to_string(),
+                physics_rapier: true,
+                quickjs_scripts: true,
+                scene_ui_overlay: true,
+                ui_click_actions: true,
+                builtin_graphics_overlay: true,
+                audio: "cpal + symphonia".to_string(),
+                scaffold_only,
+                host_supported,
+                qualification_status: if host_supported && !scaffold_only {
+                    "host_buildable".to_string()
+                } else {
+                    "scaffold_only".to_string()
+                },
+                notes: vec![
+                    "Emits portable .zpak + build-linux.sh / Dockerfile.linux scaffold unless a Linux ELF zulvox-player binary is provided; native execution requires a Linux/WSL host.".to_string(),
+                ],
+            }
+        }
+        ExportTarget::Macos => {
+            let has_bin = embedded_override.unwrap_or_else(|| {
+                resolve_player_binary(ExportTarget::Macos, ExportProfile::Release, None).is_some()
+                    || resolve_player_binary(ExportTarget::Macos, ExportProfile::Debug, None)
+                        .is_some()
+            });
+            let host_supported = cfg!(target_os = "macos");
+            let scaffold_only = !has_bin;
+            ExportTargetParity {
+                renderer: "Native wgpu (Metal)".to_string(),
+                physics_rapier: true,
+                quickjs_scripts: true,
+                scene_ui_overlay: true,
+                ui_click_actions: true,
+                builtin_graphics_overlay: true,
+                audio: "cpal + symphonia".to_string(),
+                scaffold_only,
+                host_supported,
+                qualification_status: if host_supported && !scaffold_only {
+                    "host_buildable".to_string()
+                } else {
+                    "scaffold_only".to_string()
+                },
+                notes: vec![
+                    "Emits macOS Metal .app bundle scaffold (Info.plist, entitlements.plist, build/sign/notarize scripts) unless a Mach-O zulvox-player binary is provided; native execution requires macOS.".to_string(),
+                ],
+            }
+        }
         ExportTarget::Android | ExportTarget::Ios => ExportTargetParity {
             renderer: "Native wgpu (Vulkan / Metal scaffold)".to_string(),
             physics_rapier: true,
@@ -216,8 +401,10 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
             builtin_graphics_overlay: true,
             audio: "cpal + symphonia".to_string(),
             scaffold_only: true,
+            host_supported: false,
+            qualification_status: "scaffold_only".to_string(),
             notes: vec![
-                "Emits Gradle (Android) or XcodeGen (iOS) packaging scaffold targeting the native Zulvox runtime.".to_string(),
+                "Scaffold-only on desktop runners: emits Gradle (Android) or XcodeGen (iOS) project + .zpak archive; native device build/execution requires Android SDK/NDK or Xcode + device.".to_string(),
             ],
         },
         ExportTarget::Web => ExportTargetParity {
@@ -229,8 +416,10 @@ pub fn target_feature_parity(target: ExportTarget) -> ExportTargetParity {
             builtin_graphics_overlay: false,
             audio: "Web Audio API".to_string(),
             scaffold_only: false,
+            host_supported: true,
+            qualification_status: "browser_verifiable".to_string(),
             notes: vec![
-                "v2.5.0 WebGPU/WebGL2 bundle includes transpiled TypeScript gameplay scripts, deterministic JS/WASM controller & AABB physics parity, timeline sequences, SceneDocument.ui overlay with 9-slice borders & live widget dispatch, and Web Audio DSP zone filtering.".to_string(),
+                "WebGPU/WebGL2/Canvas2D bundle uses WebJsApprox physics tier (incompatible with native Rapier rollback: IncompatibleRuntimeTier), transpiled TypeScript gameplay scripts, timeline sequences, SceneDocument.ui overlay, and Web Audio DSP zone filtering.".to_string(),
             ],
         },
     }
@@ -255,6 +444,8 @@ pub struct ExportReport {
     pub artifacts: Vec<String>,
     pub preflight: ExportPreflightReport,
     pub feature_parity: ExportTargetParity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_manifest: Option<TargetCapabilityManifest>,
 }
 
 /// Converts a project name into a deterministic lowercase filesystem slug.
@@ -1163,6 +1354,7 @@ pub fn run_preflight(project_root: &Path, require_tsc: bool) -> ExportPreflightR
         typecheck_ok,
         strings_ok: tree.strings_ok,
         messages,
+        capability_warnings: Vec::new(),
     }
 }
 
@@ -1330,7 +1522,7 @@ fn sum_artifact_bytes(out_dir: &Path, artifacts: &[String]) -> u64 {
 
 /// Runs preflight checks, packs a deterministic `.zpak`, and emits the target standalone output.
 pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
-    let preflight = if cfg.skip_validation {
+    let mut preflight = if cfg.skip_validation {
         ExportPreflightReport {
             ok: true,
             validation_errors: 0,
@@ -1338,6 +1530,7 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
             typecheck_ok: true,
             strings_ok: true,
             messages: vec!["preflight skipped via skipValidation=true".to_string()],
+            capability_warnings: Vec::new(),
         }
     } else {
         let pf = run_preflight(&cfg.project_root, cfg.require_tsc);
@@ -1468,6 +1661,22 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
         }
     };
 
+    let capability_manifest = build_capability_manifest(
+        cfg.target,
+        Some(&cfg.project_root),
+        Some(native_binary_embedded),
+    );
+    for diag in &capability_manifest.diagnostics {
+        preflight
+            .capability_warnings
+            .push(format!("[{}] {}", diag.code, diag.message));
+    }
+    fs::write(
+        cfg.out_dir.join("capability-manifest.json"),
+        serde_json::to_vec_pretty(&capability_manifest)?,
+    )?;
+    artifacts.push("capability-manifest.json".to_string());
+
     let _ = generate_release_checksums(&cfg.out_dir)?;
     artifacts.push("SHA256SUMS.txt".to_string());
     artifacts.sort();
@@ -1486,7 +1695,11 @@ pub fn export_project(cfg: &ExportConfig) -> Result<ExportReport, ExportError> {
         total_bytes,
         artifacts,
         preflight,
-        feature_parity: target_feature_parity(cfg.target),
+        feature_parity: target_feature_parity_with_embedded(
+            cfg.target,
+            Some(native_binary_embedded),
+        ),
+        capability_manifest: Some(capability_manifest),
     };
     report.artifacts.push("export-manifest.json".to_string());
     report.artifacts.sort();
@@ -1530,6 +1743,14 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
             .get("bundleValid")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let ui_valid = parsed
+            .get("uiValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let gameplay_valid = parsed
+            .get("gameplayValid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let checksums_valid = parsed
             .get("checksumsValid")
             .and_then(|v| v.as_bool())
@@ -1539,11 +1760,49 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let package_ok = pak_valid && bundle_valid && checksums_valid && sri_valid;
+        let stages = ExportVerificationStages {
+            package: if package_ok {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+            content_validation: if bundle_valid && ui_valid {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+            native_build: StageStatus::Skipped,
+            launch: if ok_now {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+            rendered_frame: StageStatus::Skipped,
+            scenario: if gameplay_valid && ok_now {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+            digest_comparison: StageStatus::Skipped,
+            signing: if checksums_valid && sri_valid {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+        };
+        let release_ok = stages.release_ok_for(&ExportVerificationStages::required_stages(
+            ExportTarget::Web,
+            false,
+            true,
+            false,
+        ));
         parsed["packageOk"] = Value::Bool(package_ok);
         parsed["runtimeExecuted"] = Value::Bool(true);
         parsed["runtimeStatus"] =
             Value::String(if ok_now { "passed" } else { "failed" }.to_string());
         parsed["scaffoldOnly"] = Value::Bool(false);
+        parsed["stages"] = serde_json::to_value(&stages)?;
+        parsed["releaseOk"] = Value::Bool(release_ok);
         return Ok(parsed);
     }
 
@@ -1570,6 +1829,24 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
             true
         };
         let ok = report.ok && checksums_valid && errors.is_empty();
+        let stages = ExportVerificationStages {
+            package: if ok {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+            content_validation: StageStatus::Skipped,
+            native_build: StageStatus::Skipped,
+            launch: StageStatus::Skipped,
+            rendered_frame: StageStatus::Skipped,
+            scenario: StageStatus::Skipped,
+            digest_comparison: StageStatus::Skipped,
+            signing: if checksums_valid {
+                StageStatus::Passed
+            } else {
+                StageStatus::Failed
+            },
+        };
         let mut val = serde_json::to_value(&report)?;
         val["ok"] = Value::Bool(ok);
         val["packageOk"] = Value::Bool(ok);
@@ -1582,6 +1859,8 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
         val["pakValid"] = Value::Bool(report.ok);
         val["checksumsValid"] = Value::Bool(checksums_valid);
         val["errors"] = serde_json::to_value(errors)?;
+        val["stages"] = serde_json::to_value(&stages)?;
+        val["releaseOk"] = Value::Bool(false);
         return Ok(val);
     }
 
@@ -1629,10 +1908,35 @@ pub fn verify_export_target(path: &Path) -> Result<Value, ExportError> {
     };
     let mut val = serde_json::to_value(report)?;
     let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let exec_stage = if is_native_host_exe {
+        StageStatus::Skipped
+    } else {
+        StageStatus::Unsupported
+    };
+    let stages = ExportVerificationStages {
+        package: if ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+        content_validation: StageStatus::Skipped,
+        native_build: if !scaffold_only {
+            StageStatus::Passed
+        } else {
+            StageStatus::Unsupported
+        },
+        launch: exec_stage,
+        rendered_frame: exec_stage,
+        scenario: exec_stage,
+        digest_comparison: exec_stage,
+        signing: StageStatus::Skipped,
+    };
     val["packageOk"] = Value::Bool(ok);
     val["runtimeExecuted"] = Value::Bool(false);
     val["runtimeStatus"] = Value::String(runtime_status.to_string());
     val["scaffoldOnly"] = Value::Bool(scaffold_only);
+    val["stages"] = serde_json::to_value(&stages)?;
+    val["releaseOk"] = Value::Bool(false);
     Ok(val)
 }
 
@@ -1868,12 +2172,44 @@ fn verify_native_or_pak_dir(dir: &Path) -> Result<Value, ExportError> {
     };
 
     let scaffold_only = !report.embedded;
-    let runtime_status = if !scaffold_only
-        && ((bundle_type == "windows" && cfg!(windows)) || (bundle_type == "linux" && cfg!(unix)))
-    {
-        "skipped"
+    let host_exec = !scaffold_only
+        && ((bundle_type == "windows" && cfg!(windows)) || (bundle_type == "linux" && cfg!(unix)));
+    let runtime_status = if host_exec { "skipped" } else { "unsupported" };
+    let exec_stage = if host_exec {
+        StageStatus::Skipped
     } else {
-        "unsupported"
+        StageStatus::Unsupported
+    };
+    let manifest_preflight_ok = fs::read_to_string(dir.join("export-manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("preflight")?.get("ok")?.as_bool());
+    let content_stage = match manifest_preflight_ok {
+        Some(true) => StageStatus::Passed,
+        Some(false) => StageStatus::Failed,
+        None => StageStatus::Skipped,
+    };
+    let stages = ExportVerificationStages {
+        package: if ok {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
+        content_validation: content_stage,
+        native_build: if !scaffold_only {
+            StageStatus::Passed
+        } else {
+            StageStatus::Unsupported
+        },
+        launch: exec_stage,
+        rendered_frame: exec_stage,
+        scenario: exec_stage,
+        digest_comparison: exec_stage,
+        signing: if checksums_valid {
+            StageStatus::Passed
+        } else {
+            StageStatus::Failed
+        },
     };
 
     let mut val = serde_json::to_value(&report)?;
@@ -1888,6 +2224,8 @@ fn verify_native_or_pak_dir(dir: &Path) -> Result<Value, ExportError> {
     val["pakValid"] = Value::Bool(report.ok);
     val["checksumsValid"] = Value::Bool(checksums_valid);
     val["errors"] = serde_json::to_value(errors)?;
+    val["stages"] = serde_json::to_value(&stages)?;
+    val["releaseOk"] = Value::Bool(false);
     Ok(val)
 }
 
@@ -1980,7 +2318,12 @@ mod tests {
         // Moving/copying the directory still resolves the local .exe inside the directory.
         let moved_dir = tmp.path().join("exports").join("windows-moved");
         fs::create_dir_all(&moved_dir).unwrap();
-        for name in ["aether-demo.exe", "export-manifest.json", "SHA256SUMS.txt"] {
+        for name in [
+            "aether-demo.exe",
+            "export-manifest.json",
+            "capability-manifest.json",
+            "SHA256SUMS.txt",
+        ] {
             fs::copy(out_dir.join(name), moved_dir.join(name)).unwrap();
         }
         let verified_moved =

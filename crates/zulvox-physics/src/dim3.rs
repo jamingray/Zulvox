@@ -17,9 +17,7 @@ use rapier3d::geometry::{
 };
 use rapier3d::glamx::Quat;
 use rapier3d::math::{AngVector, Pose3, Vec3};
-use rapier3d::pipeline::{
-    ActiveEvents, CollisionPipeline, EventHandler, PhysicsPipeline, QueryFilter,
-};
+use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryFilter};
 use serde::{Deserialize, Serialize};
 use zulvox_contract::{
     ColliderComponent, ColliderShape, ControllerComponent, JointComponent, JointKind,
@@ -76,6 +74,35 @@ impl EventHandler for CollectingEventHandler {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Clone)]
+pub struct Physics3DLocalSnapshot {
+    gravity: [f32; 3],
+    integration_parameters: IntegrationParameters,
+    islands: IslandManager,
+    broad_phase: BroadPhaseBvh,
+    narrow_phase: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    soft_bodies: SoftBodySet,
+    ccd_solver: CCDSolver,
+    entity_bodies: BTreeMap<String, RigidBodyHandle>,
+    entity_colliders: BTreeMap<String, ColliderHandle>,
+    collider_to_entity: BTreeMap<String, String>,
+    entity_joints: BTreeMap<String, (ImpulseJointHandle, JointKind)>,
+    character_ids: BTreeSet<String>,
+    last_grounded: BTreeMap<String, bool>,
+    query_pipeline_dirty: bool,
+    structural_query_dirty: bool,
+    dirty_query_colliders: Vec<ColliderHandle>,
+    handle_lookup: Vec<Option<(u32, String)>>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Physics3D {
     gravity: [f32; 3],
@@ -98,6 +125,14 @@ pub struct Physics3D {
     entity_joints: BTreeMap<String, (ImpulseJointHandle, JointKind)>,
     character_ids: BTreeSet<String>,
     last_grounded: BTreeMap<String, bool>,
+    #[serde(default = "default_true_bool")]
+    query_pipeline_dirty: bool,
+    #[serde(default = "default_true_bool")]
+    structural_query_dirty: bool,
+    #[serde(default)]
+    dirty_query_colliders: Vec<ColliderHandle>,
+    #[serde(skip)]
+    handle_lookup: Vec<Option<(u32, String)>>,
 }
 
 fn handle_key(h: ColliderHandle) -> String {
@@ -206,7 +241,56 @@ impl Physics3D {
             entity_joints: BTreeMap::new(),
             character_ids: BTreeSet::new(),
             last_grounded: BTreeMap::new(),
+            query_pipeline_dirty: false,
+            structural_query_dirty: false,
+            dirty_query_colliders: Vec::new(),
+            handle_lookup: Vec::new(),
         }
+    }
+
+    fn set_handle_lookup(&mut self, ch: ColliderHandle, id: &str) {
+        let (idx, gen_id) = ch.into_raw_parts();
+        let idx = idx as usize;
+        if idx >= self.handle_lookup.len() {
+            self.handle_lookup.resize_with(idx + 1, || None);
+        }
+        self.handle_lookup[idx] = Some((gen_id, id.to_string()));
+    }
+
+    fn clear_handle_lookup(&mut self, ch: ColliderHandle) {
+        let (idx, gen_id) = ch.into_raw_parts();
+        if let Some(Some((g, _))) = self.handle_lookup.get(idx as usize)
+            && *g == gen_id
+        {
+            self.handle_lookup[idx as usize] = None;
+        }
+    }
+
+    fn ensure_handle_lookup(&mut self) {
+        if self.handle_lookup.is_empty() && !self.entity_colliders.is_empty() {
+            for (id, &ch) in &self.entity_colliders {
+                let (idx, gen_id) = ch.into_raw_parts();
+                let idx = idx as usize;
+                if idx >= self.handle_lookup.len() {
+                    self.handle_lookup.resize_with(idx + 1, || None);
+                }
+                self.handle_lookup[idx] = Some((gen_id, id.clone()));
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_collider_entity(&self, ch: ColliderHandle) -> Option<&str> {
+        let (idx, gen_id) = ch.into_raw_parts();
+        if !self.handle_lookup.is_empty() {
+            return match self.handle_lookup.get(idx as usize) {
+                Some(Some((g, id))) if *g == gen_id => Some(id.as_str()),
+                _ => None,
+            };
+        }
+        self.collider_to_entity
+            .get(&handle_key(ch))
+            .map(String::as_str)
     }
 
     pub fn set_gravity(&mut self, gravity: [f32; 3]) {
@@ -341,7 +425,10 @@ impl Physics3D {
             self.entity_colliders.insert(id.to_string(), ch);
             self.collider_to_entity
                 .insert(handle_key(ch), id.to_string());
+            self.set_handle_lookup(ch, id);
         }
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
     }
 
     /// Inserts or replaces a static terrain heightfield rigidbody/collider for `id`.
@@ -354,9 +441,20 @@ impl Physics3D {
         transform: &TransformDoc,
         terrain: &TerrainComponent,
     ) {
+        let grid = zulvox_terrain::evaluate_terrain(terrain);
+        self.add_heightfield_entity(id, transform, &grid);
+    }
+
+    /// Inserts or replaces a static terrain heightfield rigidbody/collider from a shared
+    /// [`zulvox_terrain::HeightfieldGrid`] without re-evaluating terrain noise.
+    pub fn add_heightfield_entity(
+        &mut self,
+        id: &str,
+        transform: &TransformDoc,
+        grid: &zulvox_terrain::HeightfieldGrid,
+    ) {
         self.remove_entity(id);
 
-        let grid = zulvox_terrain::evaluate_terrain(terrain);
         let nrows = grid.depth as usize;
         let ncols = grid.width as usize;
         if nrows < 2 || ncols < 2 {
@@ -403,15 +501,45 @@ impl Physics3D {
         self.entity_colliders.insert(id.to_string(), ch);
         self.collider_to_entity
             .insert(handle_key(ch), id.to_string());
+        self.set_handle_lookup(ch, id);
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
 
         self.sync_query_pipeline();
     }
 
+    /// Inserts or replaces a static terrain heightfield rigidbody/collider from a shared
+    /// [`zulvox_terrain::PreparedTerrain`] (extracting world pose & scale from `world_matrix`).
+    #[allow(dead_code)]
+    pub fn add_prepared_terrain_entity(
+        &mut self,
+        id: &str,
+        prepared: &zulvox_terrain::PreparedTerrain,
+    ) {
+        let m = prepared.world_matrix;
+        let col0 = Vec3::new(m[0][0], m[0][1], m[0][2]);
+        let col1 = Vec3::new(m[1][0], m[1][1], m[1][2]);
+        let col2 = Vec3::new(m[2][0], m[2][1], m[2][2]);
+        let sx = col0.length().max(0.001);
+        let sy = col1.length().max(0.001);
+        let sz = col2.length().max(0.001);
+        let rot_mat = rapier3d::glamx::Mat3::from_cols(col0 / sx, col1 / sy, col2 / sz);
+        let q = Quat::from_mat3(&rot_mat).normalize();
+        let t = TransformDoc {
+            position: [m[3][0], m[3][1], m[3][2]],
+            rotation: [q.x, q.y, q.z, q.w],
+            scale: [sx, sy, sz],
+        };
+        self.add_heightfield_entity(id, &t, &prepared.grid);
+    }
+
     pub fn remove_entity(&mut self, id: &str) {
+        self.ensure_handle_lookup();
         self.character_ids.remove(id);
         self.last_grounded.remove(id);
         self.remove_joint(id);
         if let Some(ch) = self.entity_colliders.remove(id) {
+            self.clear_handle_lookup(ch);
             self.collider_to_entity.remove(&handle_key(ch));
             self.colliders.remove(
                 ch,
@@ -420,6 +548,8 @@ impl Physics3D {
                 &mut self.soft_bodies,
                 true,
             );
+            self.query_pipeline_dirty = true;
+            self.structural_query_dirty = true;
         }
         if let Some(bh) = self.entity_bodies.remove(id) {
             self.bodies.remove(
@@ -433,6 +563,8 @@ impl Physics3D {
             );
             self.entity_joints
                 .retain(|_, (jh, _)| self.impulse_joints.contains(*jh));
+            self.query_pipeline_dirty = true;
+            self.structural_query_dirty = true;
         }
     }
 
@@ -652,6 +784,8 @@ impl Physics3D {
             Group::from_bits_truncate(mask),
             InteractionTestMode::And,
         ));
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
         true
     }
 
@@ -688,7 +822,9 @@ impl Physics3D {
                 .map(|rel| pose * *rel)
                 .unwrap_or(pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
+        self.query_pipeline_dirty = true;
     }
 
     #[allow(dead_code)]
@@ -719,7 +855,9 @@ impl Physics3D {
                 .map(|rel| pose * *rel)
                 .unwrap_or(pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
+        self.query_pipeline_dirty = true;
         true
     }
 
@@ -731,6 +869,13 @@ impl Physics3D {
             return false;
         };
         col.set_enabled(enabled);
+        if enabled {
+            let aabb = col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+            if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                self.broad_phase
+                    .set_aabb(&self.integration_parameters, ch, aabb);
+            }
+        }
         true
     }
 
@@ -742,6 +887,8 @@ impl Physics3D {
             return false;
         };
         col.set_sensor(is_sensor);
+        self.query_pipeline_dirty = true;
+        self.structural_query_dirty = true;
         true
     }
 
@@ -790,6 +937,13 @@ impl Physics3D {
         &mut self,
         requests: &[crate::CharacterMoveRequest<'_>],
     ) -> BTreeMap<String, CharacterStepResult> {
+        if requests.is_empty() {
+            return BTreeMap::new();
+        }
+        self.ensure_handle_lookup();
+        if self.query_pipeline_dirty {
+            self.sync_query_pipeline();
+        }
         let mut planned = BTreeMap::new();
         for req in requests {
             if let Some(pm) = self.evaluate_character_move(
@@ -808,7 +962,7 @@ impl Physics3D {
         let any_impulses = planned
             .values()
             .any(|(pm, _)| pm.dt > 0.0 && !pm.collisions.is_empty());
-        if any_impulses {
+        if any_impulses && self.bodies.iter().any(|(_, b)| b.is_dynamic()) {
             let base_dyn: Vec<(RigidBodyHandle, Vec3, AngVector)> = self
                 .bodies
                 .iter()
@@ -874,9 +1028,13 @@ impl Physics3D {
         }
 
         let mut results = BTreeMap::new();
+        let any_moved = !planned.is_empty();
         for (id, (pm, rot_override)) in planned {
             self.apply_character_pose(&id, &pm, rot_override);
             results.insert(id, pm.res);
+        }
+        if any_moved {
+            self.query_pipeline_dirty = true;
         }
         results
     }
@@ -935,7 +1093,7 @@ impl Physics3D {
                 if c.hit.normal1.y > 0.5 {
                     let n = c.hit.normal1;
                     ground_normal = Some([n.x, n.y, n.z]);
-                    ground_entity = self.collider_to_entity.get(&handle_key(c.handle)).cloned();
+                    ground_entity = self.lookup_collider_entity(c.handle).map(str::to_string);
                 }
                 collisions.push(c);
             });
@@ -1023,12 +1181,18 @@ impl Physics3D {
                 .map(|rel| next_pose * *rel)
                 .unwrap_or(next_pose);
             col.set_position(world_pose);
+            self.dirty_query_colliders.push(ch);
         }
-        self.last_grounded
-            .insert(id.to_string(), planned.res.grounded);
+        if let Some(slot) = self.last_grounded.get_mut(id) {
+            *slot = planned.res.grounded;
+        } else {
+            self.last_grounded
+                .insert(id.to_string(), planned.res.grounded);
+        }
     }
 
     pub fn step(&mut self, dt: f32) -> Vec<PhysicsContactEvent> {
+        self.ensure_handle_lookup();
         self.integration_parameters.dt = dt;
         let gravity = Vec3::new(self.gravity[0], self.gravity[1], self.gravity[2]);
         let handler = CollectingEventHandler::new();
@@ -1048,6 +1212,9 @@ impl Physics3D {
             &(),
             &handler,
         );
+        self.query_pipeline_dirty = false;
+        self.structural_query_dirty = false;
+        self.dirty_query_colliders.clear();
 
         let mut out = Vec::new();
         for ev in handler.drain() {
@@ -1055,16 +1222,16 @@ impl Physics3D {
                 CollisionEvent::Started(a, b, f) => (ContactEventKind::Start, a, b, f),
                 CollisionEvent::Stopped(a, b, f) => (ContactEventKind::End, a, b, f),
             };
-            let Some(ea) = self.collider_to_entity.get(&handle_key(h1)) else {
+            let Some(ea) = self.lookup_collider_entity(h1) else {
                 continue;
             };
-            let Some(eb) = self.collider_to_entity.get(&handle_key(h2)) else {
+            let Some(eb) = self.lookup_collider_entity(h2) else {
                 continue;
             };
             let (a, b) = if ea <= eb {
-                (ea.clone(), eb.clone())
+                (ea.to_string(), eb.to_string())
             } else {
-                (eb.clone(), ea.clone())
+                (eb.to_string(), ea.to_string())
             };
             out.push(PhysicsContactEvent {
                 kind,
@@ -1112,16 +1279,16 @@ impl Physics3D {
                 if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
                     continue;
                 }
-                let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
+                let Some(other_id) = self.lookup_collider_entity(other_h) else {
                     continue;
                 };
-                if id.as_str() > other_id.as_str() {
+                if id.as_str() > other_id {
                     continue;
                 }
                 out.push(PhysicsContactEvent {
                     kind: ContactEventKind::Start,
                     entity_a: id.clone(),
-                    entity_b: other_id.clone(),
+                    entity_b: other_id.to_string(),
                     is_sensor: true,
                 });
             }
@@ -1137,16 +1304,16 @@ impl Physics3D {
                 if self.colliders.get(other_h).is_some_and(|c| !c.is_enabled()) {
                     continue;
                 }
-                let Some(other_id) = self.collider_to_entity.get(&handle_key(other_h)) else {
+                let Some(other_id) = self.lookup_collider_entity(other_h) else {
                     continue;
                 };
-                if id.as_str() > other_id.as_str() {
+                if id.as_str() > other_id {
                     continue;
                 }
                 out.push(PhysicsContactEvent {
                     kind: ContactEventKind::Start,
                     entity_a: id.clone(),
-                    entity_b: other_id.clone(),
+                    entity_b: other_id.to_string(),
                     is_sensor: false,
                 });
             }
@@ -1157,25 +1324,41 @@ impl Physics3D {
     }
 
     pub fn sync_query_pipeline(&mut self) {
-        let mut dummy_islands = IslandManager::new();
-        CollisionPipeline::new().step(
-            self.integration_parameters.prediction_distance(),
-            &mut dummy_islands,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.bodies,
-            &mut self.colliders,
-            &(),
-            &(),
-        );
-        for &bh in self.entity_bodies.values() {
-            if let Some(body) = self.bodies.get_mut(bh)
-                && !body.is_fixed()
-                && !body.is_sleeping()
-            {
-                self.islands.wake_up(&mut self.bodies, bh, false);
+        self.ensure_handle_lookup();
+        if !self.query_pipeline_dirty {
+            return;
+        }
+        if !self.structural_query_dirty {
+            for ch in self.dirty_query_colliders.drain(..) {
+                if let Some(col) = self.colliders.get(ch)
+                    && col.is_enabled()
+                {
+                    let aabb =
+                        col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+                    if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                        self.broad_phase
+                            .set_aabb(&self.integration_parameters, ch, aabb);
+                    }
+                }
+            }
+            self.query_pipeline_dirty = false;
+            return;
+        }
+        self.dirty_query_colliders.clear();
+        // Update broad-phase BVH leaves only (never run CollisionPipeline::step or wake
+        // islands here, as mutating islands/narrow_phase outside PhysicsPipeline::step
+        // corrupts island contact links when colliders are disabled or removed mid-tick).
+        for (ch, col) in self.colliders.iter() {
+            if col.is_enabled() {
+                let aabb = col.compute_broad_phase_aabb(&self.integration_parameters, &self.bodies);
+                if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                    self.broad_phase
+                        .set_aabb(&self.integration_parameters, ch, aabb);
+                }
             }
         }
+        self.query_pipeline_dirty = false;
+        self.structural_query_dirty = false;
     }
 
     #[allow(dead_code)]
@@ -1258,7 +1441,7 @@ impl Physics3D {
             filter,
         );
         let (ch, hit) = qp.cast_ray_and_get_normal(&ray, max_dist, true)?;
-        let entity_id = self.collider_to_entity.get(&handle_key(ch))?.clone();
+        let entity_id = self.lookup_collider_entity(ch)?.to_string();
         let pt = ray.point_at(hit.time_of_impact);
         let is_sensor = self.colliders.get(ch).is_some_and(|c| c.is_sensor());
         Some(RaycastHit {
@@ -1419,6 +1602,82 @@ impl Physics3D {
         }
 
         out
+    }
+
+    pub fn capture_local_snapshot(&self) -> Physics3DLocalSnapshot {
+        Physics3DLocalSnapshot {
+            gravity: self.gravity,
+            integration_parameters: self.integration_parameters,
+            islands: self.islands.clone(),
+            broad_phase: self.broad_phase.clone(),
+            narrow_phase: self.narrow_phase.clone(),
+            bodies: self.bodies.clone(),
+            colliders: self.colliders.clone(),
+            impulse_joints: self.impulse_joints.clone(),
+            multibody_joints: self.multibody_joints.clone(),
+            soft_bodies: self.soft_bodies.clone(),
+            ccd_solver: self.ccd_solver.clone(),
+            entity_bodies: self.entity_bodies.clone(),
+            entity_colliders: self.entity_colliders.clone(),
+            collider_to_entity: self.collider_to_entity.clone(),
+            entity_joints: self.entity_joints.clone(),
+            character_ids: self.character_ids.clone(),
+            last_grounded: self.last_grounded.clone(),
+            query_pipeline_dirty: self.query_pipeline_dirty,
+            structural_query_dirty: self.structural_query_dirty,
+            dirty_query_colliders: self.dirty_query_colliders.clone(),
+            handle_lookup: self.handle_lookup.clone(),
+        }
+    }
+
+    pub fn capture_local_snapshot_into(&self, dst: &mut Physics3DLocalSnapshot) {
+        dst.gravity = self.gravity;
+        dst.integration_parameters = self.integration_parameters;
+        dst.islands.clone_from(&self.islands);
+        dst.broad_phase.clone_from(&self.broad_phase);
+        dst.narrow_phase.clone_from(&self.narrow_phase);
+        dst.bodies.clone_from(&self.bodies);
+        dst.colliders.clone_from(&self.colliders);
+        dst.impulse_joints.clone_from(&self.impulse_joints);
+        dst.multibody_joints.clone_from(&self.multibody_joints);
+        dst.soft_bodies.clone_from(&self.soft_bodies);
+        dst.ccd_solver.clone_from(&self.ccd_solver);
+        dst.entity_bodies.clone_from(&self.entity_bodies);
+        dst.entity_colliders.clone_from(&self.entity_colliders);
+        dst.collider_to_entity.clone_from(&self.collider_to_entity);
+        dst.entity_joints.clone_from(&self.entity_joints);
+        dst.character_ids.clone_from(&self.character_ids);
+        dst.last_grounded.clone_from(&self.last_grounded);
+        dst.query_pipeline_dirty = self.query_pipeline_dirty;
+        dst.structural_query_dirty = self.structural_query_dirty;
+        dst.dirty_query_colliders
+            .clone_from(&self.dirty_query_colliders);
+        dst.handle_lookup.clone_from(&self.handle_lookup);
+    }
+
+    pub fn restore_local_snapshot(&mut self, snap: &Physics3DLocalSnapshot) {
+        self.gravity = snap.gravity;
+        self.integration_parameters = snap.integration_parameters;
+        self.islands.clone_from(&snap.islands);
+        self.broad_phase.clone_from(&snap.broad_phase);
+        self.narrow_phase.clone_from(&snap.narrow_phase);
+        self.bodies.clone_from(&snap.bodies);
+        self.colliders.clone_from(&snap.colliders);
+        self.impulse_joints.clone_from(&snap.impulse_joints);
+        self.multibody_joints.clone_from(&snap.multibody_joints);
+        self.soft_bodies.clone_from(&snap.soft_bodies);
+        self.ccd_solver.clone_from(&snap.ccd_solver);
+        self.entity_bodies.clone_from(&snap.entity_bodies);
+        self.entity_colliders.clone_from(&snap.entity_colliders);
+        self.collider_to_entity.clone_from(&snap.collider_to_entity);
+        self.entity_joints.clone_from(&snap.entity_joints);
+        self.character_ids.clone_from(&snap.character_ids);
+        self.last_grounded.clone_from(&snap.last_grounded);
+        self.query_pipeline_dirty = snap.query_pipeline_dirty;
+        self.structural_query_dirty = snap.structural_query_dirty;
+        self.dirty_query_colliders
+            .clone_from(&snap.dirty_query_colliders);
+        self.handle_lookup.clone_from(&snap.handle_lookup);
     }
 }
 
@@ -1612,5 +1871,66 @@ mod tests {
         assert!(phys.has_joint("a"));
         phys.remove_entity("b");
         assert!(!phys.has_joint("a"));
+    }
+
+    #[test]
+    fn g5_prepared_terrain_matches_rapier_raycast_when_translated_rotated_scaled() {
+        let mut phys = Physics3D::new([0.0, -9.81, 0.0]);
+        let comp = TerrainComponent {
+            width: 17,
+            depth: 17,
+            size: [16.0, 16.0],
+            height_scale: 1.5,
+            seed: 42,
+            low_color: None,
+            mid_color: None,
+            high_color: None,
+            splat_layers: Vec::new(),
+            splat_ops: Vec::new(),
+            triplanar_enabled: false,
+            triplanar_slope_threshold_deg: 35.0,
+            ops: vec![zulvox_contract::TerrainOp::Fbm {
+                octaves: 3,
+                frequency: 0.15,
+                amplitude: 2.0,
+                lacunarity: 2.0,
+                gain: 0.5,
+            }],
+        };
+        let angle = 41.0_f32.to_radians();
+        let parent = TransformDoc {
+            position: [10.0, 2.5, -6.0],
+            rotation: [0.0, (angle * 0.5).sin(), 0.0, (angle * 0.5).cos()],
+            scale: [1.5, 1.5, 1.5],
+        };
+        let local = TransformDoc {
+            position: [2.0, -0.5, 1.0],
+            rotation: [0.0, (0.3_f32).sin(), 0.0, (0.3_f32).cos()],
+            scale: [1.0, 1.2, 1.0],
+        };
+        let grid = std::sync::Arc::new(zulvox_terrain::evaluate_terrain(&comp));
+        let prepared =
+            zulvox_terrain::PreparedTerrain::from_parent_and_local(grid, &parent, &local);
+        phys.add_prepared_terrain_entity("terrain_main", &prepared);
+
+        for lx in [-5.2_f32, -1.7, 0.35, 2.9, 5.4] {
+            for lz in [-4.8_f32, -1.1, 1.8, 4.6] {
+                let m = prepared.world_matrix;
+                let wx = m[0][0] * lx + m[2][0] * lz + m[3][0];
+                let wz = m[0][2] * lx + m[2][2] * lz + m[3][2];
+                let expected_y = prepared
+                    .sample_world_height(wx, wz)
+                    .expect("prepared sample hits");
+                let hit = phys
+                    .raycast([wx, 100.0, wz], [0.0, -1.0, 0.0], 200.0, None)
+                    .expect("rapier heightfield raycast hits");
+                assert_eq!(hit.entity_id, "terrain_main");
+                assert!(
+                    (hit.point[1] - expected_y).abs() < 1e-3,
+                    "raycast vs PreparedTerrain mismatch at ({wx}, {wz}): rapier={}, prepared={expected_y}",
+                    hit.point[1]
+                );
+            }
+        }
     }
 }

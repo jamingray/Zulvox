@@ -1,9 +1,10 @@
 //! Deterministic UI layout, localization, hit-target, overflow, and WCAG contrast auditor.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use zulvox_contract::{RuleSeverity, UiDocument, UiNode, UiNodeKind, find_rule};
+use zulvox_contract::{RuleSeverity, StringsCatalog, UiDocument, UiNode, UiNodeKind, find_rule};
 
 use crate::layout::{
     UiLayoutOptions, contrast_ratio, effective_font_size, effective_padding,
@@ -639,6 +640,100 @@ pub fn audit_ui_layout_with_options(
     }
 
     findings
+}
+
+/// Audits `doc` across every `(locale, strings)` catalog in `locale_catalogs`, tagging each
+/// layout/overflow finding with `[locale=<loc>]` so overflowing translated labels are caught
+/// per locale across `en`, `es`, RTL Arabic, and CJK catalogs.
+pub fn audit_ui_localized_catalogs(
+    doc: &UiDocument,
+    locale_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+    bindings: &BTreeMap<String, String>,
+    viewports: &[(f32, f32)],
+    opts: &UiLayoutOptions<'_>,
+) -> Vec<UiAuditFinding> {
+    let mut out = Vec::new();
+    for (locale, strings) in locale_catalogs {
+        let mut findings = audit_ui_layout_with_options(doc, strings, bindings, viewports, opts);
+        for f in &mut findings {
+            f.message = format!("[locale={locale}] {}", f.message);
+        }
+        out.extend(findings);
+    }
+    out
+}
+
+/// Loads all `strings/<locale>.strings.json` catalogs from `strings_dir`, merges fallback entries
+/// from `base_strings`, and audits `doc` for translated text overflow and layout regressions.
+pub fn audit_ui_translations_from_dir(
+    doc: &UiDocument,
+    strings_dir: &Path,
+    base_strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    viewports: &[(f32, f32)],
+    opts: &UiLayoutOptions<'_>,
+) -> Vec<UiAuditFinding> {
+    let mut catalogs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(strings_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".strings.json") || !path.is_file() {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(cat) = crate::text::parse_json_via_serde::<StringsCatalog>(&raw)
+            {
+                let mut merged = base_strings.clone();
+                for (k, v) in cat.entries {
+                    merged.insert(k, v);
+                }
+                catalogs.insert(cat.locale, merged);
+            }
+        }
+    }
+    if catalogs.is_empty() && !base_strings.is_empty() {
+        catalogs.insert("base".to_string(), base_strings.clone());
+    }
+    audit_ui_localized_catalogs(doc, &catalogs, bindings, viewports, opts)
+}
+
+/// Synthesizes deterministic `en`, `es` (pseudo-expanded ~1.4x), `ar` (RTL Arabic), and `ja` (CJK)
+/// stress translation catalogs from `base_strings` for UI layout overflow testing.
+pub fn build_i18n_stress_catalogs(
+    base_strings: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let mut es_map = BTreeMap::new();
+    let mut ar_map = BTreeMap::new();
+    let mut cjk_map = BTreeMap::new();
+
+    for (k, v) in base_strings {
+        es_map.insert(k.clone(), format!("¡{v} — Configuración!"));
+        ar_map.insert(k.clone(), format!("مرحبا بالعالم: {v}"));
+        cjk_map.insert(k.clone(), format!("你好世界テスト：{v}"));
+    }
+
+    out.insert("en".to_string(), base_strings.clone());
+    out.insert("es".to_string(), es_map);
+    out.insert("ar".to_string(), ar_map);
+    out.insert("cjk".to_string(), cjk_map);
+    out
+}
+
+/// Audits `doc` across synthetic `en` / `es` / RTL (`ar`) / `cjk` stress translations derived from
+/// `base_strings`.
+pub fn audit_ui_stress_locales(
+    doc: &UiDocument,
+    base_strings: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, String>,
+    viewports: &[(f32, f32)],
+    opts: &UiLayoutOptions<'_>,
+) -> Vec<UiAuditFinding> {
+    let catalogs = build_i18n_stress_catalogs(base_strings);
+    audit_ui_localized_catalogs(doc, &catalogs, bindings, viewports, opts)
 }
 
 #[cfg(test)]

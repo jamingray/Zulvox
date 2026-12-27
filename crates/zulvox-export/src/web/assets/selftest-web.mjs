@@ -29,6 +29,10 @@ let shadersValid = false;
 let gameplayValid = false;
 let uiValid = false;
 let selftestResults = {};
+let scenarios = [];
+let totalAssertionsChecked = 0;
+let totalAssertionsPassed = 0;
+let hasSelftests = false;
 let glbAssetsVerified = 0;
 let glbEmissiveStrengthCount = 0;
 let ktx2VerifiedCount = 0;
@@ -270,32 +274,32 @@ try {
 
   const sim = new ZulvoxWebSim(bundle, wasmRawExports, 1);
   const stMap = bundle.selftests || {};
-  const solveKey = Object.keys(stMap).find((k) => k.endsWith("solve.json"));
-  const smokeKey = Object.keys(stMap).find((k) => k.endsWith("smoke.json"));
+  const stEntries = Object.entries(stMap).sort(([a], [b]) => a.localeCompare(b));
   let gpOk = true;
-  if (smokeKey) {
-    const res = sim.runSelfTest(stMap[smokeKey]);
-    selftestResults.smoke = res;
-    if (!res.ok) {
-      gpOk = false;
-      errors.push(`web selftest smoke failed: ${res.failures.join("; ")}`);
+  if (stEntries.length > 0) {
+    hasSelftests = true;
+    for (const [key, scenarioDoc] of stEntries) {
+      const res = sim.runSelfTest(scenarioDoc, key);
+      selftestResults[key] = res;
+      scenarios.push(res);
+      totalAssertionsChecked += res.assertionsChecked || 0;
+      totalAssertionsPassed += res.assertionsPassed || 0;
+      if (!res.ok) {
+        gpOk = false;
+        errors.push(`web selftest '${key}' failed: ${(res.failures || []).join("; ")}`);
+      }
     }
-  }
-  if (solveKey) {
-    const res = sim.runSelfTest(stMap[solveKey]);
-    selftestResults.solve = res;
-    if (!res.ok) {
-      gpOk = false;
-      errors.push(`web selftest solve failed: ${res.failures.join("; ")}`);
-    }
-  }
-  if (!smokeKey && !solveKey) {
-    // Minimal bundle without selftests: verify fixed ticks execute cleanly.
+  } else {
+    // Minimal bundle without selftest files: verify fixed ticks execute cleanly without claiming scenario coverage.
     sim.reset();
     for (let i = 0; i < 4; i++) sim.stepTick();
     if (sim.scriptErrors.length > 0) {
       gpOk = false;
       errors.push(`web runtime script errors: ${sim.scriptErrors.join("; ")}`);
+    }
+    if (process.env.ZULVOX_REQUIRE_SELFTESTS === "1") {
+      gpOk = false;
+      errors.push("bundle contains 0 selftest scenarios while ZULVOX_REQUIRE_SELFTESTS=1");
     }
   }
   gameplayValid = gpOk;
@@ -313,6 +317,12 @@ console.log(JSON.stringify({
   shadersValid,
   gameplayValid,
   uiValid,
+  physicsTier: "web-js-approx",
+  hasSelftests,
+  scenariosRun: scenarios.length,
+  totalAssertionsChecked,
+  totalAssertionsPassed,
+  scenarios,
   selftestResults,
   glbAssetsVerified,
   glbEmissiveStrengthCount,

@@ -1141,6 +1141,7 @@ fn s3_component_persistence_damage_equipment_checkpoints_across_transitions() {
             > 0.0
     );
     assert_eq!(world.inventory_add("hero", "potion", 2), 2);
+    assert_eq!(world.inventory_add("hero", "iron_sword", 1), 1);
     assert!(world.inventory_equip("hero", "hand_r", "iron_sword"));
     assert!(world.entities.contains_key("hero::equip_hand_r"));
     world

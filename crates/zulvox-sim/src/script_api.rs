@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,20 @@ pub struct ScriptStats {
     pub disabled_modules: Vec<String>,
     pub last_tick_calls: u64,
     pub total_errors: usize,
+    #[serde(default)]
+    pub last_tick_vm_calls: u64,
+    #[serde(default)]
+    pub last_tick_state_bytes_copied: u64,
+    #[serde(default)]
+    pub total_state_bytes_copied: u64,
+    #[serde(default)]
+    pub last_tick_dirty_state_entities: usize,
+    #[serde(default)]
+    pub js_heap_bytes: u64,
+    #[serde(default)]
+    pub js_memory_limit_bytes: u64,
+    #[serde(default)]
+    pub preloaded_modules_count: usize,
 }
 
 /// Pluggable deterministic scripting backend attached to a `World` (`zulvox-script` in M2).
@@ -70,6 +85,14 @@ pub trait ScriptEngine: Send {
     /// Evaluates a sandboxed debug/REPL expression against the current `World` (outside `StateDigest`, `v3.4.0`).
     fn eval_debug(&mut self, _world: &mut World, _expr: &str) -> Result<String, String> {
         Err("debug REPL not supported by this ScriptEngine".to_string())
+    }
+    /// Seeds raw preloaded script source texts (normalized relative path -> source) from `World::load_project_content`
+    /// so transitions can compile/evaluate modules without synchronous disk reads (`R2.6`).
+    fn seed_preloaded_sources(&mut self, _sources: &BTreeMap<String, String>) {}
+    /// Preloads and transpiles script dependencies referenced by `scenes` outside the hot tick (`R2.6`).
+    /// Implementations must NOT install unreferenced modules into `loaded_modules` or mutate live JS state.
+    fn preload_scene_scripts(&mut self, _scenes: &[&SceneDocument]) -> Result<(), String> {
+        Ok(())
     }
     /// Prepares (reads, transpiles, evaluates) script modules referenced by `target_scene` and any
     /// carried persistent entities in `world` before committing a scene transition.

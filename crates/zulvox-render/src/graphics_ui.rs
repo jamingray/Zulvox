@@ -12,8 +12,12 @@ use zulvox_contract::{
     SettingsDocument, ShadowQuality, UiDocument, UiNode, UiNodeKind, UiScaleMode, UiStyle,
     UpscalerMode, UpscalerQuality, WindowMode, parse_manifest_json,
 };
+use zulvox_ui::AccessibilitySettings;
+
+use crate::input_routing::{InputDeviceId, InputRoutingSettings};
 
 pub const SETTINGS_ROW_COUNT: usize = 19;
+pub const A11Y_INPUT_ROW_COUNT: usize = 15;
 
 pub const DISPLAY_RESOLUTION_PRESETS: &[(u32, u32)] = &[
     (1280, 720),
@@ -147,10 +151,19 @@ pub fn graphics_settings_from_scene_with_profile(
     settings
 }
 
+/// Active tab/page inside the `[F10]` overlay modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayPage {
+    #[default]
+    Graphics,
+    AccessibilityInput,
+}
+
 /// State of the in-game `[F10]` Graphics Settings overlay modal.
 #[derive(Debug, Clone)]
 pub struct GraphicsOverlayState {
     pub open: bool,
+    pub page: OverlayPage,
     pub selected_row: usize,
     pub settings: GraphicsSettings,
     pub ui_scale: Option<f32>,
@@ -158,6 +171,8 @@ pub struct GraphicsOverlayState {
     pub window_mode: WindowMode,
     pub window_width: u32,
     pub window_height: u32,
+    pub accessibility: AccessibilitySettings,
+    pub input_routing: InputRoutingSettings,
     pub status_message: Option<String>,
     pub dirty: bool,
 }
@@ -166,6 +181,7 @@ impl Default for GraphicsOverlayState {
     fn default() -> Self {
         Self {
             open: false,
+            page: OverlayPage::Graphics,
             selected_row: 0,
             settings: GraphicsSettings::default(),
             ui_scale: None,
@@ -173,9 +189,34 @@ impl Default for GraphicsOverlayState {
             window_mode: WindowMode::Windowed,
             window_width: 1280,
             window_height: 720,
+            accessibility: AccessibilitySettings::default(),
+            input_routing: InputRoutingSettings::default(),
             status_message: None,
             dirty: false,
         }
+    }
+}
+
+impl GraphicsOverlayState {
+    /// Writes graphics, display, accessibility, and input-routing state back into `doc`
+    /// while preserving the frozen `v3.4.0` `SettingsDocument` schema (`custom` extensions).
+    pub fn apply_to_settings_document(&self, doc: &mut SettingsDocument) {
+        let mut a11y = self.accessibility.clone().normalized();
+        a11y.ui_scale_override = self
+            .ui_scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.5, 4.0));
+        doc.graphics = Some(self.settings.clone());
+        doc.present_mode = self.settings.present_mode;
+        doc.ui_scale = a11y.ui_scale_override;
+        doc.window_mode = self.window_mode;
+        doc.width = self.window_width;
+        doc.height = self.window_height;
+        a11y.apply_to_settings_doc(doc);
+        if a11y.ui_scale_override.is_none() {
+            doc.ui_scale = None;
+        }
+        self.input_routing.apply_to_settings_document(doc);
     }
 }
 
@@ -562,6 +603,7 @@ fn adjust_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
             } as i32;
             let next_idx = (cur_idx + dir).rem_euclid(UI_SCALE_PRESETS.len() as i32) as usize;
             state.ui_scale = UI_SCALE_PRESETS[next_idx];
+            state.accessibility.ui_scale_override = state.ui_scale;
         }
         16 => {
             const MODES: [WindowMode; 3] = [
@@ -623,8 +665,142 @@ fn adjust_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
     state.dirty = true;
 }
 
+fn a11y_input_row_label_and_value(
+    row: usize,
+    state: &GraphicsOverlayState,
+) -> (&'static str, String) {
+    let a = &state.accessibility;
+    let r = &state.input_routing;
+    let player_label = |dev: InputDeviceId| -> String {
+        match r.device_assignments.get(&dev).copied() {
+            Some(p) => format!("Player {}", p.min(3) + 1),
+            None => "Unassigned".to_string(),
+        }
+    };
+    match row {
+        0 => ("High Contrast", on_off(a.high_contrast).to_string()),
+        1 => ("Reduced Motion", on_off(a.reduced_motion).to_string()),
+        2 => (
+            "Focus Ring Visible",
+            on_off(a.focus_ring_visible).to_string(),
+        ),
+        3 => (
+            "UI Scale",
+            match state.ui_scale {
+                None => format!("Auto ({:.0}%)", state.effective_ui_scale * 100.0),
+                Some(s) => format!("{:.0}%", s * 100.0),
+            },
+        ),
+        4 => (
+            "Stick Deadzone",
+            format!("{:.0}%", r.stick_deadzone * 100.0),
+        ),
+        5 => (
+            "Trigger Threshold",
+            format!("{:.0}%", r.trigger_threshold * 100.0),
+        ),
+        6 => ("Invert Move X", on_off(r.invert_move_x).to_string()),
+        7 => ("Invert Move Y", on_off(r.invert_move_y).to_string()),
+        8 => ("Invert Look X", on_off(r.invert_look_x).to_string()),
+        9 => ("Invert Look Y", on_off(r.invert_look_y).to_string()),
+        10 => (
+            "Keyboard/Mouse Assign",
+            player_label(InputDeviceId::KeyboardMouse),
+        ),
+        11 => ("Gamepad 1 Assign", player_label(InputDeviceId::Gamepad(0))),
+        12 => ("Gamepad 2 Assign", player_label(InputDeviceId::Gamepad(1))),
+        13 => ("Gamepad 3 Assign", player_label(InputDeviceId::Gamepad(2))),
+        14 => ("Gamepad 4 Assign", player_label(InputDeviceId::Gamepad(3))),
+        _ => ("", String::new()),
+    }
+}
+
+fn cycle_device_player(
+    map: &mut std::collections::BTreeMap<InputDeviceId, u8>,
+    dev: InputDeviceId,
+    dir: i32,
+) {
+    let opts: [Option<u8>; 5] = [Some(0), Some(1), Some(2), Some(3), None];
+    let cur = map.get(&dev).copied().map(|p| p.min(3));
+    let idx = opts.iter().position(|o| *o == cur).unwrap_or(0) as i32;
+    let next = opts[(idx + dir).rem_euclid(opts.len() as i32) as usize];
+    match next {
+        Some(p) => {
+            map.insert(dev, p);
+        }
+        None => {
+            map.remove(&dev);
+        }
+    }
+}
+
+fn adjust_a11y_input_row(state: &mut GraphicsOverlayState, row: usize, dir: i32) {
+    match row {
+        0 => state.accessibility.high_contrast = !state.accessibility.high_contrast,
+        1 => state.accessibility.reduced_motion = !state.accessibility.reduced_motion,
+        2 => state.accessibility.focus_ring_visible = !state.accessibility.focus_ring_visible,
+        3 => {
+            let cur_idx = match state.ui_scale {
+                None => 0usize,
+                Some(val) => UI_SCALE_PRESETS
+                    .iter()
+                    .position(|p| p.is_some_and(|x| (x - val).abs() < 0.01))
+                    .unwrap_or(0),
+            } as i32;
+            let next_idx = (cur_idx + dir).rem_euclid(UI_SCALE_PRESETS.len() as i32) as usize;
+            state.ui_scale = UI_SCALE_PRESETS[next_idx];
+            state.accessibility.ui_scale_override = state.ui_scale;
+        }
+        4 => {
+            let step = 0.05 * dir.signum() as f32;
+            state.input_routing.stick_deadzone =
+                ((state.input_routing.stick_deadzone + step) * 20.0).round() / 20.0;
+            state.input_routing.stick_deadzone =
+                state.input_routing.stick_deadzone.clamp(0.05, 0.60);
+        }
+        5 => {
+            let step = 0.05 * dir.signum() as f32;
+            state.input_routing.trigger_threshold =
+                ((state.input_routing.trigger_threshold + step) * 20.0).round() / 20.0;
+            state.input_routing.trigger_threshold =
+                state.input_routing.trigger_threshold.clamp(0.05, 0.90);
+        }
+        6 => state.input_routing.invert_move_x = !state.input_routing.invert_move_x,
+        7 => state.input_routing.invert_move_y = !state.input_routing.invert_move_y,
+        8 => state.input_routing.invert_look_x = !state.input_routing.invert_look_x,
+        9 => state.input_routing.invert_look_y = !state.input_routing.invert_look_y,
+        10 => cycle_device_player(
+            &mut state.input_routing.device_assignments,
+            InputDeviceId::KeyboardMouse,
+            dir,
+        ),
+        11 => cycle_device_player(
+            &mut state.input_routing.device_assignments,
+            InputDeviceId::Gamepad(0),
+            dir,
+        ),
+        12 => cycle_device_player(
+            &mut state.input_routing.device_assignments,
+            InputDeviceId::Gamepad(1),
+            dir,
+        ),
+        13 => cycle_device_player(
+            &mut state.input_routing.device_assignments,
+            InputDeviceId::Gamepad(2),
+            dir,
+        ),
+        14 => cycle_device_player(
+            &mut state.input_routing.device_assignments,
+            InputDeviceId::Gamepad(3),
+            dir,
+        ),
+        _ => {}
+    }
+    state.dirty = true;
+}
+
 /// Builds the declarative `UiDocument` for either the collapsed `[F10] Graphics` button or the
-/// expanded dark-slate modal containing all 14 graphics settings rows.
+/// expanded dark-slate modal containing all 19 graphics settings rows (or the Accessibility & Input tab).
 pub fn build_settings_overlay_doc(
     state: &GraphicsOverlayState,
     caps: &GraphicsCapabilities,
@@ -693,12 +869,22 @@ pub fn build_settings_overlay_doc(
         caps.adapter, dxr_tag, sl_tag
     );
 
-    let mut children = Vec::with_capacity(SETTINGS_ROW_COUNT + 4);
+    let row_count = match state.page {
+        OverlayPage::Graphics => SETTINGS_ROW_COUNT,
+        OverlayPage::AccessibilityInput => A11Y_INPUT_ROW_COUNT,
+    };
+    let mut children = Vec::with_capacity(row_count + 4);
     children.push(UiNode {
         id: "gfx_header".to_string(),
         kind: UiNodeKind::Text,
         visible: true,
-        text: Some("GRAPHICS SETTINGS".to_string()),
+        text: Some(
+            match state.page {
+                OverlayPage::Graphics => "GRAPHICS SETTINGS",
+                OverlayPage::AccessibilityInput => "ACCESSIBILITY & INPUT ROUTING",
+            }
+            .to_string(),
+        ),
         text_key: None,
         action: None,
         value: None,
@@ -733,18 +919,27 @@ pub fn build_settings_overlay_doc(
         ..UiNode::default()
     });
 
-    for row in 0..SETTINGS_ROW_COUNT {
+    for row in 0..row_count {
         let selected = row == state.selected_row;
-        let (label, value) = row_label_and_value(row, state, caps);
+        let (label, value, id_prefix, act_prefix) = match state.page {
+            OverlayPage::Graphics => {
+                let (l, v) = row_label_and_value(row, state, caps);
+                (l, v, "gfx_row", "gfx-row")
+            }
+            OverlayPage::AccessibilityInput => {
+                let (l, v) = a11y_input_row_label_and_value(row, state);
+                (l, v, "gfx_a11y_row", "gfx-a11y-row")
+            }
+        };
         let row_bg = if selected { "#1e293bf0" } else { "#0b1220b0" };
         let row_border = if selected { "#38bdf8" } else { "#1e293b" };
         children.push(UiNode {
-            id: format!("gfx_row_{row}"),
+            id: format!("{id_prefix}_{row}"),
             kind: UiNodeKind::Panel,
             visible: true,
             text: None,
             text_key: None,
-            action: Some(format!("gfx-row-{row}-next")),
+            action: Some(format!("{act_prefix}-{row}-next")),
             value: None,
             max: None,
             style: UiStyle {
@@ -763,7 +958,7 @@ pub fn build_settings_overlay_doc(
             },
             children: vec![
                 UiNode {
-                    id: format!("gfx_row_{row}_label"),
+                    id: format!("{id_prefix}_{row}_label"),
                     kind: UiNodeKind::Text,
                     visible: true,
                     text: Some(label.to_string()),
@@ -782,7 +977,7 @@ pub fn build_settings_overlay_doc(
                     ..UiNode::default()
                 },
                 UiNode {
-                    id: format!("gfx_row_{row}_ctrl"),
+                    id: format!("{id_prefix}_{row}_ctrl"),
                     kind: UiNodeKind::Container,
                     visible: true,
                     text: None,
@@ -800,12 +995,12 @@ pub fn build_settings_overlay_doc(
                     },
                     children: vec![
                         UiNode {
-                            id: format!("gfx_row_{row}_prev"),
+                            id: format!("{id_prefix}_{row}_prev"),
                             kind: UiNodeKind::Button,
                             visible: true,
                             text: Some("<".to_string()),
                             text_key: None,
-                            action: Some(format!("gfx-row-{row}-prev")),
+                            action: Some(format!("{act_prefix}-{row}-prev")),
                             value: None,
                             max: None,
                             style: UiStyle {
@@ -823,12 +1018,12 @@ pub fn build_settings_overlay_doc(
                             ..UiNode::default()
                         },
                         UiNode {
-                            id: format!("gfx_row_{row}_val"),
+                            id: format!("{id_prefix}_{row}_val"),
                             kind: UiNodeKind::Badge,
                             visible: true,
                             text: Some(value),
                             text_key: None,
-                            action: Some(format!("gfx-row-{row}-next")),
+                            action: Some(format!("{act_prefix}-{row}-next")),
                             value: None,
                             max: None,
                             style: UiStyle {
@@ -848,12 +1043,12 @@ pub fn build_settings_overlay_doc(
                             ..UiNode::default()
                         },
                         UiNode {
-                            id: format!("gfx_row_{row}_next"),
+                            id: format!("{id_prefix}_{row}_next"),
                             kind: UiNodeKind::Button,
                             visible: true,
                             text: Some(">".to_string()),
                             text_key: None,
-                            action: Some(format!("gfx-row-{row}-next")),
+                            action: Some(format!("{act_prefix}-{row}-next")),
                             value: None,
                             max: None,
                             style: UiStyle {
@@ -919,7 +1114,7 @@ pub fn build_settings_overlay_doc(
         value: None,
         max: None,
         style: UiStyle {
-            width: Some(140.0),
+            width: Some(128.0),
             height: Some(28.0),
             font_size: Some(12.0),
             background: Some(bg.to_string()),
@@ -931,6 +1126,11 @@ pub fn build_settings_overlay_doc(
         },
         children: Vec::new(),
         ..UiNode::default()
+    };
+
+    let (page_label, page_action) = match state.page {
+        OverlayPage::Graphics => ("A11y / Input", "gfx-page-a11y"),
+        OverlayPage::AccessibilityInput => ("Graphics", "gfx-page-graphics"),
     };
 
     children.push(UiNode {
@@ -948,10 +1148,17 @@ pub fn build_settings_overlay_doc(
             align_items: Some("center".to_string()),
             width: Some(720.0),
             height: Some(28.0),
-            gap: Some(12.0),
+            gap: Some(8.0),
             ..UiStyle::default()
         },
         children: vec![
+            footer_btn(
+                "gfx_page_btn",
+                page_label,
+                page_action,
+                "#0f172a",
+                "#38bdf8",
+            ),
             footer_btn("gfx_save_btn", "Save", "gfx-save", "#0284c7", "#38bdf8"),
             footer_btn("gfx_reset_btn", "Reset", "gfx-reset", "#334155", "#64748b"),
             footer_btn("gfx_close_btn", "Resume", "gfx-close", "#1e293b", "#38bdf8"),
@@ -1031,12 +1238,26 @@ pub fn apply_graphics_overlay_action(
             state.status_message = None;
             OverlayOutcome::Close
         }
+        "gfx-page-a11y" => {
+            state.page = OverlayPage::AccessibilityInput;
+            state.selected_row = 0;
+            state.status_message = None;
+            OverlayOutcome::None
+        }
+        "gfx-page-graphics" => {
+            state.page = OverlayPage::Graphics;
+            state.selected_row = 0;
+            state.status_message = None;
+            OverlayOutcome::None
+        }
         "gfx-save" => OverlayOutcome::Save,
         "gfx-reset" => {
             let keep_pm = state.settings.present_mode;
             state.settings = GraphicsSettings::default();
             state.settings.present_mode = keep_pm;
             state.ui_scale = None;
+            state.accessibility = AccessibilitySettings::default();
+            state.input_routing = InputRoutingSettings::default();
             state.dirty = true;
             state.status_message = Some("Reset to High preset defaults".to_string());
             OverlayOutcome::Changed
@@ -1049,9 +1270,23 @@ pub fn apply_graphics_overlay_action(
                     && let Ok(row) = idx_s.parse::<usize>()
                     && row < SETTINGS_ROW_COUNT
                 {
+                    state.page = OverlayPage::Graphics;
                     state.selected_row = row;
                     let dir = if op == "prev" { -1 } else { 1 };
                     adjust_row(state, row, dir);
+                    state.status_message = None;
+                    return OverlayOutcome::Changed;
+                }
+            } else if let Some(rest) = action.strip_prefix("gfx-a11y-row-") {
+                let mut parts = rest.split('-');
+                if let (Some(idx_s), Some(op)) = (parts.next(), parts.next())
+                    && let Ok(row) = idx_s.parse::<usize>()
+                    && row < A11Y_INPUT_ROW_COUNT
+                {
+                    state.page = OverlayPage::AccessibilityInput;
+                    state.selected_row = row;
+                    let dir = if op == "prev" { -1 } else { 1 };
+                    adjust_a11y_input_row(state, row, dir);
                     state.status_message = None;
                     return OverlayOutcome::Changed;
                 }
@@ -1067,6 +1302,10 @@ pub fn apply_graphics_overlay_key(
     _caps: &GraphicsCapabilities,
     key: OverlayKey,
 ) -> OverlayOutcome {
+    let row_count = match state.page {
+        OverlayPage::Graphics => SETTINGS_ROW_COUNT,
+        OverlayPage::AccessibilityInput => A11Y_INPUT_ROW_COUNT,
+    };
     match key {
         OverlayKey::F10 => {
             state.open = !state.open;
@@ -1089,24 +1328,29 @@ pub fn apply_graphics_overlay_key(
             }
         }
         OverlayKey::Up if state.open => {
-            state.selected_row = if state.selected_row == 0 {
-                SETTINGS_ROW_COUNT - 1
-            } else {
-                state.selected_row - 1
-            };
+            let cur = state.selected_row.min(row_count.saturating_sub(1));
+            state.selected_row = if cur == 0 { row_count - 1 } else { cur - 1 };
             OverlayOutcome::None
         }
         OverlayKey::Down if state.open => {
-            state.selected_row = (state.selected_row + 1) % SETTINGS_ROW_COUNT;
+            state.selected_row = (state.selected_row + 1) % row_count;
             OverlayOutcome::None
         }
         OverlayKey::Left if state.open => {
-            adjust_row(state, state.selected_row, -1);
+            let cur = state.selected_row.min(row_count.saturating_sub(1));
+            match state.page {
+                OverlayPage::Graphics => adjust_row(state, cur, -1),
+                OverlayPage::AccessibilityInput => adjust_a11y_input_row(state, cur, -1),
+            }
             state.status_message = None;
             OverlayOutcome::Changed
         }
         OverlayKey::Right | OverlayKey::Enter if state.open => {
-            adjust_row(state, state.selected_row, 1);
+            let cur = state.selected_row.min(row_count.saturating_sub(1));
+            match state.page {
+                OverlayPage::Graphics => adjust_row(state, cur, 1),
+                OverlayPage::AccessibilityInput => adjust_a11y_input_row(state, cur, 1),
+            }
             state.status_message = None;
             OverlayOutcome::Changed
         }
